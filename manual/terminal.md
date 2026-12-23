@@ -377,7 +377,7 @@ sed -n '/^alias/p' /etc/profile
 | `dmesg` | The kernel log. `-n LEVEL` what goes to the console, `-l LEVELS` only these, `-C` clear | `dmesg \| grep net` |
 | `free` | Memory. `-h` readable, `-m` in MiB | `free -h` |
 | `which NAME...` | Where a command is. `-a` all | `which sort` |
-| `man NAME`, `man -k WORD` | A command's page; search | `man find` |
+| `man NAME`, `man -k WORD` | A command's page; search. The network commands and those for the kernel and hardware have no page | `man find` |
 | `stty` | Terminal settings. `-a` all, `size`, `sane`, `raw`, `cooked`, `[-]echo`, `[-]icanon`, `[-]isig`, `[-]icrnl`, `[-]onlcr`, `min N`, `time N`, `rows N`, `cols N` | `stty size` |
 | `poweroff` | Shuts down safely | `poweroff` |
 

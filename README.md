@@ -6,7 +6,7 @@
 
 <p align="center">
   Its own kernel, desktop, apps and web browser, all written from scratch.<br>
-  1.69 MB. Nothing to install.
+  1.69 MB, plus 1.5 MB for Doom. Nothing to install.
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://deviancele.github.io/DeviOS/"><img src="docs/pictures/tour.gif" alt="DeviOS starts, opens the start menu, Terminal and Browser, and plays Doom" width="800"></a>
+  <a href="https://deviancele.github.io/DeviOS/"><img src="docs/pictures/tour.gif" alt="A tour of DeviOS: the start menu, Terminal, Browser and Doom" width="800"></a>
 </p>
 
 <p align="center"><b>Have fun with it, and do whatever you want with it.</b><br>
@@ -31,7 +31,7 @@ Play with it, break it, change it, share it, build your own thing from it.</p>
 - **A real operating system.** The same DeviOS kernel that starts on real 64-bit PCs, with memory management, processes, files and networking.
 - **A desktop** with windows, a start menu, a taskbar, and light and dark themes.
 - **A web browser** with its own HTML, CSS and HTTPS code.
-- **A Terminal** with a Unix-style shell, more than 100 commands and a manual page for each.
+- **A Terminal** with a Unix-style shell, more than 100 commands and built-in manual pages for most of them.
 - **Doom**, the 1993 shareware episode, with mouse and keyboard.
 - **A PC made of JavaScript** that turns the machine code of DeviOS into WebAssembly while it runs.
 
@@ -50,7 +50,7 @@ The desktop is up in a few seconds. It needs about 700 MB of memory. Nothing is 
 |---|---|
 | **Open an app** | Double-click its icon, or click the **D** at the bottom left |
 | **Browse** | Open Browser and type `devios.web`, a small site inside the page |
-| **Use the Terminal** | `help` lists the commands, `man NAME` explains one |
+| **Use the Terminal** | `help` lists the commands, `man ls` explains `ls` |
 | **Paste text** | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
 | **Switch between light and dark** | Right-click the desktop |
 | **Set my time zone** | In the Terminal: `echo "tz Europe/Berlin" > /proc/devctl` |
