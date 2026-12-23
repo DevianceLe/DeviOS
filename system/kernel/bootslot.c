@@ -1,0 +1,770 @@
+/* The OS side: which slot this start came from (stage 2 says so in the boot-info block), writing a new core
+ * to the slot that is not active and arming it for one try, the confirmation 60 s after "wm: desktop up",
+ * and the `bootslot` command. Writes go through the block layer's write gate as "root": open only on the
+ * drive this installed system booted from (blk.h, case 2). The boot-control sector (LBA 65535) is shared
+ * with network boot once (netonce.c): every write here reads the sector and changes only +32..+127, then
+ * reads the whole sector back. A network or MEMDISK start, an older drive (partition 1 inside the boot area)
+ * and a drive whose stage 2 has no "DVSLOTS1" are refused with a reason; nothing is written. */
+#include <stdint.h>
+#include "bootslot.h"
+#include "blk.h"
+#include "bootinfo.h"
+#include "klib.h"
+#include "debug.h"
+#include "task.h"
+#include "vfs.h"
+#include "proc.h"
+#include "modset.h"
+#include "kdisp.h"      /* kdisp_in_recovery */
+#include "recovery.h"
+#include "crashrec.h"
+#include "trywd.h"
+
+int blk_booted_from_disk(void);                 /* blk.c (disk_int.h) */
+
+#define KADDR       0x100000u                   /* the kernel's load address (= KERNEL_ADDR in anim.asm) */
+#define OLD_SECTORS 2031u                       /* a kernel without the DVKL header: LBA 17-2047 */
+#define CHUNK       256u                        /* sectors per write/check: 128 KiB */
+
+static int      run_slot = -1;                  /* bootslot_running */
+static uint32_t run_how;                        /* BOOTSLOT_BOOT_* */
+static int      boot_valid;                     /* the slots block was valid at this start ... */
+static uint32_t boot_gen;                       /* ... with this generation (after stage 2's write) */
+static int      busy;                           /* one slots operation at a time */
+
+static const char *const st_names[4] = { "none", "armed", "trying", "failed" };
+static int      confirmed_now;                  /* confirm() just confirmed this start's try */
+static char     tried_build[17];                /* the try's build id as the updater wrote it */
+
+/* the updater's hooks (pkg.c; weak: none in an older tree) */
+void upd_core_try_failed(const char *build) __attribute__((weak));
+void upd_core_confirmed(const char *build) __attribute__((weak));
+int  devupd_daemon_up(void) __attribute__((weak));   /* devupd.c, the updater checked in */
+void power_reboot(void);                        /* net.h: 8042 pulse, 0xCF9, a triple fault */
+
+/* the fw_cfg command line (QEMU only, never /etc/devios/cmdline) holds key=1 */
+static int fwcfg_on(const char *key)
+{
+    char cl[512];
+    long n = kfwcfg_read("opt/devios/cmdline", cl, sizeof cl - 1);
+    size_t l = strlen(key);
+    if (n <= 0) return 0;
+    cl[n] = 0;
+    for (char *p = cl; (p = strstr(p, key)); p++)
+        if ((p == cl || p[-1] == ' ') && p[l] == '=' && p[l + 1] == '1' && (!p[l + 2] || p[l + 2] == ' ' || p[l + 2] == '\n'))
+            return 1;
+    return 0;
+}
+
+static const char *st_name(uint32_t st) { return st < 4 ? st_names[st] : "unknown"; }
+static char slot_ch(uint32_t s) { return s ? 'B' : 'A'; }
+static uint32_t slot_lba(uint32_t s) { return s ? BOOTSLOT_LBA_B : BOOTSLOT_LBA_A; }
+
+int bootslot_running(void)
+{
+    return run_slot;
+}
+
+static blk_dev *boot_disk(void)
+{
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *b = blk_get(i);
+        if ((b->flags & BLK_BOOT) && !b->parent) return b;
+    }
+    return 0;
+}
+
+/* the drive this system started from, if its slots can be used: 0, *out and
+ * its MBR disk signature; else -errno and why */
+static int usable(blk_dev **out, uint32_t *sig, char *why, size_t cap)
+{
+    blk_dev *d = boot_disk();
+    if (!blk_booted_from_disk() || !d || d->bus == BLK_BUS_RAM) {
+        ksnprintf(why, cap, "this system did not start from an installed drive (a network or MEMDISK start)");
+        return -ENODEV;
+    }
+    if (d->sector_size != 512 || d->sectors <= BOOTSLOT_PART_MIN) {
+        ksnprintf(why, cap, "/dev/%s is too small for a layout-2 boot area", d->name);
+        return -ENOSPC;
+    }
+    uint8_t *s = kmalloc(512);
+    if (!s) return -ENOMEM;
+    int rc = blk_read(d, 0, 1, s);
+    if (rc) {
+        ksnprintf(why, cap, "reading the MBR of /dev/%s: %s", d->name, kstrerror(rc));
+        goto out;
+    }
+    if (get_le16(s + 510) != 0xAA55 || !s[446 + 4]) {
+        ksnprintf(why, cap, "/dev/%s has no partition table", d->name);
+        rc = -EINVAL;
+        goto out;
+    }
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *e = s + 446 + 16 * i;
+        if (e[4] && get_le32(e + 8) < BOOTSLOT_PART_MIN) {
+            ksnprintf(why, cap, "/dev/%s has no layout-2 boot area (partition %d starts at LBA %u)", d->name,
+                      i + 1, get_le32(e + 8));
+            rc = -EOPNOTSUPP;
+            goto out;
+        }
+    }
+    *sig = get_le32(s + 440);
+    if ((rc = blk_read(d, 16, 1, s))) {
+        ksnprintf(why, cap, "reading stage 2 on /dev/%s: %s", d->name, kstrerror(rc));
+        goto out;
+    }
+    if (memcmp(s + 488, "DVSLOTS1", 8) || memcmp(s + 504, "KMAX", 4)) {
+        ksnprintf(why, cap, "the stage 2 on /dev/%s is older than the kernel slots; update its boot code first",
+                  d->name);
+        rc = -EOPNOTSUPP;
+        goto out;
+    }
+    *out = d;
+out:
+    kmfree(s);
+    return rc;
+}
+
+/* the sum of the 24 dwords of the slots block (+32..+127) */
+static uint32_t sl_sum(const uint8_t *s)
+{
+    uint32_t sum = 0;
+    for (int i = 0; i < BOOTSLOT_BLOCK_LEN; i += 4) sum += get_le32(s + BOOTSLOT_BLOCK_OFF + i);
+    return sum;
+}
+
+/* a valid slots block for this drive in sector s: 1 (and *b), else 0 */
+static int parse(const uint8_t *s, uint32_t sig, struct bootslot_block *b)
+{
+    if (memcmp(s + 32, "DVSLOTS1", 8) || get_le32(s + 40) != sig || sl_sum(s) || get_le32(s + 44) > 1)
+        return 0;
+    b->active = get_le32(s + 44);
+    b->try_slot = get_le32(s + 48);
+    b->state = get_le32(s + 52);
+    b->sectors[0] = get_le32(s + 56);
+    b->sectors[1] = get_le32(s + 60);
+    b->generation = get_le32(s + 96);
+    for (int i = 0; i < 2; i++) {
+        memcpy(b->build[i], s + 64 + 16 * i, 16);
+        b->build[i][16] = 0;
+    }
+    return 1;
+}
+
+/* b into +32..+127 of sector s (the rest of s stays as it is) */
+static void encode(uint8_t *s, uint32_t sig, const struct bootslot_block *b)
+{
+    memset(s + BOOTSLOT_BLOCK_OFF, 0, BOOTSLOT_BLOCK_LEN);
+    memcpy(s + 32, "DVSLOTS1", 8);
+    put_le32(s + 40, sig);
+    put_le32(s + 44, b->active);
+    put_le32(s + 48, b->try_slot);
+    put_le32(s + 52, b->state);
+    put_le32(s + 56, b->sectors[0]);
+    put_le32(s + 60, b->sectors[1]);
+    for (int i = 0; i < 2; i++) memcpy(s + 64 + 16 * i, b->build[i], strnlen(b->build[i], 16));
+    put_le32(s + 96, b->generation);
+    put_le32(s + 124, 0u - sl_sum(s));
+}
+
+/* the sectors stage 2 loads for an image whose first bytes are h: from the
+ * layout-2 header, OLD_SECTORS without one; 0 for a header it refuses */
+static uint32_t image_sectors(const uint8_t *h)
+{
+    if (memcmp(h + 4, "DVKL", 4)) return OLD_SECTORS;
+    uint32_t end = get_le32(h + 8);
+    if (end <= KADDR || end - KADDR > BOOTSLOT_MAX_SECTORS * 512u) return 0;
+    return (end - KADDR + 511) / 512;
+}
+
+/* the block a drive without one stands for: slot A (LBA 17) active, alone */
+static int default_block(blk_dev *d, uint8_t *s, struct bootslot_block *b)
+{
+    memset(b, 0, sizeof *b);
+    b->try_slot = BOOTSLOT_NONE;
+    int rc = blk_read(d, BOOTSLOT_LBA_A, 1, s);
+    if (rc) return rc;
+    b->sectors[0] = image_sectors(s);
+    if (run_slot == 0) strlcpy(b->build[0], debug_build_id(), sizeof b->build[0]);
+    return 0;
+}
+
+/* s (the whole boot-control sector) to the drive, flushed and read back;
+ * gate: open the write gate as "root" first (else the caller has opened it) */
+static int put_sector_g(blk_dev *d, const uint8_t *s, int gate)
+{
+    uint8_t *v = kmalloc(512);
+    if (!v) return -ENOMEM;
+    int rc = gate ? blk_allow_write(d, "root") : 0;
+    if (!rc) rc = blk_write(d, BOOTSLOT_CTL_LBA, 1, s);
+    if (!rc) rc = blk_flush(d);
+    if (!rc) rc = blk_read(d, BOOTSLOT_CTL_LBA, 1, v);
+    if (!rc && memcmp(s, v, 512)) rc = -EIO;
+    kmfree(v);
+    return rc;
+}
+
+static int put_sector(blk_dev *d, const uint8_t *s)
+{
+    return put_sector_g(d, s, 1);
+}
+
+static int lock(void)
+{
+    while (busy) {
+        if (task_in_main()) return -EBUSY;
+        task_sleep_ms(10);
+    }
+    busy = 1;
+    return 0;
+}
+
+static void unlock(void)
+{
+    busy = 0;
+}
+
+/* the drive's block into *b: 1 valid, 0 none (*b = the default), or -errno;
+ * s: a 512-byte buffer that ends up holding the sector */
+static int read_block(blk_dev *d, uint32_t sig, uint8_t *s, struct bootslot_block *b)
+{
+    int rc = blk_read(d, BOOTSLOT_CTL_LBA, 1, s);
+    if (rc) return rc;
+    if (parse(s, sig, b)) return 1;
+    uint8_t *h = kmalloc(512);
+    if (!h) return -ENOMEM;
+    rc = default_block(d, h, b);
+    kmfree(h);
+    return rc ? rc : 0;
+}
+
+int bootslot_read(struct bootslot_block *b, char *why, size_t cap)
+{
+    blk_dev *d;
+    uint32_t sig;
+    int rc = usable(&d, &sig, why, cap);
+    if (rc) return rc;
+    uint8_t *s = kmalloc(512);
+    if (!s) return -ENOMEM;
+    rc = read_block(d, sig, s, b);
+    kmfree(s);
+    if (rc < 0) ksnprintf(why, cap, "reading LBA %u of /dev/%s: %s", BOOTSLOT_CTL_LBA, d->name, kstrerror(rc));
+    return rc;
+}
+
+/* len bytes of im to LBA lba.., zero-padded to whole sectors, flushed, then
+ * read back and compared */
+static int write_image(blk_dev *d, uint32_t lba, const uint8_t *im, size_t len)
+{
+    uint32_t ns = (uint32_t)((len + 511) / 512), n;
+    uint8_t *tmp = kmalloc(CHUNK * 512), *v = kmalloc(CHUNK * 512);
+    int rc = tmp && v ? 0 : -ENOMEM;
+    for (int pass = 0; pass < 2 && !rc; pass++) {       /* 0: write, 1: check */
+        for (uint32_t o = 0; !rc && o < ns; o += n) {
+            n = ns - o < CHUNK ? ns - o : CHUNK;
+            size_t off = (size_t)o * 512, bytes = (size_t)n * 512;
+            const uint8_t *src = im + off;
+            if (off + bytes > len) {                    /* the last, partial sector */
+                memset(tmp, 0, bytes);
+                memcpy(tmp, im + off, len - off);
+                src = tmp;
+            }
+            if (!pass) rc = blk_write(d, lba + o, n, src);
+            else if (!(rc = blk_read(d, lba + o, n, v)) && memcmp(src, v, bytes)) rc = -EIO;
+        }
+        if (!pass && !rc) rc = blk_flush(d);
+    }
+    kmfree(tmp);
+    kmfree(v);
+    return rc;
+}
+
+static uint32_t fnv32(const uint8_t *p, size_t n)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+        if (!(i & 0xFFFFF)) task_yield();
+    }
+    return h;
+}
+
+int bootslot_write_core_id(const void *image, size_t len, const char *build, char *why, size_t cap)
+{
+    const uint8_t *im = (const uint8_t *)image;
+    blk_dev *d = 0;
+    uint32_t sig, hs, ns = (uint32_t)((len + 511) / 512), target = 1;
+    struct bootslot_block b;
+    char id[17];
+    uint8_t *s = 0;
+    int rc;
+    if (!im || len < 16 || memcmp(im + 4, "DVKL", 4)) {
+        ksnprintf(why, cap, "not a kernel image with the layout-2 header (\"DVKL\" at byte 4)");
+        rc = -EINVAL;
+        goto refused;
+    }
+    hs = image_sectors(im);
+    if (len > BOOTSLOT_MAX_SECTORS * 512u || !hs || hs > ns) {
+        ksnprintf(why, cap, "the image (%lu bytes, its header says %u sectors) does not fit a slot of %u sectors",
+                  (unsigned long)len, hs, BOOTSLOT_MAX_SECTORS);
+        rc = -EFBIG;
+        goto refused;
+    }
+    if (build && build[0]) strlcpy(id, build, sizeof id);
+    else ksnprintf(id, sizeof id, "fnv-%08x", fnv32(im, len));
+    if ((rc = lock())) {
+        ksnprintf(why, cap, "another slots operation is running");
+        goto refused;
+    }
+    if ((rc = usable(&d, &sig, why, cap))) goto out;
+    if (!(s = kmalloc(512))) { rc = -ENOMEM; goto io; }
+    if ((rc = read_block(d, sig, s, &b)) < 0) goto io;
+    target = 1 - b.active;
+    /* 1. the target slot empty in the block, so no start loads it half-written */
+    b.sectors[target] = 0;
+    memset(b.build[target], 0, sizeof b.build[target]);
+    if (b.try_slot == target) {
+        b.try_slot = BOOTSLOT_NONE;
+        b.state = BOOTSLOT_ST_NONE;
+    }
+    b.generation++;
+    encode(s, sig, &b);
+    if ((rc = put_sector(d, s))) goto io;
+    /* 2. the image, read back */
+    if ((rc = write_image(d, slot_lba(target), im, len))) goto io;
+    /* 3. armed (the sector again: netonce may have written its block meanwhile) */
+    if ((rc = blk_read(d, BOOTSLOT_CTL_LBA, 1, s))) goto io;
+    if (!parse(s, sig, &b)) { rc = -EIO; goto io; }
+    b.sectors[target] = ns;
+    memset(b.build[target], 0, sizeof b.build[target]);
+    strlcpy(b.build[target], id, sizeof b.build[target]);
+    b.try_slot = target;
+    b.state = BOOTSLOT_ST_ARMED;
+    b.generation++;
+    encode(s, sig, &b);
+    rc = put_sector(d, s);
+io:
+    if (rc) ksnprintf(why, cap, "writing slot %c of /dev/%s: %s", slot_ch(target), d->name, kstrerror(rc));
+out:
+    kmfree(s);
+    unlock();
+    if (!rc) {
+        klog(KLOG_NOTICE, "bootslot: wrote slot %c (LBA %u, %u sectors, build %s); armed: the next start tries it "
+             "once, slot %c stays the confirmed one", slot_ch(target), slot_lba(target), ns, id,
+             slot_ch(1 - target));
+        return 0;
+    }
+refused:
+    klog(KLOG_WARN, "bootslot: refused: %s", why);
+    return rc;
+}
+
+int bootslot_usable(char *why, size_t cap)
+{
+    blk_dev *d;
+    uint32_t sig;
+    return usable(&d, &sig, why, cap);
+}
+
+int bootslot_check_armed(const void *image, size_t len, char *why, size_t cap)
+{
+    blk_dev *d;
+    uint32_t sig, ns = (uint32_t)((len + 511) / 512);
+    struct bootslot_block b;
+    uint8_t *s = 0;
+    int rc = usable(&d, &sig, why, cap);
+    if (rc) return rc;
+    if ((rc = lock())) { ksnprintf(why, cap, "another slots operation is running"); return rc; }
+    if (!(s = kmalloc(512))) { rc = -ENOMEM; goto out; }
+    if ((rc = read_block(d, sig, s, &b)) < 0) {
+        ksnprintf(why, cap, "reading LBA %u of /dev/%s: %s", BOOTSLOT_CTL_LBA, d->name, kstrerror(rc));
+        goto out;
+    }
+    if (rc != 1 || b.state != BOOTSLOT_ST_ARMED || b.try_slot > 1 || b.sectors[b.try_slot] != ns) {
+        ksnprintf(why, cap, "the slots block no longer arms this core (state %s)", st_name(b.state));
+        rc = -ECANCELED;
+        goto out;
+    }
+    uint8_t *v = kmalloc(CHUNK * 512), *t = kmalloc(CHUNK * 512);
+    rc = v && t ? 0 : -ENOMEM;
+    for (uint32_t o = 0, n; !rc && o < ns; o += n) {
+        n = ns - o < CHUNK ? ns - o : CHUNK;
+        size_t off = (size_t)o * 512, bytes = (size_t)n * 512;
+        memset(t, 0, bytes);
+        memcpy(t, (const uint8_t *)image + off, off + bytes > len ? len - off : bytes);
+        if ((rc = blk_read(d, slot_lba(b.try_slot) + o, n, v))) break;
+        if (memcmp(t, v, bytes)) {
+            ksnprintf(why, cap, "slot %c differs from the new core at sector %u", slot_ch(b.try_slot), o);
+            rc = -EIO;
+        }
+    }
+    if (rc && rc != -EIO) ksnprintf(why, cap, "reading slot %c: %s", slot_ch(b.try_slot), kstrerror(rc));
+    kmfree(v);
+    kmfree(t);
+out:
+    kmfree(s);
+    unlock();
+    return rc < 0 ? rc : 0;
+}
+
+int bootslot_disarm(char *why, size_t cap)
+{
+    blk_dev *d;
+    uint32_t sig;
+    struct bootslot_block b;
+    uint8_t *s = 0;
+    int rc = usable(&d, &sig, why, cap);
+    if (rc) return rc;
+    if ((rc = lock())) { ksnprintf(why, cap, "another slots operation is running"); return rc; }
+    if (!(s = kmalloc(512))) { rc = -ENOMEM; goto out; }
+    if ((rc = read_block(d, sig, s, &b)) < 0) {
+        ksnprintf(why, cap, "reading LBA %u of /dev/%s: %s", BOOTSLOT_CTL_LBA, d->name, kstrerror(rc));
+        goto out;
+    }
+    if (rc == 1 && b.state == BOOTSLOT_ST_ARMED && b.try_slot <= 1) {
+        uint32_t t = b.try_slot;
+        b.sectors[t] = 0;
+        memset(b.build[t], 0, sizeof b.build[t]);
+        b.try_slot = BOOTSLOT_NONE;
+        b.state = BOOTSLOT_ST_NONE;
+        b.generation++;
+        encode(s, sig, &b);
+        if ((rc = put_sector(d, s))) {
+            ksnprintf(why, cap, "writing LBA %u of /dev/%s: %s", BOOTSLOT_CTL_LBA, d->name, kstrerror(rc));
+            goto out;
+        }
+        klog(KLOG_NOTICE, "bootslot: the try of slot %c is taken back: the next start loads slot %c", slot_ch(t),
+             slot_ch(b.active));
+    }
+    rc = 0;
+out:
+    kmfree(s);
+    unlock();
+    return rc;
+}
+
+int bootslot_write_core(const void *image, size_t len, char *why, size_t cap)
+{
+    return bootslot_write_core_id(image, len, 0, why, cap);
+}
+
+int bootslot_slot_a_written(struct blk_dev *d, uint32_t sectors)
+{
+    struct bootslot_block b;
+    uint8_t *s = kmalloc(512);
+    if (!s) return -ENOMEM;
+    int rc = blk_read(d, 0, 1, s);
+    uint32_t sig = get_le32(s + 440);
+    if (!rc) rc = blk_read(d, BOOTSLOT_CTL_LBA, 1, s);
+    if (!rc && parse(s, sig, &b) &&
+        (b.active || b.try_slot != BOOTSLOT_NONE || b.state != BOOTSLOT_ST_NONE || b.sectors[0] != sectors)) {
+        b.active = 0;
+        b.try_slot = BOOTSLOT_NONE;
+        b.state = BOOTSLOT_ST_NONE;
+        b.sectors[0] = sectors;
+        memset(b.build[0], 0, sizeof b.build[0]);
+        b.generation++;
+        encode(s, sig, &b);
+        rc = put_sector_g(d, s, 0);
+        if (!rc) klog(KLOG_NOTICE, "bootslot: a new kernel at LBA 17 (%u sectors): slot A is the confirmed slot",
+                      sectors);
+    }
+    kmfree(s);
+    return rc;
+}
+
+/* 1 confirmed now, 0 already the confirmed slot, or -errno and why */
+static int confirm(char *why, size_t cap)
+{
+    blk_dev *d;
+    uint32_t sig;
+    struct bootslot_block b;
+    uint8_t *s = 0;
+    int rc;
+    if (run_slot < 0) {
+        ksnprintf(why, cap, "this start did not come through the kernel slots");
+        return -ENODEV;
+    }
+    if ((rc = lock())) {
+        ksnprintf(why, cap, "another slots operation is running");
+        return rc;
+    }
+    if ((rc = usable(&d, &sig, why, cap))) goto out;
+    if (!(s = kmalloc(512))) { rc = -ENOMEM; goto out; }
+    if ((rc = read_block(d, sig, s, &b)) < 0) {
+        ksnprintf(why, cap, "reading LBA %u of /dev/%s: %s", BOOTSLOT_CTL_LBA, d->name, kstrerror(rc));
+        goto out;
+    }
+    if (rc && b.state == BOOTSLOT_ST_TRYING && b.try_slot == (uint32_t)run_slot) {
+        if (!boot_valid || b.generation != boot_gen) {
+            ksnprintf(why, cap, "slot %c was rewritten since this start", slot_ch(run_slot));
+            rc = -ECANCELED;
+            goto out;
+        }
+        b.active = (uint32_t)run_slot;
+        b.state = BOOTSLOT_ST_NONE;
+        b.try_slot = BOOTSLOT_NONE;
+        memset(b.build[run_slot], 0, sizeof b.build[run_slot]);
+        strlcpy(b.build[run_slot], debug_build_id(), sizeof b.build[run_slot]);
+        b.generation++;
+        boot_gen = b.generation;
+        encode(s, sig, &b);
+        if ((rc = put_sector(d, s))) {
+            ksnprintf(why, cap, "writing LBA %u of /dev/%s: %s", BOOTSLOT_CTL_LBA, d->name, kstrerror(rc));
+            goto out;
+        }
+        klog(KLOG_NOTICE, "bootslot: slot %c confirmed build %s", slot_ch(run_slot), b.build[run_slot]);
+        run_how = BOOTSLOT_BOOT_ACTIVE;
+        trywd_off("the core is confirmed");
+        rc = 1;
+        confirmed_now = 1;
+    } else if (b.active == (uint32_t)run_slot) {
+        rc = 0;
+    } else {
+        ksnprintf(why, cap, "this start of slot %c is not the try in progress (active %c, state %s)",
+                  slot_ch(run_slot), slot_ch(b.active), st_name(b.state));
+        rc = -EINVAL;
+    }
+out:
+    kmfree(s);
+    unlock();
+    return rc;
+}
+
+void bootslot_confirm(void)
+{
+    char why[160];
+    if (confirm(why, sizeof why) < 0) klog(KLOG_WARN, "bootslot: not confirmed: %s", why);
+    if (confirmed_now) mod_sets_confirmed();      /* the older core's kept modules go */
+    if (confirmed_now && upd_core_confirmed) upd_core_confirmed(tried_build);
+    confirmed_now = 0;
+}
+
+/* ------------------------------------------- the confirmation after a try */
+static uint32_t dm_cursor;
+
+static int desktop_seen(void)
+{
+    struct klog_rec r;
+    char t[40];
+    while (dmesg_read(&dm_cursor, &r, t, sizeof t))
+        if (!strncmp(t, "wm: desktop up", 14)) return 1;
+    return 0;
+}
+
+static int desktop_was_up;
+static void confirm_task(void *arg)
+{
+    (void)arg;
+    while (!desktop_seen()) task_sleep_ms(500);
+    desktop_was_up = 1;
+    long sec = kcmdline_int("bootslot.confirm_s", BOOTSLOT_CONFIRM_S);
+    task_sleep_ms((uint32_t)(sec < 1 ? 1 : sec > 3600 ? 3600 : sec) * 1000u);
+    /* and the updater (the ring-3 dv-software) runs on this core:
+     * a core that cannot take the next update goes back to the old one */
+    for (int i = 0; devupd_daemon_up && !devupd_daemon_up(); i++) {
+        if (i == 600) {
+            klog(KLOG_WARN, "bootslot: the updater never checked in on this core: the try of slot %c is not confirmed",
+                 slot_ch(run_slot));
+            return;
+        }
+        task_sleep_ms(500);
+    }
+    bootslot_confirm();
+}
+
+/* a clean restart or power-off (power.c, before anything is synced) of a new core on its try that brought
+ * the desktop up: the core works, it confirms itself now. */
+/* a restart from the Recovery screen says nothing about a core on its try: one more try */
+static void try_again(void)
+{
+    blk_dev *d;
+    uint32_t sig;
+    struct bootslot_block b;
+    char why[160];
+    uint8_t *s = kmalloc(512);
+    if (s && !usable(&d, &sig, why, sizeof why) && !lock()) {
+        if (read_block(d, sig, s, &b) == 1 && b.state == BOOTSLOT_ST_TRYING && b.try_slot == (uint32_t)run_slot) {
+            b.state = BOOTSLOT_ST_ARMED;
+            b.generation++;
+            encode(s, sig, &b);
+            int rc = put_sector(d, s);
+            klog(KLOG_NOTICE, "bootslot: restart from Recovery: slot %c is tried again%s%s", slot_ch(run_slot), rc ? ": " : "",
+                 rc ? kstrerror(rc) : "");
+        }
+        unlock();
+    }
+    kmfree(s);
+}
+
+void bootslot_shutdown(void)
+{
+    if (run_how != BOOTSLOT_BOOT_TRY) return;
+    trywd_off("a clean shutdown");
+    if (kdisp_in_recovery()) {
+        if (recovery_asked()) try_again();
+        else klog(KLOG_WARN, "bootslot: the desktop did not come up: the try of slot %c has failed", slot_ch(run_slot));
+        return;
+    }
+    if (!desktop_was_up && !desktop_seen()) {
+        klog(KLOG_WARN, "bootslot: restart before the desktop was up: the try of slot %c is not confirmed",
+             slot_ch(run_slot));
+        return;
+    }
+    if (devupd_daemon_up && !devupd_daemon_up()) {
+        klog(KLOG_WARN, "bootslot: restart before the updater checked in: the try of slot %c is not confirmed",
+             slot_ch(run_slot));
+        return;
+    }
+    desktop_was_up = 1;
+    klog(KLOG_NOTICE, "bootslot: a clean shutdown with the desktop up: the try of slot %c confirms itself now",
+         slot_ch(run_slot));
+    bootslot_confirm();
+}
+
+/* --------------------------------------------------------------- command */
+static const char *bid(const struct bootslot_block *b, uint32_t i)
+{
+    return b->build[i][0] ? b->build[i] : "(no id)";
+}
+
+static int status_cmd(void)
+{
+    struct bootslot_block b;
+    char why[200];
+    int rc = bootslot_read(&b, why, sizeof why);
+    if (run_slot < 0) p_dprintf(1, "this start: not through the kernel slots\n");
+    else p_dprintf(1, "this start: slot %c (%s)\n", slot_ch(run_slot),
+                   run_how == BOOTSLOT_BOOT_TRY ? "a try, not confirmed yet" :
+                   run_how == BOOTSLOT_BOOT_PLAIN ? "no slots block: LBA 17, as before" : "the confirmed slot");
+    if (rc < 0) {
+        p_dprintf(1, "kernel slots: not available: %s\n", why);
+        return 1;
+    }
+    p_dprintf(1, "slots block: %s; active %c, try %s, state %s, generation %u\n", rc ? "valid" : "none yet",
+              slot_ch(b.active), b.try_slot == BOOTSLOT_NONE ? "none" : b.try_slot ? "B" : "A",
+              st_name(b.state), b.generation);
+    for (uint32_t i = 0; i < 2; i++)
+        p_dprintf(1, "  slot %c: LBA %u, %u sectors, build %s\n", slot_ch(i), slot_lba(i), b.sectors[i], bid(&b, i));
+    return 0;
+}
+
+static int bootslot_main(int argc, char **argv)
+{
+    char why[200];
+    const char *cmd = argc > 1 ? argv[1] : "status";
+    if (!strcmp(cmd, "status") && argc <= 2) return status_cmd();
+    if (!strcmp(cmd, "confirm") && argc == 2) {
+        int rc = confirm(why, sizeof why);
+        if (rc < 0) {
+            p_dprintf(2, "bootslot: not confirmed: %s\n", why);
+            return 1;
+        }
+        p_dprintf(1, rc ? "bootslot: slot %c confirmed\n" : "bootslot: slot %c is already the confirmed slot\n",
+                  slot_ch(run_slot));
+        return 0;
+    }
+    if (!strcmp(cmd, "write") && (argc == 3 || (argc == 5 && !strcmp(argv[3], "--id")))) {
+        char path[256];
+        void *data = 0;
+        size_t len = 0;
+        int rc = p_abspath(argv[2], path, sizeof path);
+        if (!rc) rc = vfs_read_all(path, &data, &len, BOOTSLOT_MAX_SECTORS * 512u);
+        if (rc) {
+            p_dprintf(2, "bootslot: %s: %s\n", argv[2], kstrerror(rc));
+            return 1;
+        }
+        rc = bootslot_write_core_id(data, len, argc == 5 ? argv[4] : 0, why, sizeof why);
+        kmfree(data);
+        if (rc) {
+            p_dprintf(2, "bootslot: %s\n", why);
+            return 1;
+        }
+        p_dprintf(1, "bootslot: written and armed: the next start tries it once\n");
+        return 0;
+    }
+    p_dprintf(2, "Usage: bootslot [status] | confirm | write FILE [--id ID]\n");
+    return 2;
+}
+
+static const struct proc_prog bootslot_prog = {
+    "bootslot", bootslot_main, "the two kernel slots of this drive",
+    "Usage: bootslot [status] | confirm | write FILE [--id ID]\n"
+    "The installed drive holds two kernels: slot A (LBA 17) and slot B (LBA 30737).\n"
+    "status   which slot this start came from, and the drive's slots block.\n"
+    "confirm  make the running slot the confirmed one (a try confirms itself 60 s\n"
+    "         after the desktop is up).\n"
+    "write    put the kernel FILE into the slot that is not confirmed and start it\n"
+    "         once at the next start; if that start resets before it confirms,\n"
+    "         the start after it is the confirmed slot's again.\n"
+};
+
+/* the installer entered the drive it installed with no restart
+ * (install.c, after blk_adopt_boot_disk): this start counts as slot A's,
+ * confirmed, as the next cold start from the drive will be */
+void bootslot_adopt(void)
+{
+    struct bootslot_block b;
+    char why[160];
+    if (run_slot >= 0) return;
+    run_slot = 0;
+    run_how = BOOTSLOT_BOOT_ACTIVE;
+    int rc = bootslot_read(&b, why, sizeof why);
+    boot_valid = rc == 1;
+    boot_gen = boot_valid ? b.generation : 0;
+    if (rc < 0) {               /* as a cold start through this stage 2 would be: no slots */
+        run_slot = -1;
+        klog(KLOG_INFO, "bootslot: off: %s", why);
+    } else klog(KLOG_INFO, "bootslot: slot A confirmed (the installer entered the drive)");
+}
+
+/* ------------------------------------------------------------------ init */
+void bootslot_init(void)
+{
+    const volatile struct bootinfo *p = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+    struct bootslot_block b;
+    char why[160];
+    proc_register(&bootslot_prog);
+    if (p->magic != BOOTINFO_MAGIC || !(p->flags & BI_SLOT) || !(p->flags & BI_DISKBOOT) || p->slot > 1) {
+        klog(KLOG_INFO, "bootslot: off: this start did not come through the kernel slots");
+        return;
+    }
+    run_slot = (int)p->slot;
+    run_how = p->slot_boot;
+    int rc = bootslot_read(&b, why, sizeof why);
+    boot_valid = rc == 1;
+    boot_gen = boot_valid ? b.generation : 0;
+    char me = slot_ch(run_slot), other = slot_ch(1 - run_slot);
+    if (rc < 0)
+        klog(KLOG_WARN, "bootslot: slot %c %s (the slots block cannot be read: %s)", me,
+             run_how == BOOTSLOT_BOOT_TRY ? "trying" : "confirmed", why);
+    else if (run_how == BOOTSLOT_BOOT_PLAIN || !boot_valid)
+        klog(KLOG_INFO, "bootslot: slot %c confirmed (no slots block: the kernel at LBA 17, as before)", me);
+    else if (run_how == BOOTSLOT_BOOT_TRY)
+        klog(KLOG_NOTICE, "bootslot: slot %c trying build %s (confirmed: slot %c build %s); it confirms itself "
+             "%ld s after the desktop is up", me, bid(&b, run_slot), other, bid(&b, 1 - run_slot),
+             kcmdline_int("bootslot.confirm_s", BOOTSLOT_CONFIRM_S));
+    else if (run_how == BOOTSLOT_BOOT_FAILED || run_how == BOOTSLOT_BOOT_LOADERR)
+        klog(KLOG_WARN, "bootslot: slot %c confirmed build %s; the try of slot %c (build %s) failed: %s", me,
+             bid(&b, run_slot), other, bid(&b, 1 - run_slot),
+             run_how != BOOTSLOT_BOOT_FAILED ? "stage 2 could not load it" :
+             strstr(crashrec_prev(), TRYWD_WHAT) ? "it hung before the desktop was up, so it was given up and the machine restarted" :
+             "it restarted before it was confirmed");
+    else if (run_how == BOOTSLOT_BOOT_NOWRITE)
+        klog(KLOG_WARN, "bootslot: slot %c confirmed build %s; slot %c is armed but stage 2 could not write the "
+             "boot-control sector, so it was not tried", me, bid(&b, run_slot), other);
+    else
+        klog(KLOG_INFO, "bootslot: slot %c confirmed build %s (slot %c: %u sectors, build %s, state %s)", me,
+             bid(&b, run_slot), other, b.sectors[1 - run_slot], bid(&b, 1 - run_slot), st_name(b.state));
+    if (rc == 1 && run_how == BOOTSLOT_BOOT_TRY) strlcpy(tried_build, b.build[run_slot], sizeof tried_build);
+    if (run_how == BOOTSLOT_BOOT_TRY && fwcfg_on("bootslot.test_reset_try")) {
+        /* the update check (QEMU only): a new core that resets before it confirms */
+        klog(KLOG_WARN, "bootslot: test: this try resets now (bootslot.test_reset_try=1)");
+        power_reboot();
+    }
+    if (run_how == BOOTSLOT_BOOT_TRY && task_spawn("bootslot", confirm_task, 0, 0) < 0)
+        klog(KLOG_WARN, "bootslot: no task for the confirmation; `bootslot confirm` does it by hand");
+    if ((run_how == BOOTSLOT_BOOT_FAILED || run_how == BOOTSLOT_BOOT_LOADERR) && rc == 1 && upd_core_try_failed)
+        upd_core_try_failed(b.build[1 - run_slot]);
+}

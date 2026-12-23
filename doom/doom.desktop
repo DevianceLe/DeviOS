@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Doom
+Comment=The shareware episode of Doom, by id Software
+Exec=/usr/bin/dv-doom
+Icon=doom
+Categories=Game;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none
+X-DeviOS-Pinned=true

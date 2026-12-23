@@ -1,0 +1,3599 @@
+/* linux.c -- Linux x86-64 programs. Threads and their kernel halves (K tasks), the system call dispatcher,
+ * processes (clone, execve, wait4, exit), signals, futexes, time, memory calls. Files and terminals are in
+ * linux_fs.c. A thread's K task runs ux_thread_loop on CPU 0: it runs the thread's user code inline
+ * (run_user) or, when APs take program threads, waits while the thread runs there; every trap that needs the
+ * kernel comes back to K, which handles it with the ordinary kernel API (blocking like any task). Signals
+ * are acted on in K right before the thread goes back to user mode. */
+#include "uproc.h"
+#include "linux_int.h"
+#include "proc.h"
+#include "r3apps.h"
+#include "vfs.h"
+#include "debug.h"
+#include "clock.h"
+#include "tls.h"
+#include "mem.h"
+#include "io.h"
+#include "smp.h"
+#include "kobj.h"
+#include "ux_int.h"
+#include "livepatch.h"     /* the live-patch probe syscall */
+void power_request(int reboot);   /* power.c (net.h): reboot(2)  */
+
+#define NEED NEED_CPU0
+
+#define CLONE_VM             0x100
+#define CLONE_SIGHAND        0x800
+#define CLONE_VFORK          0x4000
+#define CLONE_THREAD         0x10000
+#define CLONE_SETTLS         0x80000
+#define CLONE_PARENT_SETTID  0x100000
+#define CLONE_CHILD_CLEARTID 0x200000
+#define CLONE_CHILD_SETTID   0x1000000
+
+#define SA_ONSTACK   0x08000000ull
+#define SA_RESTART   0x10000000ull
+#define SA_NODEFER   0x40000000ull
+#define SA_RESETHAND 0x80000000ull
+#define SS_ONSTACK   1
+#define SS_DISABLE   2
+#define FRAME_SIZE   440
+#define SIGB(s)      (1ull << ((s) - 1))
+#define UNBLOCKABLE  (SIGB(SIGKILL) | SIGB(SIGSTOP))
+#define SIGBUS       7
+#define SIGWINCH     28
+#define SIGURG       23
+
+#define MAP_SHARED     0x01
+#define MAP_FIXED      0x10
+#define MAP_ANONYMOUS  0x20
+#define MAP_FIXED_NOREPLACE 0x100000
+
+static struct uproc *ux_all;
+static uint8_t nosys_seen[64];
+
+/* -------------------------------------------------------------- helpers */
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static int tee_on = -1;
+void ux_tee(int fd, const char *buf, size_t n)
+{
+    if (tee_on < 0) tee_on = kcmdline_has("proc.tee") ? 1 : 0;
+    if (!tee_on || (fd != 1 && fd != 2)) return;
+    for (size_t i = 0; i < n; i++) dbg_putc(buf[i]);
+}
+
+/* the vDSO.  Page 0 is vvar (read-only to programs), page 1 the
+ * ELF image (tools/vdso.asm -> vdso_img.h); every Linux program gets both
+ * (VM_SHARED, the same frames) and AT_SYSINFO_EHDR.  vdso_publish writes
+ * vvar under a sequence count (odd while writing), one writer at a time
+ * (vv_lock, trylock: a busy writer means a fresh copy is on its way). */
+#include "vdso_img.h"
+static uint8_t vdso_pages[2][4096] __attribute__((aligned(4096)));
+struct vvar { volatile uint32_t seq, ok; volatile uint64_t tsc0, mult; volatile int64_t rt_off; };
+static kspinlock vv_lock = KSPINLOCK_INIT;
+static int vdso_on = -1;
+
+static int64_t rt_off;
+uint64_t ux_real_ns(void);
+static void vdso_publish(void)
+{
+    if (vdso_on <= 0 || !kspin_trylock(&vv_lock)) return;
+    struct vvar *v = (struct vvar *)(void *)vdso_pages[0];
+    uint64_t t0, m;
+    clock_tsc_params(&t0, &m);
+    v->seq++;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    v->tsc0 = t0;
+    v->mult = m;
+    v->rt_off = rt_off;
+    v->ok = m != 0;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    v->seq++;
+    kspin_unlock(&vv_lock);
+}
+
+uint64_t ux_vdso_map(struct mm *mm)
+{
+    if (vdso_on < 0) {
+        vdso_on = kcmdline_int("linux.vdso", 1) != 0;
+        if (vdso_on) {
+            memcpy(vdso_pages[1], vdso_img, sizeof vdso_img);
+            (void)ux_real_ns();                 /* sets rt_off */
+            vdso_publish();
+        }
+    }
+    if (!vdso_on) return 0;
+    uint64_t a = mm_find_free(mm, 2 * PAGE_SIZE, STACK_TOP - STACK_SIZE - (1ull << 20));
+    if (!a) return 0;
+    uint64_t pages[2] = { (uint64_t)(uintptr_t)vdso_pages[0], (uint64_t)(uintptr_t)vdso_pages[1] };
+    if (mm_map(mm, a, 2 * PAGE_SIZE, PROT_READ | PROT_EXEC, VM_SHARED)) return 0;
+    if (mm_insert_pages(mm, a, pages, 2, PROT_READ | PROT_EXEC, 0)) { mm_unmap(mm, a, 2 * PAGE_SIZE); return 0; }
+    return a + PAGE_SIZE;
+}
+
+uint64_t ux_real_ns(void)
+{
+    uint64_t m = clock_ns();
+    int64_t off = (int64_t)clock_time_ms() * 1000000 - (int64_t)m;
+    if (!rt_off || off > rt_off + 2000000 || off < rt_off - 2000000) {
+        rt_off = off;
+        vdso_publish();                         /* the vDSO's realtime follows */
+    }
+    return m + (uint64_t)rt_off;
+}
+
+/* -------------------------------------------------------------- threads */
+static struct uthread *ut_new(struct uproc *up, struct proc *p)
+{
+    struct uthread *t = kzalloc(sizeof *t);
+    if (!t) return 0;
+    t->fpu_mem = kzalloc(fpu_area_size() + 64);
+    if (!t->fpu_mem) { kmfree(t); return 0; }
+    t->fpu = (uint8_t *)(((uintptr_t)t->fpu_mem + 63) & ~(uintptr_t)63);
+    t->fpu_cpu = -1;
+    fpu_init_thread(t);
+    t->up = up;
+    t->p = p;
+    t->where = T_CPU0;
+    t->pending = -1;
+    t->restart_nr = -1;
+    t->ss_flags = SS_DISABLE;
+    t->start_us = clock_us();
+    t->next = up->threads;
+    up->threads = t;
+    up->nthreads++;
+    return t;
+}
+
+static void ut_unlink(struct uthread *t)
+{
+    struct uproc *up = t->up;
+    for (struct uthread **pp = &up->threads; *pp; pp = &(*pp)->next)
+        if (*pp == t) { *pp = t->next; up->nthreads--; break; }
+}
+
+static void ut_free(struct uthread *t)
+{
+    int n = smp_cpus();
+    for (int c = 0; c < n; c++) {
+        struct uthread *exp = t;
+        __atomic_compare_exchange_n(&percpu[c].fpu_owner, &exp, (struct uthread *)0, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    }
+    kmfree(t->fpu_mem);
+    kmfree(t);
+}
+
+static struct uproc *up_new(struct proc *p)
+{
+    struct uproc *up = kzalloc(sizeof *up);
+    if (!up) return 0;
+    up->p = p;
+    up->next_all = ux_all;
+    ux_all = up;
+    return up;
+}
+
+/* the file each program runs, for /proc/PID/exe and dv-compositor's data-control check.  The core keeps
+ * it too (proc.c, p->exe) but shows it to the process itself only.  Written where a program starts (ux_exec_main), at
+ * execve and at fork, and gone with its uproc: a pid used again never answers with an old path.  A program that was
+ * running before this version of linux.ko came has no entry until it is started again. */
+struct upexe { struct upexe *next; struct uproc *up; char path[]; };
+static struct upexe *ux_exes;
+static const char *exe_of(struct uproc *up)
+{
+    for (struct upexe *x = ux_exes; x; x = x->next) if (x->up == up) return x->path;
+    return 0;
+}
+static void exe_set(struct uproc *up, const char *path)         /* 0: none.  No memory: none either, never the old one */
+{
+    size_t n = path ? strlen(path) + 1 : 0;
+    struct upexe *x = path ? kmalloc(sizeof *x + n) : 0;
+    if (x) memcpy(x->path, path, n);
+    for (struct upexe **p = &ux_exes; *p; p = &(*p)->next)
+        if ((*p)->up == up) { struct upexe *o = *p; *p = o->next; kmfree(o); break; }
+    if (!x) return;
+    x->up = up;
+    x->next = ux_exes;
+    ux_exes = x;
+}
+
+static void up_free(struct uproc *up)
+{
+    exe_set(up, 0);
+    for (struct uproc **pp = &ux_all; *pp; pp = &(*pp)->next_all)
+        if (*pp == up) { *pp = up->next_all; break; }
+    kmfree(up);
+}
+
+/* ux_cur, ux_should_stop, ux_blocked_sigs, ux_rss_kb and
+ * ux_signal_notify are the core's (uxcore.c): linux.c is the module linux.ko */
+
+/* -------------------------------------------------------------- futexes */
+struct fwait {
+    struct mm *mm;
+    uint64_t uaddr;
+    uint32_t bits;
+    volatile int woken;
+    struct waitq q;
+    struct fwait *next;
+};
+static struct fwait *fw_head;
+static kspinlock fw_lock = KSPINLOCK_INIT;
+
+/* a futex word in a shared mapping (MAP_SHARED, memfd) is
+ * keyed by its frame, so the processes sharing it meet; every other word by
+ * (mm, address), as before.  FUTEX_PRIVATE_FLAG skips the look-up. */
+static char fshared_tag;
+#define FSHARED ((struct mm *)(void *)&fshared_tag)
+int ux_futex_shared_key(struct mm *mm, uint64_t uaddr, uint64_t *key)
+{
+    kspin_lock(&mm->lock);
+    struct vma *v = mm_vma(mm, uaddr);
+    int shared = v && ((v->flags & VM_SHARED) || v->file);
+    kspin_unlock(&mm->lock);
+    if (!shared) return -1;
+    uint64_t pa = vm_user_pa(mm, uaddr, 0);
+    if (!pa) return -1;
+    *key = pa;
+    return 0;
+}
+static void fkey(struct mm *mm, uint64_t uaddr, int priv, struct mm **km, uint64_t *ka)
+{
+    uint64_t k;
+    *km = mm;
+    *ka = uaddr;
+    if (!priv && !ux_futex_shared_key(mm, uaddr, &k)) { *km = FSHARED; *ka = k; }
+}
+
+static struct uthread *pk_head;              /* threads parked on an AP (fw_lock) */
+static int fx_read(struct mm *mm, uint64_t uaddr, uint32_t *v);
+
+/* FUTEX_WAIT without CPU 0.  A thread on an AP waiting on a private
+ * futex is parked: its FPU state saved, then (under fw_lock, after the value
+ * check) put on pk_head; the AP leaves it and runs others.  Whoever takes it
+ * off pk_head under fw_lock owns it: a wake (rax 0), the timeout poller
+ * (-ETIMEDOUT) or a kick (-EINTR, to CPU 0 for the signal) -- and only then
+ * queues it again (sched_enqueue / sched_to_cpu0, outside fw_lock).
+ * Lock order: fw_lock, then mm->lock (fx_read) -- never rq_lock inside. */
+static void pk_unlink_locked(struct uthread *u)
+{
+    for (struct uthread **pp = &pk_head; *pp; pp = &(*pp)->pk_next)
+        if (*pp == u) { *pp = u->pk_next; break; }
+    u->pk_next = 0;
+    u->parked = 0;
+}
+
+static int pk_should_stop(struct uthread *t)
+{
+    uint64_t pend = (t->sigpend | (uint64_t)*proc_sigpend_ptr(t->p) >> 1) & ~t->sigmask;
+    return pend || t->up->exiting || t->dead;
+}
+
+int ux_unpark_kick(struct uthread *t)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* the caller stored t->kick (see futex_park) */
+    if (!__atomic_load_n(&t->parked, __ATOMIC_ACQUIRE)) return 0;
+    kspin_lock(&fw_lock);
+    int was = t->parked;
+    int sleep = t->pk_sleep;
+    if (was && sleep && !pk_should_stop(t)) {    /* a sleep goes on past a signal it blocks */
+        kspin_unlock(&fw_lock);
+        return 1;
+    }
+    if (was) pk_unlink_locked(t);
+    kspin_unlock(&fw_lock);
+    if (!was) return 0;
+    t->regs.rax = (uint64_t)-EINTR;
+    if (sleep) {                                /* EINTR, not restarted; CPU 0 writes the time left */
+        uint64_t now = clock_ns();
+        t->pk_rem_ns = t->pk_deadline_ns > now ? t->pk_deadline_ns - now : 0;
+        t->pk_sleep = 0;
+    } else {
+        t->restart_nr = 202;                    /* as the CPU 0 wait: ux_check restarts it if it should */
+    }
+    sched_to_cpu0(t);
+    return 1;
+}
+
+/* CPU 0's poller: parked waits whose time is up */
+static volatile uint64_t pk_soonest = ~0ull;   /* the earliest parked deadline (fw_lock; read without) */
+static int pk_timeouts(void *arg)
+{
+    (void)arg;
+    static uint64_t rt_check;                   /* the vDSO's realtime re-checked each second */
+    uint64_t ms = clock_ms();
+    if (ms - rt_check >= 1000) { rt_check = ms; (void)ux_real_ns(); }
+    if (pk_soonest == ~0ull) return 0;
+    uint64_t now = clock_ns();
+    if (now < pk_soonest) return 0;
+    struct uthread *l = 0;
+    uint64_t soon = ~0ull;
+    kspin_lock(&fw_lock);
+    for (struct uthread **pp = &pk_head; *pp;) {
+        struct uthread *u = *pp;
+        if (u->pk_deadline_ns && now >= u->pk_deadline_ns) {
+            *pp = u->pk_next;
+            u->parked = 0;
+            u->pk_next = l;
+            l = u;
+            continue;
+        }
+        if (u->pk_deadline_ns && u->pk_deadline_ns < soon) soon = u->pk_deadline_ns;
+        pp = &u->pk_next;
+    }
+    pk_soonest = soon;
+    kspin_unlock(&fw_lock);
+    while (l) {
+        struct uthread *n = l->pk_next;
+        l->pk_next = 0;
+        l->regs.rax = l->pk_sleep ? 0 : (uint64_t)-ETIMEDOUT;
+        l->pk_sleep = 0;
+        l->pk_rem_uaddr = 0;
+        sched_enqueue(l);
+        l = n;
+    }
+    return 0;
+}
+
+static long futex_park(struct uthread *t, uint64_t uaddr, uint32_t val, uint64_t uts, uint32_t bits, int absolute,
+                       int realtime)
+{
+    struct mm *mm = t->up->mm;
+    if ((uaddr & 3) || !bits) return -EINVAL;
+    uint64_t deadline = 0;
+    if (uts) {
+        int64_t ts[2];
+        if (ucopy_in(mm, ts, uts, 16, 0)) return NEED;
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+        uint64_t ns = (uint64_t)ts[0] * 1000000000ull + (uint64_t)ts[1];
+        if (absolute) {
+            uint64_t now = realtime ? ux_real_ns() : clock_ns();
+            if (ns <= now) return -ETIMEDOUT;
+            ns -= now;
+        }
+        deadline = clock_ns() + ns;
+        if (!deadline) deadline = 1;
+    }
+    uint32_t cur;
+    kspin_lock(&fw_lock);
+    int r = fx_read(mm, uaddr, &cur);
+    kspin_unlock(&fw_lock);
+    if (r == -EAGAIN) return NEED;              /* not paged in: CPU 0 faults it in */
+    if (r) return r;
+    if (cur != val) return -EAGAIN;
+    fpu_save_here(t);                           /* before anyone else can run it */
+    kspin_lock(&fw_lock);
+    r = fx_read(mm, uaddr, &cur);
+    if (r == 0 && cur == val) {
+        t->pk_mm = mm;
+        t->pk_uaddr = uaddr;
+        t->pk_bits = bits;
+        t->pk_deadline_ns = deadline;
+        t->parked = 1;
+        t->pk_next = pk_head;
+        pk_head = t;
+        if (deadline && deadline < pk_soonest) pk_soonest = deadline;
+        /* a kick (signal, exit) that came before it was on the list saw
+         * parked == 0 and would be lost: look again, after a full fence
+         * (sched_kick stores kick, fences, then reads parked) */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (t->kick || pk_should_stop(t)) {
+            pk_unlink_locked(t);
+            kspin_unlock(&fw_lock);
+            return NEED;                        /* CPU 0 does the wait and sees it */
+        }
+    }
+    kspin_unlock(&fw_lock);
+    if (r == -EAGAIN) return NEED;
+    if (r) return r;
+    if (cur != val) return -EAGAIN;
+    return UX_PARKED;
+}
+
+/* nanosleep / clock_nanosleep on an AP: parked like a futex wait
+ * (pk_mm 0, so no futex call ever matches it) until the futex-park poller
+ * sees the deadline; a signal it does not block ends it with -EINTR and the
+ * time left (written by CPU 0's K before the signal is delivered). */
+static long sleep_park(struct uthread *t, uint64_t ureq, uint64_t urem, int absolute, int clk)
+{
+    if (clk < 0 || clk > 7 || !((0xF3 >> clk) & 1)) return NEED;
+    int64_t ts[2];
+    if (ucopy_in(t->up->mm, ts, ureq, 16, 0)) return NEED;
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+    uint64_t ns = (uint64_t)ts[0] * 1000000000ull + (uint64_t)ts[1];
+    uint64_t now = clock_ns();
+    if (absolute) {
+        uint64_t base = (clk == 0 || clk == 5) ? ux_real_ns() : now;
+        ns = ns > base ? ns - base : 0;
+    }
+    if (!ns) return 0;
+    fpu_save_here(t);
+    kspin_lock(&fw_lock);
+    t->pk_mm = 0;
+    t->pk_uaddr = 0;
+    t->pk_bits = 0;
+    t->pk_deadline_ns = now + ns;
+    t->pk_sleep = 1;
+    t->pk_rem_uaddr = absolute ? 0 : urem;
+    t->pk_rem_ns = 0;
+    t->parked = 1;
+    t->pk_next = pk_head;
+    pk_head = t;
+    if (t->pk_deadline_ns < pk_soonest) pk_soonest = t->pk_deadline_ns;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (t->kick || pk_should_stop(t)) {
+        pk_unlink_locked(t);
+        t->pk_sleep = 0;
+        t->pk_rem_uaddr = 0;
+        kspin_unlock(&fw_lock);
+        return NEED;
+    }
+    kspin_unlock(&fw_lock);
+    return UX_PARKED;
+}
+
+/* parked waiters on (mm, uaddr) matching bits, up to n: off the list (fw_lock held) */
+static int pk_take_locked(struct mm *mm, uint64_t uaddr, int n, uint32_t bits, struct uthread **out)
+{
+    int c = 0;
+    for (struct uthread **pp = &pk_head; *pp && c < n;) {
+        struct uthread *u = *pp;
+        if (u->pk_mm == mm && u->pk_uaddr == uaddr && (u->pk_bits & bits)) {
+            *pp = u->pk_next;
+            u->parked = 0;
+            u->pk_next = *out;
+            *out = u;
+            c++;
+            continue;
+        }
+        pp = &u->pk_next;
+    }
+    return c;
+}
+static void pk_wake_list(struct uthread *l)
+{
+    while (l) {
+        struct uthread *n = l->pk_next;
+        l->pk_next = 0;
+        l->regs.rax = 0;
+        sched_enqueue(l);
+        l = n;
+    }
+}
+
+/* an AP's FUTEX_WAKE of a private futex: only parked waiters (CPU 0's waiters
+ * need CPU 0's wait queues: NEED) */
+static long futex_wake_ap(struct mm *mm, uint64_t uaddr, int n, uint32_t bits)
+{
+    struct uthread *l = 0;
+    kspin_lock(&fw_lock);
+    for (struct fwait *w = fw_head; w; w = w->next)
+        if (w->mm == mm && w->uaddr == uaddr) { kspin_unlock(&fw_lock); return NEED; }
+    int c = pk_take_locked(mm, uaddr, n, bits, &l);
+    kspin_unlock(&fw_lock);
+    pk_wake_list(l);
+    return c;
+}
+
+/* CPU 0: wake up to n waiters on (mm, uaddr) whose bitset meets bits */
+int ux_futex_wake(struct mm *mm, uint64_t uaddr, int n, uint32_t bits)
+{
+    struct fwait *woke = 0;
+    struct uthread *pk = 0;
+    int c = 0;
+    kspin_lock(&fw_lock);
+    c = pk_take_locked(mm, uaddr, n, bits, &pk);     /* parked ones first */
+    for (struct fwait **pp = &fw_head; *pp && c < n; ) {
+        struct fwait *w = *pp;
+        if (w->mm == mm && w->uaddr == uaddr && (w->bits & bits)) {
+            *pp = w->next;
+            w->woken = 1;
+            w->next = woke;
+            woke = w;
+            c++;
+            continue;
+        }
+        pp = &w->next;
+    }
+    kspin_unlock(&fw_lock);
+    pk_wake_list(pk);
+    while (woke) {
+        struct fwait *nx = woke->next;
+        waitq_wake_all(&woke->q);
+        woke = nx;
+    }
+    return c;
+}
+
+/* move up to n waiters from uaddr to uaddr2 */
+static int futex_requeue(struct mm *mm, uint64_t uaddr, struct mm *mm2, uint64_t uaddr2, int n)
+{
+    int c = 0;
+    kspin_lock(&fw_lock);
+    for (struct fwait *w = fw_head; w && c < n; w = w->next)
+        if (w->mm == mm && w->uaddr == uaddr) { w->mm = mm2; w->uaddr = uaddr2; c++; }
+    for (struct uthread *u = pk_head; u && c < n; u = u->pk_next)
+        if (u->pk_mm == mm && u->pk_uaddr == uaddr) { u->pk_mm = mm2; u->pk_uaddr = uaddr2; c++; }
+    kspin_unlock(&fw_lock);
+    return c;
+}
+
+/* read the u32 at uaddr with fw_lock held (no blocking): 0, -EAGAIN (page
+ * not in), -EFAULT */
+static int fx_read(struct mm *mm, uint64_t uaddr, uint32_t *v)
+{
+    int r = ucopy_in(mm, v, uaddr, 4, 0);
+    return r == -EAGAIN ? -EAGAIN : r ? -EFAULT : 0;
+}
+
+static long futex_wait(struct uthread *t, uint64_t uaddr, uint32_t val, uint64_t uts, uint32_t bits, int absolute,
+                       int realtime, struct mm *kmm, uint64_t kaddr)
+{
+    struct mm *mm = t->up->mm;
+    uint64_t deadline = 0;
+    if (uaddr & 3) return -EINVAL;
+    if (!bits) return -EINVAL;
+    if (uts) {
+        int64_t ts[2];
+        if (ucopy_in(mm, ts, uts, 16, 1)) return -EFAULT;
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+        uint64_t ns = (uint64_t)ts[0] * 1000000000ull + (uint64_t)ts[1];
+        if (absolute) {
+            uint64_t now = realtime ? ux_real_ns() : clock_ns();
+            if (ns <= now) return -ETIMEDOUT;
+            ns -= now;
+        }
+        deadline = clock_ns() + ns;
+        if (!deadline) deadline = 1;
+    }
+    struct fwait w;
+    memset(&w, 0, sizeof w);
+    w.mm = kmm;
+    w.uaddr = kaddr;
+    w.bits = bits;
+    for (;;) {
+        uint32_t cur;
+        kspin_lock(&fw_lock);
+        int r = fx_read(mm, uaddr, &cur);
+        if (r == 0 && cur == val) {
+            w.next = fw_head;
+            fw_head = &w;
+        }
+        kspin_unlock(&fw_lock);
+        if (r == -EAGAIN) {
+            if (vm_fault(mm, uaddr, 4, 1)) return -EFAULT;
+            continue;
+        }
+        if (r) return r;
+        if (cur != val) return -EAGAIN;
+        break;
+    }
+    long res = 0;
+    t->blocked_on = &w.q;
+    for (;;) {
+        if (w.woken) break;
+        if (ux_should_stop()) { res = -EINTR; break; }     /* exiting, dead, or a swap of linux.ko  */
+        uint64_t pend = (t->sigpend | (uint64_t)(*proc_sigpend_ptr(t->p) >> 1)) & ~t->sigmask;
+        if (pend) { res = -EINTR; break; }
+        uint32_t ms = 0;
+        if (deadline) {
+            uint64_t now = clock_ns();
+            if (now >= deadline) { res = -ETIMEDOUT; break; }
+            uint64_t left = (deadline - now + 999999) / 1000000;
+            ms = left > 3600000 ? 3600000 : (uint32_t)left;
+        }
+        waitq_wait_ms(&w.q, ms);
+    }
+    t->blocked_on = 0;
+    if (!w.woken) {
+        kspin_lock(&fw_lock);
+        for (struct fwait **pp = &fw_head; *pp; pp = &(*pp)->next)
+            if (*pp == &w) { *pp = w.next; break; }
+        kspin_unlock(&fw_lock);
+        if (w.woken) res = 0;
+    }
+    return res;
+}
+
+/* FUTEX_WAKE_OP: *uaddr2 = op(*uaddr2, oparg) atomically, the old value */
+static int futex_atomic_op(struct mm *mm, uint64_t uaddr, uint32_t enc, uint32_t *oldv)
+{
+    uint32_t op = (enc >> 28) & 7, oparg = (enc >> 12) & 0xFFF;
+    if ((enc >> 31) & 1) oparg = 1u << (oparg & 31);
+    if (oparg & 0x800 && !((enc >> 31) & 1)) oparg |= 0xFFFFF000u;
+    for (int tries = 0; tries < 4; tries++) {
+        kspin_lock(&mm->lock);
+        uint64_t *pte = pte_walk(mm, uaddr, 0);
+        uint64_t e = pte ? *pte : 0;
+        if ((e & PTE_P) && (e & PTE_US) && (e & PTE_RW)) {
+            volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)((e & PTE_ADDR) + (uaddr & 0xFFF));
+            uint32_t o = *v, n;
+            do {
+                switch (op) {
+                case 0: n = oparg; break;
+                case 1: n = o + oparg; break;
+                case 2: n = o | oparg; break;
+                case 3: n = o & ~oparg; break;
+                default: n = o ^ oparg; break;
+                }
+            } while (!__atomic_compare_exchange_n(v, &o, n, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+            *pte = e | PTE_A | PTE_D;
+            kspin_unlock(&mm->lock);
+            *oldv = o;
+            return 0;
+        }
+        kspin_unlock(&mm->lock);
+        if (vm_fault(mm, uaddr, 6, 1)) return -EFAULT;
+    }
+    return -EFAULT;
+}
+
+/* priority-inheritance futexes (FUTEX_LOCK_PI 6, UNLOCK_PI 7, TRYLOCK_PI 8, LOCK_PI2 13), without the
+ * priority boost. libdispatch's unfair lock (Telegram) takes the slow path through LOCK_PI on contention and
+ * traps (UD2) on any error but EINTR/EAGAIN/EFAULT/ETIMEDOUT; ENOSYS killed it. The word: owner tid (low 30
+ * bits), FUTEX_WAITERS (bit 31), FUTEX_OWNER_DIED (bit 30). Waiters queue FIFO on pi_head (fw_lock); an
+ * unlock with waiters hands the lock to the first one (word = its tid, plus WAITERS when more wait). All of
+ * it runs on CPU 0 (an AP's PI call is NEED). */
+#ifndef EDEADLK
+#define EDEADLK 35
+#endif
+#define FX_WAITERS 0x80000000u
+#define FX_OWNER_DIED 0x40000000u
+#define FX_TID_MASK 0x3FFFFFFFu
+struct piwait {
+    struct mm *mm;
+    uint64_t uaddr;
+    int tid;
+    volatile int woken;
+    struct waitq q;
+    struct piwait *next;
+};
+static struct piwait *pi_head;
+static struct uthread *tid_find(int tid);
+
+/* compare-and-swap the u32 at uaddr, fw_lock held: 0 (*cur = the old value,
+ * swapped iff it was expect), -EAGAIN (not present or not writable: fault it) */
+static int fx_cas(struct mm *mm, uint64_t uaddr, uint32_t expect, uint32_t nv, uint32_t *cur)
+{
+    kspin_lock(&mm->lock);
+    uint64_t *pte = pte_walk(mm, uaddr, 0);
+    uint64_t e = pte ? *pte : 0;
+    if (!((e & PTE_P) && (e & PTE_US) && (e & PTE_RW))) {
+        kspin_unlock(&mm->lock);
+        return -EAGAIN;
+    }
+    volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)((e & PTE_ADDR) + (uaddr & 0xFFF));
+    uint32_t o = expect;
+    int ok = __atomic_compare_exchange_n(v, &o, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    *pte = e | PTE_A | (ok ? PTE_D : 0);
+    kspin_unlock(&mm->lock);
+    *cur = o;
+    return 0;
+}
+
+static int pi_others_locked(struct mm *km, uint64_t ka, struct piwait *self)
+{
+    for (struct piwait *w = pi_head; w; w = w->next)
+        if (w != self && w->mm == km && w->uaddr == ka) return 1;
+    return 0;
+}
+
+/* one try, fw_lock held: 0 taken, 1 held by another (WAITERS now set),
+ * 2 the word moved under us (try again), -EAGAIN fault, -EDEADLK */
+static int pi_try_locked(struct uthread *t, struct mm *mm, uint64_t uaddr, struct mm *km, uint64_t ka,
+                         struct piwait *self, int try)
+{
+    uint32_t cur, got;
+    int r = fx_cas(mm, uaddr, 0, (uint32_t)t->tid, &cur);
+    if (r) return 3;
+    if (cur == 0) {                                     /* free: ours (WAITERS if others queue) */
+        if (pi_others_locked(km, ka, self)) {
+            (void)fx_cas(mm, uaddr, (uint32_t)t->tid, (uint32_t)t->tid | FX_WAITERS, &got);
+        }                                               /* (if that fails, the waiters' 1 s re-check covers it) */
+        return 0;
+    }
+    uint32_t owner = cur & FX_TID_MASK;
+    if (owner == (uint32_t)t->tid) return -EDEADLK;
+    struct uthread *o = owner ? tid_find((int)owner) : 0;
+    if (!o || o->dead) {                                /* no owner, or it is gone: take it over */
+        uint32_t nv = (uint32_t)t->tid | FX_OWNER_DIED | (pi_others_locked(km, ka, self) ? FX_WAITERS : 0);
+        r = fx_cas(mm, uaddr, cur, nv, &got);
+        if (r) return 3;
+        return got == cur ? 0 : 2;
+    }
+    if (try) return -EAGAIN;
+    if (!(cur & FX_WAITERS)) {
+        r = fx_cas(mm, uaddr, cur, cur | FX_WAITERS, &got);
+        if (r) return 3;
+        if (got != cur) return 2;
+    }
+    return 1;
+}
+
+static void pi_unlink_locked(struct piwait *w)
+{
+    for (struct piwait **pp = &pi_head; *pp; pp = &(*pp)->next)
+        if (*pp == w) { *pp = w->next; break; }
+}
+
+static long futex_lock_pi(struct uthread *t, uint64_t uaddr, uint64_t uts, int try, int realtime,
+                          struct mm *km, uint64_t ka)
+{
+    struct mm *mm = t->up->mm;
+    if (uaddr & 3) return -EINVAL;
+    uint64_t deadline = 0;
+    if (uts && !try) {                                  /* absolute */
+        int64_t ts[2];
+        if (ucopy_in(mm, ts, uts, 16, 1)) return -EFAULT;
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+        uint64_t ns = (uint64_t)ts[0] * 1000000000ull + (uint64_t)ts[1];
+        uint64_t now = realtime ? ux_real_ns() : clock_ns();
+        deadline = clock_ns() + (ns > now ? ns - now : 0);
+        if (!deadline) deadline = 1;
+    }
+    struct piwait w;
+    memset(&w, 0, sizeof w);
+    w.mm = km;
+    w.uaddr = ka;
+    w.tid = t->tid;
+    int queued = 0;
+    long res = 0;
+    for (;;) {
+        kspin_lock(&fw_lock);
+        if (w.woken) {                                  /* handed over by an unlock */
+            kspin_unlock(&fw_lock);
+            return 0;
+        }
+        int r = pi_try_locked(t, mm, uaddr, km, ka, queued ? &w : 0, try);
+        if (r == 1 && !queued) {                        /* FIFO */
+            struct piwait **pp = &pi_head;
+            while (*pp) pp = &(*pp)->next;
+            w.next = 0;
+            *pp = &w;
+            queued = 1;
+        } else if (r != 1 && r != 2 && r != 3 && queued) {
+            pi_unlink_locked(&w);
+            queued = 0;
+        }
+        kspin_unlock(&fw_lock);
+        if (r == 2) continue;
+        if (r == 3) {
+            if (vm_fault(mm, uaddr, 6, 1)) { res = -EFAULT; break; }
+            continue;
+        }
+        if (r != 1) return r;
+        if (ux_should_stop()) { res = -EINTR; break; }     /* exiting, dead, or a swap of linux.ko  */
+        uint64_t pend = (t->sigpend | (uint64_t)(*proc_sigpend_ptr(t->p) >> 1)) & ~t->sigmask;
+        if (pend) { res = -EINTR; break; }
+        uint32_t ms = 1000;
+        if (deadline) {
+            uint64_t now = clock_ns();
+            if (now >= deadline) { res = -ETIMEDOUT; break; }
+            uint64_t left = (deadline - now + 999999) / 1000000;
+            if (left < ms) ms = (uint32_t)left;
+        }
+        t->blocked_on = &w.q;
+        waitq_wait_ms(&w.q, ms);
+        t->blocked_on = 0;
+    }
+    if (queued) {
+        kspin_lock(&fw_lock);
+        if (w.woken) res = 0;                           /* it came to us after all */
+        else pi_unlink_locked(&w);
+        kspin_unlock(&fw_lock);
+    }
+    return res;
+}
+
+static long futex_unlock_pi(struct uthread *t, uint64_t uaddr, struct mm *km, uint64_t ka)
+{
+    struct mm *mm = t->up->mm;
+    if (uaddr & 3) return -EINVAL;
+    for (;;) {
+        struct piwait *w = 0;
+        uint32_t cur, got;
+        kspin_lock(&fw_lock);
+        int r = fx_cas(mm, uaddr, 0, 0, &cur);
+        if (!r && (cur & FX_TID_MASK) != (uint32_t)t->tid) r = -EPERM;
+        if (!r) {
+            struct piwait **pp = &pi_head;
+            while (*pp && !((*pp)->mm == km && (*pp)->uaddr == ka)) pp = &(*pp)->next;
+            uint32_t nv = 0;
+            if (*pp) {
+                w = *pp;
+                nv = (uint32_t)w->tid | (pi_others_locked(km, ka, w) ? FX_WAITERS : 0);
+            }
+            r = fx_cas(mm, uaddr, cur, nv, &got);
+            if (!r && got != cur) r = 2;
+            if (!r && w) {
+                *pp = w->next;
+                w->woken = 1;
+            }
+        }
+        kspin_unlock(&fw_lock);
+        if (r == 2) continue;
+        if (r == -EAGAIN) {
+            if (vm_fault(mm, uaddr, 6, 1)) return -EFAULT;
+            continue;
+        }
+        if (r) return r;
+        if (w) waitq_wake_all(&w->q);
+        return 0;
+    }
+}
+
+static long sys_futex(struct uthread *t, int ap)
+{
+    struct mm *mm = t->up->mm;
+    uint64_t uaddr = UARG0(t);
+    int op = (int)UARG1(t);
+    uint32_t val = (uint32_t)UARG2(t);
+    int cmd = op & 127, realtime = (op & 256) != 0, priv = (op & 128) != 0;
+    if (ap) {
+        if (!priv) return NEED;
+        if (cmd == 1) return futex_wake_ap(mm, uaddr, (int)val, 0xFFFFFFFFu);
+        if (cmd == 10) return (uint32_t)UARG5(t) ? futex_wake_ap(mm, uaddr, (int)val, (uint32_t)UARG5(t)) : -EINVAL;
+        if (cmd == 0) return futex_park(t, uaddr, val, UARG3(t), 0xFFFFFFFFu, 0, 0);
+        if (cmd == 9) return futex_park(t, uaddr, val, UARG3(t), (uint32_t)UARG5(t), 1, realtime);
+        return NEED;
+    }
+    struct mm *km, *km2;
+    uint64_t ka, ka2;
+    fkey(mm, uaddr, priv, &km, &ka);
+    switch (cmd) {
+    case 0: return futex_wait(t, uaddr, val, UARG3(t), 0xFFFFFFFFu, 0, 0, km, ka);
+    case 9: return futex_wait(t, uaddr, val, UARG3(t), (uint32_t)UARG5(t), 1, realtime, km, ka);
+    case 1: return ux_futex_wake(km, ka, (int)val, 0xFFFFFFFFu);
+    case 10: return (uint32_t)UARG5(t) ? ux_futex_wake(km, ka, (int)val, (uint32_t)UARG5(t)) : -EINVAL;
+    case 3:
+    case 4: {
+        if (cmd == 4) {
+            uint32_t cur;
+            if (ucopy_in(mm, &cur, uaddr, 4, 1)) return -EFAULT;
+            if (cur != (uint32_t)UARG5(t)) return -EAGAIN;
+        }
+        int n = ux_futex_wake(km, ka, (int)val, 0xFFFFFFFFu);
+        fkey(mm, UARG4(t), priv, &km2, &ka2);
+        return n + futex_requeue(km, ka, km2, ka2, (int)UARG3(t)); }
+    case 5: {
+        uint32_t enc = (uint32_t)UARG5(t), old;
+        if (futex_atomic_op(mm, UARG4(t), enc, &old)) return -EFAULT;
+        int n = ux_futex_wake(km, ka, (int)val, 0xFFFFFFFFu);
+        fkey(mm, UARG4(t), priv, &km2, &ka2);
+        uint32_t cmp = (enc >> 24) & 15, carg = enc & 0xFFF;
+        int ok;
+        switch (cmp) {
+        case 0: ok = old == carg; break;
+        case 1: ok = old != carg; break;
+        case 2: ok = (int32_t)old < (int32_t)carg; break;
+        case 3: ok = (int32_t)old <= (int32_t)carg; break;
+        case 4: ok = (int32_t)old > (int32_t)carg; break;
+        default: ok = (int32_t)old >= (int32_t)carg; break;
+        }
+        if (ok) n += ux_futex_wake(km2, ka2, (int)UARG3(t), 0xFFFFFFFFu);
+        return n; }
+    case 6: return futex_lock_pi(t, uaddr, UARG3(t), 0, 1, km, ka);
+    case 13: return futex_lock_pi(t, uaddr, UARG3(t), 0, realtime, km, ka);
+    case 8: return futex_lock_pi(t, uaddr, 0, 1, 0, km, ka);
+    case 7: return futex_unlock_pi(t, uaddr, km, ka);
+    }
+    return -ENOSYS;
+}
+
+/* -------------------------------------------------------------- signals */
+static int sig_default_ignored(int s)
+{
+    return s == SIGCHLD || s == SIGCONT || s == SIGURG || s == SIGWINCH;
+}
+
+/* push a signal frame for sig and enter its handler; 0 or -EFAULT */
+static int sig_frame(struct uthread *t, int sig, int code, uint64_t addr, int fault)
+{
+    struct ksigaction *sa = &t->up->sa[sig];
+    struct mm *mm = t->up->mm;
+    struct uregs *r = &t->regs;
+    if (t->restart_nr >= 0) {
+        if (sa->flags & SA_RESTART) { r->rax = (uint64_t)t->restart_nr; r->rip -= 2; }
+        t->restart_nr = -1;
+    }
+    uint64_t sp = r->rsp;
+    int onstack = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
+    if ((sa->flags & SA_ONSTACK) && t->ss_size && !(t->ss_flags & SS_DISABLE) && !onstack)
+        sp = t->ss_sp + t->ss_size;
+    else
+        sp -= 128;                                  /* the red zone */
+    uint32_t fsz = fpu_area_size();
+    fpu_save_here(t);
+    uint64_t fp = (sp - fsz) & ~63ull;
+    uint64_t f = ((fp - FRAME_SIZE) & ~15ull) - 8;
+    uint8_t *k = kzalloc(FRAME_SIZE);
+    if (!k) return -EFAULT;
+    put64(k + 0, sa->restorer);
+    put64(k + 24, t->ss_sp);
+    put32(k + 32, onstack ? SS_ONSTACK : t->ss_size ? 0 : SS_DISABLE);
+    put64(k + 40, t->ss_size);
+    uint64_t g[24];
+    g[0] = r->r8; g[1] = r->r9; g[2] = r->r10; g[3] = r->r11;
+    g[4] = r->r12; g[5] = r->r13; g[6] = r->r14; g[7] = r->r15;
+    g[8] = r->rdi; g[9] = r->rsi; g[10] = r->rbp; g[11] = r->rbx;
+    g[12] = r->rdx; g[13] = r->rax; g[14] = r->rcx; g[15] = r->rsp;
+    g[16] = r->rip; g[17] = r->rflags;
+    g[18] = UCODE64_SEL | (uint64_t)UDATA_SEL << 48;
+    g[19] = fault ? r->err : 0;
+    g[20] = fault ? r->vec : 0;
+    g[21] = t->has_saved_mask ? t->saved_mask : t->sigmask;
+    g[22] = fault ? addr : 0;
+    g[23] = fp;
+    memcpy(k + 48, g, sizeof g);
+    put64(k + 304, t->has_saved_mask ? t->saved_mask : t->sigmask);
+    put32(k + 312, (uint32_t)sig);
+    put32(k + 320, (uint32_t)code);
+    if (fault) put64(k + 328, addr);
+    else put32(k + 328, (uint32_t)addr);            /* si_pid */
+    int e = ucopy_out(mm, fp, t->fpu, fsz, 1);
+    if (!e) e = ucopy_out(mm, f, k, FRAME_SIZE, 1);
+    kmfree(k);
+    if (e) return -EFAULT;
+    r->rsp = f;
+    r->rip = sa->handler;
+    r->rdi = (uint64_t)sig;
+    r->rsi = f + 312;
+    r->rdx = f + 8;
+    r->rax = 0;
+    r->rflags &= ~0x500ull;                         /* TF, DF */
+    if (t->has_saved_mask) t->has_saved_mask = 0;
+    t->sigmask |= sa->mask;
+    if (!(sa->flags & SA_NODEFER)) t->sigmask |= SIGB(sig);
+    t->sigmask &= ~UNBLOCKABLE;
+    if (sa->flags & SA_RESETHAND) {
+        sa->handler = 0;
+        if (sig < 32) proc_signal(sig, PROC_SIG_DFL);
+    }
+    fpu_init_thread(t);
+    return 0;
+}
+
+static long sys_sigreturn(struct uthread *t)
+{
+    struct uregs *r = &t->regs;
+    struct mm *mm = t->up->mm;
+    uint64_t f = r->rsp - 8;
+    uint8_t *k = kmalloc(FRAME_SIZE);
+    if (!k) return -ENOMEM;
+    if (ucopy_in(mm, k, f, FRAME_SIZE, 1)) {
+        kmfree(k);
+        t->sigpend |= SIGB(SIGSEGV);
+        return (long)r->rax;
+    }
+    uint64_t g[24];
+    memcpy(g, k + 48, sizeof g);
+    r->r8 = g[0]; r->r9 = g[1]; r->r10 = g[2]; r->r11 = g[3];
+    r->r12 = g[4]; r->r13 = g[5]; r->r14 = g[6]; r->r15 = g[7];
+    r->rdi = g[8]; r->rsi = g[9]; r->rbp = g[10]; r->rbx = g[11];
+    r->rdx = g[12]; r->rax = g[13]; r->rcx = g[14]; r->rsp = g[15];
+    r->rip = g[16]; r->rflags = g[17];
+    t->sigmask = get64(k + 304) & ~UNBLOCKABLE;
+    kmfree(k);
+    if (g[23]) {
+        uint32_t fsz = fpu_area_size();
+        uint8_t *tmp = kmalloc(fsz);
+        if (tmp && !ucopy_in(mm, tmp, g[23], fsz, 1)) {
+            fpu_save_here(t);
+            fpu_sanitize(tmp);
+            memcpy(t->fpu, tmp, fsz);
+        }
+        kmfree(tmp);
+    }
+    t->restart_nr = -1;
+    return (long)r->rax;
+}
+
+static void role_set(int pid, const char *nm);
+static void ux_group_exit(struct uthread *t, int wstatus) __attribute__((noreturn));
+static void ux_thread_end(struct uthread *t) __attribute__((noreturn));
+
+static int ux_where(struct mm *mm, uint64_t addr, char *b, size_t cap, int code);
+static void ux_fatal(struct uthread *t, int sig)
+{
+    ux_group_exit(t, sig & 0x7F);
+}
+
+#define FLOG_MAX 4
+/* a CPU fault in the program: its handler, or the end of the process */
+static void ux_fault(struct uthread *t, int sig, int code, uint64_t addr)
+{
+    struct ksigaction *sa = &t->up->sa[sig];
+    /* Java's null checks, stack guards and safepoints are SIGSEGVs its handler takes, thousands a
+     * second: a fault that has a handler is reported FLOG_MAX times per process, the rest are not (each report is
+     * six log lines, 5 ms on a serial line) */
+    if (sa->handler > 1 && !(t->sigmask & SIGB(sig))) {
+        static int fl_pid, fl_n;
+        int pid = proc_pid(t->p);
+        if (fl_pid != pid) { fl_pid = pid; fl_n = 0; }
+        if (++fl_n > FLOG_MAX && sig_frame(t, sig, code, addr, 1) == 0) return;
+        if (fl_n == FLOG_MAX) klog(KLOG_INFO, "linux: pid %d handles its faults: later ones are not logged", pid);
+    }
+    klog(KLOG_WARN, "linux: pid %d tid %d (%s): %s (vector %llu) at rip %llx, address %llx",
+         proc_pid(t->p), t->tid, proc_name(t->p), proc_signame(sig), (unsigned long long)t->regs.vec,
+         (unsigned long long)t->regs.rip, (unsigned long long)addr);
+    if (t->regs.vec == 14) {                            /* what the page fault hit */
+        struct mm *mm = t->up->mm;
+        kspin_lock(&mm->lock);
+        struct vma *v = mm_vma(mm, addr);
+        uint64_t vs = v ? v->start : 0, ve = v ? v->end : 0;
+        uint32_t vp = v ? v->prot : 0, vf = v ? v->flags : 0;
+        kspin_unlock(&mm->lock);
+        klog(KLOG_WARN, "linux: pid %d tid %d: fault err %llx rsp %llx; vma %llx-%llx prot %u flags %x",
+             proc_pid(t->p), t->tid, (unsigned long long)t->regs.err, (unsigned long long)t->regs.rsp,
+             (unsigned long long)vs, (unsigned long long)ve, vp, vf);
+    }
+    uint8_t cb[24], stk[64];                              /* the code at rip and the stack, for every fault (a trap */
+    struct mm *mm = t->up->mm;                          /* is #UD): found in the libraries on the PC */
+    if (!ucopy_in(mm, cb, t->regs.rip, sizeof cb, 1) && !ucopy_in(mm, stk, t->regs.rsp, sizeof stk, 1)) {
+        char hx[2 * sizeof cb + 1], hs[2 * sizeof stk + 1];
+        for (unsigned i = 0; i < sizeof cb; i++) ksnprintf(hx + 2 * i, 3, "%02x", cb[i]);
+        for (unsigned i = 0; i < sizeof stk; i++) ksnprintf(hs + 2 * i, 3, "%02x", stk[i]);
+        klog(KLOG_WARN, "linux: pid %d: code %s stack %s", proc_pid(t->p), hx, hs);
+    }
+    {                                                   /* rip's library and offset, and the */
+        char w[96], ra[200];                            /* stack's words that point into code (return */
+        uint64_t sw[32];                                /* addresses, most of them) */
+        int rl = 0, nra = 0;
+        if (!ux_where(mm, t->regs.rip, w, sizeof w, 0)) strlcpy(w, "unmapped", sizeof w);
+        ra[0] = 0;
+        if (!ucopy_in(mm, sw, t->regs.rsp, sizeof sw, 1))
+            for (unsigned i = 0; i < 32 && nra < 4; i++) {
+                char e[96];
+                if (sw[i] < 0x1000 || !ux_where(mm, sw[i], e, sizeof e, 1)) continue;
+                rl += ksnprintf(ra + rl, sizeof ra - (size_t)rl, " %s", e);
+                nra++;
+            }
+        klog(KLOG_WARN, "linux: pid %d: rip in %s; on the stack:%s", proc_pid(t->p), w, nra ? ra : " (no code addresses)");
+    }
+    if (sa->handler > 1 && !(t->sigmask & SIGB(sig)) && sig_frame(t, sig, code, addr, 1) == 0) return;
+    ux_fatal(t, sig);
+}
+
+/* before the thread goes back to user mode: exits, then signals */
+static void ux_check(struct uthread *t)
+{
+    t->kick = 0;
+    for (int round = 0; round < 8; round++) {
+        if (t->up->exiting || t->dead) ux_thread_end(t);
+        uint64_t tp = t->sigpend & ~(t->sigmask & ~UNBLOCKABLE);
+        int s = 0;
+        if (tp) {
+            s = __builtin_ctzll(tp) + 1;
+            t->sigpend &= ~SIGB(s);
+            uint64_t h = t->up->sa[s].handler;
+            if (h == 1 || (h == 0 && (sig_default_ignored(s) || s == SIGSTOP || s == SIGTSTP))) continue;
+            if (h == 0) ux_fatal(t, s);
+            if (sig_frame(t, s, -6, (uint64_t)proc_pid(t->p), 0)) ux_fatal(t, SIGSEGV);
+            break;
+        }
+        s = proc_ux_signal(t->p, (uint32_t)(t->sigmask << 1));
+        if (s < 0) ux_fatal(t, -s);
+        if (s == 0) break;
+        if (t->up->sa[s].handler > 1) {
+            if (sig_frame(t, s, s == SIGCHLD, (uint64_t)t->up->si_from[s], 0)) ux_fatal(t, SIGSEGV);
+            break;
+        }
+    }
+    if (t->has_saved_mask) {
+        t->sigmask = t->saved_mask;
+        t->has_saved_mask = 0;
+    }
+    if (t->restart_nr >= 0) {
+        t->regs.rax = (uint64_t)t->restart_nr;
+        t->regs.rip -= 2;
+        t->restart_nr = -1;
+    }
+}
+
+static long sys_sigaction(struct uthread *t)
+{
+    int sig = (int)UARG0(t);
+    uint64_t act = UARG1(t), oact = UARG2(t);
+    struct mm *mm = t->up->mm;
+    if (sig < 1 || sig > 64 || UARG3(t) != 8) return -EINVAL;
+    struct ksigaction *sa = &t->up->sa[sig], n;
+    if (act) {
+        if (sig == SIGKILL || sig == SIGSTOP) return -EINVAL;
+        if (ucopy_in(mm, &n, act, sizeof n, 1)) return -EFAULT;
+    }
+    if (oact && ucopy_out(mm, oact, sa, sizeof *sa, 1)) return -EFAULT;
+    if (act) {
+        *sa = n;
+        sa->mask &= ~UNBLOCKABLE;
+        if (sig < 32) proc_signal(sig, n.handler == 0 ? PROC_SIG_DFL : n.handler == 1 ? PROC_SIG_IGN : PROC_SIG_CATCH);
+        if (n.handler == 1) t->sigpend &= ~SIGB(sig);
+    }
+    return 0;
+}
+
+static long sys_sigprocmask(struct uthread *t, int ap)
+{
+    int how = (int)UARG0(t);
+    uint64_t set = UARG1(t), old = UARG2(t), n = 0;
+    struct mm *mm = t->up->mm;
+    if (UARG3(t) != 8) return -EINVAL;
+    if (set) {
+        int r = ucopy_in(mm, &n, set, 8, !ap);
+        if (r) return r == -EAGAIN ? NEED : -EFAULT;
+        if (how < 0 || how > 2) return -EINVAL;
+    }
+    if (old) {
+        int r = ucopy_out(mm, old, &t->sigmask, 8, !ap);
+        if (r) return r == -EAGAIN ? NEED : -EFAULT;
+    }
+    if (set) {
+        if (how == 0) t->sigmask |= n;
+        else if (how == 1) t->sigmask &= ~n;
+        else t->sigmask = n;
+        t->sigmask &= ~UNBLOCKABLE;
+    }
+    return 0;
+}
+
+static long sys_sigaltstack(struct uthread *t)
+{
+    struct mm *mm = t->up->mm;
+    uint64_t ss = UARG0(t), oss = UARG1(t);
+    uint64_t sp = t->regs.rsp;
+    int onstack = t->ss_size && sp > t->ss_sp && sp <= t->ss_sp + t->ss_size;
+    if (oss) {
+        uint8_t b[24];
+        memset(b, 0, sizeof b);
+        put64(b, t->ss_sp);
+        put32(b + 8, onstack ? SS_ONSTACK : t->ss_size ? 0 : SS_DISABLE);
+        put64(b + 16, t->ss_size);
+        if (ucopy_out(mm, oss, b, 24, 1)) return -EFAULT;
+    }
+    if (ss) {
+        uint8_t b[24];
+        if (ucopy_in(mm, b, ss, 24, 1)) return -EFAULT;
+        if (onstack) return -EPERM;
+        uint32_t fl;
+        memcpy(&fl, b + 8, 4);
+        if (fl & SS_DISABLE) { t->ss_sp = t->ss_size = 0; t->ss_flags = SS_DISABLE; return 0; }
+        if (get64(b + 16) < 2048) return -ENOMEM;
+        t->ss_sp = get64(b);
+        t->ss_size = get64(b + 16);
+        t->ss_flags = 0;
+    }
+    return 0;
+}
+
+static uint64_t pending_mask(struct uthread *t)
+{
+    return t->sigpend | (uint64_t)(*proc_sigpend_ptr(t->p) >> 1);
+}
+
+static long sys_sigsuspend(struct uthread *t, uint64_t umask)
+{
+    uint64_t m = t->sigmask;
+    if (umask) {
+        if (UARG1(t) != 8) return -EINVAL;
+        if (ucopy_in(t->up->mm, &m, umask, 8, 1)) return -EFAULT;
+    }
+    t->saved_mask = t->sigmask;
+    t->has_saved_mask = 1;
+    t->sigmask = m & ~UNBLOCKABLE;
+    struct waitq q = { 0 };
+    for (;;) {
+        if (pending_mask(t) & ~t->sigmask) break;
+        if (t->up->exiting || t->dead) break;
+        proc_block(&q, 0);
+    }
+    return -EINTR;
+}
+
+static int find_thread_kill(struct uthread *t, int tid, int sig)
+{
+    for (struct uthread *u = t->up->threads; u; u = u->next)
+        if (u->tid == tid) {
+            if (sig) {
+                u->sigpend |= SIGB(sig);
+                if (u->blocked_on && u->blocked_on != &u->kwq) waitq_wake_all(u->blocked_on);
+                if (u->where != T_CPU0) sched_kick(u);
+            }
+            return 1;
+        }
+    return 0;
+}
+
+static long sys_tgkill(struct uthread *t, int tgid, int tid, int sig)
+{
+    if (sig < 0 || sig > 64) return -EINVAL;
+    if ((tgid < 0 || tgid == proc_pid(t->p)) && find_thread_kill(t, tid, sig)) return 0;
+    if (tgid >= 0 && tgid != tid) return -ESRCH;
+    return proc_kill(tid, sig);
+}
+
+/* -------------------------------------------------------------- exit */
+/* the process leaves the Linux layer: tell a vfork parent, drop the memory */
+static void ux_release(struct uproc *up)
+{
+    struct uthread *vp = up->vfork_parent;
+    if (vp) {
+        vp->vfork_done = 1;
+        vp->vfork_child = 0;
+        waitq_wake_all(&vp->vfork_q);
+        up->vfork_parent = 0;
+    }
+    if (up->mm) mm_put(up->mm);
+    up->mm = 0;
+}
+
+static void insys_gone(int tid);
+static void ux_thread_end(struct uthread *t)
+{
+    insys_gone(t->tid);
+    struct uproc *up = t->up;
+    struct proc *p = t->p;
+    if (t->clear_tid && !up->exiting) {
+        uint32_t z = 0;
+        if (!ucopy_out(up->mm, t->clear_tid, &z, 4, 1)) ux_futex_wake(up->mm, t->clear_tid, 1, 0xFFFFFFFFu);
+    }
+    if (t->vfork_child) {
+        t->vfork_child->vfork_parent = 0;
+        t->vfork_child = 0;
+    }
+    if (t == up->main) {
+        while (up->nthreads > 1) {
+            if (!up->exiting && (*proc_sigpend_ptr(p) & (1u << SIGKILL))) {
+                up->exiting = SIGKILL + 1;
+                for (struct uthread *u = up->threads; u; u = u->next)
+                    if (u != t) {
+                        u->dead = 1;
+                        if (u->blocked_on && u->blocked_on != &u->kwq) waitq_wake_all(u->blocked_on);
+                        if (u->where != T_CPU0) sched_kick(u);
+                    }
+            }
+            t->blocked_on = &up->exitq;
+            waitq_wait_ms(&up->exitq, 100);
+            t->blocked_on = 0;
+        }
+        int st = up->exiting ? up->exiting - 1 : (t->exit_code & 0xFF) << 8;
+        ux_release(up);
+        ut_unlink(t);
+        ut_free(t);
+        proc_set_ux(p, 0);
+        up_free(up);
+        proc_finish_status(p, st);
+    }
+    ut_unlink(t);
+    waitq_wake_all(&up->exitq);
+    ut_free(t);
+    task_exit(0);
+    for (;;) { }
+}
+
+static void ux_group_exit(struct uthread *t, int wstatus)
+{
+    struct uproc *up = t->up;
+    if (!up->exiting) {
+        up->exiting = wstatus + 1;
+        if (!strncmp(proc_name(t->p), "firefox", 7) || (wstatus & 0x7f))
+            klog(KLOG_INFO, "linux: pid %d %s ends: %s %d", proc_pid(t->p), proc_name(t->p),
+                 (wstatus & 0x7f) ? "signal" : "exit", (wstatus & 0x7f) ? wstatus & 0x7f : (wstatus >> 8) & 0xff);
+    }
+    for (struct uthread *u = up->threads; u; u = u->next)
+        if (u != t) {
+            u->dead = 1;
+            if (u->blocked_on && u->blocked_on != &u->kwq) waitq_wake_all(u->blocked_on);
+            if (u->where != T_CPU0) sched_kick(u);
+        }
+    ux_thread_end(t);
+}
+
+/* the OOM handler (oom_kill) is in swap.c; it walks this list
+ * (ux_all; the core reads it through uxmod_ops.all) */
+
+/* -------------------------------------------------------------- memory */
+static uint64_t page_up(uint64_t v) { return (v + 0xFFF) & ~0xFFFull; }
+
+static long sys_brk(struct uthread *t)
+{
+    struct mm *mm = t->up->mm;
+    uint64_t want = UARG0(t);
+    if (!want || want < mm->brk_start || want >= MMAP_TOP) return (long)mm->brk;
+    uint64_t old = page_up(mm->brk), nw = page_up(want);
+    if (nw > old) {
+        kspin_lock(&mm->lock);
+        int clash = 0;
+        for (struct vma *v = mm->vmas; v; v = v->next)
+            if (v->start < nw && v->end > old) { clash = 1; break; }
+        kspin_unlock(&mm->lock);
+        if (clash) return (long)mm->brk;
+        if (mm_map(mm, old, nw - old, PROT_READ | PROT_WRITE, VM_HEAP)) return (long)mm->brk;
+    } else if (nw < old) {
+        mm_unmap(mm, nw, old - nw);
+    }
+    mm->brk = want;
+    return (long)want;
+}
+
+/* -------------------------------------------------------------- the file page cache  */
+/* A private mapping copies a page on its first write (vm.c), a shared one maps the cached page read-only.
+ * The cache is keyed by the file's mount, inode, size and mtime; a changed file gets a new one, and one
+ * nobody maps is freed after FC_KEEP_MS (CPU 0's poller). */
+#define FC_CLUSTER 64                          /* pages read per miss: 256 KiB */
+#define VFILE_IO 2ull                          /* vm.c: "not read yet": it calls vm_vfile_fill */
+extern int (*vm_vfile_fill)(struct vfile *f, uint64_t idx);
+#define FC_KEEP_MS 30000
+#define FC_MAX_PAGES (1ull << 18)              /* 1 GiB: bigger files keep the copy */
+struct fcache {
+    struct vfile vf;                           /* first: vm.c sees a struct vfile */
+    int refs;                                  /* VMAs and the creator (atomic) */
+    kspinlock lock;                            /* pages[] */
+    struct fcache *next;
+    struct pfile *pf;                          /* keeps the file open */
+    uint32_t dev;
+    uint64_t ino, size;
+    int64_t mtime;
+    uint64_t npages, nread;
+    uint64_t *pages;                           /* frame of each page, 0 = not read yet */
+    uint64_t idle_ms;                          /* when refs went to 0 */
+    int stale;                                 /* the file changed: no new mappings */
+    char name[64];                             /* the path's tail, for fault reports */
+};
+static struct fcache *fc_list;
+static uint64_t fc_fills, fc_fill_us, fc_hits_new;
+
+static void fc_get(struct vfile *v) { __atomic_add_fetch(&((struct fcache *)v)->refs, 1, __ATOMIC_SEQ_CST); }
+static void fc_put(struct vfile *v)
+{
+    struct fcache *c = (struct fcache *)v;
+    if (__atomic_sub_fetch(&c->refs, 1, __ATOMIC_SEQ_CST) == 0) c->idle_ms = clock_ms();   /* the poller frees it */
+}
+static uint64_t fc_page(struct vfile *v, uint64_t idx, uint64_t *spare, int *nspare)
+{
+    (void)spare; (void)nspare;
+    struct fcache *c = (struct fcache *)v;
+    if (idx >= c->npages) return VFILE_EOF;
+    kspin_lock(&c->lock);
+    uint64_t pa = c->pages[idx];
+    if (pa) pm_get(pa);
+    kspin_unlock(&c->lock);
+    return pa ? pa : VFILE_IO;
+}
+/* read the cluster around idx (the pages not read yet); CPU 0, a task */
+static int fc_fill(struct vfile *v, uint64_t idx)
+{
+    struct fcache *c = (struct fcache *)v;
+    if (idx >= c->npages) return 0;
+    uint64_t first = idx & ~(uint64_t)(FC_CLUSTER - 1), n = c->npages - first;
+    if (n > FC_CLUSTER) n = FC_CLUSTER;
+    while (n && c->pages[first]) { first++; n--; }           /* only what is missing (a racy look is fine) */
+    while (n && c->pages[first + n - 1]) n--;
+    if (!n) return 0;
+    vfs_file *f = proc_pfile_vfs(c->pf);
+    if (!f) return -EIO;
+    uint8_t *buf = kmalloc((size_t)n * PAGE_SIZE);
+    if (!buf) return -ENOMEM;
+    uint64_t t0 = clock_us();
+    ssize_t got = vfs_pread(f, buf, (size_t)n * PAGE_SIZE, first * PAGE_SIZE);
+    fc_fill_us += clock_us() - t0;
+    fc_fills++;
+    if (got < 0) { kmfree(buf); return (int)got; }
+    int rc = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        if (c->pages[first + i]) continue;
+        uint64_t pa = pm_alloc(0, 1);                         /* zeroed: a short read leaves zeros */
+        if (!pa) { rc = -ENOMEM; break; }
+        if ((uint64_t)got > i * PAGE_SIZE) {
+            uint64_t k = (uint64_t)got - i * PAGE_SIZE;
+            memcpy((void *)(uintptr_t)pa, buf + i * PAGE_SIZE, k > PAGE_SIZE ? PAGE_SIZE : (size_t)k);
+        }
+        kspin_lock(&c->lock);
+        if (!c->pages[first + i]) { pm_frame(pa)->va = clock_ms(); c->pages[first + i] = pa; pa = 0; c->nread++; }   /* va: when read (fc_trim) */
+        kspin_unlock(&c->lock);
+        if (pa) pm_free(pa);
+    }
+    kmfree(buf);
+    return rc;
+}
+static const struct vfile_ops fc_vops = { fc_page, fc_get, fc_put };
+
+/* posix_fadvise and readahead(2), for files on XFS: how the file is read goes to its read-ahead;
+ * WILLNEED and readahead read up to 1 MiB (as Linux caps it) into XFS's cache */
+static long sys_fadvise(int fd, int64_t off, int64_t len, int adv)
+{
+    struct vfs_stat st;
+    long (*xa)(uint32_t, uint64_t, int) = (long (*)(uint32_t, uint64_t, int))mod_symbol("xfs_file_advise");
+    vfs_file *f = p_file(fd);
+    if (!f) return proc_fd_kind(fd) ? -ESPIPE : -EBADF;
+    if (len < 0 || off < 0 || adv < 0 || adv > 5) return -EINVAL;
+    if (!xa || adv > 3 || vfs_fstat(f, &st) || !S_ISREG(st.mode)) return 0;
+    struct pfile *pin = proc_fd_get(fd);                /* the reads below may sleep */
+    if (!xa(st.dev, st.ino, adv) && adv == 3 && (uint64_t)off < st.size) {
+        uint64_t left = st.size - (uint64_t)off;
+        if (len && (uint64_t)len < left) left = (uint64_t)len;
+        if (left > (1u << 20)) left = 1u << 20;
+        char *b = kmalloc(65536);
+        ssize_t r = 1;
+        for (uint64_t c; b && left && r > 0; left -= c, off += (int64_t)c) {
+            c = left < 65536 ? left : 65536;
+            r = vfs_pread(f, b, (size_t)c, (uint64_t)off);
+        }
+        kmfree(b);
+    }
+    if (pin) proc_pfile_put(pin);
+    return 0;
+}
+
+/* where addr is, for fault reports: "/usr/lib/libX.so+0x1dc03" (the file offset: what
+ * objdump shows for most libraries) or "anon 7f..-7f.. r-x"; 0 = not mapped */
+static int ux_where(struct mm *mm, uint64_t addr, char *b, size_t cap, int code)
+{
+    int l = 0;
+    kspin_lock(&mm->lock);
+    struct vma *v = mm_vma(mm, addr);
+    if (v && code && (!(v->prot & PROT_EXEC) || !v->file || v->file->ops != &fc_vops)) v = 0;   /* code: a library's code only */
+    if (v && v->file && v->file->ops == &fc_vops) {
+        struct fcache *c = (struct fcache *)v->file;
+        l = ksnprintf(b, cap, "%s+0x%llx", c->name[0] ? c->name : "?",
+                      (unsigned long long)(v->pgoff * PAGE_SIZE + (addr - v->start)));
+    } else if (v)
+        l = ksnprintf(b, cap, "%s %llx-%llx %c%c%c", v->file ? "memfd" : "anon", (unsigned long long)v->start,
+                      (unsigned long long)v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
+                      v->prot & PROT_EXEC ? 'x' : '-');
+    kspin_unlock(&mm->lock);
+    return l;
+}
+/* memory pressure (swap.c's reclaim, via vm.c): free up to `want` cached pages that no page
+ * table maps any more (the cache holds the only reference) and that were read over 2 s ago (a page just
+ * read for a fault is mapped next), so they are read again on the next touch; want 0 only counts.  *cached: the pages the cache holds afterwards.  CPU 0. */
+extern const struct vfile_ops *vm_vfile_clean;
+extern uint64_t (*vm_vfile_trim)(uint64_t want, uint64_t *cached);
+static uint64_t fc_trim(uint64_t want, uint64_t *cached)
+{
+    uint64_t freed = 0, have = 0, now = clock_ms();
+    /* XFS's cache first (what it holds is on the disk and nobody maps it) */
+    long (*xt)(uint64_t, uint64_t *) = (long (*)(uint64_t, uint64_t *))mod_symbol("xfs_cache_trim");
+    if (xt) freed = (uint64_t)xt(want, &have);
+    for (struct fcache *c = fc_list; c; c = c->next) {
+        for (uint64_t i = 0; i < c->npages; i++) {
+            if (!c->pages[i]) continue;
+            if (freed < want) {
+                kspin_lock(&c->lock);
+                uint64_t pa = c->pages[i];
+                struct frame *f = pa ? pm_frame(pa) : 0;
+                if (f && f->ref == 1 && now - f->va >= 2000) c->pages[i] = 0;   /* not one a fault is about to map */
+                else pa = 0;
+                kspin_unlock(&c->lock);
+                if (pa) { pm_free(pa); freed++; continue; }
+            }
+            have++;
+        }
+    }
+    if (cached) *cached = have;
+    return freed;
+}
+
+static void fc_free(struct fcache *c)
+{
+    for (uint64_t i = 0; i < c->npages; i++) if (c->pages[i]) pm_free(c->pages[i]);
+    kmfree(c->pages);
+    proc_pfile_put(c->pf);
+    kmfree(c);
+}
+/* the poller: caches nobody has mapped for FC_KEEP_MS go (stale ones at once) */
+static int fc_reap(void *arg)
+{
+    (void)arg;
+    static uint64_t next;
+    uint64_t now = clock_ms();
+    if (now < next) return 0;
+    next = now + 1000;
+    for (struct fcache **pp = &fc_list; *pp; ) {
+        struct fcache *c = *pp;
+        if (__atomic_load_n(&c->refs, __ATOMIC_SEQ_CST) == 0 && (c->stale || now - c->idle_ms >= FC_KEEP_MS)) {
+            *pp = c->next;
+            fc_free(c);
+        } else pp = &c->next;
+    }
+    return 0;
+}
+/* the cache of fd's file with one reference, or 0 (not a plain file, too big: copy it) */
+static struct vfile *fc_open(int fd, vfs_file *f)
+{
+    static int on = -1;
+    if (on < 0) on = (int)kcmdline_int("linux.fcache", 1);
+    if (!on) return 0;
+    struct vfs_stat st;
+    if (vfs_fstat(f, &st) || !S_ISREG(st.mode) || !st.size) return 0;
+    uint64_t np = (st.size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (np > FC_MAX_PAGES) return 0;
+    for (struct fcache *c = fc_list; c; c = c->next) {
+        if (c->stale || c->dev != st.dev || c->ino != st.ino) continue;
+        if (c->size != st.size || c->mtime != st.mtime) { c->stale = 1; continue; }
+        fc_get(&c->vf);
+        fc_hits_new++;
+        return &c->vf;
+    }
+    struct fcache *c = kzalloc(sizeof *c);
+    if (!c) return 0;
+    c->pages = kzalloc(np * sizeof c->pages[0]);
+    c->pf = proc_fd_get(fd);
+    if (!c->pages || !c->pf) { if (c->pf) proc_pfile_put(c->pf); kmfree(c->pages); kmfree(c); return 0; }
+    c->vf.ops = &fc_vops;
+    c->refs = 1;
+    {
+        char pb[256];
+        if (!proc_fd_path(fd, pb, sizeof pb)) {
+            size_t pl = strlen(pb);
+            strlcpy(c->name, pl < sizeof c->name ? pb : pb + pl - (sizeof c->name - 1), sizeof c->name);
+        }
+    }
+    c->dev = st.dev;
+    c->ino = st.ino;
+    c->size = st.size;
+    c->mtime = st.mtime;
+    c->npages = np;
+    c->next = fc_list;
+    fc_list = c;
+    return &c->vf;
+}
+
+/* writable shared file mappings (Java's MappedByteBuffer).  The file's pages are read when it is first
+ * mapped, one set per file, so every mapping of it in every program shares them.  They go back to the file on msync,
+ * before a read of the file, once a second and when the last mapping goes.  Which pages were written: their checksum
+ * changed (the page tables' dirty bits are not kept).  A write(2) to a file does not reach an existing mapping. */
+#define SM_MAX_PAGES (256ull << 8)                  /* 256 MiB a file; a bigger one gets a private copy */
+struct smap {
+    struct vfile vf;                                /* first: vm.c sees a struct vfile */
+    int refs;                                       /* atomic: VMAs + flushes under way */
+    kspinlock lock;
+    struct pfile *pf;
+    uint64_t dev, ino, npages, *pages, *sum;
+    struct smap *next;
+};
+static struct smap *sm_list;                        /* CPU 0's */
+static void sm_get(struct vfile *v) { __atomic_add_fetch(&((struct smap *)v)->refs, 1, __ATOMIC_SEQ_CST); }
+static void sm_put(struct vfile *v) { __atomic_sub_fetch(&((struct smap *)v)->refs, 1, __ATOMIC_SEQ_CST); }   /* the poller frees it */
+static uint64_t sm_page(struct vfile *v, uint64_t idx, uint64_t *spare, int *nspare)
+{
+    (void)spare; (void)nspare;
+    struct smap *m = (struct smap *)v;
+    kspin_lock(&m->lock);
+    uint64_t pa = idx < m->npages ? m->pages[idx] : 0;
+    if (pa) pm_get(pa);
+    kspin_unlock(&m->lock);
+    return pa ? pa : VFILE_EOF;
+}
+static const struct vfile_ops sm_vops = { sm_page, sm_get, sm_put };
+static uint64_t sm_sum(const void *p)
+{
+    const uint64_t *w = p;
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 512; i++) h = ((h << 5 | h >> 59) ^ w[i]) * 0x100000001B3ull;
+    return h;
+}
+/* the changed pages into the file; the caller holds a reference */
+static int sm_flush(struct smap *m)
+{
+    vfs_file *f = proc_pfile_vfs(m->pf);
+    struct vfs_stat st;
+    uint8_t *b = f && !vfs_fstat(f, &st) ? kmalloc(PAGE_SIZE) : 0;
+    if (!b) return -EIO;
+    int rc = 0;
+    for (uint64_t i = 0; i < m->npages && i * PAGE_SIZE < st.size; i++) {
+        memcpy(b, (const void *)(uintptr_t)m->pages[i], PAGE_SIZE);
+        uint64_t h = sm_sum(b), was = m->sum[i], left = st.size - i * PAGE_SIZE;
+        if (h == was) continue;
+        m->sum[i] = h;                              /* first: a second flush meanwhile need not write it too */
+        size_t n = left < PAGE_SIZE ? (size_t)left : PAGE_SIZE;
+        ssize_t w = vfs_pwrite(f, b, n, i * PAGE_SIZE);
+        if (w != (ssize_t)n) { m->sum[i] = was; rc = w < 0 ? (int)w : -EIO; break; }
+    }
+    kmfree(b);
+    return rc;
+}
+static struct smap *sm_find(vfs_file *f)            /* with a reference */
+{
+    struct vfs_stat st;
+    if (!sm_list || !f || vfs_fstat(f, &st) || !S_ISREG(st.mode)) return 0;
+    for (struct smap *m = sm_list; m; m = m->next)
+        if (m->dev == st.dev && m->ino == st.ino) { sm_get(&m->vf); return m; }
+    return 0;
+}
+static void sm_sync_file(vfs_file *f)
+{
+    struct smap *m = sm_find(f);
+    if (m) { sm_flush(m); sm_put(&m->vf); }
+}
+static long sm_msync(struct mm *mm, uint64_t a, uint64_t len)
+{
+    long rc = 0;
+    uint64_t end = a + page_up(len);
+    if ((a & 0xFFF) || end < a) return -EINVAL;
+    while (a < end && sm_list) {
+        kspin_lock(&mm->lock);
+        struct vma *v = mm_vma(mm, a);
+        struct smap *m = v && v->file && v->file->ops == &sm_vops ? (struct smap *)v->file : 0;
+        uint64_t to = v ? v->end : end;
+        if (m) sm_get(&m->vf);
+        kspin_unlock(&mm->lock);
+        if (m) { int r = sm_flush(m); if (r) rc = r; sm_put(&m->vf); }
+        a = to;
+    }
+    return rc;
+}
+/* the shared pages of fd's file, with a reference; 0: not a plain file, too big, no memory */
+static struct vfile *sm_open(int fd, vfs_file *f)
+{
+    struct vfs_stat st;
+    if (vfs_fstat(f, &st) || !S_ISREG(st.mode) || !st.size) return 0;
+    uint64_t np = (st.size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (np > SM_MAX_PAGES) return 0;
+    struct smap *m = sm_find(f);
+    if (m && m->npages >= np) return &m->vf;
+    int fresh = !m;
+    if (fresh) {
+        m = kzalloc(sizeof *m);
+        if (!m) return 0;
+        m->vf.ops = &sm_vops;
+        m->refs = 1;
+        m->dev = st.dev;
+        m->ino = st.ino;
+        m->pf = proc_fd_get(fd);
+    }
+    /* the file grew, or is new here: read what is missing */
+    uint64_t have = m->npages, i = have;
+    uint64_t *pg = kzalloc(np * sizeof *pg), *sum = kzalloc(np * sizeof *sum);
+    int ok = pg && sum && m->pf;
+    for (; ok && i < np; i++) {
+        pg[i] = pm_alloc(0, 1);
+        if (!pg[i] || vfs_pread(f, (void *)(uintptr_t)pg[i], PAGE_SIZE, i * PAGE_SIZE) < 0) { ok = 0; if (pg[i]) i++; break; }
+        sum[i] = sm_sum((void *)(uintptr_t)pg[i]);
+    }
+    if (ok && m->npages != have) ok = 0;            /* another task did the same while this one read */
+    if (ok && fresh) {
+        struct smap *o = sm_find(f);
+        if (o) { sm_put(&o->vf); ok = 0; }
+    }
+    if (!ok) {
+        for (uint64_t k = have; pg && k < i; k++) if (pg[k]) pm_free(pg[k]);
+        kmfree(pg);
+        kmfree(sum);
+        if (fresh) { if (m->pf) proc_pfile_put(m->pf); kmfree(m); } else sm_put(&m->vf);
+        return 0;
+    }
+    uint64_t *op = m->pages, *os = m->sum;
+    if (have) { memcpy(pg, op, have * sizeof *pg); memcpy(sum, os, have * sizeof *sum); }
+    kspin_lock(&m->lock);
+    m->pages = pg;
+    m->sum = sum;
+    m->npages = np;
+    kspin_unlock(&m->lock);
+    kmfree(op);
+    kmfree(os);
+    if (fresh) { m->next = sm_list; sm_list = m; }
+    return &m->vf;
+}
+/* the poller */
+static int sm_poll(void *arg)
+{
+    (void)arg;
+    static uint64_t next;
+    uint64_t now = clock_ms();
+    int all = now >= next;
+    if (all) next = now + 1000;
+    for (struct smap **pp = &sm_list; *pp; ) {
+        struct smap *m = *pp;
+        int gone = __atomic_load_n(&m->refs, __ATOMIC_SEQ_CST) == 0;
+        if (all || gone) { sm_get(&m->vf); sm_flush(m); sm_put(&m->vf); }
+        if (*pp != m) break;                        /* the list changed meanwhile: next time */
+        if (gone && __atomic_load_n(&m->refs, __ATOMIC_SEQ_CST) == 0) {
+            *pp = m->next;
+            for (uint64_t i = 0; i < m->npages; i++) pm_free(m->pages[i]);
+            kmfree(m->pages);
+            kmfree(m->sum);
+            proc_pfile_put(m->pf);
+            kmfree(m);
+        } else pp = &m->next;
+    }
+    return 0;
+}
+
+int ux_wstat_text(char *b, size_t cap);     /* linux_fs.c */
+int wl_stats_text(char *b, int cap) __attribute__((weak));   /* wl_server.c  */
+static int fc_text(char *b, size_t cap)
+{
+    uint64_t files = 0, pages = 0, mapped = 0;
+    for (struct fcache *c = fc_list; c; c = c->next) {
+        files++;
+        pages += c->nread;
+        if (c->refs > 0) mapped++;
+    }
+    return ksnprintf(b, cap, "fcache: %llu files (%llu mapped), %llu MiB read, %llu reads %llu ms, %llu reuses\n",
+                     (unsigned long long)files, (unsigned long long)mapped, (unsigned long long)(pages >> 8),
+                     (unsigned long long)fc_fills, (unsigned long long)(fc_fill_us / 1000), (unsigned long long)fc_hits_new);
+}
+
+/* where a new mapping of len bytes goes: at hint if that is free, else the highest free range, in one pass
+ * over the mappings.  The core's own search (find_free_locked) finds the same place, but starts at the list's head again
+ * for each mapping in its way: 0.8 to 2.7 ms a call in Firefox's main process, with the kernel lock held.  The answer is
+ * a hint for mm_reserve or mm_find_free, which look again; 0: no idea, they search */
+static uint64_t free_hint(struct mm *mm, uint64_t len, uint64_t hint)
+{
+    kspin_lock(&mm->lock);
+    uint64_t lo = mm->brk + (1ull << 30), top = mm->mmap_top, best = 0;
+    int clash = !hint || (hint & 0xFFF) || hint < USER_MIN || len > USER_TOP || hint > USER_TOP - len;
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        if (hint && v->start < hint + len && v->end > hint) clash = 1;
+        uint64_t e = v->start < top ? v->start : top;
+        if (e > lo && e - lo >= len) best = e - len;
+        if (v->end > lo) lo = v->end;
+    }
+    if (top > lo && top - lo >= len) best = top - len;
+    kspin_unlock(&mm->lock);
+    return clash ? best : hint;
+}
+
+static long sys_mmap_body(struct uthread *t, int ap, uint64_t *resv)
+{
+    struct mm *mm = t->up->mm;
+    uint64_t addr = UARG0(t), len = UARG1(t), off = UARG5(t);
+    uint32_t prot = (uint32_t)UARG2(t) & 7, flags = (uint32_t)UARG3(t);
+    int fd = (int)UARG4(t);
+    int anon = (flags & MAP_ANONYMOUS) != 0;
+    if (!anon && ap) return NEED;
+    if (!len || (off & 0xFFF)) return -EINVAL;
+    len = page_up(len);
+    if (!len || len > USER_TOP) return -ENOMEM;
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        if (addr & 0xFFF || addr < USER_MIN || addr + len > USER_TOP || addr + len < addr) return -EINVAL;
+        if (flags & MAP_FIXED_NOREPLACE) {
+            kspin_lock(&mm->lock);
+            int clash = 0;
+            for (struct vma *v = mm->vmas; v; v = v->next)
+                if (v->start < addr + len && v->end > addr) { clash = 1; break; }
+            kspin_unlock(&mm->lock);
+            if (clash) return -EEXIST;
+        }
+    } else {
+        addr = mm_reserve(mm, len, free_hint(mm, len, addr & ~0xFFFull));   /* atomic with other threads' mmap */
+        if (!addr) return -ENOMEM;
+        *resv = addr;
+    }
+    uint32_t vf = (anon && (flags & MAP_SHARED)) ? VM_SHARED : 0;
+    if (anon) {
+        int r = mm_map(mm, addr, len, prot, vf);
+        return r ? r : (long)addr;
+    }
+    /* an object with pages of its own (memfd, /dev/shm) */
+    void *mo = 0;
+    const struct kobj_ops *mops = proc_fd_ops(fd, &mo);
+    if (mops && mops->mapfile) {
+        int shared = (flags & 3) == MAP_SHARED || (flags & 3) == 3;
+        int acc = proc_fd_getflags(fd) & 3;
+        if (acc == O_WRONLY) return -EACCES;
+        if (shared && (prot & PROT_WRITE) && acc != O_RDWR) return -EACCES;
+        int err = -ENODEV;
+        struct vfile *vfl = mops->mapfile(mo, shared && (prot & PROT_WRITE), &err);
+        if (!vfl) return err;
+        int r = mm_map_file(mm, addr, len, prot, shared ? VM_SHARED : 0, vfl, off >> 12);
+        return r ? r : (long)addr;
+    }
+    if (mops) return -ENODEV;
+    /* a file: a private copy of its bytes (MAP_SHARED writes do not go back) */
+    vfs_file *vf2 = p_file(fd);
+    if (!vf2) return -EBADF;
+    uint64_t ppa;
+    if (pcm_mmap(vf2, off, len, &ppa)) {
+        int r = mm_map(mm, addr, len, prot, VM_SHARED);
+        if (!r && (r = mm_insert_pages(mm, addr, &ppa, 1, prot, 0))) mm_unmap(mm, addr, len);
+        return r ? r : (long)addr;
+    }
+    struct vfs_mmap dm = { off, len, prot, 0, 0, 0 };   /* a device that maps its own pages (DRM buffers) */
+    if (vfs_ioctl(vf2, VFS_IOC_MMAP, &dm) == 0) {
+        int r = dm.err ? dm.err : !dm.pages ? -ENODEV : mm_map(mm, addr, len, prot, VM_SHARED);
+        if (!r) r = mm_insert_pages(mm, addr, dm.pages, len >> 12, prot, dm.wc);
+        if (r && !dm.err && dm.pages) mm_unmap(mm, addr, len);
+        kmfree(dm.pages);
+        return r ? r : (long)addr;
+    }
+    /* pages on demand from the shared cache (not a writable shared mapping: those would
+     * need writing back; not a file this program may write: the cache would go stale under it) */
+    if (!((flags & 3) == MAP_SHARED && (prot & PROT_WRITE)) && (proc_fd_getflags(fd) & 3) == O_RDONLY) {
+        struct vfile *fv = fc_open(fd, vf2);
+        if (fv) {
+            int r = mm_map_file(mm, addr, len, prot, 0, fv, off >> 12);   /* takes its own reference */
+            fc_put(fv);
+            return r ? r : (long)addr;
+        }
+    }
+    if ((flags & 3) == MAP_SHARED || (flags & 3) == 3) {    /* written back (sm_flush) */
+        int acc = proc_fd_getflags(fd) & 3;
+        if (acc == O_WRONLY || ((prot & PROT_WRITE) && acc != O_RDWR)) return -EACCES;
+        struct vfile *sv = acc == O_RDWR ? sm_open(fd, vf2) : 0;
+        if (sv) {
+            int r = mm_map_file(mm, addr, len, prot, VM_SHARED, sv, off >> 12);
+            sm_put(sv);
+            return r ? r : (long)addr;
+        }
+    }
+    int r = mm_map(mm, addr, len, prot | PROT_WRITE | PROT_READ, 0);
+    if (r) return r;
+    uint8_t *buf = kmalloc(65536);
+    if (!buf) { mm_unmap(mm, addr, len); return -ENOMEM; }
+    for (uint64_t done = 0; done < len; ) {
+        size_t c = len - done > 65536 ? 65536 : (size_t)(len - done);
+        ssize_t n = vfs_pread(vf2, buf, c, off + done);
+        if (n < 0) { r = (int)n; break; }
+        if (n == 0) break;
+        if (ucopy_out(mm, addr + done, buf, (size_t)n, 1)) { r = -EFAULT; break; }
+        done += (uint64_t)n;
+        if ((size_t)n < c) break;
+    }
+    kmfree(buf);
+    if (!r && !(prot & PROT_WRITE)) r = mm_protect(mm, addr, len, prot);
+    if (r) { mm_unmap(mm, addr, len); return r; }
+    return (long)addr;
+}
+
+static long sys_mmap(struct uthread *t, int ap)
+{
+    uint64_t resv = 0;
+    long r = sys_mmap_body(t, ap, &resv);
+    if (resv && r < 0 && r > -4096) mm_unmap(t->up->mm, resv, page_up(UARG1(t)));   /* give the placeholder back */
+    return r;
+}
+
+/* mremap(old, olen, nlen, flags, new).  musl's realloc grows big blocks with it, and its
+ * pthread_getattr_np finds the main thread's stack with it (it probes until the answer is not ENOMEM; with ENOSYS
+ * the stack was one page).  In place when the addresses after it are free, else (MAYMOVE, FIXED) the page-table
+ * entries move: no byte is copied, a swapped-out page stays swapped out. */
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED   2
+static long sys_mremap(struct uthread *t)
+{
+    struct mm *mm = t->up->mm;
+    uint64_t old = UARG0(t), olen = page_up(UARG1(t)), nlen = page_up(UARG2(t)), naddr = UARG4(t);
+    int fl = (int)UARG3(t);
+    if ((old & 0xFFF) || !nlen || nlen > USER_TOP || !olen || olen > USER_TOP || (fl & ~3)) return -EINVAL;
+    if ((fl & MREMAP_FIXED) && (!(fl & MREMAP_MAYMOVE) || (naddr & 0xFFF) || naddr < USER_MIN || naddr > USER_TOP - nlen ||
+                                (naddr < old + olen && naddr + nlen > old))) return -EINVAL;
+    if (old >= USER_TOP || old + olen > USER_TOP) return -EFAULT;
+    if (nlen < olen && !(fl & MREMAP_FIXED)) {
+        int r = mm_unmap(mm, old + nlen, olen - nlen);
+        return r ? r : (long)old;
+    }
+    kspin_lock(&mm->lock);
+    struct vma *v = mm_vma(mm, old);
+    if (!v || v->start > old || v->end < old + olen) { kspin_unlock(&mm->lock); return -EFAULT; }
+    if (!(fl & MREMAP_FIXED) && (nlen == olen || (v->end == old + olen && old + nlen <= USER_TOP &&
+                                                  (!v->next || v->next->start >= old + nlen)))) {
+        if (nlen > olen) v->end = old + nlen;
+        kspin_unlock(&mm->lock);
+        return (long)old;
+    }
+    uint32_t prot = v->prot, vf = v->flags & ~(uint32_t)(VM_STACK | VM_HEAP | VM_FWRITE);
+    struct vfile *f = v->file;
+    uint64_t pgoff = v->pgoff + ((old - v->start) >> 12);
+    if (f) f->ops->get(f);
+    kspin_unlock(&mm->lock);
+    long r = -ENOMEM;
+    if (!(fl & MREMAP_MAYMOVE)) goto out;
+    uint64_t to = (fl & MREMAP_FIXED) ? naddr : mm_reserve(mm, nlen, free_hint(mm, nlen, 0));
+    if (!to) goto out;
+    r = f ? mm_map_file(mm, to, nlen, prot, vf, f, pgoff) : mm_map(mm, to, nlen, prot, vf);
+    if (r) { if (!(fl & MREMAP_FIXED)) mm_unmap(mm, to, nlen); goto out; }
+    uint64_t n = olen < nlen ? olen : nlen;
+    for (uint64_t o = 0; o < n && !r;) {            /* up to 2 MiB of entries under the lock at a time */
+        int wait = 0;
+        kspin_lock(&mm->lock);
+        for (int k = 0; k < 512 && o < n; k++) {
+            uint64_t *pte = pte_walk(mm, old + o, 0);
+            if (!pte) { o = ((old + o) | 0x1FFFFF) + 1 - old; continue; }      /* no table: the next 2 MiB */
+            uint64_t e = *pte;
+            if (e && !(e & (PTE_P | PTE_SWAP))) { wait = 1; break; }           /* on its way to or from swap */
+            if (e) {
+                uint64_t *q = pte_walk(mm, to + o, 1);
+                if (!q) { r = -ENOMEM; break; }
+                *pte = 0;
+                *q = e;
+                struct frame *fr = (e & PTE_P) ? pm_frame(e & PTE_ADDR) : 0;
+                if (fr && fr->mmid == mm->id && fr->va == old + o) fr->va = to + o;
+            }
+            o += PAGE_SIZE;
+        }
+        tlb_shootdown(mm);
+        kspin_unlock(&mm->lock);
+        if (wait) p_sleep_ms(1);
+        else task_yield();
+    }
+    /* out of page tables half-way: what moved cannot be told from what did not, so the program ends (as Linux's OOM) */
+    if (r) { klog(KLOG_ERR, "linux: pid %d: mremap ran out of memory", proc_pid(t->p)); if (f) f->ops->put(f); ux_fatal(t, SIGKILL); }
+    mm_unmap(mm, old, olen);
+    r = (long)to;
+out:
+    if (f) f->ops->put(f);
+    return r;
+}
+
+/* -------------------------------------------------------------- time */
+static long put_ts(struct uthread *t, uint64_t u, uint64_t ns, int ap)
+{
+    int64_t ts[2];
+    ts[0] = (int64_t)(ns / 1000000000ull);
+    ts[1] = (int64_t)(ns % 1000000000ull);
+    int r = ucopy_out(t->up->mm, u, ts, 16, !ap);
+    return r == -EAGAIN ? NEED : r ? -EFAULT : 0;
+}
+
+static uint64_t proc_cpu_ns(struct uthread *t)
+{
+    uint64_t us = 0;
+    for (struct uthread *u = t->up->threads; u; u = u->next) us += u->user_us + u->sys_us;
+    return us * 1000;
+}
+
+/* the names threads give themselves (PR_SET_NAME), for /proc/PID/task/TID/comm; a slot per tid mod 1024 */
+static struct tname { int pid, tid; char nm[16]; } tnames[1024];
+static const char *tname_of(struct uthread *u)
+{
+    struct tname *n = &tnames[(unsigned)u->tid & 1023];
+    return n->tid == u->tid && n->pid == proc_pid(u->p) && n->nm[0] ? n->nm : proc_name(u->p);
+}
+
+static struct uthread *tid_find(int tid);
+static long sys_clock_gettime(struct uthread *t, int ap)
+{
+    uint64_t ns;
+    int id = (int)UARG0(t);
+    if (id < 0) {                                       /* pthread_getcpuclockid, clock_getcpuclockid */
+        int who = ~(id >> 3);
+        if (!(id & 4) && who && who != proc_pid(t->p)) {   /* another process's (Firefox about its children) */
+            if (ap) return NEED;
+            struct uthread *u = tid_find(who);
+            if (!u || proc_pid(u->p) != who) return -EINVAL;
+            return UARG1(t) ? put_ts(t, UARG1(t), proc_cpu_ns(u), ap) : 0;
+        }
+        if (!(id & 4)) id = 2;
+        else {
+            if (ap) return NEED;                        /* the thread list is CPU 0's */
+            struct uthread *u = t->up->threads;
+            while (u && u->tid != who) u = u->next;
+            if (!u) return -EINVAL;
+            return UARG1(t) ? put_ts(t, UARG1(t), (u->user_us + u->sys_us) * 1000, ap) : 0;
+        }
+    }
+    switch (id) {
+    case 0: case 5: case 8: case 11: ns = ux_real_ns(); break;
+    case 1: case 4: case 6: case 7: case 9: ns = clock_ns(); break;
+    case 2: ns = proc_cpu_ns(t); break;
+    case 3: ns = (t->user_us + t->sys_us) * 1000; break;
+    default: return -EINVAL;
+    }
+    if (!UARG1(t)) return 0;
+    return put_ts(t, UARG1(t), ns, ap);
+}
+
+static long sys_nanosleep(struct uthread *t, uint64_t ureq, uint64_t urem, int absolute, int clk)
+{
+    struct mm *mm = t->up->mm;
+    int64_t ts[2];
+    if (ucopy_in(mm, ts, ureq, 16, 1)) return -EFAULT;
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -EINVAL;
+    uint64_t ns = (uint64_t)ts[0] * 1000000000ull + (uint64_t)ts[1];
+    if (absolute) {
+        uint64_t now = (clk == 0 || clk == 5) ? ux_real_ns() : clock_ns();
+        ns = ns > now ? ns - now : 0;
+    }
+    uint64_t end = clock_ns() + ns;
+    for (;;) {
+        uint64_t now = clock_ns();
+        if (now >= end) return 0;
+        uint64_t ms = (end - now + 999999) / 1000000;
+        if (ms > 1000) ms = 1000;
+        int r = p_sleep_ms((uint32_t)ms);
+        if (r == -EINTR || ux_should_stop() || (pending_mask(t) & ~t->sigmask)) {
+            if (urem && !absolute) {
+                now = clock_ns();
+                put_ts(t, urem, end > now ? end - now : 0, 0);
+            }
+            return -EINTR;
+        }
+    }
+}
+
+/* -------------------------------------------------------------- ids, limits */
+static long sys_uname(struct uthread *t)
+{
+    /* version: the kernel's build id (ring-3 About reads it when /etc/devios-release is absent) */
+    const char *const f[6] = { "Linux", "devios", "6.6.0-devios", debug_build_id(), "x86_64", "(none)" };
+    uint8_t *b = kzalloc(390);
+    if (!b) return -ENOMEM;
+    for (int i = 0; i < 6; i++) strlcpy((char *)b + i * 65, f[i], 65);
+    int r = ucopy_out(t->up->mm, UARG0(t), b, 390, 1);
+    kmfree(b);
+    return r ? -EFAULT : 0;
+}
+
+static long sys_prlimit(struct uthread *t, int res, uint64_t newp, uint64_t oldp, int ap)
+{
+    (void)newp;
+    uint64_t lim[2] = { ~0ull, ~0ull };
+    if (res == 3) lim[0] = STACK_SIZE;
+    else if (res == 7) lim[0] = lim[1] = PROC_FD_MAX;
+    else if (res == 4) lim[0] = lim[1] = 0;
+    else if (res < 0 || res > 15) return -EINVAL;
+    if (oldp) {
+        int r = ucopy_out(t->up->mm, oldp, lim, 16, !ap);
+        if (r) return r == -EAGAIN ? NEED : -EFAULT;
+    }
+    return 0;
+}
+
+static long sys_getaffinity(struct uthread *t, int ap)
+{
+    uint64_t len = UARG1(t), m = 0;
+    int n = smp_cpus();
+    if (len < 8) return -EINVAL;
+    for (int i = 0; i < n && i < 64; i++) m |= 1ull << i;
+    int r = ucopy_out(t->up->mm, UARG2(t), &m, 8, !ap);
+    if (r) return r == -EAGAIN ? NEED : -EFAULT;
+    return 8;
+}
+
+static long sys_arch_prctl(struct uthread *t, int ap)
+{
+    uint64_t a = UARG1(t);
+    switch ((int)UARG0(t)) {
+    case 0x1002: if (a >= USER_TOP) return -EPERM; t->fsbase = a; return 0;
+    case 0x1001: if (a >= USER_TOP) return -EPERM; t->gsbase = a; return 0;
+    case 0x1003:
+    case 0x1004: {
+        uint64_t v = (int)UARG0(t) == 0x1003 ? t->fsbase : t->gsbase;
+        int r = ucopy_out(t->up->mm, a, &v, 8, !ap);
+        return r == -EAGAIN ? NEED : r ? -EFAULT : 0; }
+    }
+    return -EINVAL;
+}
+
+static long sys_sysinfo(struct uthread *t)
+{
+    uint8_t b[112];
+    uint64_t tot, fr, used, st, sf;
+    memset(b, 0, sizeof b);
+    pm_stats(&tot, &fr, &used);
+    swap_totals(&st, &sf);
+    uint64_t lim = pm_limit_pages();
+    put64(b, clock_ms() / 1000);                        /* uptime */
+    put64(b + 32, (uint64_t)mem_total_mb() << 20);      /* totalram */
+    put64(b + 40, lim > used ? (lim - used) * 4096 : 0);
+    put64(b + 64, st * 4096);
+    put64(b + 72, sf * 4096);
+    uint16_t np = (uint16_t)proc_count();
+    memcpy(b + 80, &np, 2);
+    put32(b + 104, 1);                                  /* mem_unit */
+    return ucopy_out(t->up->mm, UARG0(t), b, sizeof b, 1) ? -EFAULT : 0;
+}
+
+static long sys_getrandom(struct uthread *t)
+{
+    uint64_t u = UARG0(t), n = UARG1(t);
+    uint8_t buf[256];
+    if (n > (1u << 25)) n = 1u << 25;
+    for (uint64_t done = 0; done < n; ) {
+        size_t c = n - done > sizeof buf ? sizeof buf : (size_t)(n - done);
+        rng_bytes(buf, c);
+        if (ucopy_out(t->up->mm, u + done, buf, c, 1)) return done ? (long)done : -EFAULT;
+        done += c;
+    }
+    return (long)n;
+}
+
+/* the syscalls an AP may do itself (ap = 1), or CPU 0 (ap = 0); NEED otherwise */
+static long sys_fast(struct uthread *t, long nr, int ap)
+{
+    struct mm *mm = t->up->mm;
+    switch (nr) {
+    case 12: return sys_brk(t);
+    case 9: return sys_mmap(t, ap);
+    case 11: return mm_unmap(mm, UARG0(t), UARG1(t));
+    case 10: return mm_protect(mm, UARG0(t), UARG1(t), (uint32_t)UARG2(t) & 7);
+    case 28: return (int)UARG2(t) == 4 ? mm_discard(mm, UARG0(t), UARG1(t)) : 0;   /* madvise */
+    case 25: return ap ? NEED : sys_mremap(t);
+    case 202: return sys_futex(t, ap);
+    case 228: return sys_clock_gettime(t, ap);
+    case 35: return ap ? sleep_park(t, UARG0(t), UARG1(t), 0, 1) : NEED;
+    case 230: return ap ? sleep_park(t, UARG2(t), UARG3(t), (UARG1(t) & 1) != 0, (int)UARG0(t)) : NEED;
+    case 229: return UARG1(t) ? put_ts(t, UARG1(t), 1, ap) : 0;
+    case 96: {
+        if (!UARG0(t)) return 0;
+        uint64_t ns = ux_real_ns();
+        int64_t tv[2] = { (int64_t)(ns / 1000000000ull), (int64_t)(ns % 1000000000ull / 1000) };
+        int r = ucopy_out(mm, UARG0(t), tv, 16, !ap);
+        return r == -EAGAIN ? NEED : r ? -EFAULT : 0; }
+    case 201: {
+        int64_t s = (int64_t)(ux_real_ns() / 1000000000ull);
+        if (UARG0(t)) {
+            int r = ucopy_out(mm, UARG0(t), &s, 8, !ap);
+            if (r) return r == -EAGAIN ? NEED : -EFAULT;
+        }
+        return s; }
+    case 39: return proc_pid(t->p);
+    case 110: return proc_ppid(t->p);
+    case 186: return t->tid;
+    case 102: case 104: case 107: case 108: return 0;   /* uid, gid, euid, egid: root */
+    case 158: return sys_arch_prctl(t, ap);
+    case 218: t->clear_tid = UARG0(t); return t->tid;
+    case 273: return 0;                                 /* set_robust_list */
+    case 334: return -ENOSYS;                           /* rseq */
+    case 14: return sys_sigprocmask(t, ap);
+    case 24: return 0;                                  /* sched_yield */
+    case 204: return sys_getaffinity(t, ap);
+    case 203: return 0;
+    case 302: return sys_prlimit(t, (int)UARG1(t), UARG2(t), UARG3(t), ap);
+    case 97: return sys_prlimit(t, (int)UARG0(t), 0, UARG1(t), ap);
+    case 160: return 0;                                 /* setrlimit */
+
+    case 26: return ap ? NEED : sm_msync(mm, UARG0(t), UARG1(t));   /* msync */
+    case 221: return ap ? NEED : sys_fadvise((int)UARG0(t), (int64_t)UARG1(t), (int64_t)UARG2(t), (int)UARG3(t));   /* fadvise64 */
+    case 187: return ap ? NEED : sys_fadvise((int)UARG0(t), (int64_t)UARG1(t), (int64_t)UARG2(t), 3);              /* readahead */
+    case 285: return ap ? NEED : ux_memfd_fallocate((int)UARG0(t), (int)UARG1(t), UARG2(t), UARG3(t));   /* memfds only: glibc's posix_fallocate writes zeros */
+    case 188: case 189: case 190: case 191: case 192: case 193:
+    case 194: case 195: case 196: case 197: case 198: case 199: return -EOPNOTSUPP;   /* *xattr */
+    case 237: case 238: return 0;                       /* mbind, set_mempolicy: one memory node  */
+    case 239: {                                         /* get_mempolicy: MPOL_DEFAULT, node 0 only */
+        int zero = 0;
+        if (UARG0(t)) {
+            int r = ucopy_out(mm, UARG0(t), &zero, 4, !ap);
+            if (r) return r == -EAGAIN ? NEED : -EFAULT;
+        }
+        uint64_t bits = UARG2(t), one = 1;
+        if (UARG1(t) && bits) {
+            int r = ucopy_out(mm, UARG1(t), &one, 8, !ap);   /* the node mask: node 0 */
+            if (r) return r == -EAGAIN ? NEED : -EFAULT;
+        }
+        return 0; }
+    case 140: return 20;                                /* getpriority: nice 0 */
+    case 141: return 0;                                 /* setpriority */
+    case 142: return 0;                                 /* sched_setparam */
+    case 145: return 0;                                 /* sched_getscheduler: SCHED_OTHER */
+    case 144: {                                         /* sched_setscheduler: normal policies only */
+        uint64_t pol = UARG1(t) & ~0x40000000ull;
+        return pol == 1 || pol == 2 || pol == 6 ? -EPERM : 0; }
+    case 146: return UARG0(t) == 1 || UARG0(t) == 2 ? 99 : 0;   /* sched_get_priority_max */
+    case 147: return UARG0(t) == 1 || UARG0(t) == 2 ? 1 : 0;    /* sched_get_priority_min */
+    case LPTEST_SYSCALL: return lptest_syscall((long)UARG0(t));   /* the live-patch probe */
+    }
+    return NEED;
+}
+
+int ux_fast_syscall(struct percpu *pc, struct uthread *t)
+{
+    (void)pc;
+    long r = sys_fast(t, (long)t->regs.rax, 1);
+    if (r == NEED) return 0;
+    if (r == UX_PARKED) return 2;
+    t->regs.rax = (uint64_t)r;
+    return 1;
+}
+
+/* -------------------------------------------------------------- processes */
+/* ux_thread_task (a new thread's K task) is the core's (uxcore.c) */
+
+static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid, uint64_t tls)
+{
+    struct uproc *up = t->up;
+    struct proc *p = t->p;
+    if (flags & 0x7E020000ull) return -EINVAL;          /* no namespaces (CLONE_NEW*) */
+    if (flags & CLONE_THREAD) {
+        if (!(flags & CLONE_VM) || !(flags & CLONE_SIGHAND)) return -EINVAL;
+        struct uthread *n = ut_new(up, p);
+        if (!n) return -EAGAIN;
+        n->regs = t->regs;
+        n->regs.rax = 0;
+        if (newsp) n->regs.rsp = newsp;
+        n->fsbase = (flags & CLONE_SETTLS) ? tls : t->fsbase;
+        n->gsbase = t->gsbase;
+        fpu_copy(n, t);
+        n->sigmask = t->sigmask;
+        n->tid = proc_alloc_pid();
+        if (flags & CLONE_CHILD_CLEARTID) n->clear_tid = ctid;
+        uint32_t id = (uint32_t)n->tid;
+        if (flags & CLONE_PARENT_SETTID) ucopy_out(up->mm, ptid, &id, 4, 1);
+        if (flags & CLONE_CHILD_SETTID) ucopy_out(up->mm, ctid, &id, 4, 1);
+        int k = task_spawn(proc_name(p), ux_thread_task, n, 48 * 1024);
+        if (k < 0) { ut_unlink(n); ut_free(n); return -EAGAIN; }
+        n->ktid = k;
+        task_set_user(k, p);
+        task_set_movable(k, 1);                 /* its system calls may run on the AP it is on */
+        if (sched_ap_count() > 0) sched_enqueue(n);
+        return n->tid;
+    }
+    struct proc *c = proc_fork_new(p);
+    if (!c) return -EAGAIN;
+    struct uproc *cu = up_new(c);
+    struct uthread *n = cu ? ut_new(cu, c) : 0;
+    if (n) {
+        if (flags & CLONE_VM) {
+            cu->mm = up->mm;
+            kspin_lock(&up->mm->lock);
+            up->mm->users++;
+            kspin_unlock(&up->mm->lock);
+        } else {
+            cu->mm = mm_fork(up->mm);
+        }
+    }
+    if (!n || !cu->mm) {
+        if (n) { ut_unlink(n); ut_free(n); }
+        if (cu) up_free(cu);
+        proc_discard(c);
+        return -ENOMEM;
+    }
+    memcpy(cu->sa, up->sa, sizeof up->sa);
+    exe_set(cu, exe_of(up));
+    cu->main = n;
+    n->regs = t->regs;
+    n->regs.rax = 0;
+    if (newsp) n->regs.rsp = newsp;
+    n->fsbase = (flags & CLONE_SETTLS) ? tls : t->fsbase;
+    n->gsbase = t->gsbase;
+    fpu_copy(n, t);
+    n->sigmask = t->sigmask;
+    n->ss_sp = t->ss_sp;
+    n->ss_size = t->ss_size;
+    n->ss_flags = t->ss_flags;
+    n->tid = proc_pid(c);
+    if (flags & CLONE_CHILD_CLEARTID) n->clear_tid = ctid;
+    uint32_t id = (uint32_t)n->tid;
+    if (flags & CLONE_PARENT_SETTID) ucopy_out(up->mm, ptid, &id, 4, 1);
+    if (flags & CLONE_CHILD_SETTID) ucopy_out(cu->mm, ctid, &id, 4, 1);
+    proc_set_ux(c, cu);
+    if (flags & CLONE_VFORK) {
+        cu->vfork_parent = t;
+        t->vfork_child = cu;
+        t->vfork_done = 0;
+    }
+    int k = proc_start_task(c, 160 * 1024);
+    if (k < 0) {
+        /* proc_start_task freed the process; the memory is ours */
+        t->vfork_child = 0;
+        mm_put(cu->mm);
+        ut_unlink(n);
+        ut_free(n);
+        up_free(cu);
+        return -EAGAIN;
+    }
+    n->ktid = k;
+    int pid = n->tid;
+    if (flags & CLONE_VFORK) {
+        t->blocked_on = &t->vfork_q;
+        while (!t->vfork_done && t->vfork_child && !up->exiting && !t->dead &&
+               !(*proc_sigpend_ptr(p) & (1u << SIGKILL)))
+            waitq_wait(&t->vfork_q);
+        t->blocked_on = 0;
+        if (t->vfork_child) { t->vfork_child->vfork_parent = 0; t->vfork_child = 0; }
+    }
+    if (!strncmp(proc_name(p), "firefox", 7))         /* Firefox's process tree in the log */
+        klog(KLOG_INFO, "linux: pid %d %s: fork pid %ld (flags %llx)", proc_pid(p), proc_name(p), (long)pid,
+             (unsigned long long)flags);
+    return pid;
+}
+
+/* ux_fork_main is the core's (uxcore.c) */
+
+/* a NULL-terminated string array from the program, kmalloc'd */
+static void strv_free(char **v)
+{
+    if (!v) return;
+    for (char **s = v; *s; s++) kmfree(*s);
+    kmfree(v);
+}
+
+static char **ustrv_in(struct mm *mm, uint64_t u, char *tmp, size_t tcap, size_t *total, int *err)
+{
+    int n = 0, cap = 16;
+    char **v = kzalloc(sizeof(char *) * (size_t)cap);
+    *err = -ENOMEM;
+    if (!v) return 0;
+    for (; u; n++) {
+        uint64_t ptr;
+        if (ucopy_in(mm, &ptr, u + 8 * (uint64_t)n, 8, 1)) { *err = -EFAULT; goto fail; }
+        if (!ptr) break;
+        if (n + 2 > cap) {
+            if (cap >= 65536) { *err = -E2BIG; goto fail; }
+            char **nv = krealloc(v, sizeof(char *) * (size_t)cap * 2);
+            if (!nv) goto fail;
+            v = nv;
+            cap *= 2;
+        }
+        int l = ustr_in(mm, tmp, ptr, tcap, 1);
+        if (l < 0) { *err = l == -ENAMETOOLONG ? -E2BIG : -EFAULT; goto fail; }
+        *total += (size_t)l + 1;
+        if (*total > (2u << 20)) { *err = -E2BIG; goto fail; }
+        v[n] = kstrdup(tmp);
+        if (!v[n]) goto fail;
+        v[n + 1] = 0;
+    }
+    v[n] = 0;
+    return v;
+fail:
+    v[n] = 0;
+    strv_free(v);
+    return 0;
+}
+
+/* replace the image of t's process with an ELF; 0 or -errno (the old image intact) */
+static int ux_load_elf(struct uthread *t, const char *full, char **av, char **envp, const char *fn)
+{
+    struct uproc *up = t->up;
+    struct mm *nm = mm_new();
+    if (!nm) return -ENOMEM;
+    struct elf_image img;
+    uint64_t sp;
+    int r = elf_load(nm, full, &img);
+    if (!r) r = elf_stack(nm, &img, av, envp, fn, &sp);
+    if (r) { mm_put(nm); return r; }
+    /* the point of no return */
+    struct uthread *vp = up->vfork_parent;
+    if (vp) {
+        vp->vfork_done = 1;
+        vp->vfork_child = 0;
+        waitq_wake_all(&vp->vfork_q);
+        up->vfork_parent = 0;
+    }
+    struct mm *old = up->mm;
+    up->mm = nm;
+    if (old) mm_put(old);
+    for (int s = 1; s <= 64; s++)
+        if (up->sa[s].handler > 1) memset(&up->sa[s], 0, sizeof up->sa[s]);
+    memset(&t->regs, 0, sizeof t->regs);
+    t->regs.rip = img.entry;
+    t->regs.rsp = sp;
+    t->regs.rflags = 0x202;
+    t->fsbase = t->gsbase = 0;
+    fpu_init_thread(t);
+    t->ss_sp = t->ss_size = 0;
+    t->ss_flags = SS_DISABLE;
+    t->clear_tid = 0;
+    t->restart_nr = -1;
+    return 0;
+}
+
+static long ux_execve(struct uthread *t, uint64_t upath, uint64_t uargv, uint64_t uenvp)
+{
+    struct uproc *up = t->up;
+    struct proc *p = t->p;
+    struct mm *mm = up->mm;
+    long r;
+    char *buf = kmalloc(4 * VFS_PATH_MAX + 128 * 1024);
+    if (!buf) return -ENOMEM;
+    char *path = buf, *full = buf + VFS_PATH_MAX, *interp = buf + 2 * VFS_PATH_MAX;
+    char *iarg = interp + 256, *ifull = buf + 3 * VFS_PATH_MAX, *tmp = buf + 4 * VFS_PATH_MAX;
+    char **argv = 0, **envp = 0, **av = 0;
+    int e = ustr_in(mm, path, upath, VFS_PATH_MAX, 1);
+    if (e < 0) { r = e; goto out; }
+    if (!e) { r = -ENOENT; goto out; }
+    if (!strcmp(path, "/proc/self/exe")) {              /* re-exec oneself (Firefox, Chromium) */
+        proc_fd_path(-1, tmp, VFS_PATH_MAX);
+        if (!tmp[0]) { r = -ENOENT; goto out; }
+        strlcpy(path, tmp, VFS_PATH_MAX);
+    }
+    size_t total = 0;
+    argv = ustrv_in(mm, uargv, tmp, 128 * 1024, &total, &e);
+    if (!argv) { r = e; goto out; }
+    envp = ustrv_in(mm, uenvp, tmp, 128 * 1024, &total, &e);
+    if (!envp) { r = e; goto out; }
+    int kind = proc_exec_kind(path, full, VFS_PATH_MAX, interp, 256, iarg, 256);
+    if (kind < 0) { r = kind; goto out; }
+    av = argv;
+    if (kind == 1) {
+        char x1[8], x2[8];
+        int k2 = proc_exec_kind(interp, ifull, VFS_PATH_MAX, x1, sizeof x1, x2, sizeof x2);
+        if (k2 < 0) { r = k2; goto out; }
+        if (k2 == 1) { r = -ENOEXEC; goto out; }
+        int argc = 0;
+        while (argv[argc]) argc++;
+        av = kmalloc(sizeof(char *) * (size_t)(argc + 4));
+        if (!av) { r = -ENOMEM; goto out; }
+        int k = 0;
+        av[k++] = interp;
+        if (iarg[0]) av[k++] = iarg;
+        av[k++] = path;         /* the name given to execve, as Linux; not full, which becomes
+                                 * the interpreter's path below (the script ran its own interpreter) */
+        for (int i = 1; i < argc; i++) av[k++] = argv[i];
+        av[k] = 0;
+        kind = k2;
+        strlcpy(tmp, full, VFS_PATH_MAX);               /* the script, for AT_EXECFN */
+        strlcpy(full, ifull, VFS_PATH_MAX);
+    } else {
+        strlcpy(tmp, path, VFS_PATH_MAX);
+    }
+    if (t != up->main || up->nthreads > 1) { r = -ENOSYS; goto out; }   /* exec from a threaded program: not yet */
+    if (kind == 3) {
+        r = ux_load_elf(t, full, av, envp, tmp);
+        if (!r) { proc_exec_reset(p, full, av, envp); exe_set(up, full); }
+        if (strstr(full, "firefox")) {                  /* which Firefox process this is */
+            int n = 0;
+            while (av[n]) n++;
+            klog(KLOG_INFO, "linux: pid %d exec %s (%d args%s%s%s%s): %d", proc_pid(p), full, n, n > 1 ? ", " : "",
+                 n > 1 ? av[1] : "", n > 2 ? " ... " : "", n > 2 ? av[n - 1] : "", (int)r);
+        }
+        goto out;
+    }
+    /* a native program or a flat binary: the process leaves the Linux layer */
+    proc_exec_reset(p, full, av, envp);
+    if (av != argv) kmfree(av);
+    strv_free(argv);
+    strv_free(envp);
+    strlcpy(ifull, full, VFS_PATH_MAX);
+    ux_release(up);
+    ut_unlink(t);
+    ut_free(t);
+    proc_set_ux(p, 0);
+    up_free(up);
+    {
+        char fullcopy[VFS_PATH_MAX];
+        strlcpy(fullcopy, ifull, sizeof fullcopy);
+        kmfree(buf);
+        proc_run_image(p, kind, fullcopy);
+    }
+out:
+    if (av && av != argv) kmfree(av);
+    strv_free(argv);
+    strv_free(envp);
+    kmfree(buf);
+    return r;
+}
+
+/* the first image of a process spawned with an ELF file (proc_spawn) */
+int ux_exec_main(struct proc *p, const char *path, char **argv, char **envp)
+{
+    struct uproc *up = up_new(p);
+    struct uthread *t = up ? ut_new(up, p) : 0;
+    if (!t) {
+        if (up) up_free(up);
+        p_dprintf(2, "%s: out of memory\n", argv && argv[0] ? argv[0] : path);
+        return 126;
+    }
+    up->main = t;
+    t->tid = proc_pid(p);
+    t->ktid = task_self();
+    proc_set_ux(p, up);
+    int r = ux_load_elf(t, path, argv, envp, argv && argv[0] ? argv[0] : path);
+    if (r) {
+        p_dprintf(2, "%s: %s\n", argv && argv[0] ? argv[0] : path, kstrerror(r));
+        ux_release(up);
+        ut_unlink(t);
+        ut_free(t);
+        proc_set_ux(p, 0);
+        up_free(up);
+        return r == -ENOENT ? 127 : 126;
+    }
+    exe_set(up, path);
+    ux_thread_loop(t);
+    return 0;
+}
+
+static long sys_wait4(struct uthread *t)
+{
+    int st = 0;
+    int opt = (int)UARG2(t) & (PROC_WNOHANG | PROC_WUNTRACED | PROC_WCONTINUED);
+    int r = proc_wait((int)(long)UARG0(t), &st, opt);
+    if (r > 0 && UARG1(t) && ucopy_out(t->up->mm, UARG1(t), &st, 4, 1)) return -EFAULT;
+    if (r >= 0 && UARG3(t)) uzero(t->up->mm, UARG3(t), 144, 1);
+    return r;
+}
+
+/* waitid(P_ALL 0 / P_PID 1 / P_PGID 2, id, siginfo, options): WEXITED is
+ * implied; WNOWAIT leaves the child to be waited for again (
+ * Qt's forkfd peeks with it in its SIGCHLD handler, then reaps by pid) */
+static long sys_waitid(struct uthread *t)
+{
+    int type = (int)UARG0(t), id = (int)UARG1(t), st = 0;
+    int pid = type == 0 ? -1 : type == 1 ? id : type == 2 ? -id : 0;
+    if (!pid) return -EINVAL;
+    int r = proc_wait(pid, &st, (int)UARG3(t) & (PROC_WNOHANG | PROC_WUNTRACED | PROC_WCONTINUED | PROC_WNOWAIT));
+    if (r < 0) return r;
+    uint8_t si[128];
+    memset(si, 0, sizeof si);
+    if (r > 0) {
+        int sig = st & 0x7F;
+        put32(si, SIGCHLD);
+        put32(si + 8, sig == 0 ? 1 : sig == 0x7F ? 5 : (st & 0x80) ? 3 : 2);   /* CLD_EXITED/STOPPED/DUMPED/KILLED */
+        put32(si + 16, (uint32_t)r);
+        put32(si + 24, sig == 0 ? (uint32_t)((st >> 8) & 0xFF) : sig == 0x7F ? (uint32_t)((st >> 8) & 0xFF) : (uint32_t)sig);
+    }
+    if (UARG2(t) && ucopy_out(t->up->mm, UARG2(t), si, sizeof si, 1)) return -EFAULT;
+    return 0;
+}
+
+static long sys_dv_spawn(struct uthread *t)
+{
+    struct mm *mm = t->up->mm;
+    char *buf = kmalloc(VFS_PATH_MAX + 128 * 1024);
+    if (!buf) return -ENOMEM;
+    char *path = buf, *tmp = buf + VFS_PATH_MAX;
+    char **argv = 0, **envp = 0;
+    long r;
+    int e = ustr_in(mm, path, UARG0(t), VFS_PATH_MAX, 1);
+    size_t total = 0;
+    if (e <= 0) { r = e ? e : -ENOENT; goto out; }
+    argv = ustrv_in(mm, UARG1(t), tmp, 128 * 1024, &total, &e);
+    if (!argv) { r = e; goto out; }
+    if (UARG2(t)) {
+        envp = ustrv_in(mm, UARG2(t), tmp, 128 * 1024, &total, &e);
+        if (!envp) { r = e; goto out; }
+    }
+    struct proc_spawn_opts o;
+    memset(&o, 0, sizeof o);
+    o.fd_in = o.fd_out = o.fd_err = -1;
+    if (UARG3(t)) {
+        int fds[3];
+        if (ucopy_in(mm, fds, UARG3(t), sizeof fds, 1)) { r = -EFAULT; goto out; }
+        o.fd_in = fds[0];
+        o.fd_out = fds[1];
+        o.fd_err = fds[2];
+    }
+    r = proc_spawn(path, argv, envp, &o);
+out:
+    strv_free(argv);
+    strv_free(envp);
+    kmfree(buf);
+    return r;
+}
+
+/* CPU 0 only: processes, signals, blocking time */
+/* mincore(addr, len, vec): every page of a mapped range counts as
+ * resident (pages swapped out are brought back on touch anyway); -ENOMEM for
+ * a hole, as Linux */
+static long sys_mincore(struct uthread *t, uint64_t addr, uint64_t len, uint64_t uvec)
+{
+    struct mm *mm = t->up->mm;
+    if (addr & 0xFFF) return -EINVAL;
+    uint64_t end = addr + ((len + 0xFFF) & ~0xFFFull);
+    if (end < addr || end > USER_TOP) return -ENOMEM;
+    kspin_lock(&mm->lock);
+    for (uint64_t a = addr; a < end;) {
+        struct vma *v = mm_vma(mm, a);
+        if (!v || v->start > a) { kspin_unlock(&mm->lock); return -ENOMEM; }
+        a = v->end;
+    }
+    kspin_unlock(&mm->lock);
+    uint8_t ones[256];
+    memset(ones, 1, sizeof ones);
+    for (uint64_t n = (end - addr) >> 12, o = 0; o < n;) {
+        uint64_t k = n - o < sizeof ones ? n - o : sizeof ones;
+        if (ucopy_out(mm, uvec + o, ones, (size_t)k, 1)) return -EFAULT;
+        o += k;
+    }
+    return 0;
+}
+
+/* membarrier: QUERY, and PRIVATE_EXPEDITED (8) with its REGISTER (16):
+ * every other CPU running this program is interrupted and has entered the
+ * kernel before it returns (tlb_shootdown's IPI and wait), which orders memory
+ * as Linux's IPI does */
+static long sys_membarrier(struct uthread *t, int cmd, unsigned flags)
+{
+    if (flags) return -EINVAL;
+    switch (cmd) {
+    case 0: return 8 | 16;
+    case 16: return 0;
+    case 8: tlb_shootdown(t->up->mm); return 0;
+    }
+    return -EINVAL;
+}
+
+/* clock_settime(CLOCK_REALTIME) and settimeofday, for the
+ * ring-3 ntpdate (user/net); the wall clock and the RTC (clock_set_time) */
+static long sys_settime(struct uthread *t, uint64_t uts, int usec)
+{
+    int64_t ts[2];
+    if (!uts) return usec ? 0 : -EFAULT;                 /* settimeofday(NULL, tz): nothing to set */
+    if (ucopy_in(t->up->mm, ts, uts, 16, 1)) return -EFAULT;
+    if (ts[0] < 0 || ts[1] < 0 || ts[1] >= (usec ? 1000000 : 1000000000)) return -EINVAL;
+    return clock_set_time(ts[0], CLOCK_SRC_NTP);
+}
+
+/* reboot(2): RESTART and POWER_OFF/HALT are the kernel's safe shutdown
+ * (power_request: the apps save, the disks are synced and flushed); the
+ * Ctrl-Alt-Del switches are accepted and ignored */
+static long sys_reboot(struct uthread *t)
+{
+    uint32_t m1 = (uint32_t)UARG0(t), m2 = (uint32_t)UARG1(t), cmd = (uint32_t)UARG2(t);
+    if (m1 != 0xfee1deadu || (m2 != 672274793u && m2 != 85072278u && m2 != 369367448u && m2 != 537993216u))
+        return -EINVAL;
+    if (cmd == 0x01234567u) { klog(KLOG_NOTICE, "reboot: restart asked by pid %d", proc_self()); power_request(1); return 0; }
+    if (cmd == 0x4321FEDCu || cmd == 0xCDEF0123u) { klog(KLOG_NOTICE, "reboot: power off asked by pid %d", proc_self()); power_request(0); return 0; }
+    if (cmd == 0x89ABCDEFu || cmd == 0) return 0;
+    return -EINVAL;
+}
+
+static long sys_proc(struct uthread *t, long nr)
+{
+    switch (nr) {
+    case 227: return (int)UARG0(t) == 0 ? sys_settime(t, UARG1(t), 0) : -EINVAL;   /* clock_settime  */
+    case 164: return sys_settime(t, UARG0(t), 1);       /* settimeofday  */
+    case 169: return sys_reboot(t);                     /* reboot (/usr/bin/reboot) */
+    case 27: return sys_mincore(t, UARG0(t), UARG1(t), UARG2(t));
+    case 312: {                                         /* kcmp : KCMP_FILE of the caller's own files (Mesa: are two DRM fds one file?) */
+        long me = proc_pid(t->p);
+        if ((long)UARG0(t) != me || (long)UARG1(t) != me) return -EPERM;
+        if ((int)UARG2(t) != 0) return -EINVAL;
+        vfs_file *a = p_file((int)UARG3(t)), *b = p_file((int)UARG4(t));
+        if (!a || !b) return -EBADF;
+        return a == b ? 0 : (uintptr_t)a < (uintptr_t)b ? 1 : 2;
+    }
+    case 324: return sys_membarrier(t, (int)UARG0(t), (unsigned)UARG1(t));
+    case 60: t->exit_code = (int)UARG0(t); ux_thread_end(t);
+    case 231: ux_group_exit(t, ((int)UARG0(t) & 0xFF) << 8);
+    case 56: return ux_clone(t, UARG0(t), UARG1(t), UARG2(t), UARG3(t), UARG4(t));
+    case 57: return ux_clone(t, SIGCHLD, 0, 0, 0, 0);
+    case 58: return ux_clone(t, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
+    case 435: return -ENOSYS;                           /* clone3: glibc falls back to clone */
+    case 434: return -ENOSYS;                           /* pidfd_open: GLib and Qt fall back to SIGCHLD */
+    case 59: return ux_execve(t, UARG0(t), UARG1(t), UARG2(t));
+    case 61: return sys_wait4(t);
+    case 247: return sys_waitid(t);
+    case 63: return sys_uname(t);
+    case 62: return (int)UARG1(t) < 0 || (int)UARG1(t) >= 32 ? -EINVAL : proc_kill((int)(long)UARG0(t), (int)UARG1(t));
+    case 200: return sys_tgkill(t, -1, (int)UARG0(t), (int)UARG1(t));
+    case 234: return sys_tgkill(t, (int)UARG0(t), (int)UARG1(t), (int)UARG2(t));
+    case 13: return sys_sigaction(t);
+    case 15: return sys_sigreturn(t);
+    case 131: return sys_sigaltstack(t);
+    case 127: {
+        uint64_t m = pending_mask(t) & t->sigmask;
+        return ucopy_out(t->up->mm, UARG0(t), &m, 8, 1) ? -EFAULT : 0; }
+    case 130: return sys_sigsuspend(t, UARG0(t));
+    case 34: return sys_sigsuspend(t, 0);
+    case 35: return sys_nanosleep(t, UARG0(t), UARG1(t), 0, 1);
+    case 230: return sys_nanosleep(t, UARG2(t), UARG3(t), (UARG1(t) & 1) != 0, (int)UARG0(t));
+    case 24: task_yield(); return 0;
+    case 318: return sys_getrandom(t);
+    case 109: return p_setpgid((int)UARG0(t), (int)UARG1(t));
+    case 121: case 111: case 124: return p_getpgrp();
+    case 112: return p_setsid();
+    case 95: return (long)p_umask((uint32_t)UARG0(t) & 0777);
+    case 99: return sys_sysinfo(t);
+    case 98: {
+        uint8_t ru[144];
+        memset(ru, 0, sizeof ru);
+        uint64_t us = proc_cpu_ns(t) / 1000;
+        put64(ru, us / 1000000);
+        put64(ru + 8, us % 1000000);
+        return ucopy_out(t->up->mm, UARG1(t), ru, sizeof ru, 1) ? -EFAULT : 0; }
+    case 100: {
+        if (UARG0(t)) {
+            uint64_t tm[4] = { proc_cpu_ns(t) / 10000000ull, 0, 0, 0 };
+            if (ucopy_out(t->up->mm, UARG0(t), tm, sizeof tm, 1)) return -EFAULT;
+        }
+        return (long)(clock_ms() / 10); }
+    case 143: case 309: {                               /* sched_getparam: priority 0; getcpu: CPU 0 node 0 */
+        uint32_t z = 0;
+        uint64_t a = nr == 143 ? UARG1(t) : UARG0(t);
+        if (a && ucopy_out(t->up->mm, a, &z, 4, 1)) return -EFAULT;
+        if (nr == 309 && UARG1(t) && ucopy_out(t->up->mm, UARG1(t), &z, 4, 1)) return -EFAULT;
+        return 0; }
+    case 157: {
+        if ((int)UARG0(t) == 15) {                      /* PR_SET_NAME */
+            char nm[16] = "";
+            if (ustr_in(t->up->mm, nm, UARG1(t), sizeof nm, 1) == -EFAULT) return -EFAULT;
+            nm[15] = 0;
+            struct tname *n = &tnames[(unsigned)t->tid & 1023];
+            n->pid = proc_pid(t->p);
+            n->tid = t->tid;
+            memcpy(n->nm, nm, sizeof nm);
+            if (t == t->up->main && !strncmp(proc_name(t->p), "firefox", 7)) role_set(proc_pid(t->p), nm);   /* its role, in the log */
+            return 0;
+        }
+        /* PDEATHSIG, DUMPABLE, NO_NEW_PRIVS, GET_SECCOMP, CHILD_SUBREAPER: accepted */
+        if ((int)UARG0(t) == 1 || (int)UARG0(t) == 4 || (int)UARG0(t) == 38 || (int)UARG0(t) == 36) return 0;
+        if ((int)UARG0(t) == 3) return 1;
+        if ((int)UARG0(t) == 21 || (int)UARG0(t) == 39) return 0;
+        if ((int)UARG0(t) == 2) {
+            uint32_t z = 0;
+            return ucopy_out(t->up->mm, UARG1(t), &z, 4, 1) ? -EFAULT : 0;
+        }
+        if ((int)UARG0(t) == 16) {
+            char nm[16];
+            strlcpy(nm, tname_of(t), sizeof nm);
+            return ucopy_out(t->up->mm, UARG1(t), nm, 16, 1) ? -EFAULT : 0;
+        }
+        return -EINVAL; }
+    case 105: case 106: case 113: case 114: case 117: case 119: return 0;   /* set*id as root */
+    case 251: case 252: return 0;                       /* ioprio_set, ioprio_get: no class (disk requests have no priorities) */
+    case 115: return 0;                                 /* getgroups: none */
+    case 118: case 120: {                               /* getres[ug]id: 0 0 0 */
+        uint32_t z = 0;
+        if (ucopy_out(t->up->mm, UARG0(t), &z, 4, 1) || ucopy_out(t->up->mm, UARG1(t), &z, 4, 1) ||
+            ucopy_out(t->up->mm, UARG2(t), &z, 4, 1)) return -EFAULT;
+        return 0; }
+    case 1024: return sys_dv_spawn(t);
+    }
+    return NEED;
+}
+
+static int restartable(long nr)
+{
+    return nr == 0 || nr == 1 || nr == 19 || nr == 20 || nr == 17 || nr == 18 || nr == 61 || nr == 2 ||
+           nr == 257 || nr == 16 || (nr == 202);
+}
+
+static void ux_syscall_body(struct uthread *t, long nr);
+
+/* what each Linux thread is waiting in (/proc/dvsys), for a
+ * program that hangs: a slot per thread (tid mod 512), filled on entry and
+ * cleared on return */
+static struct ux_insys { int pid, tid; long nr; uint64_t a0, a1, a2, t0; char comm[16]; } ux_insys[512];
+
+static void insys_gone(int tid)                 /* exit(2) never returns to clear its slot */
+{
+    struct ux_insys *in = &ux_insys[(unsigned)tid & 511];
+    if (in->tid == tid) in->nr = -1;
+}
+
+/* system calls CPU 0 handled, by number, since the last /proc/cpustat read */
+static uint32_t sc_count[512];
+static uint64_t sc_us[512];
+uint64_t task_cpu_self_us(void);
+static int sc_text(char *b, size_t cap)
+{
+    int l = ksnprintf(b, cap, "system calls on CPU 0 (nr count cpu-ms):");
+    for (int k = 0; k < 12; k++) {
+        int best = -1;
+        for (int i = 0; i < 512; i++) if (sc_count[i] && (best < 0 || sc_us[i] > sc_us[best])) best = i;
+        if (best < 0) break;
+        l += ksnprintf(b + l, cap - (size_t)l, " %d:%u:%llu", best, sc_count[best], (unsigned long long)(sc_us[best] / 1000));
+        sc_count[best] = 0;
+    }
+    memset(sc_count, 0, sizeof sc_count);
+    memset(sc_us, 0, sizeof sc_us);
+    l += ksnprintf(b + l, cap - (size_t)l, "\n");
+    return l;
+}
+
+static ssize_t insys_text(char *b, size_t cap)
+{
+    uint64_t now = clock_ms();
+    int l = ksnprintf(b, cap, "  pid   tid comm             nr  arg0             arg1             arg2              ms\n");
+    for (int i = 0; i < 512 && (size_t)l + 120 < cap; i++) {
+        struct ux_insys *x = &ux_insys[i];
+        if (x->tid && x->nr >= 0)
+            l += ksnprintf(b + l, cap - (size_t)l, "%5d %5d %-15s %4ld %016llx %016llx %016llx %llu\n", x->pid, x->tid,
+                           x->comm, x->nr, (unsigned long long)x->a0, (unsigned long long)x->a1,
+                           (unsigned long long)x->a2, (unsigned long long)(now - x->t0));
+    }
+    return l;
+}
+
+/* the names Firefox's processes give their main threads ("GPU Process", "Web Content", ...) */
+static struct { int pid; char nm[16]; } roles[64];
+static void role_set(int pid, const char *nm)
+{
+    int k = -1;
+    for (int i = 0; i < 64; i++) if (roles[i].pid == pid) { k = i; break; }
+    if (k >= 0 && !strcmp(roles[k].nm, nm)) return;
+    for (int i = 0; i < 64 && k < 0; i++) {
+        int live = 0;
+        for (struct uproc *up = ux_all; up && roles[i].pid && !live; up = up->next_all)
+            live = up->p && proc_pid(up->p) == roles[i].pid && !up->exiting;
+        if (!live) k = i;
+    }
+    if (k < 0) k = pid & 63;
+    roles[k].pid = pid;
+    strlcpy(roles[k].nm, nm, sizeof roles[k].nm);
+    klog(KLOG_INFO, "linux: pid %d is \"%s\"", pid, nm);
+}
+static const char *role_of(int pid)
+{
+    for (int i = 0; i < 64; i++) if (roles[i].pid == pid) return roles[i].nm;
+    return "";
+}
+
+/* what each Linux program's threads are doing now, for the cpu0 report
+ * and /proc/cpustat: "pid 100 firefox 31 thr: futex 22, poll 4, user 2, read 1;
+ * main: poll(7) 3 ms, fd/arg 7f..." (a hang shows as a main thread stuck in one call) */
+static int procs_text(char *b, size_t cap)
+{
+    int l = 0, np = 0;
+    uint64_t now = clock_ms();
+    for (struct uproc *up = ux_all; up && (size_t)l + 200 < cap && np < 12; up = up->next_all) {
+        if (!up->mm || up->exiting) continue;
+        np++;
+        int nr_[8], cnt[8], nk = 0, nthr = 0, user = 0, parked = 0;
+        for (struct uthread *u = up->threads; u; u = u->next) {
+            nthr++;
+            struct ux_insys *x = &ux_insys[(unsigned)u->tid & 511];
+            int nr = x->tid == u->tid ? (int)x->nr : -1;
+            if (u->parked) { parked++; continue; }
+            if (nr < 0) { user++; continue; }
+            int k = 0;
+            while (k < nk && nr_[k] != nr) k++;
+            if (k == nk && nk < 8) { nr_[nk] = nr; cnt[nk] = 0; nk++; }
+            if (k < nk) cnt[k]++;
+        }
+        l += ksnprintf(b + l, cap - (size_t)l, "procs: pid %d %s%s%s%s %d thr: parked %d, user/ready %d", proc_pid(up->p),
+                       proc_name(up->p), *role_of(proc_pid(up->p)) ? " (" : "", role_of(proc_pid(up->p)),
+                       *role_of(proc_pid(up->p)) ? ")" : "", nthr, parked, user);
+        for (int k = 0; k < nk; k++) l += ksnprintf(b + l, cap - (size_t)l, ", sys%d x%d", nr_[k], cnt[k]);
+        struct uthread *m = up->main;
+        if (m) {
+            struct ux_insys *x = &ux_insys[(unsigned)m->tid & 511];
+            if (x->tid == m->tid && x->nr >= 0)
+                l += ksnprintf(b + l, cap - (size_t)l, "; main tid %d in sys%ld %llu ms (%llx %llx %llx)", m->tid, x->nr,
+                               (unsigned long long)(now - x->t0), (unsigned long long)x->a0, (unsigned long long)x->a1,
+                               (unsigned long long)x->a2);
+            else if (m->parked)
+                l += ksnprintf(b + l, cap - (size_t)l, "; main tid %d parked (%s %llx)", m->tid, m->pk_sleep ? "sleep" : "futex",
+                               (unsigned long long)m->pk_uaddr);
+            else l += ksnprintf(b + l, cap - (size_t)l, "; main tid %d in user mode", m->tid);
+        }
+        l += ksnprintf(b + l, cap - (size_t)l, "\n");
+    }
+    return l;
+}
+
+static void ux_syscall(struct uthread *t)
+{
+    long nr = (long)t->regs.rax;
+    struct ux_insys *in = &ux_insys[(unsigned)t->tid & 511];
+    in->nr = -1;
+    in->pid = proc_pid(t->p);
+    in->tid = t->tid;
+    strlcpy(in->comm, proc_name(t->p), sizeof in->comm);
+    in->a0 = UARG0(t);
+    in->a1 = UARG1(t);
+    in->a2 = UARG2(t);
+    in->t0 = clock_ms();
+    in->nr = nr;
+    uint64_t c0 = task_cpu_self_us();
+    ux_syscall_body(t, nr);
+    if (nr >= 0 && nr < 512) { sc_count[nr]++; sc_us[nr] += task_cpu_self_us() - c0; }
+    if (in->tid == t->tid) in->nr = -1;
+}
+
+static void ux_syscall_body(struct uthread *t, long nr)
+{
+    t->restart_nr = -1;
+    long r = sys_fast(t, nr, 0);
+    if (r == NEED) r = sys_proc(t, nr);
+    if (r == NEED) r = ux_sys_event(t, nr);
+    if (r == NEED) r = ux_sys_sock(t, nr);
+    if (r == NEED) r = ux_sys_file(t, nr);
+    if (r == NEED) {
+        r = -ENOSYS;
+        if (nr >= 0 && nr < 512 && !(nosys_seen[nr >> 3] & (1u << (nr & 7)))) {
+            nosys_seen[nr >> 3] |= (uint8_t)(1u << (nr & 7));
+            klog(KLOG_INFO, "linux: pid %d (%s): system call %ld not implemented", proc_pid(t->p),
+                 proc_name(t->p), nr);
+        }
+    }
+    if (nr == 15 || (nr == 59 && r == 0)) {
+        if (nr == 59) t->regs.rax = 0;
+        return;
+    }
+    t->regs.rax = (uint64_t)r;
+    if (r == -EINTR && restartable(nr)) t->restart_nr = nr;
+}
+
+/* -------------------------------------------------------------- the K loop */
+static void ux_trap(struct uthread *t, int v)
+{
+    uint64_t t0 = task_cpu_self_us();                   /* the CPU's time, not the wait's (was clock_us) */
+    if (v == UV_SYSCALL) {
+        ux_syscall(t);
+    } else if (v == 14) {
+        int r = vm_fault(t->up->mm, t->cr2, (uint32_t)t->regs.err, 1);
+        if (r == -ENOMEM) {
+            klog(KLOG_ERR, "oom: pid %d (%s) could not get memory for %llx", proc_pid(t->p), proc_name(t->p),
+                 (unsigned long long)t->cr2);
+            ux_fatal(t, SIGKILL);
+        } else if (r == -ENXIO) {
+            ux_fault(t, SIGBUS, 2, t->cr2);                 /* BUS_ADRERR: past the end of a memfd */
+        } else if (r) {
+            ux_fault(t, SIGSEGV, (t->regs.err & 1) ? 2 : 1, t->cr2);
+        }
+    } else if (v == 0x20 || v == 0x28 || v == UV_IPI || v == UV_TICK || v == UV_WDTIMER) {
+        if (sched_ap_count() > 0) {
+            fpu_save_here(t);
+            sched_enqueue(t);
+            return;
+        }
+        if (clock_us() - t->slice_us >= 4000) {
+            task_yield();
+            t->slice_us = clock_us();
+        }
+        return;
+    } else if (v == 6) {
+        ux_fault(t, SIGILL, 2, t->regs.rip);
+    } else if (v == 0 || v == 16 || v == 19) {
+        ux_fault(t, SIGFPE, 1, t->regs.rip);
+    } else if (v == 1 || v == 3) {
+        ux_fault(t, SIGTRAP, 1, t->regs.rip);
+    } else if (v == 17) {
+        ux_fault(t, SIGBUS, 1, t->regs.rip);
+    } else {
+        ux_fault(t, SIGSEGV, 0x80, 0);
+    }
+    t->sys_us += task_cpu_self_us() - t0;
+}
+
+/* ux_thread_loop, each thread's K loop, is the core's
+ * (uxcore.c): it calls ux_check, ux_trap and put_ts through the module's
+ * ops (linux_mod.c), so no thread lives inside this code between calls. */
+
+/* -------------------------------------------------------------- /proc/self */
+static int maps_text(char *b, size_t cap)
+{
+    struct uthread *t = ux_cur();
+    struct proc *p = proc_cur();
+    struct uproc *up = p ? proc_ux(p) : 0;
+    (void)t;
+    if (!up || !up->mm) return 0;
+    struct mm *mm = up->mm;
+    int o = 0;
+    kspin_lock(&mm->lock);
+    for (struct vma *v = mm->vmas; v && (size_t)o + 100 < cap; v = v->next) {
+        const char *name = v->flags & VM_STACK ? "[stack]" : v->flags & VM_HEAP ? "[heap]" : "";
+        o += ksnprintf(b + o, cap - (size_t)o, "%012llx-%012llx %c%c%c%c 00000000 00:00 0          %s\n",
+                       (unsigned long long)v->start, (unsigned long long)v->end, v->prot & PROT_READ ? 'r' : '-',
+                       v->prot & PROT_WRITE ? 'w' : '-', v->prot & PROT_EXEC ? 'x' : '-',
+                       v->flags & VM_SHARED ? 's' : 'p', name);
+    }
+    kspin_unlock(&mm->lock);
+    return o;
+}
+
+static int status_text(char *b, size_t cap)
+{
+    struct proc *p = proc_cur();
+    if (!p) return 0;
+    struct uproc *up = proc_ux(p);
+    uint64_t rss = up && up->mm ? up->mm->rss * 4 : 0, sw = up && up->mm ? up->mm->swapped * 4 : 0;
+    return ksnprintf(b, cap, "Name:\t%s\nState:\tR (running)\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t0\t0\t0\t0\n"
+                     "Gid:\t0\t0\t0\t0\nVmRSS:\t%8llu kB\nVmSwap:\t%8llu kB\nThreads:\t%d\n",
+                     proc_name(p), proc_pid(p), proc_pid(p), proc_ppid(p), (unsigned long long)rss,
+                     (unsigned long long)sw, up ? up->nthreads : 1);
+}
+
+/* /proc/<pid>/{stat,status,comm}, /proc/<pid>/task/<tid>/..., /proc/self/{stat,comm} and
+ * /proc/thread-self/....  Like Linux, /proc/<tid> answers for any thread (not listed, but there).
+ * libdispatch (Telegram's crl) opens /proc/<tid>/stat of each registered worker thread every
+ * second to count the runnable ones, and traps (UD2, "workq: registered worker exited
+ * prematurely") when the open fails.  The text is made at open (a snapshot per open file). */
+struct ptext { size_t n, pos; char t[]; };
+static ssize_t pt_read(void *o, void *buf, size_t n, int ff)
+{
+    (void)ff;
+    struct ptext *x = o;
+    size_t c = x->pos < x->n ? x->n - x->pos : 0;
+    if (c > n) c = n;
+    memcpy(buf, x->t + x->pos, c);
+    x->pos += c;
+    return (ssize_t)c;
+}
+static int64_t pt_seek(void *o, int64_t off, int whence)
+{
+    struct ptext *x = o;
+    int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (int64_t)x->pos : whence == SEEK_END ? (int64_t)x->n : -1;
+    if (base < 0 || base + off < 0) return -EINVAL;
+    x->pos = (size_t)(base + off);
+    return (int64_t)x->pos;
+}
+static int pt_poll(void *o) { (void)o; return KP_IN | KP_RDNORM; }
+static int pt_stat(void *o, struct vfs_stat *st) { (void)o; st->mode = S_IFREG | 0444; st->nlink = 1; st->size = 0; return 0; }
+static void pt_release(void *o) { kmfree(o); }
+static const struct kobj_ops ptext_ops = {
+    .name = "proc", .read = pt_read, .poll = pt_poll, .stat = pt_stat, .seek = pt_seek, .release = pt_release,
+};
+
+static struct uthread *tid_find(int tid)
+{
+    for (struct uproc *up = ux_all; up; up = up->next_all)
+        if (up->p) for (struct uthread *u = up->threads; u; u = u->next) if (u->tid == tid) return u;
+    return 0;
+}
+static int num_at(const char **q)
+{
+    int n = 0;
+    if (**q < '0' || **q > '9') return -1;
+    while (**q >= '0' && **q <= '9' && n < 10000000) n = n * 10 + (*(*q)++ - '0');
+    return n;
+}
+/* 1: a file of ours (*u the thread, *whole the process view, *what its name); 2: one of our
+ * directories (*what "task" for the list of threads, else ""); 0: not ours */
+static const char *const pfiles[] = { "stat", "status", "comm", "statm", "smaps_rollup" };   /* a thread's: the first four */
+static int proc_path(const char *abs, struct uthread **ut, int *whole, const char **what)
+{
+    if (strncmp(abs, "/proc/", 6)) return 0;
+    const char *q = abs + 6;
+    struct uthread *self = ux_cur(), *u;
+    int w = 1;
+    if (!strncmp(q, "self", 4) && (q[4] == '/' || !q[4])) { u = self && self->up->main ? self->up->main : self; q += 4; }
+    else if (!strncmp(q, "thread-self", 11) && (q[11] == '/' || !q[11])) { u = self; w = 0; q += 11; }
+    else { int n = num_at(&q); u = n > 0 && (*q == '/' || !*q) ? tid_find(n) : 0; }
+    if (!u) return 0;
+    *ut = u; *whole = w; *what = "";
+    if (!*q) return 2;
+    q++;
+    if (!strncmp(q, "task", 4) && (q[4] == '/' || !q[4])) {
+        *what = "task";
+        q += 4;
+        if (!*q) return 2;
+        q++;
+        int m = num_at(&q);
+        struct uthread *x = u->up->threads;
+        while (x && x->tid != m) x = x->next;
+        if (!x || (*q && *q != '/')) return 0;
+        *ut = u = x;
+        *whole = w = 0;
+        *what = "";
+        if (!*q) return 2;
+        q++;
+    }
+    for (int i = 0; i < 4 + w; i++)
+        if (!strcmp(q, pfiles[i])) { *what = pfiles[i]; return 1; }
+    return 0;
+}
+
+/* what a program has in RAM, by kind, in pages, from its page tables (mm->lock held meanwhile).
+ * files_only: just the shared and the file mappings, all that statm needs (rss is counted as it goes) */
+struct muse { uint64_t anon, cow, fpriv, fshared, shm, dev, pss_b; };
+static void mm_use(struct mm *mm, struct muse *m, int files_only)
+{
+    memset(m, 0, sizeof *m);
+    kspin_lock(&mm->lock);
+    for (struct vma *v = mm->vmas; v; v = v->next) {
+        if (files_only && !v->file && !(v->flags & VM_SHARED)) continue;
+        int cache = v->file && v->file->ops == vm_vfile_clean;
+        for (uint64_t a = v->start; a < v->end; a += PAGE_SIZE) {
+            uint64_t *pte = pte_walk(mm, a, 0);
+            if (!pte) { a = (a | 0x1FFFFF) - (PAGE_SIZE - 1); continue; }   /* no table: the next 2 MiB */
+            if (!(*pte & PTE_P)) continue;
+            struct frame *f = pm_frame(*pte & PTE_ADDR);
+            if (!f) { m->dev++; continue; }
+            uint32_t users = f->ref ? f->ref : 1;
+            if (f->flags & FR_ANON) { if (users == 1) m->anon++; else m->cow++; }
+            else {
+                if (v->file && users > 1) users--;      /* the cache's or the memfd's own reference */
+                if (!cache) m->shm++;
+                else if (users == 1) m->fpriv++;
+                else m->fshared++;
+            }
+            m->pss_b += PAGE_SIZE / users;
+        }
+    }
+    kspin_unlock(&mm->lock);
+}
+static int statm_text(struct mm *mm, uint64_t vsz, char *b, size_t cap)
+{
+    struct muse m = { 0 };
+    uint64_t rss = 0, sh = 0;
+    if (mm) {
+        mm_use(mm, &m, 1);
+        rss = mm->rss;
+        sh = m.fpriv + m.fshared + m.shm + m.dev;
+        if (sh > rss) sh = rss;
+    }
+    return ksnprintf(b, cap, "%llu %llu %llu 0 0 %llu 0\n", (unsigned long long)(vsz / PAGE_SIZE), (unsigned long long)rss,
+                     (unsigned long long)sh, (unsigned long long)(rss - sh));
+}
+static int rollup_text(struct mm *mm, char *b, size_t cap)
+{
+    struct muse m = { 0 };
+    uint64_t lo = 0, hi = 0;
+    if (!mm) return 0;
+    mm_use(mm, &m, 0);
+    kspin_lock(&mm->lock);
+    if (mm->vmas) lo = mm->vmas->start;
+    for (struct vma *v = mm->vmas; v; v = v->next) hi = v->end;
+    uint64_t sw = mm->swapped;
+    kspin_unlock(&mm->lock);
+#define KB(x) ((unsigned long long)(x) * 4)
+    return ksnprintf(b, cap, "%08llx-%08llx ---p 00000000 00:00 0                          [rollup]\n"
+                     "Rss:            %8llu kB\nPss:            %8llu kB\nShared_Clean:   %8llu kB\nShared_Dirty:   %8llu kB\n"
+                     "Private_Clean:  %8llu kB\nPrivate_Dirty:  %8llu kB\nAnonymous:      %8llu kB\nSwap:           %8llu kB\n",
+                     (unsigned long long)lo, (unsigned long long)hi, KB(m.anon + m.cow + m.fpriv + m.fshared + m.shm + m.dev),
+                     (unsigned long long)(m.pss_b >> 10), KB(m.fshared), KB(m.cow + m.shm + m.dev), KB(m.fpriv), KB(m.anon),
+                     KB(m.anon + m.cow), KB(sw));
+#undef KB
+}
+static int tid_text(struct uthread *u, int whole, const char *what, char *b, size_t cap)
+{
+    struct uproc *up = u->up;
+    struct proc *p = u->p;
+    char comm[16];
+    strlcpy(comm, whole ? proc_name(p) : tname_of(u), sizeof comm);
+    if (!strcmp(what, "smaps_rollup")) return rollup_text(up->mm, b, cap);
+    if (!strcmp(what, "comm")) return ksnprintf(b, cap, "%s\n", comm);
+    uint64_t ut = 0, st = 0, vsz = 0, rss = 0, sw = 0;
+    int nthr = 0;
+    for (struct uthread *x = up->threads; x; x = x->next) {
+        nthr++;
+        if (whole || x == u) { ut += x->user_us; st += x->sys_us; }
+    }
+    if (up->mm) {
+        kspin_lock(&up->mm->lock);
+        for (struct vma *v = up->mm->vmas; v; v = v->next) vsz += v->end - v->start;
+        kspin_unlock(&up->mm->lock);
+        rss = up->mm->rss;
+        sw = up->mm->swapped;
+    }
+    if (!strcmp(what, "statm")) return statm_text(up->mm, vsz, b, cap);
+    /* field 3, the state: libdispatch counts the 'R' workers and starts more while too few run, so
+     * a thread waiting anywhere (futex park, a wait queue, any system call but the reader's own) is
+     * 'S'; one running in user mode, here or on an AP (blocked_on == &kwq), is 'R' */
+    struct ux_insys *in = &ux_insys[(unsigned)u->tid & 511];
+    int insys = in->tid == u->tid && in->nr >= 0 && u != ux_cur();
+    char sc = u->dead || up->exiting ? 'Z'
+            : u->parked || insys || (u->blocked_on && u->blocked_on != &u->kwq) ? 'S' : 'R';
+    const char *sn = sc == 'R' ? "R (running)" : sc == 'S' ? "S (sleeping)" : "Z (zombie)";
+    int pid = proc_pid(p), ppid = proc_ppid(p);
+    if (!strcmp(what, "status"))
+        return ksnprintf(b, cap, "Name:\t%s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t0\t0\t0\t0\n"
+                         "Gid:\t0\t0\t0\t0\nVmSize:\t%8llu kB\nVmRSS:\t%8llu kB\nVmSwap:\t%8llu kB\nThreads:\t%d\n",
+                         comm, sn, pid, u->tid, ppid, (unsigned long long)(vsz >> 10), (unsigned long long)(rss * 4),
+                         (unsigned long long)(sw * 4), nthr);
+    /* the 52 fields of proc(5); times in 100 Hz ticks */
+    return ksnprintf(b, cap, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 %llu %llu 0 0 20 0 %d 0 %llu %llu %llu "
+                     "18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+                     u->tid, comm, sc, ppid, pid, pid, (unsigned long long)(ut / 10000), (unsigned long long)(st / 10000),
+                     nthr, (unsigned long long)(u->start_us / 10000), (unsigned long long)vsz, (unsigned long long)rss);
+}
+/* an open directory of ours: getdents64's records, made at the open; its path, for openat() from it */
+struct pdir { size_t n, pos; char path[64]; uint8_t t[]; };
+static ssize_t pd_read(void *o, void *buf, size_t n, int ff) { (void)o; (void)buf; (void)n; (void)ff; return -EISDIR; }
+static int64_t pd_seek(void *o, int64_t off, int whence)
+{
+    struct pdir *x = o;
+    if (whence == SEEK_CUR && !off) return (int64_t)x->pos;
+    if (whence != SEEK_SET || off < 0) return -EINVAL;
+    size_t p = 0;                                       /* rewinddir, seekdir: a record's start (telldir's d_off) */
+    while (p < x->n && p < (size_t)off) p += (size_t)(x->t[p + 16] | x->t[p + 17] << 8);
+    return (int64_t)(x->pos = p);
+}
+static int pd_stat(void *o, struct vfs_stat *st) { (void)o; st->mode = S_IFDIR | 0555; st->nlink = 2; st->size = 0; return 0; }
+static const struct kobj_ops pdir_ops = {
+    .name = "procdir", .read = pd_read, .poll = pt_poll, .stat = pd_stat, .seek = pd_seek, .release = pt_release,
+};
+static void pd_add(struct pdir *x, size_t cap, const char *name, int dir, uint64_t ino)
+{
+    size_t nl = strlen(name), rl = (19 + nl + 1 + 7) & ~(size_t)7;
+    if (x->n + rl > cap) return;
+    uint8_t *e = x->t + x->n;
+    memset(e, 0, rl);
+    x->n += rl;
+    put64(e, ino);
+    put64(e + 8, x->n);
+    e[16] = (uint8_t)rl;
+    e[17] = (uint8_t)(rl >> 8);
+    e[18] = dir ? VFS_DT_DIR : VFS_DT_REG;
+    memcpy(e + 19, name, nl);
+}
+static long pdir_open(const char *abs, struct uthread *u, int whole, const char *what, int flags, int cloexec)
+{
+    size_t cap = 512;
+    if ((flags & O_ACCMODE) != O_RDONLY) return -EISDIR;
+    if (*what) for (struct uthread *x = u->up->threads; x; x = x->next) cap += 32;
+    struct pdir *x = kmalloc(sizeof *x + cap);
+    if (!x) return -ENOMEM;
+    x->n = x->pos = 0;
+    strlcpy(x->path, abs, sizeof x->path);
+    pd_add(x, cap, ".", 1, 1);
+    pd_add(x, cap, "..", 1, 1);
+    if (*what) {
+        for (struct uthread *y = u->up->threads; y; y = y->next) {
+            char nm[16];
+            ksnprintf(nm, sizeof nm, "%d", y->tid);
+            if (!y->dead) pd_add(x, cap, nm, 1, 0x70000000ull + (uint64_t)y->tid * 8);
+        }
+    } else {
+        for (int i = 0; i < 4 + whole; i++) pd_add(x, cap, pfiles[i], 0, 0x70000001ull + (uint64_t)u->tid * 8 + (uint64_t)i);
+        if (whole) pd_add(x, cap, "task", 1, 0x70000006ull + (uint64_t)u->tid * 8);
+        if (!strcmp(abs, "/proc/self")) pd_add(x, cap, "maps", 0, 0x70000007ull);
+    }
+    int fd = proc_fd_new_obj(&pdir_ops, x, O_RDONLY | (flags & O_NONBLOCK), cloexec);
+    if (fd < 0) kmfree(x);
+    return fd;
+}
+/* getdents64 of such a directory; -ENOTDIR: not one */
+long ux_proc_getdents(struct uthread *t, int fd, uint64_t ubuf, uint64_t n)
+{
+    struct pdir *x = proc_fd_obj(fd, &pdir_ops);
+    if (!x) return -ENOTDIR;
+    size_t p = x->pos;
+    while (p < x->n) {
+        size_t rl = (size_t)(x->t[p + 16] | x->t[p + 17] << 8);
+        if (p + rl - x->pos > n) break;
+        p += rl;
+    }
+    size_t c = p - x->pos;
+    if (!c) return x->pos < x->n ? -EINVAL : 0;
+    if (ucopy_out(t->up->mm, ubuf, x->t + x->pos, c, 1)) return -EFAULT;
+    x->pos = p;
+    return (long)c;
+}
+const char *ux_proc_dirpath(int fd)
+{
+    struct pdir *x = proc_fd_obj(fd, &pdir_ops);
+    return x ? x->path : 0;
+}
+
+/* /proc/cpuinfo for programs: every CPU, with the fields Linux programs look for (the core's node has one) */
+static void cpuid_at(uint32_t leaf, uint32_t sub, uint32_t r[4])
+{
+    __asm__ volatile ("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+static int smt_width(void)                              /* threads of one core */
+{
+    uint32_t r[4], max, xmax;
+    cpuid_at(0, 0, r); max = r[0];
+    cpuid_at(0x80000000u, 0, r); xmax = r[0];
+    int w = 1;
+    if (max >= 0xB) { cpuid_at(0xB, 0, r); if ((r[2] >> 8 & 0xFF) == 1) w = (int)(r[1] & 0xFFFF); }
+    else if (xmax >= 0x8000001Eu) { cpuid_at(0x8000001Eu, 0, r); w = (int)(r[1] >> 8 & 0xFF) + 1; }
+    return w < 1 || smp_cpus() % w ? 1 : w;
+}
+/* the cache Linux calls indexI: its level, type (1 data, 2 instructions, 3 both) and size in KiB; 0 = no such */
+static int cpu_cache(int i, int *level, int *type)
+{
+    uint32_t r[4];
+    cpuid_at(0x80000000u, 0, r);
+    uint32_t leaf = 4, xmax = r[0];
+    cpuid_at(0, 0, r);
+    if (r[1] == 0x68747541u) { if (xmax < 0x8000001Du) return 0; leaf = 0x8000001Du; }   /* "Auth"enticAMD */
+    else if (r[0] < 4) return 0;
+    cpuid_at(leaf, (uint32_t)i, r);
+    *type = (int)(r[0] & 31);
+    *level = (int)(r[0] >> 5 & 7);
+    if (!*type) return 0;
+    return (int)(((uint64_t)(r[1] >> 22) + 1) * ((r[1] >> 12 & 0x3FF) + 1) * ((r[1] & 0xFFF) + 1) * ((uint64_t)r[2] + 1) >> 10);
+}
+static size_t cpuinfo_text(char *b, size_t cap)
+{
+    uint32_t v[4], s[4], x[13] = { 0 };
+    int lv, ty, l2 = cpu_cache(2, &lv, &ty), n = smp_cpus(), w = smt_width();
+    cpuid_at(0, 0, v);
+    cpuid_at(1, 0, s);
+    char ven[13], *br = (char *)x;
+    memcpy(ven, &v[1], 4); memcpy(ven + 4, &v[3], 4); memcpy(ven + 8, &v[2], 4);
+    ven[12] = 0;
+    for (uint32_t i = 0; i < 3; i++) cpuid_at(0x80000002u + i, 0, x + 4 * i);
+    while (*br == ' ') br++;
+    uint32_t fam = s[0] >> 8 & 15, mod = s[0] >> 4 & 15;
+    if (fam == 6 || fam == 15) mod |= s[0] >> 12 & 0xF0;
+    if (fam == 15) fam += s[0] >> 20 & 0xFF;
+    uint64_t khz = clock_tsc_hz() / 1000;
+    size_t o = 0;
+    for (int c = 0; c < n && o + 400 < cap; c++)
+        o += (size_t)ksnprintf(b + o, cap - o, "processor\t: %d\nvendor_id\t: %s\ncpu family\t: %u\nmodel\t\t: %u\nmodel name\t: %s\n"
+                               "stepping\t: %u\ncpu MHz\t\t: %llu.%03u\ncache size\t: %d KB\nphysical id\t: 0\nsiblings\t: %d\n"
+                               "core id\t\t: %d\ncpu cores\t: %d\n\n", c, ven, fam, mod, br, s[0] & 15, (unsigned long long)(khz / 1000),
+                               (unsigned)(khz % 1000), l2, n, c / w, n / w);
+    return o;
+}
+/* /sys/devices/system/cpu: what Firefox and others read there.  ctx: which file */
+static ssize_t cpu_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+{
+    static const char *const ty[] = { "", "Data", "Instruction", "Unified" };
+    int k = (int)(uintptr_t)ctx, l, lv = 0, t = 0;
+    char b[32];
+    (void)f;
+    if (k == 0) l = ksnprintf(b, sizeof b, smp_cpus() > 1 ? "0-%d\n" : "%d\n", smp_cpus() - 1);
+    else if (k == 1) l = ksnprintf(b, sizeof b, "%llu\n", (unsigned long long)(clock_tsc_hz() / 1000));   /* kHz: the nominal speed, as acpi-cpufreq says without boost */
+    else {
+        int kb = cpu_cache((k - 2) / 3, &lv, &t);
+        l = (k - 2) % 3 == 0 ? ksnprintf(b, sizeof b, "%dK\n", kb) : (k - 2) % 3 == 1 ? ksnprintf(b, sizeof b, "%d\n", lv)
+                             : ksnprintf(b, sizeof b, "%s\n", ty[t & 3]);
+    }
+    if (off >= (uint64_t)l) return 0;
+    if (n > (size_t)l - (size_t)off) n = (size_t)l - (size_t)off;
+    memcpy(buf, b + off, n);
+    return (ssize_t)n;
+}
+static const struct vfs_node_ops cpu_ops = { .read = cpu_read };
+static void cpu_nodes(void)
+{
+    static const char *const top[] = { "possible", "present", "online" }, *const cf[] = { "size", "level", "type" };
+    char p[80];
+    int lv, ty;
+    for (int i = 0; i < 3; i++) {
+        ksnprintf(p, sizeof p, "/sys/devices/system/cpu/%s", top[i]);
+        vfs_synth_node(p, S_IFREG | 0444, 0, &cpu_ops, 0);
+    }
+    for (int c = 0; c < smp_cpus(); c++) {
+        ksnprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        vfs_synth_node(p, S_IFREG | 0444, 0, &cpu_ops, (void *)1);
+    }
+    for (int i = 0; i < 4 && cpu_cache(i, &lv, &ty); i++)
+        for (int k = 0; k < 3; k++) {
+            ksnprintf(p, sizeof p, "/sys/devices/system/cpu/cpu0/cache/index%d/%s", i, cf[k]);
+            vfs_synth_node(p, S_IFREG | 0444, 0, &cpu_ops, (void *)(uintptr_t)(2 + 3 * i + k));
+        }
+}
+
+/* /proc/PID/exe (self, thread-self, task/TID too): the file that process runs, or 0: another path, or no
+ * entry (see exe_set).  The caller copies it before anything that may sleep */
+const char *ux_proc_exe(const char *abs)
+{
+    char d[64];
+    struct uthread *u;
+    int whole;
+    const char *what;
+    size_t l = strlen(abs);
+    if (l < 5 || l - 4 >= sizeof d || strcmp(abs + l - 4, "/exe")) return 0;
+    memcpy(d, abs, l - 4);
+    d[l - 4] = 0;
+    return proc_path(d, &u, &whole, &what) == 2 && !*what ? exe_of(u->up) : 0;
+}
+
+/* open of such a path: an fd, or -ENOSYS (not ours: the VFS goes on) */
+long ux_proc_open(const char *abs, int flags, int cloexec)
+{
+    struct uthread *u;
+    int whole;
+    const char *what;
+    if (!strcmp(abs, "/proc/self/status")) return -ENOSYS;  /* the synthetic node (status_text) */
+    const char *exe = ux_proc_exe(abs);
+    if (exe) {
+        char *p = kstrdup(exe);
+        int fd = p ? p_open(p, flags, 0) : -ENOMEM;
+        kmfree(p);
+        if (fd >= 0 && cloexec) proc_fd_cloexec(fd, 1);
+        return fd;
+    }
+    if (!strcmp(abs, "/proc/mounts") || !strcmp(abs, "/proc/self/mounts")) {     /* one that can be read again from its start (Java) */
+        struct vfs_mountinfo *m = kmalloc(16 * sizeof *m);
+        struct ptext *x = kmalloc(sizeof *x + 4096);
+        int fd = -ENOMEM;
+        if (m && x) {
+            size_t o = 0;
+            for (int i = 0, n = vfs_mounts(m, 16); i < n && o < 3800; i++)
+                o += (size_t)ksnprintf(x->t + o, 4096 - o, "%s %s %s %s 0 0\n", m[i].source, m[i].target, m[i].fstype,
+                                       m[i].flags & VFS_MNT_RDONLY ? "ro" : "rw");
+            x->n = o;
+            x->pos = 0;
+            fd = proc_fd_new_obj(&ptext_ops, x, O_RDONLY | (flags & O_NONBLOCK), cloexec);
+        }
+        kmfree(m);
+        if (fd < 0) kmfree(x);
+        return fd;
+    }
+    if (!strcmp(abs, "/proc/cpuinfo") && (flags & O_ACCMODE) == O_RDONLY) {
+        size_t cap = 512 * (size_t)smp_cpus() + 512;
+        struct ptext *x = kmalloc(sizeof *x + cap);
+        if (!x) return -ENOMEM;
+        x->n = cpuinfo_text(x->t, cap);
+        x->pos = 0;
+        int fd = proc_fd_new_obj(&ptext_ops, x, O_RDONLY | (flags & O_NONBLOCK), cloexec);
+        if (fd < 0) kmfree(x);
+        return fd;
+    }
+    int k = proc_path(abs, &u, &whole, &what);
+    if (k == 0) return -ENOSYS;
+    if (k == 2) return pdir_open(abs, u, whole, what, flags, cloexec);
+    if ((flags & O_ACCMODE) != O_RDONLY) return -EACCES;
+    if (flags & O_DIRECTORY) return -ENOTDIR;
+    struct ptext *x = kmalloc(sizeof *x + 1024);
+    if (!x) return -ENOMEM;
+    int l = tid_text(u, whole, what, x->t, 1024);
+    x->n = l < 0 ? 0 : (size_t)l > 1023 ? 1023 : (size_t)l;
+    x->pos = 0;
+    int fd = proc_fd_new_obj(&ptext_ops, x, O_RDONLY | (flags & O_NONBLOCK), cloexec);
+    if (fd < 0) kmfree(x);
+    return fd;
+}
+/* stat of such a path: 0, or -ENOSYS (not ours) */
+long ux_proc_stat(const char *abs, struct vfs_stat *st)
+{
+    struct uthread *u;
+    int whole;
+    const char *what, *exe = ux_proc_exe(abs);
+    if (exe) {                                          /* the link followed; -ENOENT: the file was deleted */
+        char *p = kstrdup(exe);
+        int r = p ? vfs_stat(p, st) : -ENOMEM;
+        kmfree(p);
+        return r;
+    }
+    int k = proc_path(abs, &u, &whole, &what);
+    if (!k) return -ENOSYS;
+    memset(st, 0, sizeof *st);
+    st->mode = k == 2 ? S_IFDIR | 0555 : S_IFREG | 0444;
+    st->nlink = k == 2 ? 2 : 1;
+    int i = 0;
+    if (k == 2) i = *what ? 6 : 0;                      /* the same numbers as pdir_open's */
+    else while (strcmp(what, pfiles[i++])) { }
+    st->ino = 0x70000000ull + (uint64_t)u->tid * 8 + (uint64_t)i;
+    st->dev = 0x4;
+    return 0;
+}
+
+/* room for every mapping (Firefox has hundreds; glibc's
+ * pthread_getattr_np needs the [stack] line, which comes last) */
+static size_t maps_cap(void)
+{
+    struct proc *p = proc_cur();
+    struct uproc *up = p ? proc_ux(p) : 0;
+    size_t n = 0;
+    if (!up || !up->mm) return 16384;
+    kspin_lock(&up->mm->lock);
+    for (struct vma *v = up->mm->vmas; v; v = v->next) n++;
+    kspin_unlock(&up->mm->lock);
+    n = n * 100 + 1024;
+    return n < 16384 ? 16384 : n;
+}
+
+int kloop_busy_text(char *b, size_t cap);
+extern uint64_t wm_idle_us;                 /* desktop.c: CPU 0's halted time */
+extern uint64_t ahci_cmds, ahci_wait_us, ahci_spin_us, ahci_sleep_us;    /* ahci.c */
+int task_bkl_text(char *b, size_t cap);     /* task.c */
+int task_io_text(char *b, size_t cap);      /* task.c  */
+static ssize_t self_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+{
+    (void)f;
+    size_t cap = (int)(uintptr_t)ctx == 0 ? maps_cap() : 16384;
+    char *b = kmalloc(cap);
+    if (!b) return -ENOMEM;
+    int l = (int)(uintptr_t)ctx == 0 ? maps_text(b, cap) : (int)(uintptr_t)ctx == 1 ? status_text(b, cap) :
+            (int)(uintptr_t)ctx == 3 ? (int)insys_text(b, cap) : 0;
+    if ((int)(uintptr_t)ctx == 2) {                     /* /proc/cpustat: program time per CPU, ms */
+        uint64_t u, sy, id;
+        l = ksnprintf(b, 16384, "cpu  user_ms  sys_ms  idle_ms  (programs; idle: APs only)\n");
+        for (int c = 0; sched_cpu_stats(c, &u, &sy, &id) == 0 && l < 16000; c++)
+            l += ksnprintf(b + l, 16384 - (size_t)l, "%3d %8llu %7llu %8llu\n", c, (unsigned long long)(u / 1000),
+                           (unsigned long long)(sy / 1000), (unsigned long long)(id / 1000));
+        l += ksnprintf(b + l, 16384 - (size_t)l, "cpu0 halted_ms %llu uptime_ms %llu; ahci %llu commands, %llu ms waiting, "
+                       "%llu ms spun, %llu ms slept\n",   /* spun = CPUs busy on the disk, slept = free */
+                       (unsigned long long)(wm_idle_us / 1000), (unsigned long long)clock_ms(),   /* for deltas */
+                       (unsigned long long)ahci_cmds, (unsigned long long)(ahci_wait_us / 1000),
+                       (unsigned long long)(ahci_spin_us / 1000), (unsigned long long)(ahci_sleep_us / 1000));
+        uint64_t n, mx, a, z;
+        sched_loop_stats(&n, &mx, &a, &z);
+        l += ksnprintf(b + l, 16384 - (size_t)l, "main loop since the last read: %llu passes, longest gap %llu ms, "
+                       "gaps over 33 ms: %llu, over 100 ms: %llu\n", (unsigned long long)n, (unsigned long long)(mx / 1000),
+                       (unsigned long long)a, (unsigned long long)z);
+        l += ksnprintf(b + l, 16384 - (size_t)l, "main loop kept awake by:");
+        l += kloop_busy_text(b + l, 16384 - (size_t)l - 2);
+        l += ksnprintf(b + l, 16384 - (size_t)l, "\n");
+        l += sc_text(b + l, 16384 - (size_t)l);
+        l += task_bkl_text(b + l, 16384 - (size_t)l);
+        l += task_io_text(b + l, 16384 - (size_t)l);
+        l += fc_text(b + l, 16384 - (size_t)l);
+        l += procs_text(b + l, 16384 - (size_t)l);
+        l += ux_wstat_text(b + l, 16384 - (size_t)l);
+        if (wl_stats_text) {
+            extern uint64_t kpoll_targeted, kpoll_all, kpw_early, kpw_hit, kpw_other;
+            l += ksnprintf(b + l, 16384 - (size_t)l, "kpoll kicks: %llu targeted, %llu to all; masked waits: %llu early, %llu kicked, %llu other\n",
+                           (unsigned long long)kpoll_targeted, (unsigned long long)kpoll_all, (unsigned long long)kpw_early,
+                           (unsigned long long)kpw_hit, (unsigned long long)kpw_other);
+            l += ksnprintf(b + l, 16384 - (size_t)l, "wl:");
+            l += wl_stats_text(b + l, 16384 - l - 2);
+            l += ksnprintf(b + l, 16384 - (size_t)l, "\n");
+        }
+    }
+    if ((size_t)l > cap - 1) l = (int)(cap - 1);
+    ssize_t r = 0;
+    if (off < (uint64_t)l) {
+        r = (ssize_t)((size_t)l - (size_t)off < n ? (size_t)l - (size_t)off : n);
+        memcpy(buf, b + off, (size_t)r);
+    }
+    kmfree(b);
+    return r;
+}
+static const struct vfs_node_ops self_ops = { .read = self_read };
+
+int kloop_top_text(char *b, size_t cap);
+int kloop_busy_text(char *b, size_t cap);
+static int cpu0_watch(void *arg)
+{
+    (void)arg;
+    static uint64_t last_ms, last_idle, last_log_ms, ap_last[SMP_MAX_CPUS];
+    static int busy_s;
+    uint64_t now = clock_ms();
+    if (now - last_ms < 1000) return 0;
+    uint64_t el = (now - last_ms) * 1000, idle = wm_idle_us - last_idle;
+    int first = !last_ms;
+    {                                           /* the disk's cost every 300 s, busy or not */
+        static uint64_t d_ms, d_cmds, d_wait, d_spin, d_sl, d_idle;
+        if (!d_ms) { d_ms = now; d_idle = wm_idle_us; }
+        else if (now - d_ms >= 300000) {
+            if (ahci_cmds != d_cmds)
+                klog(KLOG_INFO, "disk: last %llu s: %llu commands, %llu ms waiting: CPUs spun %llu ms, tasks slept %llu ms; "
+                     "CPU 0 halted %llu%%", (unsigned long long)((now - d_ms) / 1000), (unsigned long long)(ahci_cmds - d_cmds),
+                     (unsigned long long)((ahci_wait_us - d_wait) / 1000), (unsigned long long)((ahci_spin_us - d_spin) / 1000),
+                     (unsigned long long)((ahci_sleep_us - d_sl) / 1000),
+                     (unsigned long long)((wm_idle_us - d_idle) / 10 / (now - d_ms)));
+            d_ms = now; d_cmds = ahci_cmds; d_wait = ahci_wait_us; d_spin = ahci_spin_us; d_sl = ahci_sleep_us;
+            d_idle = wm_idle_us;
+        }
+    }
+    last_ms = now;
+    last_idle = wm_idle_us;
+    if (first) return 0;
+    int pct = idle >= el ? 0 : (int)((el - idle) * 100 / el);
+    busy_s = pct > 80 ? busy_s + 1 : 0;
+    if (busy_s < 30 || now - last_log_ms < 30000) return 0;
+    uint64_t span = last_log_ms && now - last_log_ms < 60000 ? now - last_log_ms : 30000;
+    last_log_ms = now;
+    char *b = kmalloc(2048);
+    if (!b) return 0;
+    static uint64_t a_cmds, a_us, a_spin, a_sl;    /* the disk's share; spun (a CPU busy) and slept (free) */
+    int l = ksnprintf(b, 2048, "cpu0: busy %d%% for %d s; disk %llu commands %llu ms (spun %llu, slept %llu); APs busy %%:",
+                      pct, busy_s, (unsigned long long)(ahci_cmds - a_cmds), (unsigned long long)((ahci_wait_us - a_us) / 1000),
+                      (unsigned long long)((ahci_spin_us - a_spin) / 1000), (unsigned long long)((ahci_sleep_us - a_sl) / 1000));
+    a_cmds = ahci_cmds;
+    a_us = ahci_wait_us;
+    a_spin = ahci_spin_us;
+    a_sl = ahci_sleep_us;
+    for (int c = 1; c < smp_cpus() && c < SMP_MAX_CPUS; c++) {
+        uint64_t u, sy, id;
+        if (sched_cpu_stats(c, &u, &sy, &id)) break;
+        uint64_t v = u + sy, d = v - ap_last[c];
+        ap_last[c] = v;
+        l += ksnprintf(b + l, 2048 - (size_t)l, " %llu", (unsigned long long)(d / 10 / span));
+    }
+    {                                           /* are the APs taking programs, and how often they entered */
+        static uint32_t ent_last[SMP_MAX_CPUS];
+        l += ksnprintf(b + l, 2048 - (size_t)l, "; %d APs take programs, entries:", sched_ap_count());
+        for (int c = 1; c < smp_cpus() && c < SMP_MAX_CPUS; c++) {
+            uint32_t e = percpu[c].entries;
+            l += ksnprintf(b + l, 2048 - (size_t)l, " %u", e - ent_last[c]);
+            ent_last[c] = e;
+        }
+    }
+    klog(KLOG_INFO, "%s", b);
+    kloop_top_text(b, 2048);
+    klog(KLOG_INFO, "cpu0: %s (ms in ~%llu s)", b, (unsigned long long)(span / 1000));
+    l = ksnprintf(b, 2048, "cpu0: main loop kept awake by:");
+    kloop_busy_text(b + l, 2048 - (size_t)l);
+    klog(KLOG_INFO, "%s", b);
+    sc_text(b, 2048);
+    l = (int)strlen(b);
+    if (l && b[l - 1] == '\n') b[l - 1] = 0;
+    klog(KLOG_INFO, "cpu0: %s", b);
+    if (wl_stats_text) {                        /* what the Wayland clients and the compositor exchange */
+        l = ksnprintf(b, 2048, "cpu0: wl messages in ~%llu s:", (unsigned long long)(span / 1000));
+        wl_stats_text(b + l, 2048 - l);
+        klog(KLOG_INFO, "%s", b);
+    }
+    {                                           /* each program's threads, one log line each */
+        char *pb = kmalloc(4096);
+        if (pb) {
+            procs_text(pb, 4096);
+            for (char *ln = pb; *ln; ) {
+                char *e = strchr(ln, '\n');
+                if (e) *e = 0;
+                if (*ln) klog(KLOG_INFO, "cpu0: %s", ln);
+                if (!e) break;
+                ln = e + 1;
+            }
+            kmfree(pb);
+        }
+    }
+    kmfree(b);
+    return 0;
+}
+
+/* one poller for both: a module has room for 4 (module.c's MOD_MAX_POLL), and ux_sock.c's net_watch, the fifth, got none */
+static int files_poll(void *arg) { return fc_reap(arg) | sm_poll(arg); }
+
+void ux_init(void)
+{
+    kloop_add("cpu0watch", cpu0_watch, 0);
+    kloop_add("futex-park", pk_timeouts, 0);
+    kloop_add("files", files_poll, 0);
+    vm_vfile_fill = fc_fill;
+    vm_vfile_trim = fc_trim;
+    vm_vfile_clean = &fc_vops;
+    vfs_synth_node("/proc/self/maps", S_IFREG | 0444, 0, &self_ops, (void *)0);
+    vfs_synth_node("/proc/self/status", S_IFREG | 0444, 0, &self_ops, (void *)1);
+    cpu_nodes();
+    vfs_synth_node("/proc/cpustat", S_IFREG | 0444, 0, &self_ops, (void *)2);
+    vfs_synth_node("/proc/dvsys", S_IFREG | 0444, 0, &self_ops, (void *)3);
+    ux_fs_init();
+    swap_init();
+}

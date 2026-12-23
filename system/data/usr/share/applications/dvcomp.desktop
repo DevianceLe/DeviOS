@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DeviOS Compositor
+Comment=The window manager, compositor and Wayland server as a program; started at boot by the kernel
+Exec=/usr/bin/dv-compositor
+NoDisplay=true
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none

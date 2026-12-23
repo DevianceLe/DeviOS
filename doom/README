@@ -1,0 +1,24 @@
+Doom for DeviOS: /usr/bin/dv-doom.  `make` builds it (Linux, gcc, x86-64).
+
+src/  id Software's Doom through doomgeneric (github.com/ozkl/doomgeneric), commit
+      e257a09527062bfb986b6e5e0780839b6cbd5b71, GPL version 2 or later (LICENSE).
+      Left out: the back ends for other systems, sound output, the CD and MUS code.
+      Changed, each place marked "DeviOS:"
+        - no floating point anywhere: the map's zoom, -timedemo's result, the settings file
+        - settings in ~/.doom, saved games in ~/.doom/savegame, the WAD in /usr/share/games/doom
+        - default keys; no zenity error box, no mouse acceleration
+        - r_draw.c: the two inner loops keep their tables in registers
+        - d_loop.c: a tic that was waited for runs at once; upstream drew the old picture again first
+dv/   DeviOS's side: dv-doom.c the window (libdvwl), dv_io.c picture, clock, keys, mouse, WAD,
+      libc.c + include/ the C library functions the game needs.  No sound.
+
+doom1.wad is not in git.  It is id's shareware episode 1.9 (4196020 bytes, md5
+f0cefca49926d00903cf57551d901abe) from Debian's package doom-wad-shareware
+(sha256 of the .deb: 5802f176c0303e228095b5312def53de602781cf4c53e79842257484a0d9e938).
+The add-on docs/doom.bin contains it, unchanged.  COPYRIGHT.shareware is its licence: it may be passed on, free of charge
+and unchanged.
+
+Keys: arrows or W S to walk and turn, A D or , . to step sideways, Shift runs, Ctrl or the left
+button fires, Space, E or the right button opens, 1-7 weapons, Tab map, Esc menu, F2 save, F3 load,
+Pause.  The mouse turns.  Without the focus the game stands still.
+

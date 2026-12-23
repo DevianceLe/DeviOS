@@ -1,0 +1,12 @@
+doom/build/
+doom/dv-doom
+__pycache__/
+*.wad
+system/build/
+system/kernel/*.o
+system/kernel/*.elf
+system/kernel/kernel.bin
+system/kernel/mod/
+system/kernel/kabi.h
+system/kernel/ksyms_data.c
+system/kernel/panic_art.c

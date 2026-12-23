@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DeviOS</title>
+<style>
+:root{--ground:#081716;--panel:#0f2625;--line:#24504d;--text:#d8f3f1;--dim:#86aeab;--glow:#4bd0cc}
+*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--ground);color:var(--text);font:15px/1.5 system-ui,sans-serif;overflow:hidden}
+#stage{position:fixed;inset:0 0 34px;display:grid;place-items:center}
+canvas{background:#000;outline:none;cursor:none;touch-action:none}
+#bar{position:fixed;inset:auto 0 0;height:34px;display:flex;align-items:center;gap:16px;padding:0 14px;background:var(--panel);border-top:1px solid var(--line);color:var(--dim);font-size:13px;white-space:nowrap}
+#bar b{color:var(--text);font-weight:600}#msg{flex:1;overflow:hidden;text-overflow:ellipsis}
+button{font:inherit;color:var(--text);background:none;border:1px solid var(--line);border-radius:5px;padding:2px 12px;cursor:pointer}button:hover{border-color:var(--glow)}button:focus-visible{outline:2px solid var(--glow);outline-offset:2px}
+#wait{position:fixed;inset:0 0 34px;display:grid;place-content:center;justify-items:center;gap:14px;background:var(--ground);text-align:center;padding:20px}
+#wait h1{margin:0;font-size:34px;font-weight:650;letter-spacing:-.02em}#wait p{margin:0;color:var(--dim);max-width:46ch}
+#track{width:260px;height:4px;border-radius:2px;background:var(--line);overflow:hidden}#fill{height:100%;width:0;background:var(--glow)}
+[hidden]{display:none!important}
+</style></head><body>
+<div id="stage"><canvas id="screen" tabindex="0" aria-label="The DeviOS screen"></canvas></div>
+<div id="wait"><h1>DeviOS</h1><div id="track"><div id="fill"></div></div><p id="why">Unpacking the system</p><button id="again" hidden>Start again</button></div>
+<div id="bar"><b>DeviOS</b><span id="msg">Click the screen to type. Ctrl+Shift+V pastes. Nothing is saved when you close the page.</span><button id="full">Full screen</button></div>
+<script id="pack" type="text/plain">@PACK@</script>
+<script id="code" type="text/plain">@CODE@</script>
+<script>
+'use strict';
+const $ = (i) => document.getElementById(i), q = new URLSearchParams(location.search), cv = $('screen');
+const num = (k, d, lo, hi) => { const v = parseInt(q.get(k), 10); return Math.min(hi, Math.max(lo, v > 0 ? v : d)); };
+const W = num('w', 1280, 800, 1920) & ~7, H = num('h', 720, 600, 1200) & ~7;
+cv.width = W; cv.height = H;
+const fit = () => { const s = $('stage'), k = Math.min(s.clientWidth / W, s.clientHeight / H), z = k >= 1 && k < 1.08 ? 1 : k; cv.style.width = W * z + 'px'; cv.style.height = H * z + 'px'; }; addEventListener('resize', fit); fit();
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const wk = new Worker(URL.createObjectURL(new Blob([$('code').textContent], { type: 'text/javascript' })));
+const fail = (t) => { $('wait').hidden = false; $('track').hidden = true; $('why').textContent = t; };
+wk.onerror = (e) => fail('DeviOS could not start in this browser: ' + e.message);
+/* a game took the mouse: take the real one too.  The browser's own Esc ends that without telling us, so pass an Esc on */
+let grab = false;
+/* a game wants the mouse.  The browser may say no (just after Esc, or without a click): one more try, and again at the next click */
+const lock = (again) => { if (!grab || document.pointerLockElement === cv || !cv.requestPointerLock) return; const p = cv.requestPointerLock(); if (p && p.catch) p.catch(() => { if (again) setTimeout(lock, 1300); }); };
+document.addEventListener('pointerlockchange', () => { if (!document.pointerLockElement && grab) { wk.postMessage({ key: 'Escape', down: true }); wk.postMessage({ key: 'Escape', down: false }); } });
+window.devios = { type: (t) => { for (const c of t) typeChar(c); }, log: [], marks: [], stats: null, worker: wk };
+wk.onmessage = (e) => { const d = e.data;
+  if (d.progress !== undefined) { $('fill').style.width = d.progress * 100 + '%'; if (d.progress === 1) { $('wait').hidden = true; cv.focus(); } }
+  else if (d.log !== undefined) devios.log.push(d.log); else if (d.mark) devios.marks.push([d.mark, Math.round(performance.now())]); else if (d.stats) devios.stats = d.stats;
+  else if (d.grab !== undefined) { grab = d.grab; if (grab) lock(true); else if (document.pointerLockElement === cv) document.exitPointerLock(); }
+  else if (d.note) $('msg').textContent = d.host + ' can\u2019t be reached from here: this copy of the page has no connection to the internet of its own.';
+  else if (d.stopped) { fail(d.stopped === 'off' ? 'DeviOS is switched off.' : 'DeviOS stopped: ' + d.stopped); $('again').hidden = false; }
+  else if (d.failed) fail('DeviOS could not start: ' + d.failed); };
+$('again').onclick = () => { $('wait').hidden = true; $('again').hidden = true; wk.postMessage({ restart: 1 }); cv.focus(); };
+(async () => {
+  if (!cv.transferControlToOffscreen || !window.WebAssembly) return fail('This browser is too old for DeviOS. Please use a current Chrome, Edge or Firefox.');
+  const packs = [unb64($('pack').textContent.trim())], local = /^(127\.0\.0\.1|localhost)$/.test(location.hostname) && location.protocol === 'http:';
+  if (location.protocol.startsWith('http') && q.get('doom') !== '0') try { $('why').textContent = 'Loading Doom'; const r = await fetch('doom.bin'); if (r.ok) packs.push(new Uint8Array(await r.arrayBuffer())); } catch (x) { /* the page works without it */ }
+  $('why').textContent = 'Unpacking the system'; const off = cv.transferControlToOffscreen();
+  wk.postMessage({ start: { canvas: off, packs, w: W, h: H, ram: num('ram', 640, 320, 1024), log: q.has('log'), relay: local && q.get('relay') !== '0' ? `ws://${location.host}/relay` : null } }, [off]);
+})();
+let btn = 0, held = new Set();
+const at = (e) => { const r = cv.getBoundingClientRect(); return [Math.max(0, Math.min(W - 1, Math.floor((e.clientX - r.left) * W / r.width))), Math.max(0, Math.min(H - 1, Math.floor((e.clientY - r.top) * H / r.height)))]; };
+const mouse = (e, z) => { btn = e.buttons & 1 | e.buttons & 2 | e.buttons & 4 | (e.buttons & 24); wk.postMessage(document.pointerLockElement === cv ? { rel: [e.movementX, e.movementY, btn] } : { m: [...at(e), btn, z] }); };
+cv.addEventListener('pointermove', (e) => mouse(e)); cv.addEventListener('pointerenter', (e) => { if (!e.buttons && document.pointerLockElement !== cv) wk.postMessage({ enter: at(e) }); }); cv.addEventListener('pointerdown', (e) => { cv.focus(); mouse(e); e.preventDefault(); if (grab) lock(); if (!document.pointerLockElement) try { cv.setPointerCapture(e.pointerId); } catch (x) { /* the mouse was just taken */ } }); cv.addEventListener('pointerup', (e) => mouse(e));
+cv.addEventListener('contextmenu', (e) => e.preventDefault()); let roll = 0; cv.addEventListener('wheel', (e) => { roll += e.deltaMode ? Math.sign(e.deltaY) * 60 : e.deltaY; const n = Math.trunc(roll / 60); if (n) { roll -= n * 60; mouse(e, Math.max(-3, Math.min(3, n))); } e.preventDefault(); }, { passive: false });
+/* keyboards that send characters without a key position (phones, remote control) */
+const NAMES = { ' ': 'Space', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', ';': 'Semicolon', "'": 'Quote', '`': 'Backquote', '\\': 'Backslash', ',': 'Comma', '.': 'Period', '/': 'Slash' }, SHIFTED = { '_': '-', '+': '=', '{': '[', '}': ']', ':': ';', '"': "'", '~': '`', '|': '\\', '<': ',', '>': '.', '?': '/', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0' };
+const typeChar = (ch) => { let up = false; if (SHIFTED[ch]) { ch = SHIFTED[ch]; up = true; } else if (/[A-Z]/.test(ch)) up = true;
+  const c = /[a-z]/i.test(ch) ? 'Key' + ch.toUpperCase() : /[0-9]/.test(ch) ? 'Digit' + ch : ch === '\n' ? 'Enter' : NAMES[ch]; if (!c) return;
+  if (up) wk.postMessage({ key: 'ShiftLeft', down: true }); wk.postMessage({ key: c, down: true }); wk.postMessage({ key: c, down: false }); if (up) wk.postMessage({ key: 'ShiftLeft', down: false }); };
+addEventListener('paste', (e) => { release(); for (const ch of (e.clipboardData.getData('text') || '').slice(0, 2000)) typeChar(ch); e.preventDefault(); });
+const key = (e, down) => { if (e.code === 'F11') return; if (!e.code) { if (down && e.key && e.key.length === 1) { typeChar(e.key); e.preventDefault(); } return; } if (e.ctrlKey && e.shiftKey && e.code === 'KeyV') return; if (down) held.add(e.code); else held.delete(e.code); wk.postMessage({ key: e.code, down }); e.preventDefault(); };
+cv.addEventListener('keydown', (e) => key(e, true)); cv.addEventListener('keyup', (e) => key(e, false));
+const release = () => { for (const c of held) wk.postMessage({ key: c, down: false }); held.clear(); }; cv.addEventListener('blur', release); addEventListener('blur', release);
+/* Ctrl fires and W walks in Doom, and Ctrl+W closes the tab: ask first while a game is being played */
+addEventListener('beforeunload', (e) => { if (grab) { e.preventDefault(); e.returnValue = ''; } });
+$('full').onclick = () => { document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().then(() => navigator.keyboard && navigator.keyboard.lock && navigator.keyboard.lock()).catch(() => {}); cv.focus(); };
+</script></body></html>

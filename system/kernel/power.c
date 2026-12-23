@@ -1,0 +1,677 @@
+/* power.c -- power off (ACPI S5) and reboot; power_request: the safe
+ * shutdown with the shutdown screen; the record of the last shutdown; the
+ * power button and the poweroff command.
+ *
+ * Power off without an AML interpreter, the usual way: the FADT gives the
+ * PM1a/PM1b control ports, the DSDT's \_S5_ package gives the SLP_TYP
+ * values, and writing SLP_TYP | SLP_EN puts the machine in S5.  Before that
+ * the NIC is armed for wake-on-LAN, so the PC can wake it again. */
+#include <stdint.h>
+#include "io.h"
+#include "net.h"
+#include "fanguard.h"
+#include "task.h"
+#include "vfs.h"
+#include "sound.h"
+#include "proc.h"
+#include "clock.h"
+#include "debug.h"
+#include "trywd.h"
+#include "blk.h"
+#include "session.h"
+#include "update.h"
+
+static int eq(const volatile uint8_t *p, const char *s, int n)
+{
+    for (int i = 0; i < n; i++) if (p[i] != (uint8_t)s[i]) return 0;
+    return 1;
+}
+static int sum_ok(const volatile uint8_t *p, uint32_t n)
+{
+    uint8_t s = 0;
+    for (uint32_t i = 0; i < n; i++) s = (uint8_t)(s + p[i]);
+    return s == 0;
+}
+static uint32_t rd32(const volatile uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static uint64_t rd64(const volatile uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+
+static const volatile uint8_t *rsdp_scan(uint32_t from, uint32_t to)
+{
+    for (uint32_t a = from; a + 20 <= to; a += 16) {
+        const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)a;
+        if (eq(p, "RSD PTR ", 8) && sum_ok(p, 20)) return p;
+    }
+    return 0;
+}
+
+static const volatile uint8_t *find_table(const char *sig)
+{
+    uint32_t ebda = (uint32_t)(*(volatile uint16_t *)0x40E) << 4;
+    const volatile uint8_t *rsdp = 0;
+    if (ebda >= 0x80000 && ebda < 0xA0000) rsdp = rsdp_scan(ebda, ebda + 1024);
+    if (!rsdp) rsdp = rsdp_scan(0xE0000, 0x100000);
+    if (!rsdp) return 0;
+    const volatile uint8_t *rsdt = (const volatile uint8_t *)(uintptr_t)rd32(rsdp + 16);
+    if (rd32(rsdp + 16) && eq(rsdt, "RSDT", 4)) {
+        uint32_t n = (rd32(rsdt + 4) - 36) / 4;
+        for (uint32_t i = 0; i < n; i++) {
+            const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)rd32(rsdt + 36 + 4 * i);
+            if (eq(t, sig, 4)) return t;
+        }
+    }
+    if (rsdp[15] >= 2 && rd64(rsdp + 24)) {
+        const volatile uint8_t *x = (const volatile uint8_t *)(uintptr_t)rd64(rsdp + 24);
+        if (eq(x, "XSDT", 4)) {
+            uint32_t n = (rd32(x + 4) - 36) / 8;
+            for (uint32_t i = 0; i < n; i++) {
+                const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)rd64(x + 36 + 8 * i);
+                if (eq(t, sig, 4)) return t;
+            }
+        }
+    }
+    return 0;
+}
+
+void power_off(void)
+{
+    fanguard_restore("power off", 1);
+    const volatile uint8_t *facp = find_table("FACP");
+    if (!facp) { dbg_print("power: no FADT\n"); return; }
+    uint32_t flen = rd32(facp + 4);
+    const volatile uint8_t *dsdt = (const volatile uint8_t *)(uintptr_t)rd32(facp + 40);
+    if (flen >= 148 && rd64(facp + 140)) dsdt = (const volatile uint8_t *)(uintptr_t)rd64(facp + 140);
+    uint32_t smi_cmd = rd32(facp + 48);
+    uint8_t acpi_on = facp[52];
+    uint32_t pm1a = rd32(facp + 64), pm1b = rd32(facp + 68);
+    if (!dsdt || !eq(dsdt, "DSDT", 4) || !pm1a) { dbg_print("power: no DSDT or PM1a\n"); return; }
+
+    /* \_S5_: NameOp "_S5_" PackageOp PkgLength NumElements SLP_TYPa SLP_TYPb */
+    uint32_t len = rd32(dsdt + 4);
+    int typa = -1, typb = 0;
+    for (uint32_t i = 36; i + 8 < len; i++) {
+        const volatile uint8_t *p = dsdt + i;
+        if (!eq(p, "_S5_", 4) || p[4] != 0x12) continue;
+        if (!(p[-1] == 0x08 || (p[-2] == 0x08 && p[-1] == '\\'))) continue;
+        p += 5;
+        p += ((*p & 0xC0) >> 6) + 1;        /* PkgLength */
+        p++;                                /* NumElements */
+        if (*p == 0x0A) p++;                /* BytePrefix */
+        typa = *p++;
+        if (*p == 0x0A) p++;
+        typb = *p;
+        break;
+    }
+    if (typa < 0) { dbg_print("power: no \\_S5_ in the DSDT\n"); return; }
+
+    if (!(inw((uint16_t)pm1a) & 1) && smi_cmd && acpi_on) {        /* SCI_EN: enter ACPI mode */
+        outb((uint16_t)smi_cmd, acpi_on);
+        for (int t = 0; t < 300 && !(inw((uint16_t)pm1a) & 1); t++) delay_us(1000);
+    }
+    net_arm_wol();
+    dbg_print("power: ACPI S5 (SLP_TYP ");
+    dbg_dec((uint32_t)typa);
+    dbg_print(")\n");
+    net_flush();
+    outw((uint16_t)pm1a, (uint16_t)((typa & 7) << 10 | 1 << 13));
+    if (pm1b) outw((uint16_t)pm1b, (uint16_t)((typb & 7) << 10 | 1 << 13));
+    delay_us(500000);
+    dbg_print("power: still on after S5\n");
+}
+
+void power_reboot(void)
+{
+    fanguard_restore("reset", 1);
+    dbg_print("power: reboot\n");
+    net_flush();
+    for (int t = 0; t < 1000 && (inb(0x64) & 0x02); t++) delay_us(10);
+    trywd_off(0);                             /* no NMI timer into the firmware */
+    outb(0x64, 0xFE);                         /* 8042: pulse the reset line */
+    delay_us(200000);
+    outb(0xCF9, 0x02);                        /* PCI reset control: full reset */
+    delay_us(10);
+    outb(0xCF9, 0x06);
+    delay_us(200000);
+    struct { uint16_t lim; uint64_t base; } __attribute__((packed)) idt0 = { 0, 0 };
+    __asm__ volatile ("lidt %0; int3" :: "m"(idt0));   /* triple fault */
+    for (;;) __asm__ volatile ("hlt");
+}
+
+/* power_request(reboot): the user turned the machine off or restarted it
+ * (the Start menu, Software Update, the installer, devios-rebuild, the
+ * shell's `reboot` and `poweroff`, the power button, the PC's remote
+ * console).  A task shuts down safely, in this order, while the shutdown
+ * screen (intro.c: the intro's logo and "Powering Off" or "Restarting…")
+ * and the shutdown sound run:
+ *   a) no new work: no new programs (proc.c asks power_stopping) and no new
+ *      update or package operation (the updater's lock is taken and kept);
+ *      an update that is applying finishes first (at most SD_A_APPLY_MS);
+ *      state and answers ready), the session record is taken, the apps get
+ *      SIGTERM (SIGKILL at 2 s); then every other ring-3 program (started
+ *      from a Terminal or by hand, compositor clients the session does not
+ *      know): SIGTERM, a short wait, SIGKILL; the session record is written
+ *      to /var/lib/devios/session.json once the session manager's own save
+ *      (1 s after an app ends, without the ended apps) has passed;
+ *   c) every file system is synced (vfs_sync);
+ *   d) every disk that is written has its write cache flushed (AHCI FLUSH
+ *      CACHE EXT, USB SYNCHRONIZE CACHE; IDE is never written here, there
+ *      is no NVMe driver);
+ *   e) the file systems are left clean: /var/lib/devios/shutdown records
+ *      "clean" (or the first step that was not), then every mounted disk
+ *      is synced once more and made read-only (vfs_freeze_all): nothing is
+ *      written after this, XFS's log stays clean (DeviOS never writes it)
+ *      and FAT is only ever mounted read-only;
+ *   f) then S5 or the reset.
+ * Each step has its own cap; a step that runs out is logged ("power: step c
+ * timed out after ...") and recorded, and the next step still runs, so the
+ * sync and the flush are always tried before the power goes.  Steps c-e
+ * run in a helper task so a stuck disk cannot hold the rest.
+ *
+ * The screen: sound_start_shutdown says how long the sound plays (2.4 s for
+ * shutdown.wav, counted in the sound card's own frames).  The fade takes the
+ * last SD_FADE_MS of it (less for a short sound), timed by clock_ms like the
+ * intro's frames (a task draws about 60 a second).  It stops at SD_FLOOR
+ * (dim, still readable) until step e is done, then goes on to black: black
+ * comes when the sound has ended AND the disks are clean.  With no sound
+ * (muted, no sound card) the plan is SD_QUIET_MS.  The backstop timer (power
+ * off anyway SD_SLACK_MS past the planned black) starts only after step e.
+ * Safe to call from task 0; a second request while one runs is ignored.
+ * The panic reboot (panic.c) does not come here. */
+#define SD_FADE_MS   1300
+#define SD_QUIET_MS  1700
+#define SD_MAX_MS    4000
+#define SD_SLACK_MS  2500
+#define SD_TAIL_MS   500        /* from SD_FLOOR to black once step e is done late */
+#define SD_FLOOR     1536       /* of 4096: the dimmest the screen goes before step e is done */
+#define SD_A_APPLY_MS  60000    /* step a: an update that is applying */
+#define SD_A_OTHER_MS  3000     /* step a: an update check, download or build (not waited for) */
+#define SD_B_PREP_MS   8000     /* step b: the apps save (2 s each, 8 s at most) */
+#define SD_B_END_MS    5000     /* step b: the session's apps end (SIGTERM, SIGKILL at 2 s) */
+#define SD_B_TERM_MS   1500     /* step b: other programs after SIGTERM */
+#define SD_B_KILL_MS   1000     /* ... and after SIGKILL */
+#define SD_B_SETTLE_MS 1200     /* step b: the session manager's own save, 1 s after an app ends */
+#define SD_C_MS      10000
+#define SD_D_MS      10000
+#define SD_E_MS      10000
+#define SD_SESSION_FILE  "/var/lib/devios/session.json"
+#define SD_RECORD        "/var/lib/devios/shutdown"
+
+int  intro_shutdown_show(int reboot);           /* intro.c: 0, or -1 (no screen) */
+void intro_shutdown_level(int k);               /* brightness 0..4096 */
+void intro_shutdown_end(void);
+int  upd_enter(void);                           /* update.c: the updater's one-operation lock */
+void upd_leave(void);
+int  handover_active(void);                     /* coreswap.c: this core came from a core swap */
+
+static volatile int power_going, power_reboot_req;
+static int power_timer;
+
+/* the safe shutdown's state (power_task, its helper and the fade task) */
+static volatile int sd_steps_done, sd_fade_on, sd_black;
+static volatile int sd_job_done[3], sd_job_rc[3];
+static uint64_t sd_t0;
+static uint32_t sd_total, sd_fade;
+static int sd_upd_held, sd_disk_root;
+static char sd_bad[96];                         /* the first step that was not clean */
+
+/* proc.c: no new programs while this is 1 (step a) */
+int power_stopping(void)
+{
+    return power_going;
+}
+
+static void power_now(int reboot)
+{
+    if (reboot)
+        power_reboot();
+    power_off();
+}
+
+static void power_late(void *arg)
+{
+    (void)arg;
+    power_timer = 0;
+    dbg_print("power: the shutdown screen is late, going on without it\n");
+    power_now(power_reboot_req);
+}
+
+static void sd_fail(char step, const char *what)
+{
+    klog(KLOG_ERR, "power: step %c: %s", step, what);
+    if (!sd_bad[0])
+        ksnprintf(sd_bad, sizeof sd_bad, "step %c: %s", step, what);
+}
+
+/* 1 when / is a disk file system that is written (an installed DeviOS) */
+static int sd_root_on_disk(void)
+{
+    struct vfs_mountinfo *mi = kmalloc(16 * sizeof *mi);
+    int n = mi ? vfs_mounts(mi, 16) : 0, on = 0;
+    for (int i = 0; i < n && i < 16; i++)
+        if (!strcmp(mi[i].target, "/"))
+            on = !strcmp(mi[i].fstype, "xfs") && !(mi[i].flags & VFS_MNT_RDONLY);
+    kmfree(mi);
+    return on;
+}
+
+static int sd_write_file(const char *path, const void *data, size_t len)
+{
+    char tmp[64];
+    ksnprintf(tmp, sizeof tmp, "%s.tmp", path);
+    vfs_mkdir_p("/var/lib/devios", 0755);
+    int e = vfs_write_all(tmp, data, len);
+    if (!e)
+        e = vfs_rename(tmp, path);
+    return e;
+}
+
+static void sd_record(const char *what)
+{
+    char b[128];
+    int n = ksnprintf(b, sizeof b, "%s\n", what);
+    int e = sd_write_file(SD_RECORD, b, (size_t)n);
+    if (e)
+        klog(KLOG_WARN, "power: could not record the shutdown: %s", kstrerror(e));
+}
+
+/* the screen: brightness for time t (ms since the sound started) */
+static int sd_curve(uint32_t t)
+{
+    uint32_t hold = sd_total - sd_fade;
+    if (t < hold)
+        return 4096;
+    if (t >= sd_total || !sd_fade)
+        return 0;
+    int u = (int)((uint64_t)(t - hold) * 1024 / sd_fade);
+    int s = (int)(((int64_t)u * u * (3 * 1024 - 2 * u)) >> 20);
+    return (1024 - s) * 4;
+}
+
+static void power_fade_task(void *arg)
+{
+    (void)arg;
+    uint64_t tdone = 0, tend = 0;
+    int frames = 0, k = 4096, tail = 0;
+    for (;;) {
+        uint64_t now = clock_ms();
+        uint32_t t = (uint32_t)(now - sd_t0);
+        int c = sd_curve(t);
+        if (!sd_steps_done) {
+            if (c < SD_FLOOR)
+                c = SD_FLOOR;
+        } else {
+            if (!tdone) {
+                tdone = now;
+                tail = k <= SD_FLOOR && c < k;  /* the floor held it: fade on from there */
+                tend = sd_t0 + sd_total;
+                if (tend < now + SD_TAIL_MS)
+                    tend = now + SD_TAIL_MS;
+            }
+            if (tail) {
+                int u = now >= tend ? 1024 : (int)((now - tdone) * 1024 / (tend - tdone));
+                int s = (int)(((int64_t)u * u * (3 * 1024 - 2 * u)) >> 20);
+                c = (int)((int64_t)SD_FLOOR * (1024 - s) >> 10);
+            }
+        }
+        if (c != k || frames == 0) {
+            intro_shutdown_level(c);
+            frames++;
+        }
+        k = c;
+        if (k == 0)
+            break;
+        uint32_t spent = (uint32_t)(clock_ms() - now);
+        task_sleep_ms(k == 4096 ? 20 : spent < 16 ? 16 - spent : 1);
+    }
+    klog(KLOG_INFO, "power: shutdown screen black at %u ms, %d frames", (unsigned)(clock_ms() - sd_t0), frames);
+    sd_black = 1;
+}
+
+/* ---- step a: no new work; an update that is applying finishes first */
+static void sd_step_a(void)
+{
+    uint64_t t0 = clock_ms();
+    int said = 0;
+    struct upd_status *u = kmalloc(sizeof *u);
+    for (;;) {
+        if (upd_enter() == 0) {
+            sd_upd_held = 1;
+            break;
+        }
+        int applying = 1;
+        if (u) {
+            upd_get_status(u);
+            applying = u->state == UPD_APPLYING;
+        }
+        uint32_t t = (uint32_t)(clock_ms() - t0);
+        if (!said) {
+            klog(KLOG_NOTICE, "power: step a: waiting for the update (%s)", applying ? "applying" : "checking, downloading or building");
+            said = 1;
+        }
+        if (applying && t >= SD_A_APPLY_MS) {
+            sd_fail('a', "timed out: an update was still applying after 60 s");
+            break;
+        }
+        if (!applying && t >= SD_A_OTHER_MS) {
+            klog(KLOG_NOTICE, "power: step a: an update check or download is left behind (it starts again later)");
+            break;
+        }
+        task_sleep_ms(50);
+    }
+    kmfree(u);
+    klog(KLOG_INFO, "power: step a: no new programs or updates (%u ms)", (unsigned)(clock_ms() - t0));
+}
+
+/* ---- step b: the apps save and close */
+#define SD_PMAX 96
+static int sd_signal_programs(int sig, int *left)
+{
+    struct proc_info *pi = kmalloc(SD_PMAX * sizeof *pi);
+    if (!pi)
+        return 0;
+    int n = proc_list(pi, SD_PMAX), k = 0;
+    for (int i = 0; i < n && i < SD_PMAX; i++) {
+        if (!pi[i].ring3 || pi[i].pid <= 1 || pi[i].state == 'Z')
+            continue;
+        if (sig)
+            proc_kill(pi[i].pid, sig);
+        k++;
+    }
+    kmfree(pi);
+    if (left)
+        *left = k;
+    return k;
+}
+
+static void sd_wait_programs(uint32_t cap)
+{
+    uint64_t t0 = clock_ms();
+    int left = 0;
+    while (sd_signal_programs(0, &left) > 0 && clock_ms() - t0 < cap)
+        task_sleep_ms(20);
+}
+
+static void sd_step_b(int reboot)
+{
+    uint64_t t0 = clock_ms();
+    int napps = session_prepare_all(reboot ? SESS_WHY_RESTART : SESS_WHY_LOGOUT);
+    while (session_pending() > 0 && clock_ms() - t0 < 2000u * (uint64_t)(napps + 1) && clock_ms() - t0 < SD_B_PREP_MS)
+        task_sleep_ms(20);
+    uint32_t tprep = (uint32_t)(clock_ms() - t0);
+    char *rec = kmalloc(32768);
+    int rl = rec ? session_record(rec, 32768) : -ENOMEM;
+    uint64_t t1 = clock_ms();
+    session_end_all();
+    while (session_pending() > 0 && clock_ms() - t1 < SD_B_END_MS)
+        task_sleep_ms(20);
+    int stuck_apps = session_pending();
+    uint64_t gone = clock_ms();
+    int nterm = sd_signal_programs(SIGTERM, 0), nkill = 0, left = 0;
+    if (nterm) {
+        sd_wait_programs(SD_B_TERM_MS);
+        nkill = sd_signal_programs(SIGKILL, 0);
+        if (nkill)
+            sd_wait_programs(SD_B_KILL_MS);
+        sd_signal_programs(0, &left);
+    }
+    if (napps)
+        while (clock_ms() - gone < SD_B_SETTLE_MS)
+            task_sleep_ms(20);
+    if (sd_disk_root && rl > 0 && rl < 32768) {
+        int e = sd_write_file(SD_SESSION_FILE, rec, (size_t)rl);
+        if (e)
+            klog(KLOG_WARN, "power: step b: the session record was not written: %s", kstrerror(e));
+    }
+    kmfree(rec);
+    klog(KLOG_INFO, "power: step b: %d apps saved (%u ms) and closed, %d other programs ended (%d killed), in %u ms",
+         napps, (unsigned)tprep, nterm, nkill, (unsigned)(clock_ms() - t0));
+    if (stuck_apps || left) {
+        char b[80];
+        ksnprintf(b, sizeof b, "timed out: %d programs would not end", stuck_apps + left);
+        sd_fail('b', b);
+    }
+}
+
+/* ---- steps c, d, e: in a helper task each, with a cap */
+static int sd_flush_disks(void)
+{
+    int rc = 0, n = 0;
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *d = blk_get(i);
+        if (!d || d->parent || !(d->flags & BLK_WRITABLE) || !d->ops || !d->ops->flush)
+            continue;
+        uint64_t t = clock_ms();
+        int r = blk_flush(d);
+        klog(KLOG_INFO, "power: step d: %s write cache flushed in %u ms%s%s", d->name, (unsigned)(clock_ms() - t),
+             r ? ": " : "", r ? kstrerror(r) : "");
+        if (r && !rc)
+            rc = r;
+        n++;
+    }
+    if (!n)
+        klog(KLOG_INFO, "power: step d: no disk is written (nothing to flush)");
+    return rc;
+}
+
+static int sd_clean(void)
+{
+    if (sd_disk_root) {
+        char b[128];
+        if (sd_bad[0])
+            ksnprintf(b, sizeof b, "not clean (%s)", sd_bad);
+        else
+            ksnprintf(b, sizeof b, "clean %s", power_reboot_req ? "restart" : "power off");
+        sd_record(b);
+    }
+    int rc = vfs_freeze_all(0);
+    if (rc) {
+        if (sd_disk_root)
+            sd_record("not clean (step e: a file system did not sync)");
+        vfs_freeze_all(1);
+    }
+    return rc;
+}
+
+static void sd_job(void *arg)
+{
+    int i = (int)(uintptr_t)arg;
+    int rc = i == 0 ? vfs_sync() : i == 1 ? sd_flush_disks() : sd_clean();
+    sd_job_rc[i] = rc;
+    sd_job_done[i] = 1;
+}
+
+static void sd_step(int i, uint32_t cap, const char *what)
+{
+    char step = (char)('c' + i), b[80];
+    uint64_t t0 = clock_ms();
+    sd_job_done[i] = 0;
+    sd_job_rc[i] = 0;
+    if (task_spawn("power-step", sd_job, (void *)(uintptr_t)i, 0) < 0)
+        sd_job((void *)(uintptr_t)i);
+    while (!sd_job_done[i] && clock_ms() - t0 < cap)
+        task_sleep_ms(5);
+    uint32_t t = (uint32_t)(clock_ms() - t0);
+    if (!sd_job_done[i]) {
+        ksnprintf(b, sizeof b, "timed out after %u ms (%s)", (unsigned)t, what);
+        sd_fail(step, b);
+        return;
+    }
+    if (sd_job_rc[i]) {
+        ksnprintf(b, sizeof b, "%s failed: %s", what, kstrerror(sd_job_rc[i]));
+        sd_fail(step, b);
+        return;
+    }
+    klog(KLOG_INFO, "power: step %c: %s in %u ms", step, what, (unsigned)t);
+}
+
+void bootslot_shutdown(void) __attribute__((weak));
+static void power_task(void *arg)
+{
+    int reboot = arg != 0;
+    klog(KLOG_NOTICE, "power: %s: the safe shutdown starts", reboot ? "restart" : "power off");
+    if (bootslot_shutdown) bootslot_shutdown();         /* a new core on its try that ran this far confirms */
+    sd_bad[0] = 0;
+    sd_steps_done = sd_black = 0;
+    int shown = intro_shutdown_show(reboot) == 0;
+    uint32_t total = sound_start_shutdown();
+    sd_t0 = clock_ms();
+    int heard = total > 0;
+    if (!heard)
+        total = shown ? SD_QUIET_MS : 0;
+    if (total > SD_MAX_MS)
+        total = SD_MAX_MS;
+    sd_total = total;
+    sd_fade = total < SD_FADE_MS * 3 / 2 ? total * 2 / 3 : SD_FADE_MS;
+    sd_fade_on = shown && task_spawn("power-fade", power_fade_task, 0, 0) >= 0;
+    if (shown)
+        klog(KLOG_INFO, "power: shutdown screen up, the sound ends in %u ms (fade %u)%s", (unsigned)total,
+             (unsigned)sd_fade, heard ? "" : ", no sound");
+
+    sd_disk_root = sd_root_on_disk();
+    sd_step_a();
+    sd_step_b(reboot);
+    sd_step(0, SD_C_MS, "file systems synced");
+    sd_step(1, SD_D_MS, "disk write caches flushed");
+    sd_step(2, SD_E_MS, "file systems clean and read-only");
+    sd_steps_done = 1;
+    uint32_t t = (uint32_t)(clock_ms() - sd_t0);
+    klog(KLOG_NOTICE, "power: steps a-e done at %u ms: %s", (unsigned)t, sd_bad[0] ? "NOT clean" : "clean");
+
+    /* f: only now the backstop, then wait for the sound's end and black */
+    uint32_t left = t < total ? total - t : 0;
+    power_timer = ktimer_start(left + SD_TAIL_MS + SD_SLACK_MS, power_late, 0);
+    while (clock_ms() - sd_t0 < total || (sd_fade_on && !sd_black))
+        task_sleep_ms(10);
+    if (heard)
+        task_sleep_ms(100);                     /* what the codec still holds */
+    if (power_timer)
+        ktimer_cancel(power_timer);
+    power_timer = 0;
+    power_now(reboot);
+    dbg_print("power: power off failed, still running\n");
+    vfs_thaw_all();
+    if (sd_upd_held)
+        upd_leave();
+    sd_upd_held = 0;
+    intro_shutdown_end();
+    power_going = 0;
+}
+
+void power_request(int reboot)
+{
+    if (power_going)
+        return;
+    power_going = 1;
+    power_reboot_req = reboot;
+    fanguard_restore(reboot ? "restart" : "shutdown", 0);
+    if (task_spawn("power", power_task, reboot ? (void *)1 : 0, 0) < 0) {
+        vfs_sync();
+        sd_flush_disks();
+        sound_play_event(SOUND_EV_SHUTDOWN);
+        power_now(reboot);
+        power_going = 0;
+    }
+}
+
+/* the next boot: what the last shutdown left in /var/lib/devios/shutdown (power_init; */
+static void power_last_shutdown(void)
+{
+    if (!sd_root_on_disk()) {
+        klog(KLOG_INFO, "power: last shutdown: not recorded (the root is not a disk that is written)");
+        return;
+    }
+    if (handover_active()) {
+        klog(KLOG_NOTICE, "power: last shutdown: none (a core swap: this core took over the running system)");
+        return;
+    }
+    void *data = 0;
+    size_t len = 0;
+    if (vfs_read_all(SD_RECORD, &data, &len, 1024) || !data) {
+        klog(KLOG_NOTICE, "power: last shutdown: unknown (no record yet)");
+    } else {
+        char b[128];
+        size_t n = len < sizeof b - 1 ? len : sizeof b - 1;
+        memcpy(b, data, n);
+        b[n] = 0;
+        for (size_t i = 0; i < n; i++)
+            if (b[i] == '\n' || b[i] == '\r') { b[i] = 0; break; }
+        if (!strncmp(b, "clean ", 6))
+            klog(KLOG_NOTICE, "power: last shutdown: clean (%s)", b + 6);
+        else if (!strncmp(b, "running", 7))
+            klog(KLOG_WARN, "power: last shutdown: not clean (no shutdown ran: the power was cut, a crash, a panic or a forced restart)");
+        else
+            klog(KLOG_WARN, "power: last shutdown: %s", b);
+    }
+    kmfree(data);
+    sd_record("running");
+    vfs_sync();
+}
+
+/* ---- the power button and `poweroff` ----
+ * ACPI's fixed-feature power button: the chipset sets PWRBTN_STS (bit 8 of
+ * the PM1 status register) when it is pressed.  A poller looks every
+ * 100 ms, clears the bit and calls power_request(0).  The bit is cleared at
+ * start-up first (the press that turned the machine on); if it will not
+ * clear, or the FADT says the button is a control-method one, there is no
+ * button.  QEMU sets the bit only while PWRBTN_EN is set, so in a virtual
+ * machine the enable bit is set too (its SCI, IRQ 9, stays masked); on real
+ * hardware the enable bits stay as the firmware left them. */
+static uint16_t pm1_sts;
+static uint64_t button_next;
+
+static int power_poll(void *arg)
+{
+    (void)arg;
+    uint64_t now = clock_ms();
+    if (!pm1_sts || now < button_next)
+        return 0;
+    button_next = now + 100;
+    if (!(inw(pm1_sts) & 0x100))
+        return 0;
+    outw(pm1_sts, 0x100);
+    klog(KLOG_NOTICE, "power: the power button");
+    power_request(0);
+    return 0;
+}
+
+static int poweroff_main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    power_request(0);
+    return 0;
+}
+
+static const struct proc_prog poweroff_prog = {
+    "poweroff", poweroff_main, "save the files and turn the computer off",
+    "Usage: poweroff\nThe safe shutdown: the apps save and close, the disks are synced, flushed\nand left clean, with the shutdown screen and sound; then ACPI S5.\n"
+};
+
+void power_init(void)
+{
+    power_last_shutdown();
+    proc_register(&poweroff_prog);
+    kloop_add("power", power_poll, 0);
+    const volatile uint8_t *facp = find_table("FACP");
+    if (!facp || rd32(facp + 4) < 116) return;
+    uint32_t evt = rd32(facp + 56), flags = rd32(facp + 112);
+    uint8_t len = facp[88];
+    if (!evt || evt > 0xFFFF || len < 4 || (flags & (1u << 4))) {
+        klog(KLOG_INFO, "power: no fixed power button (PM1 events %x, flags %x)", evt, flags);
+        return;
+    }
+    uint16_t sts = (uint16_t)evt, en = (uint16_t)(evt + len / 2);
+    outw(sts, 0x100);
+    if (inw(sts) & 0x100) {
+        klog(KLOG_INFO, "power: the power button's status will not clear; no button");
+        return;
+    }
+    uint32_t a, b, c, d;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (c & (1u << 31))
+        outw(en, (uint16_t)(inw(en) | 0x100));
+    pm1_sts = sts;
+    klog(KLOG_INFO, "power: power button at port %x%s", (unsigned)sts, c & (1u << 31) ? " (enabled: virtual machine)" : "");
+}

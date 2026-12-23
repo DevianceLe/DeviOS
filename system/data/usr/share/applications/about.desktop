@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=About DeviOS
+Comment=The build, the processors, the memory and the screen
+Exec=/usr/bin/dv-about
+Icon=info
+Categories=System;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

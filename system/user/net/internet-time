@@ -1,0 +1,15 @@
+#!/bin/sh
+# internet-time install|remove -- Internet Time (dv-ntp, ntpdate): sets the clock from a time server
+from=/usr/share/optional/net-time/usr/bin
+case "$1" in
+install)
+    for f in ntpdate dv-ntp; do
+        cp $from/$f /tmp/$f.new && chmod 755 /tmp/$f.new && mv /tmp/$f.new /usr/bin/$f || exit 1
+    done
+    echo "Internet Time is installed. It sets the clock within a few seconds." ;;
+remove)
+    rm -f /usr/bin/dv-ntp /usr/bin/ntpdate && echo "Internet Time is removed." ;;
+*)
+    if [ -e /usr/bin/dv-ntp ]; then echo "Internet Time is installed."; else echo "Internet Time is not installed."; fi
+    echo "usage: internet-time install|remove" ;;
+esac
