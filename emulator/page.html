@@ -57,9 +57,12 @@ cv.addEventListener('pointermove', (e) => mouse(e)); cv.addEventListener('pointe
 cv.addEventListener('contextmenu', (e) => e.preventDefault()); let roll = 0; cv.addEventListener('wheel', (e) => { roll += e.deltaMode ? Math.sign(e.deltaY) * 60 : e.deltaY; const n = Math.trunc(roll / 60); if (n) { roll -= n * 60; mouse(e, Math.max(-3, Math.min(3, n))); } e.preventDefault(); }, { passive: false });
 /* keyboards that send characters without a key position (phones, remote control) */
 const NAMES = { ' ': 'Space', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', ';': 'Semicolon', "'": 'Quote', '`': 'Backquote', '\\': 'Backslash', ',': 'Comma', '.': 'Period', '/': 'Slash' }, SHIFTED = { '_': '-', '+': '=', '{': '[', '}': ']', ':': ';', '"': "'", '~': '`', '|': '\\', '<': ',', '>': '.', '?': '/', '!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0' };
+/* typed text goes in small portions: DeviOS keeps 512 key events, and a long paste would be more than that at once */
+const tq = []; let tt = 0;
+const pump = () => { for (let i = 0; i < 40 && tq.length; i++) wk.postMessage(tq.shift()); tt = setTimeout(() => { tt = 0; if (tq.length) pump(); }, 20); };
 const typeChar = (ch) => { let up = false; if (SHIFTED[ch]) { ch = SHIFTED[ch]; up = true; } else if (/[A-Z]/.test(ch)) up = true;
   const c = /[a-z]/i.test(ch) ? 'Key' + ch.toUpperCase() : /[0-9]/.test(ch) ? 'Digit' + ch : ch === '\n' ? 'Enter' : NAMES[ch]; if (!c) return;
-  if (up) wk.postMessage({ key: 'ShiftLeft', down: true }); wk.postMessage({ key: c, down: true }); wk.postMessage({ key: c, down: false }); if (up) wk.postMessage({ key: 'ShiftLeft', down: false }); };
+  if (up) tq.push({ key: 'ShiftLeft', down: true }); tq.push({ key: c, down: true }, { key: c, down: false }); if (up) tq.push({ key: 'ShiftLeft', down: false }); if (!tt) pump(); };
 addEventListener('paste', (e) => { release(); for (const ch of (e.clipboardData.getData('text') || '').slice(0, 2000)) typeChar(ch); e.preventDefault(); });
 const key = (e, down) => { if (e.code === 'F11') return; if (!e.code) { if (down && e.key && e.key.length === 1) { typeChar(e.key); e.preventDefault(); } return; } if (e.ctrlKey && e.shiftKey && e.code === 'KeyV') return; if (down) held.add(e.code); else held.delete(e.code); wk.postMessage({ key: e.code, down }); e.preventDefault(); };
 cv.addEventListener('keydown', (e) => key(e, true)); cv.addEventListener('keyup', (e) => key(e, false));

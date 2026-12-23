@@ -2330,7 +2330,8 @@ static void key_event(const struct input_key *k)
     }
 
     if ((k->code == KEY_E || k->code == KEY_S) && (mods & MOD_CTRL) && (mods & MOD_ALT)) {
-        ui_app_launch(k->code == KEY_E ? "editor" : "settings", 0);
+        struct vfs_stat st;
+        if (k->code == KEY_E || !vfs_stat("/usr/bin/dv-settings", &st)) ui_app_launch(k->code == KEY_E ? "editor" : "settings", 0);
         return;
     }
     if (k->code == KEY_UP && (mods & MOD_GUI)) {
@@ -2344,7 +2345,10 @@ static void key_event(const struct input_key *k)
         else if (w) wm_minimize(w);
         return;
     }
-    if (k->code == KEY_F1 && !(mods & (MOD_CTRL | MOD_ALT | MOD_SHIFT)) && !wl_own_f1(wm_focused())) { wm_build_requested = 1; return; }
+    if (k->code == KEY_F1 && !(mods & (MOD_CTRL | MOD_ALT | MOD_SHIFT)) && !wl_own_f1(wm_focused())) {
+        struct vfs_stat st;
+        if (!vfs_stat("/usr/bin/cc", &st)) { wm_build_requested = 1; return; }    /* without the compiler F1 is a key like others */
+    }
     if (ui_menu_open_any() && ui_menu_route_key(k)) return;
     if (start_menu_open() && start_menu_key(k)) return;
     struct ui_window *w = wm_focused();

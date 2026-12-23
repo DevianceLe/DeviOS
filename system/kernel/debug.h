@@ -25,7 +25,7 @@
  * (NMI); "kernel: PANIC: <what happened>" and the full report go to the log;
  * the panic screen is drawn straight into the framebuffer (no WM, no heap,
  * report); net_panic_flush() sends the rest of the log to the PC; after
- * `panic.reboot_s` seconds (default 5; "panic=hold" never) power_reboot().
+ * `panic.reboot_s` seconds (default 30; "panic=hold" never) power_reboot().
  * A ring-3 fault that the kernel contains is NOT a panic. */
 #ifndef DEBUG_H
 #define DEBUG_H

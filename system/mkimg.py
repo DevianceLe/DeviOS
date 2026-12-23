@@ -24,7 +24,10 @@ COMMANDS = {'term': 'base64 basename cat chmod clear cmp comm cp cut date df dif
 for d in COMMANDS:
     for f in COMMANDS[d].split(): put('/usr/bin/' + f, f'user/{d}/cmd-stub', mode=0o755)
 for f in 'about browser dvcomp dvshell editor files terminal'.split(): put(f'/usr/share/applications/{f}.desktop', f'data/usr/share/applications/{f}.desktop')
-for f in 'group hostname passwd profile shells motd'.split(): put('/etc/' + f, 'data/etc/' + f)
+for f in 'group hostname profile motd'.split(): put('/etc/' + f, 'data/etc/' + f)
+put('/etc/passwd', text=open('data/etc/passwd').read().replace('/bin/bash', '/bin/dvsh'))        # bash is not on this disk
+put('/etc/shells', text='/bin/sh\n/bin/dvsh\n')
+put('/usr/bin/file', 'user/term/cmd-stub', mode=0o755)
 put('/usr/share/fonts/devios-ui.dvf', 'data/usr/share/fonts/devios-ui.dvf'); put('/usr/share/icons/devios-ui.dvi', 'data/usr/share/icons/devios-ui.dvi')
 put('/etc/ssl/certs/ca-certificates.crt', 'data/etc/ssl/certs/ca-certificates.crt')
 for d, _, fs in os.walk('data/usr/share/www'):
@@ -37,7 +40,7 @@ OPT = '/usr/share/optional/net-time/usr/bin/'       # not installed: `internet-t
 put('/usr/bin/internet-time', 'user/net/internet-time', mode=0o755)
 put(OPT + 'dv-ntp', 'build/apps/dv-ntp', mode=0o755); put(OPT + 'ntpdate', 'user/net/ntpdate', mode=0o755)
 put('/etc/devios-release', text='build=web2mb\nnumber=253\n')
-put('/etc/devios/cmdline', text=os.environ.get('WEB_CMDLINE', 'loglevel=6 sound=0 vm.reserve_mb=32') + '\n')
+put('/etc/devios/cmdline', text=os.environ.get('WEB_CMDLINE', 'loglevel=6') + '\n')
 put('/README.txt', text='DeviOS, the browser edition.\n\nThis is the real system: the same kernel, desktop and apps as on a PC,\nrunning inside a web page. Nothing is saved when the page closes.\n')
 if len(sys.argv) > 2: shutil.copytree(sys.argv[2], st, dirs_exist_ok=True)
 img = out + '/disk.img'

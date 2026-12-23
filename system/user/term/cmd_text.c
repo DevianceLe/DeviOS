@@ -969,7 +969,7 @@ static int sed_compile(struct sedp *sp, const char *s)
         }
         sp->n++;
         while (*s == ' ' || *s == '\t') s++;
-        if (*s == '}') continue;
+        if (*s == '}' || c->cmd == '{') continue;           /* {N;P} needs no ; after the { */
         if (*s && *s != ';' && *s != '\n') return -1;
     }
     return depth ? -1 : 0;
@@ -1034,12 +1034,17 @@ static int sed_run(struct sedp *sp, int quiet, int fd, struct bw *w, long *linen
     long l;
     int had_nl, quit = 0;
     l = lr_get(&r, &had_nl);
+    long nl = -1;
+    int again = 0;                                      /* D left lines behind: the next round reads nothing */
     while (l >= 0 && !quit) {
-        ps.n = 0;
-        sb_add(&ps, r.line, (int)l);
-        if (!ps.s) { sb_ch(&ps, 0); ps.n = 0; }
-        (*lineno)++;
-        long nl = lr_get(&r, &had_nl);
+        if (!again) {
+            ps.n = 0;
+            sb_add(&ps, r.line, (int)l);
+            if (!ps.s) { sb_ch(&ps, 0); ps.n = 0; }
+            (*lineno)++;
+            nl = lr_get(&r, &had_nl);
+        }
+        again = 0;
         int last = nl < 0 && lastfile;
         struct sbuf append = {0};
         int deleted = 0, did = 0;
@@ -1093,13 +1098,13 @@ static int sed_run(struct sedp *sp, int quiet, int fd, struct bw *w, long *linen
                 break;
             case 'D': {
                 char *e = memchr(ps.s, '\n', (size_t)ps.n);
-                if (!e) { deleted = 1; i = sp->n; break; }
+                if (e) { int k = (int)(e - ps.s) + 1; ps.n -= k; memmove(ps.s, e + 1, (size_t)ps.n); again = 1; }
                 deleted = 1; i = sp->n; break; }
             }
         }
         if (!deleted && !quiet) { bw_put(w, ps.s, (size_t)ps.n); if (nl >= 0 || had_nl || quit) bw_ch(w, '\n'); else bw_ch(w, '\n'); }
         if (append.s) { bw_put(w, append.s, (size_t)append.n); kmfree(append.s); }
-        l = nl;
+        if (!again) l = nl;
         if (cmd_intr()) { quit = 2; break; }
     }
     kmfree(ps.s);

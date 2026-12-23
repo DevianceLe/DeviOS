@@ -358,7 +358,7 @@ static int stty_main(int argc, char **argv)
     p_winsize(0, &rows, &cols);
     if (argc == 1 || !strcmp(argv[1], "-a")) {
         p_printf("speed 38400 baud; rows %d; columns %d; line = 0;\n%sicanon %secho %sisig %sicrnl %sonlcr min = %u; time = %u;\n", rows, cols,
-                 "", t.flags & P_ICANON ? "" : "-", t.flags & P_ECHO ? "" : "-", t.flags & P_ISIG ? "" : "-",
+                 t.flags & P_ICANON ? "" : "-", t.flags & P_ECHO ? "" : "-", t.flags & P_ISIG ? "" : "-",
                  t.flags & P_ICRNL ? "" : "-", t.flags & P_ONLCR ? "" : "-", t.vmin, t.vtime);
         (void)0;
         return 0;

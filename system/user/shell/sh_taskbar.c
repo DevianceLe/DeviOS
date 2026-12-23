@@ -727,7 +727,8 @@ static void sm_paint(void)
         add_item(5, -1, W - 20 - 212 - 8 - 90, H - 50, 212, 36);
         add_item(6, -1, W - 20 - 90, H - 50, 90, 36);
     } else {
-        add_item(4, -1, W - 20 - 2 * 116 - 8 - 34, H - 50, 30, 36);
+        struct vfs_stat st;
+        if (!vfs_stat("/usr/bin/dv-recovery", &st)) add_item(4, -1, W - 20 - 2 * 116 - 8 - 34, H - 50, 30, 36);
         add_item(2, -1, W - 20 - 2 * 116 - 8, H - 50, 116, 36);
         add_item(3, -1, W - 20 - 116, H - 50, 116, 36);
     }

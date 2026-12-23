@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Terminal
-Comment=The Unix terminal, with a shell, tabs and the system's commands
+Comment=The Unix terminal, with a shell and the system's commands
 Exec=/usr/bin/dv-term
 Categories=System;
 X-DeviOS-Builtin=terminal

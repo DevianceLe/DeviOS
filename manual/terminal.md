@@ -121,8 +121,7 @@ echo ${f##*/} ${f%.gz} ${#f}      # photo.tar.gz /tmp/photo.tar 17
 | Wait for a job | `wait`, `wait %1` |
 | End a job | `kill %1` |
 
-A shell can have 32 jobs with 16 processes each. Use `kill %1` only at the prompt: in a script it ends the script itself. Use
-`kill $!` there.
+A shell can have 32 jobs with 16 processes each. `kill %1` works in scripts too.
 
 ## Editing the command line
 
@@ -293,7 +292,9 @@ In the tables below, `...` means one or more. Without a FILE, or with `-`, text 
 | `-newer FILE` | Changed after FILE |
 | `-print` | Prints the path. This is the default |
 | `-exec COMMAND {} \;` | Runs a command for each file |
-| `-delete` | Deletes files. Folders stay, because they are visited before what is in them |
+| `-delete` | Deletes files and empty folders, what is inside a folder first |
+| `-depth` | What is inside a folder comes before the folder |
+| `-xdev` | Stays on one file system |
 | `!`, `-not`, `-o`, `-a`, `( )` | Not, or, and, group |
 
 ```sh
@@ -347,10 +348,11 @@ with or without file names, `-e PATTERN` a pattern (also several).
 | `a`, `i`, `c` | Add after, add before, change |
 | `y/abc/xyz/` | Replace characters |
 | `h`, `H`, `g`, `G`, `x` | Copy to and from the hold space, swap |
-| `n`, `N`, `P` | Next line, join the next line, print the first line |
+| `n`, `N` | Next line, join the next line |
+| `P`, `D` | Print or delete up to the first line break. After `D` the script starts again with the rest |
 | `{ }`, `!` | Group, not |
 
-Addresses are line numbers, `$` (the last line), `/PATTERN/`, and ranges such as `2,5`. `D` works like `d`. There are no labels or jumps.
+Addresses are line numbers, `$` (the last line), `/PATTERN/`, and ranges such as `2,5`. There are no labels or jumps.
 
 ```sh
 sed -n '/^alias/p' /etc/profile
@@ -454,8 +456,6 @@ These are inside the kernel. It lists them in `/bin`.
 
 ## Differences from other systems
 
-- `/etc/passwd` names `/bin/bash`, and `/bin/bash` is a link, but there is no bash. Use `sh`.
-- `file` works, but `which file` and `type file` don't find it: it has no stub in `/usr/bin`.
-- `mv` of a folder to another file system (for example from `/home` to `/tmp`) copies it and leaves the original.
+- There is no bash: `/bin/bash` is a link to nothing. Use `sh`.
 - Not included: `curl`, `wget`, `vi`, `nano`, `cal`, `who`, `top`, `tar`, `gzip`, and a C compiler.
 - There is no `reboot` command. Use the start menu.

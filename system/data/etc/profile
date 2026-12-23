@@ -1,5 +1,5 @@
 # /etc/profile -- read by every login shell: bash (the Terminal), and the
-# built-in shell dvsh (the Rescue Terminal, the COM2 console).  Keep it POSIX.
+# built-in shell dvsh.  Keep it POSIX.
 export PATH=/bin:/usr/bin
 export HOME="${HOME:-/home/user}" USER="${USER:-user}" LOGNAME="${LOGNAME:-user}"
 export SHELL="${SHELL:-/bin/sh}" PAGER=more EDITOR=edit

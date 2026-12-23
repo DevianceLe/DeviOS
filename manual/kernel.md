@@ -171,8 +171,8 @@ A driver also has `.npci`, `.pci`, `.probe` and `.remove`. [e1000.c](../system/k
 event, with USB key codes. It holds the keyboard layout (only `us`) and repeats held keys: after 500 ms, 25 times a second,
 unless `/etc/devios/input.conf` says otherwise.
 
-The queue has room for 512 events. A letter needs two, a capital four. Text that is pasted faster than the desktop reads gets
-lost there.
+The queue has room for 512 events. A letter needs two, a capital four. The web page sends pasted text in small
+portions, so that it fits.
 
 [devin.c](../system/kernel/devin.c) passes the events to the compositor through `/dev/input`.
 
@@ -245,14 +245,13 @@ does it too. Run `make clean` again before you build a normal kernel.
 The kernel reads options from `/etc/devios/cmdline` on the disk. [mkimg.py](../system/mkimg.py) writes that file; its content is
 
 ```
-loglevel=6 sound=0 vm.reserve_mb=32
+loglevel=6
 ```
 
 unless you set `WEB_CMDLINE` when you build: see [building.md](building.md#kernel-options).
 
 > **The file is read when the desktop is already up.** Options that are needed earlier have no effect from there. On other machines
 > the kernel can get its options from the start, through QEMU's `fw_cfg` entry `opt/devios/cmdline`. The emulator doesn't have that.
-> In the shipped line above only `loglevel` does something: `vm.reserve_mb` comes too late, and nothing reads `sound`.
 
 `cat /proc/cmdline` shows the options.
 

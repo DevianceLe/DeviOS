@@ -34,8 +34,7 @@ The page takes options in its address, for the screen size and the memory: see
 ### Copy and paste
 
 - **Into DeviOS:** Ctrl+Shift+V types the text from your computer's clipboard, up to 2000 characters, as if you typed it on a
-  US keyboard. Other characters are skipped. A long text arrives faster than DeviOS takes it, and part of it can get
-  lost. Up to about 100 characters at a time is safe.
+  US keyboard. Other characters are skipped. A long text takes a few seconds.
 - **Inside DeviOS:** apps share one clipboard. Ctrl+C, Ctrl+X and Ctrl+V work in text fields and in Editor. Terminal uses
   Ctrl+Shift+C and Shift+Insert.
 - **Out of DeviOS:** not possible.
@@ -50,7 +49,6 @@ Right-click the empty desktop for a menu:
 |---|---|
 | Open Files | Opens Files |
 | Light theme / Dark theme | Switches the theme |
-| Widget gallery | Not in this edition: shows "not installed" |
 | About DeviOS | Opens the About window |
 
 The small text at the top right shows the build, frames per second, processor and memory use, the time since the start, and
@@ -64,8 +62,7 @@ that key for itself, use the button.
 - Type to search the apps. Enter opens the selected one.
 - **Pinned** has the most used apps, **All apps** has every app by category.
 - The arrow keys, Page Up, Page Down, Home and End move. Esc closes the menu.
-- At the bottom: **Restart**, **Shut down**, and an arrow that shows **Restart into Recovery**. Recovery is not available here,
-  so that button only restarts.
+- At the bottom: **Restart** and **Shut down**.
 
 ## Taskbar
 
@@ -111,9 +108,6 @@ In windows with buttons and fields:
 | Enter | The main button of a dialog |
 | Esc | Closes a dialog or a menu |
 
-F1 starts a build of `/hello.c` with a C compiler. Neither is on this disk, so it only shows a "Build finished" message with an
-error.
-
 Your own computer or browser may catch some of these first. Alt+Tab and Alt+F4 usually go to your own desktop. F11 always goes
 to the browser.
 
@@ -125,10 +119,10 @@ Files shows one folder at a time. The sidebar has shortcuts:
 |---|---|
 | Home | `/home/user` |
 | Computer | `/` |
-| Pictures | `/pictures` (not on this disk) |
-| Wallpapers | `/usr/share/wallpapers` (not on this disk) |
 | Temporary | `/tmp` |
 | Trash | `/home/user/.trash` |
+
+If you make a folder `/pictures` or `/usr/share/wallpapers`, new Files windows show it here too.
 
 | Action | Menu | Keys |
 |---|---|---|
@@ -304,7 +298,5 @@ back. It comes by itself when the desktop doesn't start. Shift+Page Up and Shift
 [kernel.md](kernel.md#the-panic-screen).
 
 **"Memory is low".** Close an app. Each open window needs a few megabytes. You can also give DeviOS more memory with `?ram=1024`.
-
-**Typed letters are missing.** You typed or pasted faster than DeviOS could take it. Paste shorter pieces.
 
 **A key does nothing.** Click the screen first. If it still does nothing, your browser or your computer uses that key itself.

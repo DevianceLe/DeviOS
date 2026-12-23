@@ -402,7 +402,7 @@ int ui_open_url(const char *url);                    /* by scheme */
 #define UI_C_COUNT       14
 struct ui_theme {
     int      dark;           /* 1 = "Dusk" (dark, default), 0 = "Lilac" (light) */
-    ui_color accent;         /* default UI_HEX(0xA855D8), orchid */
+    ui_color accent;         /* default: teal */
     char     wallpaper[128]; /* a file path, or "" for the built-in wallpaper */
     int      animations;     /* 1 = window and menu animations on */
 };

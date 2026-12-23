@@ -1,7 +1,7 @@
 /* devices.js -- the chips of the machine (machine.js): 8259 interrupt
  * controllers, 8254 timer, CMOS clock, 8042 keyboard and mouse, COM1, PCI
- * with an Intel e1000 network card.  No ACPI and no local APIC: with neither,
- * DeviOS runs on one processor with the 8259s. */
+ * with an Intel e1000 network card.  No local APIC: DeviOS runs on one
+ * processor with the 8259s.  The ACPI tables are machine.js's. */
 'use strict';
 
 const PIT_HZ = 1193182;

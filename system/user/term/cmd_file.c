@@ -310,11 +310,21 @@ static int copy_file(const char *src, const char *dst, const struct vfs_stat *st
     if (!e && preserve && !p_abspath(dst, abs, sizeof abs)) { vfs_chmod(abs, st->mode & 07777); vfs_utime(abs, st->mtime); }
     return e;
 }
-struct cpo { int r, i, f, v, p, n; };
+struct cpo { int r, i, f, v, p, n, l; };      /* l: a link stays a link */
 static int cp_one(const char *src, const char *dst, struct cpo *o)
 {
     struct vfs_stat st, dt;
-    int e = p_stat(src, &st);
+    int e;
+    if (o->l && !p_lstat(src, &st) && S_ISLNK(st.mode)) {
+        char sabs[VFS_PATH_MAX], dabs[VFS_PATH_MAX], to[VFS_PATH_MAX];
+        p_abspath(src, sabs, sizeof sabs);
+        p_abspath(dst, dabs, sizeof dabs);
+        ssize_t k = vfs_readlink(sabs, to, sizeof to - 1);
+        if (k >= 0) { to[k] = 0; if (!p_lstat(dst, &dt) && !S_ISDIR(dt.mode)) vfs_unlink(dabs); k = vfs_symlink(to, dabs); }
+        if (k < 0) { p_dprintf(2, "cp: cannot create symbolic link '%s': %s\n", dst, kstrerror((int)k)); return 1; }
+        return 0;
+    }
+    e = p_stat(src, &st);
     if (e) { p_dprintf(2, "cp: cannot stat '%s': %s\n", src, kstrerror(e)); return 1; }
     if (S_ISDIR(st.mode)) {
         if (!o->r) { p_dprintf(2, "cp: -r not specified; omitting directory '%s'\n", src); return 1; }
@@ -352,6 +362,7 @@ static int cp_one(const char *src, const char *dst, struct cpo *o)
     if (o->v) p_printf("'%s' -> '%s'\n", src, dst);
     return 0;
 }
+static int rm_one(const char *path, int rec, int force, int inter, int verbose);
 static int cp_mv(int argc, char **argv, int mv)
 {
     struct cpo co = {0};
@@ -395,9 +406,8 @@ static int cp_mv(int argc, char **argv, int mv)
         p_abspath(target, b, sizeof b);
         e = vfs_rename(a, b);
         if (e == -EXDEV) {
-            co.r = 1;
-            e = cp_one(argv[i], target, &co) ? -EIO : 0;
-            if (!e) { char *av[] = { "rm", "-rf", argv[i], 0 }; (void)av; vfs_unlink(a); }
+            struct cpo all = { .r = 1, .p = 1, .l = 1 };            /* another file system: copy all of it, then remove it here */
+            e = cp_one(argv[i], target, &all) || rm_one(argv[i], 1, 0, 0, 0) ? -EIO : 0;
         }
         if (e) { p_dprintf(2, "mv: cannot move '%s' to '%s': %s\n", argv[i], target, kstrerror(e)); rc = 1; continue; }
         if (co.v) p_printf("renamed '%s' -> '%s'\n", argv[i], target);
@@ -848,7 +858,7 @@ static int pwd_main(int argc, char **argv) { (void)argc; (void)argv; char t[VFS_
 /* ---------------------------------------------------------------- find */
 enum { F_NAME = 1, F_INAME, F_TYPE, F_SIZE, F_NEWER, F_EXEC, F_PRINT, F_NOT, F_OR, F_AND, F_TRUE, F_LP, F_RP, F_DELETE };
 struct fexpr { int op; const char *arg; char **cmd; int ncmd; int64_t num; int cmpm; int64_t mt; };
-struct fctx { struct fexpr *e; int n; int maxd, mind; int printed_any; int rc; };
+struct fctx { struct fexpr *e; int n, inside_first, xdev; uint64_t dev; int maxd, mind; int printed_any; int rc; };
 static int f_eval(struct fctx *c, int *i, const char *path, struct vfs_stat *st);
 static int f_prim(struct fctx *c, int *i, const char *path, struct vfs_stat *st)
 {
@@ -871,7 +881,12 @@ static int f_prim(struct fctx *c, int *i, const char *path, struct vfs_stat *st)
         return e->cmpm < 0 ? units < e->num : e->cmpm > 0 ? units > e->num : units == e->num; }
     case F_NEWER: return st->mtime > e->mt;
     case F_PRINT: p_printf("%s\n", path); c->printed_any = 1; return 1;
-    case F_DELETE: { char abs[VFS_PATH_MAX]; p_abspath(path, abs, sizeof abs); return S_ISDIR(st->mode) ? !vfs_rmdir(abs) : !vfs_unlink(abs); }
+    case F_DELETE: { char abs[VFS_PATH_MAX]; p_abspath(path, abs, sizeof abs);
+        c->printed_any = 1;
+        if (!strcmp(path, ".")) return 1;
+        int e2 = S_ISDIR(st->mode) ? vfs_rmdir(abs) : vfs_unlink(abs);
+        if (e2) { p_dprintf(2, "find: cannot delete '%s': %s\n", path, kstrerror(e2)); c->rc = 1; }
+        return !e2; }
     case F_EXEC: {
         c->printed_any = 1;
         char **av = kmalloc(sizeof(char *) * (size_t)(e->ncmd + 1));
@@ -934,32 +949,39 @@ static int f_eval(struct fctx *c, int *i, const char *path, struct vfs_stat *st)
     }
     return r;
 }
+static void f_test(struct fctx *c, const char *path, int depth, struct vfs_stat *st)
+{
+    if (depth < c->mind) return;
+    int i = 0, saved = c->printed_any;
+    c->printed_any = 0;
+    int r = c->n ? f_eval(c, &i, path, st) : 1;
+    if (r && !c->printed_any) p_printf("%s\n", path);
+    c->printed_any = saved;
+}
 static void f_walk(struct fctx *c, const char *path, int depth)
 {
     struct vfs_stat st;
     if (p_lstat(path, &st)) { p_dprintf(2, "find: '%s': No such file or directory\n", path); c->rc = 1; return; }
-    if (depth >= c->mind) {
-        int i = 0, saved = c->printed_any;
-        c->printed_any = 0;
-        int r = c->n ? f_eval(c, &i, path, &st) : 1;
-        if (r && !c->printed_any) p_printf("%s\n", path);
-        c->printed_any = saved;
-    }
-    if (S_ISDIR(st.mode) && (c->maxd < 0 || depth < c->maxd)) {
+    if (!depth) c->dev = st.dev;
+    if (!c->inside_first) f_test(c, path, depth, &st);
+    if (S_ISDIR(st.mode) && (c->maxd < 0 || depth < c->maxd) && !(c->xdev && st.dev != c->dev)) {
         char abs[VFS_PATH_MAX];
         int err;
         p_abspath(path, abs, sizeof abs);
         vfs_file *d = vfs_open(abs, O_RDONLY | O_DIRECTORY, 0, &err);
         struct vfs_dirent de;
-        while (d && vfs_readdir(d, &de) == 1) {
-            if (!strcmp(de.name, ".") || !strcmp(de.name, "..")) continue;
-            char sub[VFS_PATH_MAX];
-            join(sub, sizeof sub, path, de.name);
-            f_walk(c, sub, depth + 1);
-            if (p_signal_pending()) break;
-        }
+        struct sbuf names = {0};                        /* all of them first: the folder may change under us (-delete, -exec rm) */
+        while (d && vfs_readdir(d, &de) == 1)
+            if (strcmp(de.name, ".") && strcmp(de.name, "..")) sb_add(&names, de.name, (int)strlen(de.name) + 1);
         if (d) vfs_close(d);
+        for (int k = 0; k < names.n && !p_signal_pending(); k += (int)strlen(names.s + k) + 1) {
+            char sub[VFS_PATH_MAX];
+            join(sub, sizeof sub, path, names.s + k);
+            f_walk(c, sub, depth + 1);
+        }
+        kmfree(names.s);
     }
+    if (c->inside_first && !p_signal_pending()) f_test(c, path, depth, &st);
 }
 static int find_main(int argc, char **argv)
 {
@@ -987,7 +1009,7 @@ static int find_main(int argc, char **argv)
             }
             if (e->op == F_NEWER) { struct vfs_stat st; if (p_stat(e->arg, &st)) { p_dprintf(2, "find: '%s': No such file or directory\n", e->arg); return 1; } e->mt = st.mtime; }
         } else if (!strcmp(a, "-print")) { e->op = F_PRINT; has_action = 1; }
-        else if (!strcmp(a, "-delete")) { e->op = F_DELETE; has_action = 1; }
+        else if (!strcmp(a, "-delete")) { e->op = F_DELETE; has_action = 1; c.inside_first = 1; }
         else if (!strcmp(a, "-exec")) {
             e->op = F_EXEC;
             e->cmd = argv + k + 1;
@@ -1003,7 +1025,9 @@ static int find_main(int argc, char **argv)
         else if (!strcmp(a, "-a") || !strcmp(a, "-and")) e->op = F_AND;
         else if (!strcmp(a, "(")) e->op = F_LP;
         else if (!strcmp(a, ")")) e->op = F_RP;
-        else if (!strcmp(a, "-print0") || !strcmp(a, "-depth") || !strcmp(a, "-xdev")) continue;
+        else if (!strcmp(a, "-depth")) { c.inside_first = 1; continue; }
+        else if (!strcmp(a, "-xdev") || !strcmp(a, "-mount")) { c.xdev = 1; continue; }
+        else if (!strcmp(a, "-print0")) continue;
         else { p_dprintf(2, "find: unknown predicate '%s'\n", a); return 1; }
         c.n++;
     }

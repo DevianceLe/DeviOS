@@ -142,6 +142,8 @@ static void places_fill(struct files *f)
     static const int icons[] = { UI_ICON_HOME, UI_ICON_DISK, UI_ICON_IMAGE, UI_ICON_IMAGE, UI_ICON_FOLDER, ICON_X_TRASH };
     f->nplaces = 0;
     for (int i = 0; i < 6; i++) {
+        struct vfs_stat st;
+        if ((i == 2 || i == 3) && vfs_stat(paths[i], &st)) continue;     /* not every disk has them */
         ui_list_add(f->places, names[i], icons[i]);
         strlcpy(f->place_path[f->nplaces++], paths[i], sizeof f->place_path[0]);
     }

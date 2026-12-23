@@ -1638,6 +1638,8 @@ int proc_alloc_pid(void) { return next_pid++; }
 void proc_set_ux(struct proc *p, struct uproc *up) { p->ux = up; if (!up) p->ux_fork = 0; }
 struct uproc *proc_ux(struct proc *p) { return p ? p->ux : 0; }
 struct proc *proc_cur(void) { return cur(); }
+struct tty *proc_ctty(void) { struct proc *p = cur(); return p ? p->ctty : 0; }      /* the caller's terminal, or 0 */
+void proc_set_ctty(struct tty *t) { struct proc *p = cur(); if (p) p->ctty = t; }
 int proc_pid(struct proc *p) { return p->pid; }
 int proc_ppid(struct proc *p) { return p->ppid; }
 const char *proc_name(struct proc *p) { return p->name; }

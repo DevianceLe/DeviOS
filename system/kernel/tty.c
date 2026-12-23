@@ -231,6 +231,8 @@ static ssize_t tty_write(struct tty *t, const char *buf, size_t n)
 
 /* ------------------------------------------------------- the VFS node */
 static struct tty *ctty_of_caller(void);
+struct tty *proc_ctty(void);                    /* proc.c */
+void proc_set_ctty(struct tty *t);
 static struct tty *node_tty(void *ctx) { return ctx ? (struct tty *)ctx : ctty_of_caller(); }
 static int n_open(void *ctx, int flags)
 {
@@ -269,6 +271,12 @@ static ssize_t n_write(void *ctx, const void *buf, size_t n, uint64_t off, int f
 }
 static int n_ioctl(void *ctx, uint32_t req, void *arg)
 {
+    if (!ctx && req == TTY_IOC_GET) {           /* a /dev/tty asked which terminal it is: ctty_of_caller asks this very question */
+        struct tty *own = proc_ctty();
+        if (!own || !own->used) return -ENOTTY;
+        *(struct tty **)arg = own;
+        return 0;
+    }
     struct tty *t = node_tty(ctx);
     if (!t) return -ENXIO;
     switch (req) {
@@ -284,7 +292,10 @@ static int n_ioctl(void *ctx, uint32_t req, void *arg)
         return 0; }
     case TTY_TIOCGPGRP: *(int *)arg = t->fg_pgid; return 0;
     case TTY_TIOCSPGRP: t->fg_pgid = *(int *)arg; return 0;
-    case TTY_TIOCSCTTY: t->sid = arg ? *(int *)arg : p_getpid(); return 0;   /* 0 = from a Linux program */
+    case TTY_TIOCSCTTY:
+        t->sid = arg ? *(int *)arg : p_getpid();
+        if (!arg) proc_set_ctty(t);
+        return 0;   /* 0 = from a Linux program */
     case TTY_TIOCGWINSZ: *(struct tty_winsize *)arg = t->ws; return 0;
     case TTY_TIOCSWINSZ: tty_set_winsize(t, ((struct tty_winsize *)arg)->rows, ((struct tty_winsize *)arg)->cols); return 0;
     case TTY_IOC_GET: *(struct tty **)arg = t; return 0;
@@ -310,6 +321,8 @@ static const struct vfs_node_ops tty_ops = {
 /* /dev/tty: the caller's controlling terminal, found through an fd it holds */
 static struct tty *ctty_of_caller(void)
 {
+    struct tty *own = proc_ctty();
+    if (own && own->used) return own;
     for (int fd = 0; fd < 3; fd++) {
         vfs_file *f = p_file(fd);
         struct tty *t = 0;

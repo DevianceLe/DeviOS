@@ -153,12 +153,14 @@ static void menu_cb(void *arg, int command, int index)
 static void desk_menu(int x, int y)
 {
     static struct ui_menu_item items[5];
+    struct vfs_stat st;
+    int n = 2;
     items[0] = (struct ui_menu_item){ "Open Files", 1, 0, 0, 0, 0, 0 };
     items[1] = (struct ui_menu_item){ ui_cur_theme.dark ? "Light theme" : "Dark theme", 2, 0, 0, 0, 0, 0 };
-    items[2] = (struct ui_menu_item){ "Widget gallery", 4, 0, 0, 0, 0, 0 };
-    items[3] = (struct ui_menu_item){ 0, 0, 0, 0, 0, 0, 0 };
-    items[4] = (struct ui_menu_item){ "About DeviOS", 3, 0, 0, 0, 0, 0 };
-    sh_menu_popup(x, y, items, 5, "Desktop", menu_cb, 0, 200);
+    if (!vfs_stat("/usr/bin/dv-gallery", &st)) items[n++] = (struct ui_menu_item){ "Widget gallery", 4, 0, 0, 0, 0, 0 };
+    items[n++] = (struct ui_menu_item){ 0, 0, 0, 0, 0, 0, 0 };
+    items[n++] = (struct ui_menu_item){ "About DeviOS", 3, 0, 0, 0, 0, 0 };
+    sh_menu_popup(x, y, items, n, "Desktop", menu_cb, 0, 200);
 }
 
 void desk_mouse(const struct input_event *ev, int x, int y, int clicks)

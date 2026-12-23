@@ -879,6 +879,10 @@ static int kill_main(struct sh *sh, int argc, char **argv)
         if (argv[i][0] == '%') {
             struct sh_job *j = sh ? sh_find_job(sh, argv[i]) : 0;
             if (!j) { p_dprintf(2, "kill: %s: no such job\n", argv[i]); rc = 1; continue; }
+            if (sh && j->pgid == sh->pgid) {            /* no job control (a script): the job is in our own group */
+                for (int k = 0; k < j->npids; k++) if (!j->done[k]) proc_kill(j->pids[k], sig);
+                continue;
+            }
             target = -j->pgid;
         } else {
             char *e;
