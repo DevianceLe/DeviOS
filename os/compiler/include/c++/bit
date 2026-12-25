@@ -1,0 +1,53 @@
+/* <bit> -- looking at bits (C++20; DeviOS's C++ library) */
+#ifndef _CXX_BIT
+#define _CXX_BIT
+
+#include <type_traits>
+
+#ifdef _CXX20
+namespace std {
+
+enum class endian { little = 1234, big = 4321, native = little };
+
+template<class _To, class _From, enable_if_t<sizeof(_To) == sizeof(_From) && is_trivially_copyable_v<_To> && is_trivially_copyable_v<_From>, int> = 0> constexpr _To bit_cast(const _From &__v) noexcept { return __builtin_bit_cast(_To, __v); }
+
+template<class _Tp> using __need_bits = enable_if_t<is_unsigned_v<_Tp> && is_integral_v<_Tp> && !is_same_v<remove_cv_t<_Tp>, bool> && !is_same_v<remove_cv_t<_Tp>, char8_t> && !is_same_v<remove_cv_t<_Tp>, char16_t> && !is_same_v<remove_cv_t<_Tp>, char32_t>, int>;
+template<class _Tp> inline constexpr int __bits_of = sizeof(_Tp) * 8;
+template<class _Tp, __need_bits<_Tp> = 0> constexpr int countl_zero(_Tp __v) noexcept { return __v ? __builtin_clzl(__v) - (64 - __bits_of<_Tp>) : __bits_of<_Tp>; }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr int countl_one(_Tp __v) noexcept { return std::countl_zero(static_cast<_Tp>(~__v)); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr int countr_zero(_Tp __v) noexcept { return __v ? __builtin_ctzl(__v) : __bits_of<_Tp>; }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr int countr_one(_Tp __v) noexcept { return std::countr_zero(static_cast<_Tp>(~__v)); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr int popcount(_Tp __v) noexcept { return __builtin_popcountl(__v); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr int bit_width(_Tp __v) noexcept { return __bits_of<_Tp> - std::countl_zero(__v); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr bool has_single_bit(_Tp __v) noexcept { return __v && !(__v & (__v - 1)); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr _Tp bit_floor(_Tp __v) noexcept { return __v ? static_cast<_Tp>(_Tp(1) << (std::bit_width(__v) - 1)) : _Tp(0); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr _Tp bit_ceil(_Tp __v) noexcept { return __v <= 1 ? _Tp(1) : static_cast<_Tp>(_Tp(1) << std::bit_width(static_cast<_Tp>(__v - 1))); }
+template<class _Tp, __need_bits<_Tp> = 0> constexpr _Tp rotr(_Tp __v, int __n) noexcept;
+template<class _Tp, __need_bits<_Tp> = 0> constexpr _Tp rotl(_Tp __v, int __n) noexcept
+{
+    const int __r = __n % __bits_of<_Tp>;
+    if (__r == 0) return __v;
+    if (__r < 0) return std::rotr(__v, -__r);
+    return static_cast<_Tp>((__v << __r) | (__v >> (__bits_of<_Tp> - __r)));
+}
+template<class _Tp, __need_bits<_Tp>> constexpr _Tp rotr(_Tp __v, int __n) noexcept
+{
+    const int __r = __n % __bits_of<_Tp>;
+    if (__r == 0) return __v;
+    if (__r < 0) return std::rotl(__v, -__r);
+    return static_cast<_Tp>((__v >> __r) | (__v << (__bits_of<_Tp> - __r)));
+}
+#ifdef _CXX23
+template<class _Tp, enable_if_t<is_integral_v<_Tp>, int> = 0> constexpr _Tp byteswap(_Tp __v) noexcept
+{
+    if constexpr (sizeof(_Tp) == 1) return __v;
+    else if constexpr (sizeof(_Tp) == 2) return static_cast<_Tp>(__builtin_bswap16(static_cast<unsigned short>(__v)));
+    else if constexpr (sizeof(_Tp) == 4) return static_cast<_Tp>(__builtin_bswap32(static_cast<unsigned>(__v)));
+    else return static_cast<_Tp>(__builtin_bswap64(static_cast<unsigned long>(__v)));
+}
+#endif
+
+}
+#endif
+
+#endif

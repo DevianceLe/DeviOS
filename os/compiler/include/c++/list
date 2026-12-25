@@ -1,0 +1,313 @@
+/* <list> -- a list that can be walked in both directions (DeviOS's C++ library) */
+#ifndef _CXX_LIST
+#define _CXX_LIST
+
+#include <cxx/alloc.h>
+
+namespace std {
+
+struct __list_link {
+    __list_link *_M_next, *_M_prev;
+    void __hook(__list_link *__before) noexcept { _M_next = __before; _M_prev = __before->_M_prev; _M_prev->_M_next = this; __before->_M_prev = this; }
+    void __unhook() noexcept { _M_prev->_M_next = _M_next; _M_next->_M_prev = _M_prev; }
+    /* takes [first, last) out of its list and puts it before this one */
+    void __take(__list_link *__first, __list_link *__last) noexcept
+    {
+        if (this == __last || __first == __last) return;
+        __list_link *__end = __last->_M_prev;
+        __first->_M_prev->_M_next = __last;
+        __last->_M_prev = __first->_M_prev;
+        __first->_M_prev = _M_prev;
+        __end->_M_next = this;
+        _M_prev->_M_next = __first;
+        _M_prev = __end;
+    }
+};
+template<class _Tp> struct __list_node : __list_link {
+    union { _Tp _M_v; };
+    __list_node() {}
+    ~__list_node() {}
+};
+
+template<class _Tp, bool _Const> class __list_iter {
+    __list_link *_M_p;
+    template<class, class> friend class list;
+    template<class, bool> friend class __list_iter;
+public:
+    using iterator_category = bidirectional_iterator_tag;
+    using value_type = _Tp;
+    using difference_type = ptrdiff_t;
+    using reference = conditional_t<_Const, const _Tp &, _Tp &>;
+    using pointer = conditional_t<_Const, const _Tp *, _Tp *>;
+    __list_iter() noexcept : _M_p(nullptr) {}
+    explicit __list_iter(const __list_link *__p) noexcept : _M_p(const_cast<__list_link *>(__p)) {}
+    template<bool _Other, enable_if_t<_Const && !_Other, int> = 0> __list_iter(const __list_iter<_Tp, _Other> &__i) noexcept : _M_p(__i._M_p) {}
+    reference operator*() const noexcept { return static_cast<__list_node<_Tp> *>(_M_p)->_M_v; }
+    pointer operator->() const noexcept { return __builtin_addressof(static_cast<__list_node<_Tp> *>(_M_p)->_M_v); }
+    __list_iter &operator++() noexcept { _M_p = _M_p->_M_next; return *this; }
+    __list_iter operator++(int) noexcept { __list_iter __t = *this; _M_p = _M_p->_M_next; return __t; }
+    __list_iter &operator--() noexcept { _M_p = _M_p->_M_prev; return *this; }
+    __list_iter operator--(int) noexcept { __list_iter __t = *this; _M_p = _M_p->_M_prev; return __t; }
+    friend bool operator==(const __list_iter &__a, const __list_iter &__b) noexcept { return __a._M_p == __b._M_p; }
+#ifndef _CXX_SPACESHIP
+    friend bool operator!=(const __list_iter &__a, const __list_iter &__b) noexcept { return __a._M_p != __b._M_p; }
+#endif
+};
+
+template<class _Tp, class _Al = allocator<_Tp>> class list {
+    static_assert(is_same_v<remove_cv_t<_Tp>, _Tp>, "std::list needs elements that are not const or volatile");
+    using _Node = __list_node<_Tp>;
+    using _Nal = __rebind_to<_Al, _Node>;
+    using _Nt = allocator_traits<_Nal>;
+    struct _Impl : _Nal {
+        __list_link _M_head;                                 /* the end; its next is the first element */
+        size_t _M_n;
+        explicit _Impl(const _Nal &__a) noexcept : _Nal(__a), _M_n(0) { _M_head._M_next = _M_head._M_prev = &_M_head; }
+    } _M_i;
+    template<class... _Args> _Node *_M_make(_Args &&...__args)
+    {
+        __mem_guard<_Nal> __m(_M_i, 1);
+        _Node *__p = ::new (static_cast<void *>(__m.__get())) _Node;
+        _Nt::construct(_M_i, __builtin_addressof(__p->_M_v), static_cast<_Args &&>(__args)...);
+        return __m.__release();
+    }
+    void _M_end_node(__list_link *__l) noexcept
+    {
+        _Node *__p = static_cast<_Node *>(__l);
+        _Nt::destroy(_M_i, __builtin_addressof(__p->_M_v));
+        _Nt::deallocate(_M_i, __p, 1);
+    }
+    template<class... _Args> __list_link *_M_put(__list_link *__before, _Args &&...__args) { _Node *__p = _M_make(static_cast<_Args &&>(__args)...); __p->__hook(__before); ++_M_i._M_n; return __p; }
+    void _M_drop(__list_link *__p) noexcept { __p->__unhook(); --_M_i._M_n; _M_end_node(__p); }
+    void _M_take(list &__l) noexcept                         /* all of __l's elements, at the end */
+    {
+        _M_i._M_head.__take(__l._M_i._M_head._M_next, &__l._M_i._M_head);
+        _M_i._M_n += __l._M_i._M_n;
+        __l._M_i._M_n = 0;
+    }
+public:
+    using value_type = _Tp;
+    using allocator_type = _Al;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using pointer = typename allocator_traits<_Al>::pointer;
+    using const_pointer = typename allocator_traits<_Al>::const_pointer;
+    using iterator = __list_iter<_Tp, false>;
+    using const_iterator = __list_iter<_Tp, true>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    list() : _M_i(_Nal(_Al())) {}
+    explicit list(const _Al &__a) noexcept : _M_i(_Nal(__a)) {}
+    explicit list(size_t __n, const _Al &__a = _Al()) : list(__a) { resize(__n); }
+    list(size_t __n, const _Tp &__v, const _Al &__a = _Al()) : list(__a) { insert(end(), __n, __v); }
+    template<class _It, __need_input<_It> = 0> list(_It __first, _It __last, const _Al &__a = _Al()) : list(__a) { insert(end(), __first, __last); }
+    list(initializer_list<_Tp> __l, const _Al &__a = _Al()) : list(__a) { insert(end(), __l.begin(), __l.end()); }
+    list(const list &__l) : list(_Al(_Nt::select_on_container_copy_construction(__l._M_i))) { insert(end(), __l.begin(), __l.end()); }
+    list(const list &__l, const __same_type_t<_Al> &__a) : list(__a) { insert(end(), __l.begin(), __l.end()); }
+    list(list &&__l) noexcept : _M_i(static_cast<_Nal &&>(__l._M_i)) { _M_take(__l); }
+    list(list &&__l, const __same_type_t<_Al> &__a) : list(__a)
+    {
+        if (std::__alloc_same<_Nal>(_M_i, __l._M_i)) _M_take(__l);
+        else insert(end(), std::make_move_iterator(__l.begin()), std::make_move_iterator(__l.end()));
+    }
+    ~list() { clear(); }
+    list &operator=(const list &__l)
+    {
+        if (this != __builtin_addressof(__l)) {
+            if constexpr (_Nt::propagate_on_container_copy_assignment::value) {
+                if (!std::__alloc_same<_Nal>(_M_i, __l._M_i)) clear();
+                static_cast<_Nal &>(_M_i) = static_cast<const _Nal &>(__l._M_i);
+            }
+            assign(__l.begin(), __l.end());
+        }
+        return *this;
+    }
+    list &operator=(list &&__l) noexcept(_Nt::propagate_on_container_move_assignment::value || _Nt::is_always_equal::value)
+    {
+        if (this == __builtin_addressof(__l)) return *this;
+        if (_Nt::propagate_on_container_move_assignment::value || std::__alloc_same<_Nal>(_M_i, __l._M_i)) {
+            clear();
+            if constexpr (_Nt::propagate_on_container_move_assignment::value) static_cast<_Nal &>(_M_i) = static_cast<_Nal &&>(__l._M_i);
+            _M_take(__l);
+        } else assign(std::make_move_iterator(__l.begin()), std::make_move_iterator(__l.end()));
+        return *this;
+    }
+    list &operator=(initializer_list<_Tp> __l) { assign(__l.begin(), __l.end()); return *this; }
+    void assign(size_t __n, const _Tp &__v) { iterator __i = begin(); for (; __n && __i != end(); --__n, (void)++__i) *__i = __v; if (__n) insert(end(), __n, __v); else erase(__i, end()); }
+    template<class _It, __need_input<_It> = 0> void assign(_It __first, _It __last) { iterator __i = begin(); for (; __first != __last && __i != end(); ++__first, (void)++__i) *__i = *__first; if (__first != __last) insert(end(), __first, __last); else erase(__i, end()); }
+    void assign(initializer_list<_Tp> __l) { assign(__l.begin(), __l.end()); }
+    _Al get_allocator() const noexcept { return _Al(static_cast<const _Nal &>(_M_i)); }
+
+    iterator begin() noexcept { return iterator(_M_i._M_head._M_next); }
+    const_iterator begin() const noexcept { return const_iterator(_M_i._M_head._M_next); }
+    iterator end() noexcept { return iterator(&_M_i._M_head); }
+    const_iterator end() const noexcept { return const_iterator(&_M_i._M_head); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+
+    size_t size() const noexcept { return _M_i._M_n; }
+    size_t max_size() const noexcept { return _Nt::max_size(_M_i); }
+    [[nodiscard]] bool empty() const noexcept { return _M_i._M_n == 0; }
+    _Tp &front() noexcept { return *begin(); }
+    const _Tp &front() const noexcept { return *begin(); }
+    _Tp &back() noexcept { return *--end(); }
+    const _Tp &back() const noexcept { return *--end(); }
+
+    template<class... _Args> _Tp &emplace_front(_Args &&...__args) { return *iterator(_M_put(_M_i._M_head._M_next, static_cast<_Args &&>(__args)...)); }
+    template<class... _Args> _Tp &emplace_back(_Args &&...__args) { return *iterator(_M_put(&_M_i._M_head, static_cast<_Args &&>(__args)...)); }
+    template<class... _Args> iterator emplace(const_iterator __pos, _Args &&...__args) { return iterator(_M_put(__pos._M_p, static_cast<_Args &&>(__args)...)); }
+    void push_front(const _Tp &__v) { _M_put(_M_i._M_head._M_next, __v); }
+    void push_front(_Tp &&__v) { _M_put(_M_i._M_head._M_next, static_cast<_Tp &&>(__v)); }
+    void push_back(const _Tp &__v) { _M_put(&_M_i._M_head, __v); }
+    void push_back(_Tp &&__v) { _M_put(&_M_i._M_head, static_cast<_Tp &&>(__v)); }
+    void pop_front() noexcept { _M_drop(_M_i._M_head._M_next); }
+    void pop_back() noexcept { _M_drop(_M_i._M_head._M_prev); }
+    iterator insert(const_iterator __pos, const _Tp &__v) { return iterator(_M_put(__pos._M_p, __v)); }
+    iterator insert(const_iterator __pos, _Tp &&__v) { return iterator(_M_put(__pos._M_p, static_cast<_Tp &&>(__v))); }
+    iterator insert(const_iterator __pos, size_t __n, const _Tp &__v)
+    {
+        if (!__n) return iterator(__pos._M_p);
+        list __t(get_allocator());                           /* all of them or none */
+        while (__n--) __t._M_put(&__t._M_i._M_head, __v);
+        iterator __r = __t.begin();
+        splice(__pos, __t);
+        return __r;
+    }
+    template<class _It, __need_input<_It> = 0> iterator insert(const_iterator __pos, _It __first, _It __last)
+    {
+        if (__first == __last) return iterator(__pos._M_p);
+        list __t(get_allocator());
+        for (; __first != __last; ++__first) __t._M_put(&__t._M_i._M_head, *__first);
+        iterator __r = __t.begin();
+        splice(__pos, __t);
+        return __r;
+    }
+    iterator insert(const_iterator __pos, initializer_list<_Tp> __l) { return insert(__pos, __l.begin(), __l.end()); }
+    iterator erase(const_iterator __pos) noexcept { __list_link *__n = __pos._M_p->_M_next; _M_drop(__pos._M_p); return iterator(__n); }
+    iterator erase(const_iterator __first, const_iterator __last) noexcept { while (__first != __last) __first = erase(__first); return iterator(__last._M_p); }
+    void clear() noexcept
+    {
+        for (__list_link *__p = _M_i._M_head._M_next; __p != &_M_i._M_head; ) { __list_link *__n = __p->_M_next; _M_end_node(__p); __p = __n; }
+        _M_i._M_head._M_next = _M_i._M_head._M_prev = &_M_i._M_head;
+        _M_i._M_n = 0;
+    }
+    void resize(size_t __n)
+    {
+        if (__n < size()) { while (size() > __n) pop_back(); return; }
+        list __t(get_allocator());
+        for (size_t __k = size(); __k < __n; ++__k) __t.emplace_back();
+        splice(end(), __t);
+    }
+    void resize(size_t __n, const _Tp &__v) { if (__n > size()) insert(end(), __n - size(), __v); else while (size() > __n) pop_back(); }
+    void swap(list &__l) noexcept
+    {
+        list __t(get_allocator());
+        __t._M_take(*this);
+        _M_take(__l);
+        __l._M_take(__t);
+        std::__alloc_swap(static_cast<_Nal &>(_M_i), static_cast<_Nal &>(__l._M_i));
+    }
+
+    void splice(const_iterator __pos, list &__l) noexcept { if (this != &__l && __l._M_i._M_n) { __pos._M_p->__take(__l._M_i._M_head._M_next, &__l._M_i._M_head); _M_i._M_n += __l._M_i._M_n; __l._M_i._M_n = 0; } }
+    void splice(const_iterator __pos, list &&__l) noexcept { splice(__pos, __l); }
+    void splice(const_iterator __pos, list &__l, const_iterator __i) noexcept { if (__pos == __i || __pos._M_p == __i._M_p->_M_next) return; __pos._M_p->__take(__i._M_p, __i._M_p->_M_next); ++_M_i._M_n; --__l._M_i._M_n; }
+    void splice(const_iterator __pos, list &&__l, const_iterator __i) noexcept { splice(__pos, __l, __i); }
+    void splice(const_iterator __pos, list &__l, const_iterator __first, const_iterator __last) noexcept
+    {
+        if (this != &__l) { const size_t __n = std::distance(__first, __last); _M_i._M_n += __n; __l._M_i._M_n -= __n; }
+        __pos._M_p->__take(__first._M_p, __last._M_p);
+    }
+    void splice(const_iterator __pos, list &&__l, const_iterator __first, const_iterator __last) noexcept { splice(__pos, __l, __first, __last); }
+
+#ifdef _CXX20
+    using __removed = size_t;
+#define _CXX_REMOVED(n) return n
+#else
+    using __removed = void;
+#define _CXX_REMOVED(n) (void)n
+#endif
+    template<class _Pr> __removed remove_if(_Pr __p)
+    {
+        list __gone(get_allocator());                        /* they end last: __p's value may be one of them */
+        for (iterator __i = begin(); __i != end(); ) { iterator __n = __i; ++__n; if (__p(*__i)) __gone.splice(__gone.end(), *this, __i); __i = __n; }
+        const size_t __n = __gone.size();
+        _CXX_REMOVED(__n);
+    }
+    __removed remove(const _Tp &__v) { return remove_if([&__v](const _Tp &__x) { return __x == __v; }); }
+    template<class _Pr> __removed unique(_Pr __p)
+    {
+        list __gone(get_allocator());
+        iterator __i = begin();
+        if (__i != end()) for (iterator __n = __i; ++__n != end(); __n = __i) { if (__p(*__i, *__n)) __gone.splice(__gone.end(), *this, __n); else __i = __n; }
+        const size_t __n = __gone.size();
+        _CXX_REMOVED(__n);
+    }
+#undef _CXX_REMOVED
+    __removed unique() { return unique(__equal()); }
+    template<class _Cmp> void merge(list &__l, _Cmp __c)
+    {
+        if (this == &__l) return;
+        iterator __a = begin(), __b = __l.begin();
+        while (__a != end() && __b != __l.end()) {
+            if (__c(*__b, *__a)) { iterator __n = __b; ++__n; splice(__a, __l, __b); __b = __n; }
+            else ++__a;
+        }
+        if (__b != __l.end()) splice(end(), __l);
+    }
+    template<class _Cmp> void merge(list &&__l, _Cmp __c) { merge(__l, __c); }
+    void merge(list &__l) { merge(__l, __less()); }
+    void merge(list &&__l) { merge(__l, __less()); }
+    template<class _Cmp> void sort(_Cmp __c)
+    {
+        if (size() < 2) return;
+        list __half(get_allocator());                        /* stable; keeps every element's address */
+        iterator __mid = begin();
+        const size_t __n = size() / 2;
+        std::advance(__mid, __n);
+        __half._M_i._M_head.__take(_M_i._M_head._M_next, __mid._M_p);
+        __half._M_i._M_n = __n;
+        _M_i._M_n -= __n;
+        _CXX_TRY {
+            __half.template sort<_Cmp &>(__c);
+            this->template sort<_Cmp &>(__c);
+            __half.template merge<_Cmp &>(*this, __c);
+        } _CXX_CATCH_ALL { splice(end(), __half); _CXX_RETHROW; }
+        splice(end(), __half);
+    }
+    void sort() { sort(__less()); }
+    void reverse() noexcept
+    {
+        __list_link *__p = &_M_i._M_head;
+        do { __list_link *__n = __p->_M_next; __p->_M_next = __p->_M_prev; __p->_M_prev = __n; __p = __n; } while (__p != &_M_i._M_head);
+    }
+};
+template<class _It, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> list(_It, _It, _Al = _Al()) -> list<__iter_val<_It>, _Al>;
+
+template<class _Tp, class _Al> bool operator==(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return __a.size() == __b.size() && std::equal(__a.begin(), __a.end(), __b.begin()); }
+#ifdef _CXX_SPACESHIP
+template<class _Tp, class _Al> __synth3_t<_Tp> operator<=>(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return std::lexicographical_compare_three_way(__a.begin(), __a.end(), __b.begin(), __b.end(), std::__synth3way); }
+#else
+template<class _Tp, class _Al> bool operator!=(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return !(__a == __b); }
+template<class _Tp, class _Al> bool operator<(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return std::lexicographical_compare(__a.begin(), __a.end(), __b.begin(), __b.end()); }
+template<class _Tp, class _Al> bool operator>(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return __b < __a; }
+template<class _Tp, class _Al> bool operator<=(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return !(__b < __a); }
+template<class _Tp, class _Al> bool operator>=(const list<_Tp, _Al> &__a, const list<_Tp, _Al> &__b) { return !(__a < __b); }
+#endif
+template<class _Tp, class _Al> void swap(list<_Tp, _Al> &__a, list<_Tp, _Al> &__b) noexcept { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Tp, class _Al, class _Up> size_t erase(list<_Tp, _Al> &__l, const _Up &__v) { return __l.remove_if([&__v](const _Tp &__x) { return __x == __v; }); }
+template<class _Tp, class _Al, class _Pr> size_t erase_if(list<_Tp, _Al> &__l, _Pr __p) { return __l.remove_if(__p); }
+#endif
+
+}
+
+#endif

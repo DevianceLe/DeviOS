@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Browse the disk's files and folders
+Exec=/usr/bin/dv-files %U
+Icon=files
+Categories=System;
+X-DeviOS-Instance=window
+X-DeviOS-Restore=state

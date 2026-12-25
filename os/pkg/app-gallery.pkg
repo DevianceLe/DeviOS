@@ -1,0 +1,11 @@
+# pkg/app-gallery.pkg -- a package of DeviOS
+name     = app-gallery
+kind     = app
+summary  = Widget Gallery: every widget of the desktop's toolkit, to try out
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = gallery
+files    = /usr/share/applications/gallery.desktop=data/usr/share/applications/gallery.desktop \
+           /usr/bin/dv-gallery=build/apps/dv-gallery

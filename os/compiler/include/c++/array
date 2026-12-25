@@ -1,0 +1,122 @@
+/* <array> -- an array with a known size that behaves like a container (DeviOS's C++ library) */
+#ifndef _CXX_ARRAY
+#define _CXX_ARRAY
+
+#include <cxx/algobase.h>
+
+namespace std {
+
+template<class _Tp, size_t _Np> struct array {
+    using value_type = _Tp;
+    using pointer = _Tp *;
+    using const_pointer = const _Tp *;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using iterator = _Tp *;
+    using const_iterator = const _Tp *;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    _Tp _M_e[_Np];                       /* public: arrays are made with { ... } */
+
+    _CXX20C void fill(const _Tp &__v) { std::fill_n(_M_e, _Np, __v); }
+    _CXX20C void swap(array &__a) noexcept(is_nothrow_swappable_v<_Tp>) { std::swap_ranges(_M_e, _M_e + _Np, __a._M_e); }
+    constexpr iterator begin() noexcept { return _M_e; }
+    constexpr const_iterator begin() const noexcept { return _M_e; }
+    constexpr iterator end() noexcept { return _M_e + _Np; }
+    constexpr const_iterator end() const noexcept { return _M_e + _Np; }
+    constexpr const_iterator cbegin() const noexcept { return _M_e; }
+    constexpr const_iterator cend() const noexcept { return _M_e + _Np; }
+    constexpr reverse_iterator rbegin() noexcept { return reverse_iterator(_M_e + _Np); }
+    constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(_M_e + _Np); }
+    constexpr reverse_iterator rend() noexcept { return reverse_iterator(_M_e); }
+    constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(_M_e); }
+    constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(_M_e + _Np); }
+    constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(_M_e); }
+    constexpr size_t size() const noexcept { return _Np; }
+    constexpr size_t max_size() const noexcept { return _Np; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return false; }
+    constexpr _Tp &operator[](size_t __n) noexcept { return _M_e[__n]; }
+    constexpr const _Tp &operator[](size_t __n) const noexcept { return _M_e[__n]; }
+    constexpr _Tp &at(size_t __n) { if (__n >= _Np) std::__throw_out_of_range_at("std::array::at", __n, _Np); return _M_e[__n]; }
+    constexpr const _Tp &at(size_t __n) const { if (__n >= _Np) std::__throw_out_of_range_at("std::array::at", __n, _Np); return _M_e[__n]; }
+    constexpr _Tp &front() noexcept { return _M_e[0]; }
+    constexpr const _Tp &front() const noexcept { return _M_e[0]; }
+    constexpr _Tp &back() noexcept { return _M_e[_Np - 1]; }
+    constexpr const _Tp &back() const noexcept { return _M_e[_Np - 1]; }
+    constexpr _Tp *data() noexcept { return _M_e; }
+    constexpr const _Tp *data() const noexcept { return _M_e; }
+};
+/* no elements */
+template<class _Tp> struct array<_Tp, 0> {
+    using value_type = _Tp;
+    using pointer = _Tp *;
+    using const_pointer = const _Tp *;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using iterator = _Tp *;
+    using const_iterator = const _Tp *;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+    struct {} _M_e;                      /* so that {{}} works */
+
+    constexpr void fill(const _Tp &) {}
+    constexpr void swap(array &) noexcept {}
+    constexpr iterator begin() noexcept { return nullptr; }
+    constexpr const_iterator begin() const noexcept { return nullptr; }
+    constexpr iterator end() noexcept { return nullptr; }
+    constexpr const_iterator end() const noexcept { return nullptr; }
+    constexpr const_iterator cbegin() const noexcept { return nullptr; }
+    constexpr const_iterator cend() const noexcept { return nullptr; }
+    constexpr reverse_iterator rbegin() noexcept { return reverse_iterator(nullptr); }
+    constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(nullptr); }
+    constexpr reverse_iterator rend() noexcept { return reverse_iterator(nullptr); }
+    constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(nullptr); }
+    constexpr size_t size() const noexcept { return 0; }
+    constexpr size_t max_size() const noexcept { return 0; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return true; }
+    _Tp &operator[](size_t) const noexcept { std::terminate(); }
+    _Tp &at(size_t __n) const { std::__throw_out_of_range_at("std::array::at", __n, 0); }
+    _Tp &front() const noexcept { std::terminate(); }
+    _Tp &back() const noexcept { std::terminate(); }
+    constexpr _Tp *data() noexcept { return nullptr; }
+    constexpr const _Tp *data() const noexcept { return nullptr; }
+};
+template<class _Tp, class... _Up, enable_if_t<(is_same_v<_Tp, _Up> && ...), int> = 0> array(_Tp, _Up...) -> array<_Tp, 1 + sizeof...(_Up)>;
+
+template<class _Tp, size_t _Np> _CXX20C bool operator==(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return std::equal(__a.begin(), __a.end(), __b.begin()); }
+#ifdef _CXX_SPACESHIP
+template<class _Tp, size_t _Np> constexpr __synth3_t<_Tp> operator<=>(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return std::lexicographical_compare_three_way(__a.begin(), __a.end(), __b.begin(), __b.end(), std::__synth3way); }
+#else
+template<class _Tp, size_t _Np> bool operator!=(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return !(__a == __b); }
+template<class _Tp, size_t _Np> bool operator<(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return std::lexicographical_compare(__a.begin(), __a.end(), __b.begin(), __b.end()); }
+template<class _Tp, size_t _Np> bool operator>(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return __b < __a; }
+template<class _Tp, size_t _Np> bool operator<=(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return !(__b < __a); }
+template<class _Tp, size_t _Np> bool operator>=(const array<_Tp, _Np> &__a, const array<_Tp, _Np> &__b) { return !(__a < __b); }
+#endif
+template<class _Tp, size_t _Np, enable_if_t<_Np == 0 || is_swappable_v<_Tp>, int> = 0> _CXX20C void swap(array<_Tp, _Np> &__a, array<_Tp, _Np> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+
+template<size_t _Ip, class _Tp, size_t _Np> constexpr _Tp &get(array<_Tp, _Np> &__a) noexcept { static_assert(_Ip < _Np, "std::get: the array is not that long"); return __a._M_e[_Ip]; }
+template<size_t _Ip, class _Tp, size_t _Np> constexpr const _Tp &get(const array<_Tp, _Np> &__a) noexcept { static_assert(_Ip < _Np, "std::get: the array is not that long"); return __a._M_e[_Ip]; }
+template<size_t _Ip, class _Tp, size_t _Np> constexpr _Tp &&get(array<_Tp, _Np> &&__a) noexcept { static_assert(_Ip < _Np, "std::get: the array is not that long"); return static_cast<_Tp &&>(__a._M_e[_Ip]); }
+template<size_t _Ip, class _Tp, size_t _Np> constexpr const _Tp &&get(const array<_Tp, _Np> &&__a) noexcept { static_assert(_Ip < _Np, "std::get: the array is not that long"); return static_cast<const _Tp &&>(__a._M_e[_Ip]); }
+template<class _Tp, size_t _Np> struct tuple_size<array<_Tp, _Np>> : integral_constant<size_t, _Np> {};
+#ifdef _CXX23
+template<class _Tp, size_t _Np> inline constexpr bool __tuple_like_v<array<_Tp, _Np>> = true;
+#endif
+template<size_t _Ip, class _Tp, size_t _Np> struct tuple_element<_Ip, array<_Tp, _Np>> { static_assert(_Ip < _Np, "std::tuple_element: the array is not that long"); using type = _Tp; };
+
+#ifdef _CXX20
+template<class _Tp, size_t _Np, size_t... _Ip> constexpr array<remove_cv_t<_Tp>, _Np> __to_array(_Tp (&__a)[_Np], index_sequence<_Ip...>) { return {{__a[_Ip]...}}; }
+template<class _Tp, size_t _Np, size_t... _Ip> constexpr array<remove_cv_t<_Tp>, _Np> __to_array(_Tp (&&__a)[_Np], index_sequence<_Ip...>) { return {{static_cast<_Tp &&>(__a[_Ip])...}}; }
+template<class _Tp, size_t _Np> constexpr array<remove_cv_t<_Tp>, _Np> to_array(_Tp (&__a)[_Np]) { return std::__to_array(__a, make_index_sequence<_Np>()); }
+template<class _Tp, size_t _Np> constexpr array<remove_cv_t<_Tp>, _Np> to_array(_Tp (&&__a)[_Np]) { return std::__to_array(static_cast<_Tp (&&)[_Np]>(__a), make_index_sequence<_Np>()); }
+#endif
+
+}
+
+#endif

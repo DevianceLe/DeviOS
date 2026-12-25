@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DeviBuilder (original)
+Comment=The DeviBuilder that DeviOS came with, whatever you changed in yours
+Exec=/usr/bin/dv-builder --original
+Icon=devibuilder
+Categories=Development;
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=none

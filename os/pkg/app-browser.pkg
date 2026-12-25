@@ -1,0 +1,13 @@
+# pkg/app-browser.pkg -- a package of DeviOS
+# the Browser is the ring-3 program dv-browser (build.dv's step `browser`
+# makes build/apps/dv-browser), no longer part of the core.  Installed by default.
+name     = app-browser
+kind     = app
+summary  = Browser: a web browser (HTTP and HTTPS)
+section  = Apps
+required = 0
+default  = 1
+depends  = core, data-ca, data-www
+app      = browser
+files    = /usr/share/applications/browser.desktop=data/usr/share/applications/browser.desktop \
+           /usr/bin/dv-browser=build/apps/dv-browser

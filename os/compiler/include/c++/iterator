@@ -1,0 +1,11 @@
+/* <iterator> -- iterators and what makes and moves them (DeviOS's C++ library) */
+#ifndef _CXX_ITERATOR
+#define _CXX_ITERATOR
+
+#include <cxx/iter.h>
+#include <cxx/streamiter.h>
+#ifdef _CXX_CONCEPTS
+#include <cxx/iterconc.h>
+#endif
+
+#endif

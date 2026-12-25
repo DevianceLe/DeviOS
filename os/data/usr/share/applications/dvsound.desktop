@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DeviOS Sound
+Comment=The sound daemon (event sounds, sound settings); the kernel starts it with the desktop
+Exec=/usr/bin/dv-sound
+NoDisplay=true
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none

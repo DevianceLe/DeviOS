@@ -1,0 +1,11 @@
+# pkg/python3.pkg -- a package of DeviOS
+# A static program (no libraries needed at run time).  Empty when the self-build
+# skipped Python (no tarball in ports/dl).  The regression tests: python3-tests.
+name     = python3
+kind     = program
+summary  = Python 3.15 (compiled by DeviOS): the python3 command and its standard library
+section  = Commands
+default  = 1
+depends  = core
+optional = 1
+files    = $(if $(wildcard $(PORT_ROOT)/usr/bin/python3),/usr/bin/python3=$(PORT_ROOT)/usr/bin/python3 $(foreach f,$(sort $(PY_LIB)) _sysconfigdata__linux_x86_64-linux-musl.py lib-dynload/README,/usr/lib/python$(PY_VER)/$(f)=$(PY_LIBDIR)/$(f)))

@@ -1,0 +1,7 @@
+# pkg/data-apk-keys.pkg -- Alpine's catalog
+name     = data-apk-keys
+kind     = data
+summary  = Alpine's signing keys, for the app catalog
+section  = Data
+default  = 1
+files    = /etc/apk/keys/=data/etc/apk/keys/ /etc/apk/devios-provides=data/etc/apk/devios-provides /etc/apk/devios-with=data/etc/apk/devios-with

@@ -1,0 +1,78 @@
+/* <unordered_map> -- values found by their key, in no order (DeviOS's C++ library) */
+#ifndef _CXX_UNORDERED_MAP
+#define _CXX_UNORDERED_MAP
+
+#include <cxx/hashtable.h>
+#include <tuple>
+
+namespace std {
+
+template<class _Key, class _Tp, class _Hash = hash<_Key>, class _Eq = equal_to<_Key>, class _Al = allocator<pair<const _Key, _Tp>>>
+class unordered_map : public __hash_table<_Key, pair<const _Key, _Tp>, _Hash, _Eq, _Al, true, false> {
+    using _Table = __hash_table<_Key, pair<const _Key, _Tp>, _Hash, _Eq, _Al, true, false>;
+    template<class _Kr, class... _Args> pair<typename _Table::iterator, bool> _M_try(_Kr &&__k, _Args &&...__args)
+    {
+        const size_t __h = this->_M_i._M_h(__k);
+        if (__hash_link *__p = this->_M_before(__k, __h)) return {iterator(__p->_M_next), false};
+        return {iterator(this->_M_hang(this->_M_make(piecewise_construct, tuple<_Kr &&>(static_cast<_Kr &&>(__k)), tuple<_Args &&...>(static_cast<_Args &&>(__args)...)), __h)), true};
+    }
+    template<class _Kr, class _Up> pair<typename _Table::iterator, bool> _M_put(_Kr &&__k, _Up &&__v)
+    {
+        pair<iterator, bool> __r = _M_try(static_cast<_Kr &&>(__k), static_cast<_Up &&>(__v));
+        if (!__r.second) __r.first->second = static_cast<_Up &&>(__v);
+        return __r;
+    }
+public:
+    using mapped_type = _Tp;
+    using value_type = pair<const _Key, _Tp>;
+    using typename _Table::iterator;
+    using typename _Table::const_iterator;
+    _CXX_HASH_MEMBERS(unordered_map, _Table)
+
+    _Tp &operator[](const _Key &__k) { return _M_try(__k).first->second; }
+    _Tp &operator[](_Key &&__k) { return _M_try(static_cast<_Key &&>(__k)).first->second; }
+    _Tp &at(const _Key &__k)
+    {
+        iterator __i = this->find(__k);
+        if (__i == this->end()) std::__throw_out_of_range("unordered_map::at");
+        return __i->second;
+    }
+    const _Tp &at(const _Key &__k) const { return const_cast<unordered_map *>(this)->at(__k); }
+    template<class... _Args> pair<iterator, bool> try_emplace(const _Key &__k, _Args &&...__args) { return _M_try(__k, static_cast<_Args &&>(__args)...); }
+    template<class... _Args> pair<iterator, bool> try_emplace(_Key &&__k, _Args &&...__args) { return _M_try(static_cast<_Key &&>(__k), static_cast<_Args &&>(__args)...); }
+    template<class... _Args> iterator try_emplace(const_iterator, const _Key &__k, _Args &&...__args) { return _M_try(__k, static_cast<_Args &&>(__args)...).first; }
+    template<class... _Args> iterator try_emplace(const_iterator, _Key &&__k, _Args &&...__args) { return _M_try(static_cast<_Key &&>(__k), static_cast<_Args &&>(__args)...).first; }
+    template<class _Up> pair<iterator, bool> insert_or_assign(const _Key &__k, _Up &&__v) { return _M_put(__k, static_cast<_Up &&>(__v)); }
+    template<class _Up> pair<iterator, bool> insert_or_assign(_Key &&__k, _Up &&__v) { return _M_put(static_cast<_Key &&>(__k), static_cast<_Up &&>(__v)); }
+    template<class _Up> iterator insert_or_assign(const_iterator, const _Key &__k, _Up &&__v) { return _M_put(__k, static_cast<_Up &&>(__v)).first; }
+    template<class _Up> iterator insert_or_assign(const_iterator, _Key &&__k, _Up &&__v) { return _M_put(static_cast<_Key &&>(__k), static_cast<_Up &&>(__v)).first; }
+};
+
+template<class _Key, class _Tp, class _Hash = hash<_Key>, class _Eq = equal_to<_Key>, class _Al = allocator<pair<const _Key, _Tp>>>
+class unordered_multimap : public __hash_table<_Key, pair<const _Key, _Tp>, _Hash, _Eq, _Al, true, true> {
+    using _Table = __hash_table<_Key, pair<const _Key, _Tp>, _Hash, _Eq, _Al, true, true>;
+public:
+    using mapped_type = _Tp;
+    using value_type = pair<const _Key, _Tp>;
+    _CXX_HASH_MEMBERS(unordered_multimap, _Table)
+};
+
+#define _CXX_UMAP_GUIDES(__name) \
+template<class _It, class _Hash = hash<remove_const_t<typename __iter_val<_It>::first_type>>, class _Eq = equal_to<remove_const_t<typename __iter_val<_It>::first_type>>, class _Al = allocator<pair<const typename __iter_val<_It>::first_type, typename __iter_val<_It>::second_type>>, __need_input<_It> = 0, __need_hash<_Hash, _Eq, _Al> = 0> \
+    __name(_It, _It, size_t = 0, _Hash = _Hash(), _Eq = _Eq(), _Al = _Al()) -> __name<remove_const_t<typename __iter_val<_It>::first_type>, typename __iter_val<_It>::second_type, _Hash, _Eq, _Al>; \
+template<class _Key, class _Tp, class _Hash = hash<_Key>, class _Eq = equal_to<_Key>, class _Al = allocator<pair<const _Key, _Tp>>, __need_hash<_Hash, _Eq, _Al> = 0> \
+    __name(initializer_list<pair<_Key, _Tp>>, size_t = 0, _Hash = _Hash(), _Eq = _Eq(), _Al = _Al()) -> __name<_Key, _Tp, _Hash, _Eq, _Al>;
+_CXX_UMAP_GUIDES(unordered_map)
+_CXX_UMAP_GUIDES(unordered_multimap)
+#undef _CXX_UMAP_GUIDES
+
+template<class _Key, class _Tp, class _Hash, class _Eq, class _Al> void swap(unordered_map<_Key, _Tp, _Hash, _Eq, _Al> &__a, unordered_map<_Key, _Tp, _Hash, _Eq, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Key, class _Tp, class _Hash, class _Eq, class _Al> void swap(unordered_multimap<_Key, _Tp, _Hash, _Eq, _Al> &__a, unordered_multimap<_Key, _Tp, _Hash, _Eq, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Key, class _Tp, class _Hash, class _Eq, class _Al, class _Pr> size_t erase_if(unordered_map<_Key, _Tp, _Hash, _Eq, _Al> &__m, _Pr __p) { return __m.__erase_if(__p); }
+template<class _Key, class _Tp, class _Hash, class _Eq, class _Al, class _Pr> size_t erase_if(unordered_multimap<_Key, _Tp, _Hash, _Eq, _Al> &__m, _Pr __p) { return __m.__erase_if(__p); }
+#endif
+
+}
+
+#endif

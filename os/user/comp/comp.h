@@ -1,0 +1,97 @@
+/* comp.h -- dv-compositor's own interfaces (user/comp/).
+ *
+ * dv-compositor is the window manager, the compositor and the Wayland server
+ * as a ring-3 program.  wm.c, wm_stats.c, wl_server.c and wl_keymap.c are
+ * the kernel's old files built for ring 3 (with the toolkit, -DUI_BACKEND_WAYLAND
+ * -DDV_COMPOSITOR); comp_sys.c gives them the kernel calls they used (the
+ * screen, sockets, memfds, the session) over system calls and /dev/wm;
+ * comp_main.c is the program: its loop, /dev/wm's events, the window list
+ * the kernel mirrors; comp_shell.c is dv-shell's window half. */
+#ifndef COMP_H
+#define COMP_H
+#include <stdint.h>
+#include <stddef.h>
+#include "dvsys.h"
+
+struct ui_window;
+struct input_event;
+struct input_key;
+
+/* comp_main.c */
+extern int comp_wm_fd, comp_fb_fd;
+void comp_send(uint32_t op, const void *p, uint32_t len);      /* a request to the kernel (/dev/wm) */
+void comp_send2(uint32_t op, const void *a, uint32_t alen, const void *b, uint32_t blen);
+void comp_wins_dirty(void);                                      /* the window list changed */
+uint32_t comp_ext_handle(struct ui_window *w);                  /* the handle the kernel knows (its own for its windows) */
+void *comp_int_handle(uint32_t h);                              /* a kernel-side handle -> ours (0: none) */
+void comp_set_class(void *h, const char *app_id);               /* a Wayland window's app id (icons in the kernel) */
+void *comp_buf_map(int id, size_t bytes);                       /* a kernel buffer (devwm.h), mapped */
+void comp_buf_unmap(void *p, size_t bytes);
+int  comp_suspended(void);
+
+/* comp_sys.c */
+void comp_sys_init(void);
+int  comp_fb_init(void);                                         /* /dev/fb: the back buffer */
+void comp_present_flush(void);
+void comp_cursor(int shape);                                     /* FBIO_CURSOR */
+void comp_input_key_mods(uint16_t mods);
+void comp_sess_event(const uint8_t *p, uint32_t len);            /* WME_SESS */
+int  comp_sys_poll_fds(struct dv_pollfd *p, int max);           /* the Wayland sockets */
+void comp_band_init(void);                                       /* the compose helpers (threads) */
+struct ui_theme;
+void comp_theme_request(const struct ui_theme *t);               /* WMQ_THEME: the kernel sets and saves it */
+struct usock;
+struct pfile;
+struct memfd;
+int  usock_fd(struct usock *s);
+/* the kernel's memfd calls, over mmap of the client's fd */
+struct memfd *memfd_of(struct pfile *f);
+uint64_t memfd_size(struct memfd *m);
+const void *memfd_ptr(struct memfd *m, uint64_t off, uint64_t n);
+int  memfd_read(struct memfd *m, uint64_t off, void *dst, uint64_t n);
+struct memfd *memfd_unmapped(struct pfile *f);                   /* a fenced client's; only for memfd_size and memfd_rows */
+void memfd_rows(struct memfd *m, uint64_t off, uint64_t step, void *dst, uint64_t dstep, uint64_t len, int rows);
+int  usock_writer(struct usock *s);                              /* the process that wrote what usock_recv returned last; 0: not known */
+struct pfile *memfd_kernel(const char *name, const void *data, size_t n);
+void proc_pfile_get(struct pfile *f);
+void proc_pfile_put(struct pfile *f);
+
+/* wl_server.c */
+void wl_server_start(void);
+int  wl_step(uint32_t *wait_ms);                                 /* accept, read, dispatch, flush; 1: did work */
+int  wl_poll_fds(struct dv_pollfd *p, int max);
+int  wl_stats_text(char *b, int cap);
+int  wl_log_ok(void);                                            /* wl_fence.h: 0: a fenced client's doing, and it has filled its share of the log */
+
+/* wl_input.h: pointer locks, the client's pointer picture, side buttons, held keys */
+struct ui_rect;
+int  wl_pointer_event(const struct input_event *ie, int *x, int *y);   /* 1: a locked pointer's */
+int  wl_pointer_locked(void);
+void wl_side_buttons(struct ui_window *w, int x, int y, uint8_t changed, uint8_t down);
+int  wl_cursor_of(struct ui_window *w);                          /* a kernel picture, -1 hidden, -2 not a client's */
+void wl_key_state(const struct input_key *k);
+void wl_key_sync(void);
+int  wl_own_f1(struct ui_window *w);
+void wl_input_suspend(void);                                     /* the rescue screen came */
+void comp_ptr_put(void);                                         /* the kernel's pointer goes to wm_pointer()'s place */
+int  comp_ptr_moving(void);                                      /* ... and is not there yet */
+void comp_active(void);                                          /* somebody watches: the idle time starts again */
+
+/* comp_shell.c */
+void comp_shell_state(uint32_t state, uint32_t proto);           /* WME_SHELL */
+void comp_shell_req(const uint8_t *p, uint32_t len);             /* WME_SHREQ */
+void comp_shell_tick(void);
+uint32_t comp_shell_deco_rev(struct ui_window *w);
+
+/* wm.c */
+void wm_set_size(int w, int h);
+void wm_clear_tick(void);                                         /* after each frame: what hides the window in use */
+int  wm_was_clear(struct ui_window *w, int x, int y, int cw, int ch);     /* wl_clip.h, dv_screen_v1: for the last half second */
+int  wm_fullscreen(struct ui_window *h, int on);                 /* 1 done, 0 done but no size from before, -1 nothing to do */
+int  wm_pointer_in(struct ui_window *w);                         /* on w's content, with nothing being dragged */
+extern int wm_open_behind;                                       /* 1: ui_window_open puts it under the window in use, which keeps the keyboard */
+void wm_pointer_warp(int x, int y);
+void comp_kwin(const uint8_t *p, uint32_t len);                  /* WME_KWIN (comp_main.c) */
+void comp_wop(const uint8_t *p, uint32_t len);                   /* WME_WOP (comp_main.c) */
+
+#endif

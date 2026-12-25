@@ -1,0 +1,32 @@
+/* <typeindex> -- a type_info that can be copied and be a key (DeviOS's C++ library) */
+#ifndef _CXX_TYPEINDEX
+#define _CXX_TYPEINDEX
+
+#include <cxx/cmp3.h>
+#include <cxx/hash.h>
+#include <typeinfo>
+
+namespace std {
+
+class type_index {
+    const type_info *_M_t;
+public:
+    type_index(const type_info &__t) noexcept : _M_t(&__t) {}
+    bool operator==(const type_index &__i) const noexcept { return *_M_t == *__i._M_t; }
+#ifdef _CXX_SPACESHIP
+    strong_ordering operator<=>(const type_index &__i) const noexcept { return *_M_t == *__i._M_t ? strong_ordering::equal : _M_t->before(*__i._M_t) ? strong_ordering::less : strong_ordering::greater; }
+#else
+    bool operator!=(const type_index &__i) const noexcept { return !(*_M_t == *__i._M_t); }
+#endif
+    bool operator<(const type_index &__i) const noexcept { return _M_t->before(*__i._M_t); }
+    bool operator>(const type_index &__i) const noexcept { return __i._M_t->before(*_M_t); }
+    bool operator<=(const type_index &__i) const noexcept { return !__i._M_t->before(*_M_t); }
+    bool operator>=(const type_index &__i) const noexcept { return !_M_t->before(*__i._M_t); }
+    size_t hash_code() const noexcept { return _M_t->hash_code(); }
+    const char *name() const noexcept { return _M_t->name(); }
+};
+template<> struct hash<type_index> { size_t operator()(const type_index &__i) const noexcept { return __i.hash_code(); } };
+
+}
+
+#endif

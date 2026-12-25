@@ -1,0 +1,15 @@
+# pkg/hw-tools.pkg -- a package of DeviOS
+# commands that left the kernel.
+#   /usr/bin/hwinfo        the hardware report ("hw:" lines; it was the kernel's
+#                          hw_survey); dv-session runs `hwinfo --log` once per boot
+#                          (/usr/share/devios/boot-jobs.d/hwinfo) so the log has it
+#   /usr/bin/reboot        restart (reboot(2)); --network: from the network once
+#   /usr/bin/netboot-once  arm / look at / cancel the one network start (/proc/netonce)
+name     = hw-tools
+kind     = program
+summary  = Hardware report and restart commands: hwinfo, reboot, netboot-once
+section  = Commands
+required = 0
+default  = 1
+depends  = core
+files    = /usr/bin/hwinfo=build/apps/hwinfo /usr/bin/reboot=build/apps/reboot /usr/bin/netboot-once=build/apps/netboot-once /usr/share/devios/boot-jobs.d/hwinfo=data/usr/share/devios/boot-jobs.d/hwinfo

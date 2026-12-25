@@ -1,0 +1,100 @@
+/* <map> -- map and multimap: values found by their key, in the order of the keys (DeviOS's C++ library) */
+#ifndef _CXX_MAP
+#define _CXX_MAP
+
+#include <cxx/tree.h>
+#include <tuple>
+
+namespace std {
+
+template<class _Key, class _Tp, class _Cmp = less<_Key>, class _Al = allocator<pair<const _Key, _Tp>>>
+class map : public __tree<_Key, pair<const _Key, _Tp>, _Cmp, _Al, true, false> {
+    using _Tree = __tree<_Key, pair<const _Key, _Tp>, _Cmp, _Al, true, false>;
+    using typename _Tree::_Spot;
+    template<class _Kr, class... _Args> pair<typename _Tree::iterator, bool> _M_try(const _Spot &__s, _Kr &&__k, _Args &&...__args)
+    {
+        if (__s.__same) return {iterator(__s.__same), false};
+        return {iterator(this->_M_hang(__s, this->_M_make(piecewise_construct, tuple<_Kr &&>(static_cast<_Kr &&>(__k)), tuple<_Args &&...>(static_cast<_Args &&>(__args)...)))), true};
+    }
+    template<class _Kr, class _Up> pair<typename _Tree::iterator, bool> _M_put(const _Spot &__s, _Kr &&__k, _Up &&__v)
+    {
+        if (!__s.__same) return _M_try(__s, static_cast<_Kr &&>(__k), static_cast<_Up &&>(__v));
+        iterator __i(__s.__same);
+        __i->second = static_cast<_Up &&>(__v);
+        return {__i, false};
+    }
+public:
+    using mapped_type = _Tp;
+    using value_type = pair<const _Key, _Tp>;
+    using typename _Tree::iterator;
+    using typename _Tree::const_iterator;
+    class value_compare {
+        friend class map;
+    protected:
+        _Cmp comp;
+        value_compare(_Cmp __c) : comp(__c) {}
+    public:
+        bool operator()(const value_type &__a, const value_type &__b) const { return comp(__a.first, __b.first); }
+    };
+    _CXX_TREE_MEMBERS(map, _Tree)
+    value_compare value_comp() const { return value_compare(this->key_comp()); }
+
+    _Tp &operator[](const _Key &__k) { return _M_try(this->_M_spot(__k), __k).first->second; }
+    _Tp &operator[](_Key &&__k) { return _M_try(this->_M_spot(__k), static_cast<_Key &&>(__k)).first->second; }
+    _Tp &at(const _Key &__k)
+    {
+        iterator __i = this->find(__k);
+        if (__i == this->end()) std::__throw_out_of_range("map::at");
+        return __i->second;
+    }
+    const _Tp &at(const _Key &__k) const { return const_cast<map *>(this)->at(__k); }
+    template<class... _Args> pair<iterator, bool> try_emplace(const _Key &__k, _Args &&...__args) { return _M_try(this->_M_spot(__k), __k, static_cast<_Args &&>(__args)...); }
+    template<class... _Args> pair<iterator, bool> try_emplace(_Key &&__k, _Args &&...__args) { return _M_try(this->_M_spot(__k), static_cast<_Key &&>(__k), static_cast<_Args &&>(__args)...); }
+    template<class... _Args> iterator try_emplace(const_iterator __h, const _Key &__k, _Args &&...__args) { return _M_try(this->_M_spot(this->_S_at(__h), __k), __k, static_cast<_Args &&>(__args)...).first; }
+    template<class... _Args> iterator try_emplace(const_iterator __h, _Key &&__k, _Args &&...__args) { return _M_try(this->_M_spot(this->_S_at(__h), __k), static_cast<_Key &&>(__k), static_cast<_Args &&>(__args)...).first; }
+    template<class _Up> pair<iterator, bool> insert_or_assign(const _Key &__k, _Up &&__v) { return _M_put(this->_M_spot(__k), __k, static_cast<_Up &&>(__v)); }
+    template<class _Up> pair<iterator, bool> insert_or_assign(_Key &&__k, _Up &&__v) { return _M_put(this->_M_spot(__k), static_cast<_Key &&>(__k), static_cast<_Up &&>(__v)); }
+    template<class _Up> iterator insert_or_assign(const_iterator __h, const _Key &__k, _Up &&__v) { return _M_put(this->_M_spot(this->_S_at(__h), __k), __k, static_cast<_Up &&>(__v)).first; }
+    template<class _Up> iterator insert_or_assign(const_iterator __h, _Key &&__k, _Up &&__v) { return _M_put(this->_M_spot(this->_S_at(__h), __k), static_cast<_Key &&>(__k), static_cast<_Up &&>(__v)).first; }
+};
+
+template<class _Key, class _Tp, class _Cmp = less<_Key>, class _Al = allocator<pair<const _Key, _Tp>>>
+class multimap : public __tree<_Key, pair<const _Key, _Tp>, _Cmp, _Al, true, true> {
+    using _Tree = __tree<_Key, pair<const _Key, _Tp>, _Cmp, _Al, true, true>;
+public:
+    using mapped_type = _Tp;
+    using value_type = pair<const _Key, _Tp>;
+    class value_compare {
+        friend class multimap;
+    protected:
+        _Cmp comp;
+        value_compare(_Cmp __c) : comp(__c) {}
+    public:
+        bool operator()(const value_type &__a, const value_type &__b) const { return comp(__a.first, __b.first); }
+    };
+    _CXX_TREE_MEMBERS(multimap, _Tree)
+    value_compare value_comp() const { return value_compare(this->key_comp()); }
+};
+
+template<class _It> using __it_key = remove_const_t<typename __iter_val<_It>::first_type>;
+template<class _It> using __it_mapped = typename __iter_val<_It>::second_type;
+template<class _It> using __it_pair = pair<const __it_key<_It>, __it_mapped<_It>>;
+#define _CXX_MAP_GUIDES(__name) \
+template<class _It, class _Cmp = less<__it_key<_It>>, class _Al = allocator<__it_pair<_It>>, __need_input<_It> = 0, __need_cmp_al<_Cmp, _Al> = 0> __name(_It, _It, _Cmp = _Cmp(), _Al = _Al()) -> __name<__it_key<_It>, __it_mapped<_It>, _Cmp, _Al>; \
+template<class _Key, class _Tp, class _Cmp = less<_Key>, class _Al = allocator<pair<const _Key, _Tp>>, __need_cmp_al<_Cmp, _Al> = 0> __name(initializer_list<pair<_Key, _Tp>>, _Cmp = _Cmp(), _Al = _Al()) -> __name<_Key, _Tp, _Cmp, _Al>; \
+template<class _It, class _Al, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> __name(_It, _It, _Al) -> __name<__it_key<_It>, __it_mapped<_It>, less<__it_key<_It>>, _Al>; \
+template<class _Key, class _Tp, class _Al, enable_if_t<__is_alloc_v<_Al>, int> = 0> __name(initializer_list<pair<_Key, _Tp>>, _Al) -> __name<_Key, _Tp, less<_Key>, _Al>;
+_CXX_MAP_GUIDES(map)
+_CXX_MAP_GUIDES(multimap)
+#undef _CXX_MAP_GUIDES
+
+template<class _Key, class _Tp, class _Cmp, class _Al> void swap(map<_Key, _Tp, _Cmp, _Al> &__a, map<_Key, _Tp, _Cmp, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Key, class _Tp, class _Cmp, class _Al> void swap(multimap<_Key, _Tp, _Cmp, _Al> &__a, multimap<_Key, _Tp, _Cmp, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Key, class _Tp, class _Cmp, class _Al, class _Pr> size_t erase_if(map<_Key, _Tp, _Cmp, _Al> &__m, _Pr __p) { return __m.__erase_if(__p); }
+template<class _Key, class _Tp, class _Cmp, class _Al, class _Pr> size_t erase_if(multimap<_Key, _Tp, _Cmp, _Al> &__m, _Pr __p) { return __m.__erase_if(__p); }
+#endif
+
+}
+
+#endif

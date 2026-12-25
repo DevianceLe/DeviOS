@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Firefox
+Comment=Browse the web with Mozilla Firefox
+Exec=/usr/lib/firefox/firefox %u
+Icon=firefox
+StartupWMClass=firefox
+Categories=Network;WebBrowser;
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=relaunch

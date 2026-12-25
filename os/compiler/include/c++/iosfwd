@@ -1,0 +1,59 @@
+/* <iosfwd> -- the names of the streams (DeviOS's C++ library) */
+#ifndef _CXX_IOSFWD
+#define _CXX_IOSFWD
+
+#include <cxx/traits.h>
+
+namespace std {
+
+template<class> class allocator;
+class ios_base;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_ios;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_streambuf;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_istream;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_ostream;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_iostream;
+template<class _Ch, class _Tr = char_traits<_Ch>, class _Al = allocator<_Ch>> class basic_stringbuf;
+template<class _Ch, class _Tr = char_traits<_Ch>, class _Al = allocator<_Ch>> class basic_istringstream;
+template<class _Ch, class _Tr = char_traits<_Ch>, class _Al = allocator<_Ch>> class basic_ostringstream;
+template<class _Ch, class _Tr = char_traits<_Ch>, class _Al = allocator<_Ch>> class basic_stringstream;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_filebuf;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_ifstream;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_ofstream;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_fstream;
+template<class _Ch, class _Tr = char_traits<_Ch>> class istreambuf_iterator;
+template<class _Ch, class _Tr = char_traits<_Ch>> class ostreambuf_iterator;
+template<class _Ch, class _Tr = char_traits<_Ch>> class basic_string_view;
+template<class _Ch, class _Tr = char_traits<_Ch>, class _Al = allocator<_Ch>> class basic_string;
+class locale;
+
+typedef basic_ios<char> ios;
+typedef basic_streambuf<char> streambuf;
+typedef basic_istream<char> istream;
+typedef basic_ostream<char> ostream;
+typedef basic_iostream<char> iostream;
+typedef basic_stringbuf<char> stringbuf;
+typedef basic_istringstream<char> istringstream;
+typedef basic_ostringstream<char> ostringstream;
+typedef basic_stringstream<char> stringstream;
+typedef basic_filebuf<char> filebuf;
+typedef basic_ifstream<char> ifstream;
+typedef basic_ofstream<char> ofstream;
+typedef basic_fstream<char> fstream;
+typedef basic_ios<wchar_t> wios;
+typedef basic_streambuf<wchar_t> wstreambuf;
+typedef basic_istream<wchar_t> wistream;
+typedef basic_ostream<wchar_t> wostream;
+typedef basic_iostream<wchar_t> wiostream;
+typedef basic_stringbuf<wchar_t> wstringbuf;
+typedef basic_istringstream<wchar_t> wistringstream;
+typedef basic_ostringstream<wchar_t> wostringstream;
+typedef basic_stringstream<wchar_t> wstringstream;
+typedef basic_filebuf<wchar_t> wfilebuf;
+typedef basic_ifstream<wchar_t> wifstream;
+typedef basic_ofstream<wchar_t> wofstream;
+typedef basic_fstream<wchar_t> wfstream;
+
+}
+
+#endif

@@ -1,0 +1,11 @@
+# pkg/app-files.pkg -- a package of DeviOS
+name     = app-files
+kind     = app
+summary  = Files: browse the disk's files and folders
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = files
+files    = /usr/share/applications/files.desktop=data/usr/share/applications/files.desktop \
+           /usr/bin/dv-files=build/apps/dv-files

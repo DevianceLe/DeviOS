@@ -1,0 +1,9 @@
+name     = mod-rtl81xx
+kind     = module
+summary  = Realtek RTL8101/8168/8169 Ethernet driver (module)
+section  = Drivers
+required = 1
+default  = 1
+depends  = core
+module   = rtl81xx
+files    = /lib/modules/$(KABI_HASH)/rtl81xx.ko=kernel/mod/rtl81xx.ko

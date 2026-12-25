@@ -1,0 +1,93 @@
+/* <stop_token> -- asking a thread to stop (C++20; DeviOS's C++ library) */
+#ifndef _CXX_STOP_TOKEN
+#define _CXX_STOP_TOKEN
+
+#include <cxx/config.h>
+#include <type_traits>
+#include <cxx/move.h>
+
+#ifdef _CXX20
+namespace std {
+
+/* one callback in the list of its state */
+struct __stop_node {
+    void (*__call)(__stop_node *) noexcept;
+    __stop_node *__next = nullptr, *__prev = nullptr;
+    bool *__gone = nullptr;                                 /* its own thread is taking it out while it runs */
+    int __in = 0;                                           /* 1: in the list, 2: running, 3: done */
+};
+struct __stop_state;
+/* in the runtime */
+__stop_state *__stop_new();
+void __stop_hold(__stop_state *) noexcept;                  /* one more that uses the state */
+void __stop_drop(__stop_state *) noexcept;
+void __stop_source_more(__stop_state *) noexcept;           /* one more that may ask to stop */
+void __stop_source_less(__stop_state *) noexcept;
+bool __stop_asked(const __stop_state *) noexcept;
+bool __stop_can(const __stop_state *) noexcept;
+bool __stop_ask(__stop_state *) noexcept;                   /* runs the callbacks; false: somebody was first */
+bool __stop_add(__stop_state *, __stop_node *) noexcept;    /* false: it has to be called at once, or never */
+void __stop_remove(__stop_state *, __stop_node *) noexcept; /* waits for the end of a callback in another thread */
+
+struct nostopstate_t { explicit nostopstate_t() = default; };
+inline constexpr nostopstate_t nostopstate{};
+
+class stop_token {
+    friend class stop_source;
+    template<class> friend class stop_callback;
+    __stop_state *_M_s = nullptr;
+    explicit stop_token(__stop_state *__s) noexcept : _M_s(__s) { if (__s) std::__stop_hold(__s); }
+public:
+    stop_token() noexcept = default;
+    stop_token(const stop_token &__t) noexcept : _M_s(__t._M_s) { if (_M_s) std::__stop_hold(_M_s); }
+    stop_token(stop_token &&__t) noexcept : _M_s(__t._M_s) { __t._M_s = nullptr; }
+    stop_token &operator=(stop_token __t) noexcept { swap(__t); return *this; }
+    ~stop_token() { if (_M_s) std::__stop_drop(_M_s); }
+    void swap(stop_token &__t) noexcept { __stop_state *__s = _M_s; _M_s = __t._M_s; __t._M_s = __s; }
+    friend void swap(stop_token &__a, stop_token &__b) noexcept { __a.swap(__b); }
+    bool stop_requested() const noexcept { return _M_s && std::__stop_asked(_M_s); }
+    bool stop_possible() const noexcept { return _M_s && std::__stop_can(_M_s); }
+    friend bool operator==(const stop_token &__a, const stop_token &__b) noexcept { return __a._M_s == __b._M_s; }
+};
+
+class stop_source {
+    __stop_state *_M_s;
+public:
+    stop_source() : _M_s(std::__stop_new()) {}
+    explicit stop_source(nostopstate_t) noexcept : _M_s(nullptr) {}
+    stop_source(const stop_source &__t) noexcept : _M_s(__t._M_s) { if (_M_s) { std::__stop_hold(_M_s); std::__stop_source_more(_M_s); } }
+    stop_source(stop_source &&__t) noexcept : _M_s(__t._M_s) { __t._M_s = nullptr; }
+    stop_source &operator=(stop_source __t) noexcept { swap(__t); return *this; }
+    ~stop_source() { if (_M_s) { std::__stop_source_less(_M_s); std::__stop_drop(_M_s); } }
+    void swap(stop_source &__t) noexcept { __stop_state *__s = _M_s; _M_s = __t._M_s; __t._M_s = __s; }
+    friend void swap(stop_source &__a, stop_source &__b) noexcept { __a.swap(__b); }
+    stop_token get_token() const noexcept { return stop_token(_M_s); }
+    bool stop_possible() const noexcept { return _M_s != nullptr; }
+    bool stop_requested() const noexcept { return _M_s && std::__stop_asked(_M_s); }
+    bool request_stop() const noexcept { return _M_s && std::__stop_ask(_M_s); }
+    friend bool operator==(const stop_source &__a, const stop_source &__b) noexcept { return __a._M_s == __b._M_s; }
+};
+
+template<class _Fn> class stop_callback : __stop_node {
+    __stop_state *_M_s;
+    _Fn _M_f;
+    static void _S_call(__stop_node *__n) noexcept { static_cast<_Fn &&>(static_cast<stop_callback *>(__n)->_M_f)(); }
+    void _M_start() noexcept
+    {
+        this->__call = &_S_call;
+        if (_M_s && !std::__stop_add(_M_s, this)) { if (std::__stop_asked(_M_s)) _S_call(this); std::__stop_drop(_M_s); _M_s = nullptr; }
+    }
+public:
+    using callback_type = _Fn;
+    template<class _Cb, enable_if_t<is_constructible_v<_Fn, _Cb>, int> = 0> explicit stop_callback(const stop_token &__t, _Cb &&__f) noexcept(is_nothrow_constructible_v<_Fn, _Cb>) : _M_s(__t._M_s), _M_f(static_cast<_Cb &&>(__f)) { if (_M_s) std::__stop_hold(_M_s); _M_start(); }
+    template<class _Cb, enable_if_t<is_constructible_v<_Fn, _Cb>, int> = 0> explicit stop_callback(stop_token &&__t, _Cb &&__f) noexcept(is_nothrow_constructible_v<_Fn, _Cb>) : _M_s(__t._M_s), _M_f(static_cast<_Cb &&>(__f)) { __t._M_s = nullptr; _M_start(); }
+    ~stop_callback() { if (_M_s) { std::__stop_remove(_M_s, this); std::__stop_drop(_M_s); } }
+    stop_callback(const stop_callback &) = delete;
+    stop_callback &operator=(const stop_callback &) = delete;
+};
+template<class _Fn> stop_callback(stop_token, _Fn) -> stop_callback<_Fn>;
+
+}
+#endif
+
+#endif

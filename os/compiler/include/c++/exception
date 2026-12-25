@@ -1,0 +1,73 @@
+/* <exception> -- the base class of exceptions, and what happens to those nobody catches (DeviOS's C++ library) */
+#ifndef _CXX_EXCEPTION
+#define _CXX_EXCEPTION
+
+#include <cxx/exc.h>
+#include <typeinfo>
+#include <cxx/move.h>
+
+namespace std {
+
+/* ------------------------------------------------------------------ an exception as a value */
+class exception_ptr;
+exception_ptr current_exception() noexcept;
+[[noreturn]] void rethrow_exception(exception_ptr);
+class exception_ptr {
+    void *_M_obj;                                       /* the thrown object, counted by the runtime */
+    explicit exception_ptr(void *__p) noexcept : _M_obj(__p) {}
+    void _M_get() const noexcept;
+    void _M_put() noexcept;
+    friend exception_ptr current_exception() noexcept;
+    friend void rethrow_exception(exception_ptr);
+    template<class _Ex> friend exception_ptr make_exception_ptr(_Ex) noexcept;
+public:
+    constexpr exception_ptr() noexcept : _M_obj(nullptr) {}
+    constexpr exception_ptr(nullptr_t) noexcept : _M_obj(nullptr) {}
+    exception_ptr(const exception_ptr &__e) noexcept : _M_obj(__e._M_obj) { if (_M_obj) _M_get(); }
+    exception_ptr(exception_ptr &&__e) noexcept : _M_obj(__e._M_obj) { __e._M_obj = nullptr; }
+    ~exception_ptr() { if (_M_obj) _M_put(); }
+    exception_ptr &operator=(const exception_ptr &__e) noexcept { exception_ptr __t(__e); swap(__t); return *this; }
+    exception_ptr &operator=(exception_ptr &&__e) noexcept { exception_ptr __t(static_cast<exception_ptr &&>(__e)); swap(__t); return *this; }
+    void swap(exception_ptr &__e) noexcept { void *__t = _M_obj; _M_obj = __e._M_obj; __e._M_obj = __t; }
+    explicit operator bool() const noexcept { return _M_obj != nullptr; }
+    friend bool operator==(const exception_ptr &__a, const exception_ptr &__b) noexcept { return __a._M_obj == __b._M_obj; }
+    friend bool operator!=(const exception_ptr &__a, const exception_ptr &__b) noexcept { return __a._M_obj != __b._M_obj; }
+    friend void swap(exception_ptr &__a, exception_ptr &__b) noexcept { __a.swap(__b); }
+};
+#ifdef _CXX_EXCEPTIONS
+template<class _Ex> exception_ptr make_exception_ptr(_Ex __e) noexcept
+{
+    try { throw __e; } catch (...) { return current_exception(); }
+}
+
+/* ------------------------------------------------------------------ an exception inside another one */
+class nested_exception {
+    exception_ptr _M_ptr;
+public:
+    nested_exception() noexcept : _M_ptr(current_exception()) {}
+    nested_exception(const nested_exception &) noexcept = default;
+    nested_exception &operator=(const nested_exception &) noexcept = default;
+    virtual ~nested_exception() noexcept;
+    [[noreturn]] void rethrow_nested() const { if (_M_ptr) rethrow_exception(_M_ptr); std::terminate(); }
+    exception_ptr nested_ptr() const noexcept { return _M_ptr; }
+};
+template<class _Ex> struct __nested : _Ex, nested_exception { explicit __nested(_Ex &&__e) : _Ex(static_cast<_Ex &&>(__e)) {} explicit __nested(const _Ex &__e) : _Ex(__e) {} };
+template<class _Tp> [[noreturn]] void throw_with_nested(_Tp &&__t)
+{
+    using _Up = decay_t<_Tp>;
+    if constexpr (is_class_v<_Up> && !is_final_v<_Up> && !is_base_of_v<nested_exception, _Up>) throw __nested<_Up>(static_cast<_Tp &&>(__t));
+    else throw static_cast<_Tp &&>(__t);
+}
+#ifdef _CXX_RTTI
+template<class _Ex> void rethrow_if_nested(const _Ex &__e)
+{
+    if constexpr (is_polymorphic_v<_Ex> && (!is_base_of_v<nested_exception, _Ex> || is_convertible_v<const _Ex *, const nested_exception *>)) {
+        if (auto *__n = dynamic_cast<const nested_exception *>(__builtin_addressof(__e))) __n->rethrow_nested();
+    }
+}
+#endif
+#endif
+
+}
+
+#endif

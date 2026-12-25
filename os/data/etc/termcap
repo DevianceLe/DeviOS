@@ -1,0 +1,35 @@
+# /etc/termcap -- terminal descriptions for programs that use termcap (bash's
+# line editor).  DeviOS's own file, written from its emulator's list of
+# supported sequences (kernel/term_vt.c): the Terminal is an xterm-256color
+# subset; the COM2 console says vt100.  TERMCAP=<entry or file> overrides it.
+#
+xterm-256color|xterm|xterm-color|DeviOS Terminal (xterm subset, 256 colours):\
+	:am:km:mi:ms:xn:\
+	:co#80:it#8:li#24:Co#256:pa#32767:\
+	:AB=\E[48;5;%dm:AF=\E[38;5;%dm:op=\E[39;49m:\
+	:AL=\E[%dL:DC=\E[%dP:DL=\E[%dM:DO=\E[%dB:IC=\E[%d@:\
+	:LE=\E[%dD:RI=\E[%dC:UP=\E[%dA:SF=\E[%dS:SR=\E[%dT:ec=\E[%dX:\
+	:al=\E[L:bl=^G:cd=\E[J:ce=\E[K:cl=\E[H\E[2J:cm=\E[%i%d;%dH:\
+	:cr=\r:cs=\E[%i%d;%dr:ct=\E[3g:dc=\E[P:dl=\E[M:do=\n:\
+	:ei=\E[4l:ho=\E[H:im=\E[4h:le=\010:\
+	:mb=\E[5m:md=\E[1m:me=\E[0m:mh=\E[2m:mr=\E[7m:nd=\E[C:\
+	:rc=\E8:sc=\E7:se=\E[27m:sf=\n:so=\E[7m:sr=\EM:st=\EH:ta=\011:\
+	:te=\E[?1049l:ti=\E[?1049h:ue=\E[24m:up=\E[A:us=\E[4m:\
+	:ve=\E[?25h:vi=\E[?25l:vs=\E[?12;25h:ZH=\E[3m:ZR=\E[23m:\
+	:BE=\E[?2004h:BD=\E[?2004l:PS=\E[200~:PE=\E[201~:\
+	:ks=\E[?1h\E=:ke=\E[?1l\E>:\
+	:kb=\177:kD=\E[3~:kI=\E[2~:kN=\E[6~:kP=\E[5~:kh=\EOH:@7=\EOF:\
+	:ku=\EOA:kd=\EOB:kr=\EOC:kl=\EOD:\
+	:k1=\EOP:k2=\EOQ:k3=\EOR:k4=\EOS:k5=\E[15~:k6=\E[17~:\
+	:k7=\E[18~:k8=\E[19~:k9=\E[20~:k;=\E[21~:F1=\E[23~:F2=\E[24~:
+vt100|vt100-am|DEC VT100 (the COM2 console):\
+	:am:ms:xn:\
+	:co#80:it#8:li#24:\
+	:bl=^G:cd=\E[J:ce=\E[K:cl=\E[H\E[J:cm=\E[%i%d;%dH:cr=\r:\
+	:cs=\E[%i%d;%dr:do=\n:ho=\E[H:le=\010:md=\E[1m:me=\E[m:\
+	:mr=\E[7m:nd=\E[C:rc=\E8:sc=\E7:se=\E[m:sf=\n:so=\E[7m:\
+	:sr=\EM:ta=\011:ue=\E[m:up=\E[A:us=\E[4m:\
+	:ks=\E[?1h\E=:ke=\E[?1l\E>:\
+	:kb=\010:ku=\EOA:kd=\EOB:kr=\EOC:kl=\EOD:
+dumb|a terminal with no cursor control:\
+	:am:co#80:bl=^G:cr=\r:do=\n:sf=\n:

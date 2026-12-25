@@ -1,0 +1,42 @@
+/* <unordered_set> -- values without an order, quickly found (DeviOS's C++ library) */
+#ifndef _CXX_UNORDERED_SET
+#define _CXX_UNORDERED_SET
+
+#include <cxx/hashtable.h>
+
+namespace std {
+
+template<class _Key, class _Hash = hash<_Key>, class _Eq = equal_to<_Key>, class _Al = allocator<_Key>>
+class unordered_set : public __hash_table<_Key, _Key, _Hash, _Eq, _Al, false, false> {
+    using _Table = __hash_table<_Key, _Key, _Hash, _Eq, _Al, false, false>;
+public:
+    using value_type = _Key;
+    _CXX_HASH_MEMBERS(unordered_set, _Table)
+};
+template<class _Key, class _Hash = hash<_Key>, class _Eq = equal_to<_Key>, class _Al = allocator<_Key>>
+class unordered_multiset : public __hash_table<_Key, _Key, _Hash, _Eq, _Al, false, true> {
+    using _Table = __hash_table<_Key, _Key, _Hash, _Eq, _Al, false, true>;
+public:
+    using value_type = _Key;
+    _CXX_HASH_MEMBERS(unordered_multiset, _Table)
+};
+
+#define _CXX_USET_GUIDES(__name) \
+template<class _It, class _Hash = hash<__iter_val<_It>>, class _Eq = equal_to<__iter_val<_It>>, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, __need_hash<_Hash, _Eq, _Al> = 0> \
+    __name(_It, _It, size_t = 0, _Hash = _Hash(), _Eq = _Eq(), _Al = _Al()) -> __name<__iter_val<_It>, _Hash, _Eq, _Al>; \
+template<class _Key, class _Hash = hash<_Key>, class _Eq = equal_to<_Key>, class _Al = allocator<_Key>, __need_hash<_Hash, _Eq, _Al> = 0> \
+    __name(initializer_list<_Key>, size_t = 0, _Hash = _Hash(), _Eq = _Eq(), _Al = _Al()) -> __name<_Key, _Hash, _Eq, _Al>;
+_CXX_USET_GUIDES(unordered_set)
+_CXX_USET_GUIDES(unordered_multiset)
+#undef _CXX_USET_GUIDES
+
+template<class _Key, class _Hash, class _Eq, class _Al> void swap(unordered_set<_Key, _Hash, _Eq, _Al> &__a, unordered_set<_Key, _Hash, _Eq, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Key, class _Hash, class _Eq, class _Al> void swap(unordered_multiset<_Key, _Hash, _Eq, _Al> &__a, unordered_multiset<_Key, _Hash, _Eq, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Key, class _Hash, class _Eq, class _Al, class _Pr> size_t erase_if(unordered_set<_Key, _Hash, _Eq, _Al> &__s, _Pr __p) { return __s.__erase_if(__p); }
+template<class _Key, class _Hash, class _Eq, class _Al, class _Pr> size_t erase_if(unordered_multiset<_Key, _Hash, _Eq, _Al> &__s, _Pr __p) { return __s.__erase_if(__p); }
+#endif
+
+}
+
+#endif

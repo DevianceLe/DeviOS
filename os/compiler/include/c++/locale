@@ -1,0 +1,260 @@
+/* <locale> -- the facets of a locale: characters, numbers, order of texts, encodings (DeviOS's C++ library; no money, times and messages) */
+#ifndef _CXX_LOCALE
+#define _CXX_LOCALE
+
+#include <cxx/loc.h>
+#include <cwchar>
+#include <memory>
+#include <typeinfo>
+#include <utility>
+
+namespace std {
+
+template<class _Fc> bool has_facet(const locale &__l) noexcept { return __l.__get(_Fc::id.__nr()) != nullptr; }
+template<class _Fc> const _Fc &use_facet(const locale &__l)
+{
+    const locale::facet *__f = __l.__get(_Fc::id.__nr());
+    if (!__f) std::__throw_bad_cast();
+    return static_cast<const _Fc &>(*__f);
+}
+
+/* ------------------------------------------------------------------ characters */
+class ctype_base {
+public:
+    typedef unsigned short mask;
+    static constexpr mask upper = 1, lower = 2, alpha = 4, digit = 8, xdigit = 16, space = 32, print = 64, graph = 256 | 4 | 8, cntrl = 128, punct = 256, blank = 512, alnum = alpha | digit;
+};
+template<class _Ch> class ctype : public locale::facet, public ctype_base {
+public:
+    using char_type = _Ch;
+    static locale::id id;
+    explicit ctype(size_t __r = 0) : locale::facet(__r) {}
+    bool is(mask __m, _Ch __c) const { return do_is(__m, __c); }
+    const _Ch *is(const _Ch *__a, const _Ch *__b, mask *__v) const { return do_is(__a, __b, __v); }
+    const _Ch *scan_is(mask __m, const _Ch *__a, const _Ch *__b) const { return do_scan_is(__m, __a, __b); }
+    const _Ch *scan_not(mask __m, const _Ch *__a, const _Ch *__b) const { return do_scan_not(__m, __a, __b); }
+    _Ch toupper(_Ch __c) const { return do_toupper(__c); }
+    const _Ch *toupper(_Ch *__a, const _Ch *__b) const { return do_toupper(__a, __b); }
+    _Ch tolower(_Ch __c) const { return do_tolower(__c); }
+    const _Ch *tolower(_Ch *__a, const _Ch *__b) const { return do_tolower(__a, __b); }
+    _Ch widen(char __c) const { return do_widen(__c); }
+    const char *widen(const char *__a, const char *__b, _Ch *__to) const { return do_widen(__a, __b, __to); }
+    char narrow(_Ch __c, char __d) const { return do_narrow(__c, __d); }
+    const _Ch *narrow(const _Ch *__a, const _Ch *__b, char __d, char *__to) const { return do_narrow(__a, __b, __d, __to); }
+protected:
+    ~ctype() override;
+    virtual bool do_is(mask, _Ch) const;
+    virtual const _Ch *do_is(const _Ch *, const _Ch *, mask *) const;
+    virtual const _Ch *do_scan_is(mask, const _Ch *, const _Ch *) const;
+    virtual const _Ch *do_scan_not(mask, const _Ch *, const _Ch *) const;
+    virtual _Ch do_toupper(_Ch) const;
+    virtual const _Ch *do_toupper(_Ch *, const _Ch *) const;
+    virtual _Ch do_tolower(_Ch) const;
+    virtual const _Ch *do_tolower(_Ch *, const _Ch *) const;
+    virtual _Ch do_widen(char) const;
+    virtual const char *do_widen(const char *, const char *, _Ch *) const;
+    virtual char do_narrow(_Ch, char) const;
+    virtual const _Ch *do_narrow(const _Ch *, const _Ch *, char, char *) const;
+};
+/* for char the masks stand in a table, which a program can replace */
+template<> class ctype<char> : public locale::facet, public ctype_base {
+    const mask *_M_t;
+    bool _M_own;
+public:
+    using char_type = char;
+    static locale::id id;
+    static constexpr size_t table_size = 256;
+    explicit ctype(const mask *__t = nullptr, bool __own = false, size_t __r = 0) : locale::facet(__r), _M_t(__t ? __t : classic_table()), _M_own(__own && __t) {}
+    static const mask *classic_table() noexcept;
+    const mask *table() const noexcept { return _M_t; }
+    bool is(mask __m, char __c) const { return (_M_t[static_cast<unsigned char>(__c)] & __m) != 0; }
+    const char *is(const char *__a, const char *__b, mask *__v) const { for (; __a != __b; ++__a) *__v++ = _M_t[static_cast<unsigned char>(*__a)]; return __b; }
+    const char *scan_is(mask __m, const char *__a, const char *__b) const { while (__a != __b && !is(__m, *__a)) ++__a; return __a; }
+    const char *scan_not(mask __m, const char *__a, const char *__b) const { while (__a != __b && is(__m, *__a)) ++__a; return __a; }
+    char toupper(char __c) const { return do_toupper(__c); }
+    const char *toupper(char *__a, const char *__b) const { return do_toupper(__a, __b); }
+    char tolower(char __c) const { return do_tolower(__c); }
+    const char *tolower(char *__a, const char *__b) const { return do_tolower(__a, __b); }
+    char widen(char __c) const { return do_widen(__c); }
+    const char *widen(const char *__a, const char *__b, char *__to) const { return do_widen(__a, __b, __to); }
+    char narrow(char __c, char __d) const { return do_narrow(__c, __d); }
+    const char *narrow(const char *__a, const char *__b, char __d, char *__to) const { return do_narrow(__a, __b, __d, __to); }
+protected:
+    ~ctype() override;
+    virtual char do_toupper(char) const;
+    virtual const char *do_toupper(char *, const char *) const;
+    virtual char do_tolower(char) const;
+    virtual const char *do_tolower(char *, const char *) const;
+    virtual char do_widen(char) const;
+    virtual const char *do_widen(const char *, const char *, char *) const;
+    virtual char do_narrow(char, char) const;
+    virtual const char *do_narrow(const char *, const char *, char, char *) const;
+};
+template<class _Ch> class ctype_byname : public ctype<_Ch> {
+public:
+    explicit ctype_byname(const char *__n, size_t __r = 0) : ctype<_Ch>(nullptr, false, __r) { locale __l(__n); }
+    explicit ctype_byname(const string &__n, size_t __r = 0) : ctype_byname(__n.c_str(), __r) {}
+};
+template<> class ctype_byname<wchar_t> : public ctype<wchar_t> {
+public:
+    explicit ctype_byname(const char *__n, size_t __r = 0) : ctype<wchar_t>(__r) { locale __l(__n); }
+    explicit ctype_byname(const string &__n, size_t __r = 0) : ctype_byname(__n.c_str(), __r) {}
+};
+template<class _Ch> bool isspace(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::space, __c); }
+template<class _Ch> bool isprint(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::print, __c); }
+template<class _Ch> bool iscntrl(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::cntrl, __c); }
+template<class _Ch> bool isupper(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::upper, __c); }
+template<class _Ch> bool islower(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::lower, __c); }
+template<class _Ch> bool isalpha(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::alpha, __c); }
+template<class _Ch> bool isdigit(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::digit, __c); }
+template<class _Ch> bool ispunct(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::punct, __c); }
+template<class _Ch> bool isxdigit(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::xdigit, __c); }
+template<class _Ch> bool isalnum(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::alnum, __c); }
+template<class _Ch> bool isgraph(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::graph, __c); }
+template<class _Ch> bool isblank(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).is(ctype_base::blank, __c); }
+template<class _Ch> _Ch toupper(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).toupper(__c); }
+template<class _Ch> _Ch tolower(_Ch __c, const locale &__l) { return std::use_facet<ctype<_Ch>>(__l).tolower(__c); }
+
+/* ------------------------------------------------------------------ how numbers look: cout with a facet of this kind groups digits */
+template<class _Ch> class numpunct : public locale::facet {
+    bool _M_us;                                             /* thousands with a comma */
+public:
+    using char_type = _Ch;
+    using string_type = basic_string<_Ch>;
+    static locale::id id;
+    explicit numpunct(size_t __r = 0) : locale::facet(__r), _M_us(false) {}
+    numpunct(bool __us, size_t __r) : locale::facet(__r), _M_us(__us) {}                /* for the library */
+    _Ch decimal_point() const { return do_decimal_point(); }
+    _Ch thousands_sep() const { return do_thousands_sep(); }
+    string grouping() const { return do_grouping(); }
+    string_type truename() const { return do_truename(); }
+    string_type falsename() const { return do_falsename(); }
+protected:
+    ~numpunct() override;
+    virtual _Ch do_decimal_point() const;
+    virtual _Ch do_thousands_sep() const;
+    virtual string do_grouping() const;
+    virtual string_type do_truename() const;
+    virtual string_type do_falsename() const;
+};
+bool __us_numbers(const char *);                            /* does the locale of this name have them?  Throws if there is no such locale. */
+template<class _Ch> class numpunct_byname : public numpunct<_Ch> {
+public:
+    explicit numpunct_byname(const char *__n, size_t __r = 0) : numpunct<_Ch>(std::__us_numbers(__n), __r) {}
+    explicit numpunct_byname(const string &__n, size_t __r = 0) : numpunct_byname(__n.c_str(), __r) {}
+};
+
+/* ------------------------------------------------------------------ the order of texts */
+template<class _Ch> class collate : public locale::facet {
+public:
+    using char_type = _Ch;
+    using string_type = basic_string<_Ch>;
+    static locale::id id;
+    explicit collate(size_t __r = 0) : locale::facet(__r) {}
+    int compare(const _Ch *__a, const _Ch *__enda, const _Ch *__b, const _Ch *__endb) const { return do_compare(__a, __enda, __b, __endb); }
+    string_type transform(const _Ch *__a, const _Ch *__b) const { return do_transform(__a, __b); }
+    long hash(const _Ch *__a, const _Ch *__b) const { return do_hash(__a, __b); }
+protected:
+    ~collate() override;
+    virtual int do_compare(const _Ch *, const _Ch *, const _Ch *, const _Ch *) const;
+    virtual string_type do_transform(const _Ch *, const _Ch *) const;
+    virtual long do_hash(const _Ch *, const _Ch *) const;
+};
+template<class _Ch> class collate_byname : public collate<_Ch> {
+public:
+    explicit collate_byname(const char *__n, size_t __r = 0) : collate<_Ch>(__r) { locale __l(__n); }
+    explicit collate_byname(const string &__n, size_t __r = 0) : collate_byname(__n.c_str(), __r) {}
+};
+
+/* ------------------------------------------------------------------ encodings: inside _In, outside _Ex (UTF-8 for char) */
+class codecvt_base { public: enum result { ok, partial, error, noconv }; };
+template<class _In, class _Ex, class _St> class codecvt : public locale::facet, public codecvt_base {
+public:
+    using intern_type = _In;
+    using extern_type = _Ex;
+    using state_type = _St;
+    static locale::id id;
+    explicit codecvt(size_t __r = 0) : locale::facet(__r) {}
+    result out(_St &__s, const _In *__f, const _In *__fe, const _In *&__fn, _Ex *__t, _Ex *__te, _Ex *&__tn) const { return do_out(__s, __f, __fe, __fn, __t, __te, __tn); }
+    result unshift(_St &__s, _Ex *__t, _Ex *__te, _Ex *&__tn) const { return do_unshift(__s, __t, __te, __tn); }
+    result in(_St &__s, const _Ex *__f, const _Ex *__fe, const _Ex *&__fn, _In *__t, _In *__te, _In *&__tn) const { return do_in(__s, __f, __fe, __fn, __t, __te, __tn); }
+    int encoding() const noexcept { return do_encoding(); }
+    bool always_noconv() const noexcept { return do_always_noconv(); }
+    int length(_St &__s, const _Ex *__f, const _Ex *__fe, size_t __max) const { return do_length(__s, __f, __fe, __max); }
+    int max_length() const noexcept { return do_max_length(); }
+protected:
+    ~codecvt() override;
+    virtual result do_out(_St &, const _In *, const _In *, const _In *&, _Ex *, _Ex *, _Ex *&) const;
+    virtual result do_unshift(_St &, _Ex *, _Ex *, _Ex *&) const;
+    virtual result do_in(_St &, const _Ex *, const _Ex *, const _Ex *&, _In *, _In *, _In *&) const;
+    virtual int do_encoding() const noexcept;
+    virtual bool do_always_noconv() const noexcept;
+    virtual int do_length(_St &, const _Ex *, const _Ex *, size_t) const;
+    virtual int do_max_length() const noexcept;
+};
+template<class _In, class _Ex, class _St> class codecvt_byname : public codecvt<_In, _Ex, _St> {
+public:
+    explicit codecvt_byname(const char *__n, size_t __r = 0) : codecvt<_In, _Ex, _St>(__r) { locale __l(__n); }
+    explicit codecvt_byname(const string &__n, size_t __r = 0) : codecvt_byname(__n.c_str(), __r) {}
+};
+
+/* whole strings at once, for example wstring_convert<codecvt_utf8<wchar_t>> */
+template<class _Cv, class _Wc = wchar_t, class _Wa = allocator<_Wc>, class _Ba = allocator<char>> class wstring_convert {
+public:
+    using byte_string = basic_string<char, char_traits<char>, _Ba>;
+    using wide_string = basic_string<_Wc, char_traits<_Wc>, _Wa>;
+    using state_type = typename _Cv::state_type;
+    using int_type = typename wide_string::traits_type::int_type;
+private:
+    unique_ptr<_Cv> _M_cv;
+    byte_string _M_be;
+    wide_string _M_we;
+    state_type _M_st;
+    size_t _M_n;
+    bool _M_keep, _M_has_b, _M_has_w;
+    template<class _Out, class _Ch, class _Fn> _Out _M_run(const _Ch *__a, const _Ch *__b, bool __has, const _Out &__err, _Fn __f)
+    {
+        if (!_M_keep) _M_st = state_type();
+        _Out __s;
+        size_t __n = 0;                                     /* written so far */
+        const _Ch *__p = __a;
+        _M_n = 0;
+        for (codecvt_base::result __r = codecvt_base::ok; __p != __b; ) {
+            __s.resize(__n + (__b - __p) + 8);
+            typename _Out::value_type *__t = &__s[0] + __n, *__tn = __t;
+            const _Ch *__pn = __p;
+            __r = __f(_M_st, __p, __b, __pn, __t, &__s[0] + __s.size(), __tn);
+            __n += __tn - __t;
+            const bool __stuck = __pn == __p && __tn == __t;
+            __p = __pn;
+            if (__r == codecvt_base::error || (__r != codecvt_base::ok && __stuck)) {
+                _M_n = __p - __a;
+                if (__has) return __err;
+                std::__throw_range_error("wstring_convert: a character that cannot be converted");
+            }
+            if (__r == codecvt_base::noconv) { for (; __p != __b; ++__p) __s[__n++] = static_cast<typename _Out::value_type>(*__p); break; }
+        }
+        _M_n = __p - __a;
+        __s.resize(__n);
+        return __s;
+    }
+public:
+    wstring_convert() : wstring_convert(new _Cv) {}
+    explicit wstring_convert(_Cv *__c) : _M_cv(__c), _M_st(), _M_n(0), _M_keep(false), _M_has_b(false), _M_has_w(false) {}
+    wstring_convert(_Cv *__c, state_type __s) : _M_cv(__c), _M_st(__s), _M_n(0), _M_keep(true), _M_has_b(false), _M_has_w(false) {}
+    explicit wstring_convert(const byte_string &__b, const wide_string &__w = wide_string()) : _M_cv(new _Cv), _M_be(__b), _M_we(__w), _M_st(), _M_n(0), _M_keep(false), _M_has_b(true), _M_has_w(true) {}
+    wide_string from_bytes(char __c) { return from_bytes(&__c, &__c + 1); }
+    wide_string from_bytes(const char *__s) { return from_bytes(__s, __s + char_traits<char>::length(__s)); }
+    wide_string from_bytes(const byte_string &__s) { return from_bytes(__s.data(), __s.data() + __s.size()); }
+    wide_string from_bytes(const char *__a, const char *__b) { _Cv &__c = *_M_cv; return _M_run<wide_string>(__a, __b, _M_has_w, _M_we, [&__c](state_type &__s, const char *__f, const char *__fe, const char *&__fn, _Wc *__t, _Wc *__te, _Wc *&__tn) { return __c.in(__s, __f, __fe, __fn, __t, __te, __tn); }); }
+    byte_string to_bytes(_Wc __c) { return to_bytes(&__c, &__c + 1); }
+    byte_string to_bytes(const _Wc *__s) { return to_bytes(__s, __s + char_traits<_Wc>::length(__s)); }
+    byte_string to_bytes(const wide_string &__s) { return to_bytes(__s.data(), __s.data() + __s.size()); }
+    byte_string to_bytes(const _Wc *__a, const _Wc *__b) { _Cv &__c = *_M_cv; return _M_run<byte_string>(__a, __b, _M_has_b, _M_be, [&__c](state_type &__s, const _Wc *__f, const _Wc *__fe, const _Wc *&__fn, char *__t, char *__te, char *&__tn) { return __c.out(__s, __f, __fe, __fn, __t, __te, __tn); }); }
+    size_t converted() const noexcept { return _M_n; }
+    state_type state() const { return _M_st; }
+};
+
+}
+
+#endif

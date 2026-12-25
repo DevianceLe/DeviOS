@@ -1,0 +1,12 @@
+# pkg/mod-sound.pkg -- the kernel's part of sound as a module (kernel/addons/sound/sound_mod.c: the output device, the
+# volume, the event sounds' queue, dv-sound's devices; the core's side is kernel/devhook.c). A new version is swapped
+# in while sound plays (modlive.h); one whose kept state changed shape waits for the next start.
+name     = mod-sound
+kind     = module
+summary  = Sound: the output device, the volume and the system sounds (updated while it runs)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = sound
+files    = /lib/modules/$(KABI_HASH)/sound.ko=kernel/mod/sound.ko

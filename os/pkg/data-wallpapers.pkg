@@ -1,0 +1,7 @@
+# pkg/data-wallpapers.pkg -- a package of DeviOS
+name     = data-wallpapers
+kind     = data
+summary  = Wallpapers, and the desktop's default picture
+section  = Data
+default  = 1
+files    = /usr/share/wallpapers/=data/usr/share/wallpapers/ /pictures/wallpaper.bmp=data/pictures/wallpaper.bmp

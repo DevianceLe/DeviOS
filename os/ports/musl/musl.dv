@@ -1,0 +1,95 @@
+# ports/musl/musl.dv -- DeviOS: musl libc, built by the OS (included by
+# ports/ports.dv).  Result: /usr/include (musl's headers), /usr/lib/libc.a, crt1.o,
+# crti.o, crtn.o and the empty libm.a, librt.a, libpthread.a, libcrypt.a, libutil.a,
+# libxnet.a, libresolv.a, libdl.a, as musl's own `make install` lays them out.
+#
+# Differences from musl's Makefile:
+#   - long double is double (-mlong-double-64): ports/musl/overlay/arch/x86_64/bits/float.h
+#     replaces the x87 values, and src/math/x86_64 is left out (generic C math);
+#   - src/complex is left out (no _Complex in the OS compiler);
+#   - the generated headers come from ports/musl/mkhdrs.c instead of sed/printf;
+#   - objects are named by their path (src_stdio_printf.o), libc.a has no .lo/shared side.
+MUSL_V = 1.2.6
+MUSL_SHA = d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
+MUSL_TGZ = $(PORTS_DL)/musl-$(MUSL_V).tar.gz
+MUSL_SRC = build/ports/musl-$(MUSL_V)
+MUSL_OBJ = build/ports/musl-obj
+MUSL_INC = -I./arch/x86_64 -I./arch/generic -I../musl-obj/src/internal -I./src/include \
+    -I./src/internal -I../musl-obj/include -I./include
+MUSL_CFLAGS = -std=c99 -nostdinc -ffreestanding -D_XOPEN_SOURCE=700 $(MUSL_INC) $(PORT_CFLAGS)
+
+include ports/musl/musl-lists.dv
+
+step musl
+ifeq ($(wildcard $(MUSL_TGZ)),)
+echo musl: $(MUSL_TGZ) is not there: skipped
+else
+need $(PORT_DVTAR) $(PORT_CC) $(PORT_LD) $(PORT_AR)
+mkdir build/ports $(MUSL_OBJ)/o $(MUSL_OBJ)/include/bits $(MUSL_OBJ)/src/internal $(PORT_ROOT)/usr/lib
+# unpack (once per tarball; the stamp is newer than the tarball afterwards)
+for t in $(MUSL_TGZ)
+    uptodate build/ports/musl.stamp $(t) ports/musl/overlay/arch/x86_64/bits/float.h
+    run $(PORT_DVTAR) -x -f $(t) --sha256 $(MUSL_SHA) -C build/ports
+    cp ports/musl/overlay/arch/x86_64/bits/float.h $(MUSL_SRC)/arch/x86_64/bits/float.h
+    write build/ports/musl.stamp musl $(MUSL_V) unpacked
+end
+# the generated headers (bits/alltypes.h, bits/syscall.h, version.h)
+run $(PORT_CC) $(PORT_PCFLAGS) -Icompiler -c compiler/runtime.c -o build/ports/rt.o
+run $(PORT_CC) $(PORT_PCFLAGS) -Icompiler -c ports/musl/mkhdrs.c -o build/ports/mkhdrs.o
+run $(PORT_LD) $(PORT_LINK) build/ports/mkhdrs.o build/ports/rt.o -o build/ports/mkhdrs
+run $(ROOT)/build/ports/mkhdrs $(MUSL_SRC) $(MUSL_OBJ) $(MUSL_V)
+# libc.a
+cd $(MUSL_SRC)
+for f in $(MUSL_C)
+    uptodate ../musl-obj/o/$(subst /,_,$(f:.c=.o)) $(f) ../musl.stamp
+    run $(PORT_CC) $(MUSL_CFLAGS) -c $(f) -o ../musl-obj/o/$(subst /,_,$(f:.c=.o))
+end
+for f in $(MUSL_S)
+    uptodate ../musl-obj/o/$(subst /,_,$(f:.s=.o)) $(f) ../musl.stamp
+    run $(PORT_CC) $(MUSL_CFLAGS) -c $(f) -o ../musl-obj/o/$(subst /,_,$(f:.s=.o))
+end
+run $(PORT_CC) $(MUSL_CFLAGS) -DCRT -c crt/crt1.c -o ../root/usr/lib/crt1.o
+run $(PORT_CC) $(MUSL_CFLAGS) -DCRT -c crt/x86_64/crti.s -o ../root/usr/lib/crti.o
+run $(PORT_CC) $(MUSL_CFLAGS) -DCRT -c crt/x86_64/crtn.s -o ../root/usr/lib/crtn.o
+rm ../root/usr/lib/libc.a
+run $(PORT_AR) rcs ../root/usr/lib/libc.a $(MUSL_OBJS)
+for l in $(MUSL_EMPTY_LIBS)
+    rm ../root/usr/lib/lib$(l).a
+    run $(PORT_AR) rc ../root/usr/lib/lib$(l).a
+end
+cd .
+# the headers, staged as `make install-headers` lays them out
+for h in $(MUSL_HDRS)
+    cp $(MUSL_SRC)/include/$(h) $(PORT_ROOT)/usr/include/$(h)
+end
+for h in $(MUSL_BITS_GENERIC)
+    cp $(MUSL_SRC)/arch/generic/bits/$(h) $(PORT_ROOT)/usr/include/bits/$(h)
+end
+for h in $(MUSL_BITS_ARCH)
+    cp $(MUSL_SRC)/arch/x86_64/bits/$(h) $(PORT_ROOT)/usr/include/bits/$(h)
+end
+cp $(MUSL_OBJ)/include/bits/alltypes.h $(PORT_ROOT)/usr/include/bits/alltypes.h
+cp $(MUSL_OBJ)/include/bits/syscall.h $(PORT_ROOT)/usr/include/bits/syscall.h
+# outputs: their disk paths
+for h in $(MUSL_HDRS) $(addprefix bits/,$(MUSL_BITS_GENERIC) $(MUSL_BITS_ARCH) alltypes.h syscall.h)
+    output $(PORT_ROOT)/usr/include/$(h) /usr/include/$(h)
+end
+for o in crt1.o crti.o crtn.o libc.a $(addsuffix .a,$(addprefix lib,$(MUSL_EMPTY_LIBS)))
+    output $(PORT_ROOT)/usr/lib/$(o) /usr/lib/$(o)
+end
+endif
+
+step musl-check
+# the first program against the new musl, compiled, linked and run by the OS
+# (ports/musl/hello.c prints "musl-hello: ok", exits 1 on any failure)
+ifeq ($(wildcard $(MUSL_TGZ)),)
+echo musl-check: $(MUSL_TGZ) is not there: skipped
+else
+mkdir build/ports/check
+run $(PORT_CC) $(PORT_CFLAGS) $(PORT_SYSINC) -c ports/musl/hello.c -o build/ports/check/hello.o
+run $(PORT_LD) -static $(PORT_CRT1) build/ports/check/hello.o $(PORT_LIBC) $(PORT_CRTN) -o build/ports/check/musl-hello
+chmod +x build/ports/check/musl-hello
+cd build/ports/check
+run $(ROOT)/build/ports/check/musl-hello one two
+cd .
+endif

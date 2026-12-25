@@ -1,0 +1,12 @@
+# pkg/mod-livepatch.pkg -- the live patcher as a module (kernel/addons/update/livepatch.c; the core's side is
+# kernel/lphook.c): it replaces changed functions of the running core and of loaded add-ons. Without it a new core
+# or driver waits for a restart. A new version takes the list of patches over.
+name     = mod-livepatch
+kind     = module
+summary  = Live patches: updates of the core and of drivers without a restart
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = livepatch
+files    = /lib/modules/$(KABI_HASH)/livepatch.ko=kernel/mod/livepatch.ko

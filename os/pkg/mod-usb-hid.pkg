@@ -1,0 +1,11 @@
+# pkg/mod-usb-hid.pkg -- the USB HID driver module (usb_hid.c): USB keyboards, mice, tablets and the test laptop's touchscreen; the USB autoload loads it for a
+# HID interface. The test laptop's own keyboard is PS/2 and needs no module.
+name     = mod-usb-hid
+kind     = module
+summary  = USB keyboards, mice, tablets and touchscreens (module)
+section  = Drivers
+required = 1
+default  = 1
+depends  = core mod-usbcore
+module   = usb-hid
+files    = /lib/modules/$(KABI_HASH)/usb-hid.ko=kernel/mod/usb-hid.ko

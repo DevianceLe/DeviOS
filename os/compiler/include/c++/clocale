@@ -1,0 +1,12 @@
+/* <clocale> -- the C library's locale (DeviOS's C++ library) */
+#ifndef _CXX_CLOCALE
+#define _CXX_CLOCALE
+
+#include <locale.h>
+#include <cxx/config.h>
+
+namespace std {
+using ::lconv; using ::setlocale; using ::localeconv;
+}
+
+#endif

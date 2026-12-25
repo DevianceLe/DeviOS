@@ -1,0 +1,7 @@
+# pkg/src.pkg -- a package of DeviOS
+name     = src
+kind     = data
+summary  = The source code of this release (the OS builds itself from it)
+section  = Data
+default  = 1
+files    = /usr/src/devios.tar=@deployer

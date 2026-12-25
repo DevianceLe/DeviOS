@@ -1,0 +1,3 @@
+#!/usr/bin/dv-software
+# the curl command is dv-software (package app-software); the kernel runs
+# /usr/bin/dv-software with this file's path, and dv-software runs curl by its name.

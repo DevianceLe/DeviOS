@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=3D test
+Comment=Who draws 3D here, the Radeon or the processor, whether the picture is right, and how fast
+Exec=/usr/bin/dv-gltest
+Icon=gltest
+Categories=System;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

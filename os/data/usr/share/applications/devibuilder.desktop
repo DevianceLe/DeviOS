@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DeviBuilder
+Comment=Makes apps on this computer with you, changes DeviOS as you like it, and helps you look after it
+Exec=/usr/bin/dv-builder %u
+Icon=devibuilder
+Categories=Development;
+X-DeviOS-Instance=window
+X-DeviOS-Restore=state

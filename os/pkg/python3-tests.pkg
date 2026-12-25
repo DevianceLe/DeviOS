@@ -1,0 +1,10 @@
+# pkg/python3-tests.pkg -- a package of DeviOS
+# Off by default: `python3 -m test` and the files it needs.
+name     = python3-tests
+kind     = data
+summary  = Python's regression tests (python3 -m test)
+section  = Data
+default  = 0
+depends  = python3
+optional = 1
+files    = $(if $(wildcard $(PORT_ROOT)/usr/bin/python3),$(foreach f,$(filter-out $(PY_LIB),$(sort $(PY_TESTLIB))),/usr/lib/python$(PY_VER)/$(f)=$(PY_LIBDIR)/$(f)))

@@ -1,0 +1,8 @@
+#!/bin/sh
+# xdg-open for Prism Launcher and its games (first in their PATH): web links open in Firefox when it is
+# installed, because Microsoft's sign-in page needs it; everything else as usual.
+case "$1" in
+http://*|https://*)
+    if [ -x /usr/lib/firefox/firefox ]; then exec /usr/lib/firefox/firefox "$@"; fi ;;
+esac
+exec /usr/bin/xdg-open "$@"

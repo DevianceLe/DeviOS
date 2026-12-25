@@ -1,0 +1,36 @@
+Name=DeviBuilder
+Words=full mode ask bypass change devios own kernel protect fence keeper original versions
+Note=DeviBuilder makes apps with you and changes DeviOS as you like it. It asks before anything is put in, unless Full mode is on.
+[row]
+Type=head
+Label=What you changed
+[row]
+Type=button
+Label=Your changes of DeviOS
+Note=What is in, what was taken back, which parts are your own now.
+Button=Show
+Run=/usr/bin/dv-builder --changes
+[row]
+Type=button
+Label=DeviBuilder's versions
+Note=Each one you kept can be brought back, and DeviOS's own one is always there.
+Button=Show
+Run=/usr/bin/dv-builder --versions
+[row]
+Type=head
+Label=Asking
+[row]
+Type=button
+Label=Full mode
+Note=DeviBuilder does everything without asking you. Off is right for most people. Its own window says whether it is on, and what it means.
+Button=Change
+Run=/usr/bin/dv-builder --full
+[row]
+Type=head
+Label=The parts that protect this computer
+[row]
+Type=button
+Label=DeviBuilder may change them too
+Note=Off is right unless you know why you need it. DeviBuilder's own window says whether it is on, and asks.
+Button=Change
+Run=/usr/bin/dv-builder --protect

@@ -1,0 +1,377 @@
+/* <deque> -- an array that grows at both ends; elements never move (DeviOS's C++ library)
+ *
+ * The elements lie in blocks of about 512 bytes.  A map holds the blocks' addresses; element i is at
+ * place _M_off + i, counted from the start of the map's first block.  Slots outside the used part are
+ * empty or keep a block for later; the map always has one more slot than it says. */
+#ifndef _CXX_DEQUE
+#define _CXX_DEQUE
+
+#include <tuple>
+#include <cxx/alloc.h>
+
+namespace std {
+
+template<class _Tp> constexpr size_t __deque_block() { size_t __n = 1; while (2 * __n * sizeof(_Tp) <= 512) __n *= 2; return __n; }
+
+template<class _Tp, bool _Const> class __deque_iter {
+    _Tp **_M_node;                                           /* the slot in the map */
+    _Tp *_M_cur;
+    static constexpr ptrdiff_t _S_n = ptrdiff_t(__deque_block<_Tp>());
+    template<class, class> friend class deque;
+    template<class, bool> friend class __deque_iter;
+    __deque_iter(_Tp **__n, size_t __k) noexcept : _M_node(__n), _M_cur(__n ? *__n + __k : nullptr) {}
+public:
+    using iterator_category = random_access_iterator_tag;
+    using value_type = _Tp;
+    using difference_type = ptrdiff_t;
+    using reference = conditional_t<_Const, const _Tp &, _Tp &>;
+    using pointer = conditional_t<_Const, const _Tp *, _Tp *>;
+    __deque_iter() noexcept : _M_node(nullptr), _M_cur(nullptr) {}
+    template<bool _Other, enable_if_t<_Const && !_Other, int> = 0> __deque_iter(const __deque_iter<_Tp, _Other> &__i) noexcept : _M_node(__i._M_node), _M_cur(__i._M_cur) {}
+    reference operator*() const noexcept { return *_M_cur; }
+    pointer operator->() const noexcept { return _M_cur; }
+    reference operator[](ptrdiff_t __n) const noexcept { return *(*this + __n); }
+    __deque_iter &operator++() noexcept { if (++_M_cur == *_M_node + _S_n) _M_cur = *++_M_node; return *this; }
+    __deque_iter operator++(int) noexcept { __deque_iter __t = *this; ++*this; return __t; }
+    __deque_iter &operator--() noexcept { if (_M_cur == *_M_node) _M_cur = *--_M_node + _S_n; --_M_cur; return *this; }
+    __deque_iter operator--(int) noexcept { __deque_iter __t = *this; --*this; return __t; }
+    __deque_iter &operator+=(ptrdiff_t __n) noexcept
+    {
+        if (__n) {
+            const ptrdiff_t __k = _M_cur - *_M_node + __n;
+            const ptrdiff_t __b = __k >= 0 ? __k / _S_n : -((-__k + _S_n - 1) / _S_n);
+            _M_node += __b;
+            _M_cur = *_M_node + (__k - __b * _S_n);
+        }
+        return *this;
+    }
+    __deque_iter &operator-=(ptrdiff_t __n) noexcept { return *this += -__n; }
+    __deque_iter operator+(ptrdiff_t __n) const noexcept { __deque_iter __t = *this; __t += __n; return __t; }
+    __deque_iter operator-(ptrdiff_t __n) const noexcept { __deque_iter __t = *this; __t += -__n; return __t; }
+    friend __deque_iter operator+(ptrdiff_t __n, const __deque_iter &__i) noexcept { return __i + __n; }
+    friend ptrdiff_t operator-(const __deque_iter &__a, const __deque_iter &__b) noexcept { return __a._M_node == __b._M_node ? __a._M_cur - __b._M_cur : (__a._M_node - __b._M_node) * _S_n + (__a._M_cur - *__a._M_node) - (__b._M_cur - *__b._M_node); }
+    friend bool operator==(const __deque_iter &__a, const __deque_iter &__b) noexcept { return __a._M_cur == __b._M_cur; }
+#ifdef _CXX_SPACESHIP
+    friend strong_ordering operator<=>(const __deque_iter &__a, const __deque_iter &__b) noexcept { return __a._M_node == __b._M_node ? __a._M_cur <=> __b._M_cur : __a._M_node <=> __b._M_node; }
+#else
+    friend bool operator!=(const __deque_iter &__a, const __deque_iter &__b) noexcept { return __a._M_cur != __b._M_cur; }
+    friend bool operator<(const __deque_iter &__a, const __deque_iter &__b) noexcept { return __a._M_node == __b._M_node ? __a._M_cur < __b._M_cur : __a._M_node < __b._M_node; }
+    friend bool operator>(const __deque_iter &__a, const __deque_iter &__b) noexcept { return __b < __a; }
+    friend bool operator<=(const __deque_iter &__a, const __deque_iter &__b) noexcept { return !(__b < __a); }
+    friend bool operator>=(const __deque_iter &__a, const __deque_iter &__b) noexcept { return !(__a < __b); }
+#endif
+};
+
+template<class _Tp, class _Al = allocator<_Tp>> class deque {
+    static_assert(is_same_v<remove_cv_t<_Tp>, _Tp>, "std::deque needs elements that are not const or volatile");
+    using _At = allocator_traits<_Al>;
+    static_assert(is_same_v<typename _At::pointer, _Tp *>, "this library's containers need allocators with plain pointers");
+    using _Mal = __rebind_to<_Al, _Tp *>;
+    using _Mt = allocator_traits<_Mal>;
+    static constexpr size_t _S_n = __deque_block<_Tp>();
+    struct _Impl : _Al {
+        _Tp **_M_map;
+        size_t _M_slots, _M_off, _M_n;
+        explicit _Impl(const _Al &__a) noexcept : _Al(__a), _M_map(nullptr), _M_slots(0), _M_off(0), _M_n(0) {}
+    } _M_i;
+    _Tp *_M_at(size_t __k) const noexcept { __k += _M_i._M_off; return _M_i._M_map[__k / _S_n] + __k % _S_n; }
+    _Tp *_M_block() { return _At::allocate(_M_i, _S_n); }
+    void _M_free(_Tp *&__b) noexcept { if (__b) { _At::deallocate(_M_i, __b, _S_n); __b = nullptr; } }
+    /* there is at least one free slot at the front (or the back): moves the used ones, or makes a larger map */
+    void _M_shift(bool __front)
+    {
+        const size_t __first = _M_i._M_off / _S_n, __used = (_M_i._M_off + _M_i._M_n + _S_n - 1) / _S_n - __first;
+        size_t __slots = _M_i._M_slots;
+        if (__slots < 2 * (__used + 1)) {
+            __slots = __slots ? 2 * __slots + 2 : 8;
+            _Mal __ma(static_cast<const _Al &>(_M_i));
+            _Tp **__map = _Mt::allocate(__ma, __slots + 1);
+            for (size_t __k = 0; __k <= __slots; ++__k) __map[__k] = nullptr;
+            for (size_t __k = 0; __k < _M_i._M_slots; ++__k) __map[__k] = _M_i._M_map[__k];
+            if (_M_i._M_map) _Mt::deallocate(__ma, _M_i._M_map, _M_i._M_slots + 1);
+            _M_i._M_map = __map;
+            _M_i._M_slots = __slots;
+        }
+        size_t __to = (__slots - __used) / 2;                /* the used slots go to the middle, the free ones around them */
+        if (__front && !__to) __to = 1;
+        _Tp **const __m = _M_i._M_map;
+        if (__to > __first) for (size_t __k = __used; __k--; ) { _Tp *__t = __m[__to + __k]; __m[__to + __k] = __m[__first + __k]; __m[__first + __k] = __t; }
+        else if (__to < __first) for (size_t __k = 0; __k < __used; ++__k) { _Tp *__t = __m[__to + __k]; __m[__to + __k] = __m[__first + __k]; __m[__first + __k] = __t; }
+        _M_i._M_off += (__to - __first) * _S_n;
+    }
+    _Tp *_M_back_place()                                     /* where the next element at the end goes */
+    {
+        if (_M_i._M_off + _M_i._M_n == _M_i._M_slots * _S_n) _M_shift(false);
+        const size_t __k = _M_i._M_off + _M_i._M_n;
+        _Tp *&__b = _M_i._M_map[__k / _S_n];
+        if (!__b) {
+            const size_t __first = _M_i._M_off / _S_n;       /* is a block kept at the front? */
+            if (__first && _M_i._M_map[__first - 1]) { __b = _M_i._M_map[__first - 1]; _M_i._M_map[__first - 1] = nullptr; }
+            else __b = _M_block();
+        }
+        return __b + __k % _S_n;
+    }
+    _Tp *_M_front_place()
+    {
+        if (!_M_i._M_off) _M_shift(true);
+        const size_t __k = _M_i._M_off - 1;
+        _Tp *&__b = _M_i._M_map[__k / _S_n];
+        if (!__b) {
+            const size_t __last = (_M_i._M_off + _M_i._M_n + _S_n - 1) / _S_n;
+            if (__last < _M_i._M_slots && __last != __k / _S_n && _M_i._M_map[__last]) { __b = _M_i._M_map[__last]; _M_i._M_map[__last] = nullptr; }
+            else __b = _M_block();
+        }
+        return __b + __k % _S_n;
+    }
+    void _M_free_all() noexcept
+    {
+        for (size_t __k = 0; __k < _M_i._M_slots; ++__k) _M_free(_M_i._M_map[__k]);
+        if (_M_i._M_map) { _Mal __ma(static_cast<const _Al &>(_M_i)); _Mt::deallocate(__ma, _M_i._M_map, _M_i._M_slots + 1); }
+        _M_i._M_map = nullptr;
+        _M_i._M_slots = _M_i._M_off = 0;
+    }
+    void _M_take(deque &__d) noexcept
+    {
+        _M_i._M_map = __d._M_i._M_map; _M_i._M_slots = __d._M_i._M_slots; _M_i._M_off = __d._M_i._M_off; _M_i._M_n = __d._M_i._M_n;
+        __d._M_i._M_map = nullptr;
+        __d._M_i._M_slots = __d._M_i._M_off = __d._M_i._M_n = 0;
+    }
+public:
+    using value_type = _Tp;
+    using allocator_type = _Al;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using pointer = _Tp *;
+    using const_pointer = const _Tp *;
+    using iterator = __deque_iter<_Tp, false>;
+    using const_iterator = __deque_iter<_Tp, true>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    deque() : _M_i(_Al()) {}
+    explicit deque(const _Al &__a) : _M_i(__a) {}
+    explicit deque(size_t __n, const _Al &__a = _Al()) : deque(__a) { while (__n--) emplace_back(); }
+    deque(size_t __n, const _Tp &__v, const _Al &__a = _Al()) : deque(__a) { while (__n--) push_back(__v); }
+    template<class _It, __need_input<_It> = 0> deque(_It __first, _It __last, const _Al &__a = _Al()) : deque(__a) { for (; __first != __last; ++__first) emplace_back(*__first); }
+    deque(initializer_list<_Tp> __l, const _Al &__a = _Al()) : deque(__l.begin(), __l.end(), __a) {}
+    deque(const deque &__d) : deque(__d.begin(), __d.end(), _At::select_on_container_copy_construction(__d._M_i)) {}
+    deque(const deque &__d, const __same_type_t<_Al> &__a) : deque(__d.begin(), __d.end(), __a) {}
+    deque(deque &&__d) noexcept : _M_i(static_cast<_Al &&>(__d._M_i)) { _M_take(__d); }
+    deque(deque &&__d, const __same_type_t<_Al> &__a) : deque(__a) { if (std::__alloc_same<_Al>(_M_i, __d._M_i)) _M_take(__d); else for (auto &__x : __d) emplace_back(std::move(__x)); }
+    ~deque() { clear(); _M_free_all(); }
+    deque &operator=(const deque &__d)
+    {
+        if (this != __builtin_addressof(__d)) {
+            if constexpr (_At::propagate_on_container_copy_assignment::value) {
+                if (!std::__alloc_same<_Al>(_M_i, __d._M_i)) { clear(); _M_free_all(); }
+                static_cast<_Al &>(_M_i) = static_cast<const _Al &>(__d._M_i);
+            }
+            assign(__d.begin(), __d.end());
+        }
+        return *this;
+    }
+    deque &operator=(deque &&__d) noexcept(_At::propagate_on_container_move_assignment::value || _At::is_always_equal::value)
+    {
+        if (this == __builtin_addressof(__d)) return *this;
+        if (_At::propagate_on_container_move_assignment::value || std::__alloc_same<_Al>(_M_i, __d._M_i)) {
+            clear();
+            _M_free_all();
+            if constexpr (_At::propagate_on_container_move_assignment::value) static_cast<_Al &>(_M_i) = static_cast<_Al &&>(__d._M_i);
+            _M_take(__d);
+        } else assign(std::make_move_iterator(__d.begin()), std::make_move_iterator(__d.end()));
+        return *this;
+    }
+    deque &operator=(initializer_list<_Tp> __l) { assign(__l.begin(), __l.end()); return *this; }
+    template<class _It, __need_input<_It> = 0> void assign(_It __first, _It __last)
+    {
+        iterator __i = begin();
+        for (; __first != __last && __i != end(); ++__first, (void)++__i) *__i = *__first;
+        if (__first != __last) for (; __first != __last; ++__first) emplace_back(*__first);
+        else erase(__i, end());
+    }
+    void assign(size_t __n, const _Tp &__v)
+    {
+        const _Tp __t(__v);
+        const size_t __k = __n < size() ? __n : size();
+        std::fill_n(begin(), __k, __t);
+        resize(__n, __t);
+    }
+    void assign(initializer_list<_Tp> __l) { assign(__l.begin(), __l.end()); }
+    _Al get_allocator() const noexcept { return _M_i; }
+
+    iterator begin() noexcept { return _M_iter(0); }
+    const_iterator begin() const noexcept { return _M_iter(0); }
+    iterator end() noexcept { return _M_iter(_M_i._M_n); }
+    const_iterator end() const noexcept { return _M_iter(_M_i._M_n); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    const_iterator cend() const noexcept { return end(); }
+    reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+
+    size_t size() const noexcept { return _M_i._M_n; }
+    size_t max_size() const noexcept { return _At::max_size(_M_i); }
+    [[nodiscard]] bool empty() const noexcept { return _M_i._M_n == 0; }
+    void resize(size_t __n) { while (_M_i._M_n > __n) pop_back(); const size_t __old = _M_i._M_n; _M_grow_guard __g(*this, __old); while (_M_i._M_n < __n) emplace_back(); __g.__done(); }
+    void resize(size_t __n, const _Tp &__v) { while (_M_i._M_n > __n) pop_back(); const size_t __old = _M_i._M_n; _M_grow_guard __g(*this, __old); while (_M_i._M_n < __n) push_back(__v); __g.__done(); }
+    void shrink_to_fit() noexcept
+    {
+        if (!_M_i._M_n) { _M_free_all(); return; }
+        const size_t __first = _M_i._M_off / _S_n, __last = (_M_i._M_off + _M_i._M_n + _S_n - 1) / _S_n;
+        for (size_t __k = 0; __k < _M_i._M_slots; ++__k) if (__k < __first || __k >= __last) _M_free(_M_i._M_map[__k]);
+    }
+    _Tp &operator[](size_t __k) noexcept { return *_M_at(__k); }
+    const _Tp &operator[](size_t __k) const noexcept { return *_M_at(__k); }
+    _Tp &at(size_t __k) { if (__k >= _M_i._M_n) std::__throw_out_of_range_at("std::deque::at", __k, _M_i._M_n); return *_M_at(__k); }
+    const _Tp &at(size_t __k) const { if (__k >= _M_i._M_n) std::__throw_out_of_range_at("std::deque::at", __k, _M_i._M_n); return *_M_at(__k); }
+    _Tp &front() noexcept { return *_M_at(0); }
+    const _Tp &front() const noexcept { return *_M_at(0); }
+    _Tp &back() noexcept { return *_M_at(_M_i._M_n - 1); }
+    const _Tp &back() const noexcept { return *_M_at(_M_i._M_n - 1); }
+
+    template<class... _Args> _Tp &emplace_back(_Args &&...__args) { _Tp *__p = _M_back_place(); _At::construct(_M_i, __p, static_cast<_Args &&>(__args)...); ++_M_i._M_n; return *__p; }
+    template<class... _Args> _Tp &emplace_front(_Args &&...__args) { _Tp *__p = _M_front_place(); _At::construct(_M_i, __p, static_cast<_Args &&>(__args)...); --_M_i._M_off; ++_M_i._M_n; return *__p; }
+    void push_back(const _Tp &__v) { emplace_back(__v); }
+    void push_back(_Tp &&__v) { emplace_back(static_cast<_Tp &&>(__v)); }
+    void push_front(const _Tp &__v) { emplace_front(__v); }
+    void push_front(_Tp &&__v) { emplace_front(static_cast<_Tp &&>(__v)); }
+    void pop_back() noexcept
+    {
+        const size_t __k = _M_i._M_off + --_M_i._M_n;
+        _At::destroy(_M_i, _M_i._M_map[__k / _S_n] + __k % _S_n);
+        if (__k % _S_n == 0 && __k / _S_n + 1 < _M_i._M_slots) _M_free(_M_i._M_map[__k / _S_n + 1]);      /* this block is kept, the one kept before goes */
+    }
+    void pop_front() noexcept
+    {
+        const size_t __k = _M_i._M_off++;
+        --_M_i._M_n;
+        _At::destroy(_M_i, _M_i._M_map[__k / _S_n] + __k % _S_n);
+        if (__k % _S_n == _S_n - 1 && __k / _S_n) _M_free(_M_i._M_map[__k / _S_n - 1]);
+    }
+    template<class... _Args> iterator emplace(const_iterator __pos, _Args &&...__args)
+    {
+        const size_t __at = __pos - cbegin();
+        if (__at == _M_i._M_n) emplace_back(static_cast<_Args &&>(__args)...);
+        else if (!__at) emplace_front(static_cast<_Args &&>(__args)...);
+        else {
+            _Tp __t(static_cast<_Args &&>(__args)...);
+            if (__at < _M_i._M_n / 2) {
+                emplace_front(std::move(front()));
+                const iterator __b = begin();
+                std::__move(__b + 2, __b + (__at + 1), __b + 1);
+            } else {
+                emplace_back(std::move(back()));
+                const iterator __e = end();
+                std::__move_back(begin() + __at, __e - 2, __e - 1);
+            }
+            (*this)[__at] = std::move(__t);
+        }
+        return begin() + __at;
+    }
+    iterator insert(const_iterator __pos, const _Tp &__v) { return emplace(__pos, __v); }
+    iterator insert(const_iterator __pos, _Tp &&__v) { return emplace(__pos, static_cast<_Tp &&>(__v)); }
+    iterator insert(const_iterator __pos, size_t __n, const _Tp &__v)
+    {
+        const size_t __at = __pos - cbegin();
+        const _Tp __t(__v);
+        if (__at < _M_i._M_n / 2) { for (size_t __k = 0; __k < __n; ++__k) emplace_front(__t); _M_front_to(__at, __n); }
+        else { const size_t __old = _M_i._M_n; for (size_t __k = 0; __k < __n; ++__k) emplace_back(__t); _M_turn(__at, __old, _M_i._M_n); }
+        return begin() + __at;
+    }
+    template<class _It, __need_input<_It> = 0> iterator insert(const_iterator __pos, _It __first, _It __last)
+    {
+        const size_t __at = __pos - cbegin(), __old = _M_i._M_n;
+        if (__at < __old / 2) {
+            for (; __first != __last; ++__first) emplace_front(*__first);
+            const size_t __n = _M_i._M_n - __old;
+            _M_flip(0, __n);
+            _M_front_to(__at, __n);
+        } else { for (; __first != __last; ++__first) emplace_back(*__first); _M_turn(__at, __old, _M_i._M_n); }
+        return begin() + __at;
+    }
+    iterator insert(const_iterator __pos, initializer_list<_Tp> __l) { return insert(__pos, __l.begin(), __l.end()); }
+    iterator erase(const_iterator __pos) { return erase(__pos, __pos + 1); }
+    iterator erase(const_iterator __first, const_iterator __last)
+    {
+        const size_t __at = __first - cbegin(), __n = __last - __first;
+        if (__n) {
+            const iterator __b = begin(), __f = __b + __at, __l = __f + __n;
+            if (__at < _M_i._M_n - __at - __n) { std::__move_back(__b, __f, __l); for (size_t __k = 0; __k < __n; ++__k) pop_front(); }
+            else { std::__move(__l, end(), __f); for (size_t __k = 0; __k < __n; ++__k) pop_back(); }
+        }
+        return begin() + __at;
+    }
+    void clear() noexcept
+    {
+        if constexpr (__is_std_alloc<_Al> && is_trivially_destructible_v<_Tp>) _M_i._M_n = 0;
+        else while (_M_i._M_n) { --_M_i._M_n; _At::destroy(_M_i, _M_at(_M_i._M_n)); }
+        const size_t __mid = _M_i._M_slots / 2;              /* one block stays */
+        for (size_t __k = 0; __k < _M_i._M_slots; ++__k) if (__k != __mid) { if (!_M_i._M_map[__mid]) { _M_i._M_map[__mid] = _M_i._M_map[__k]; _M_i._M_map[__k] = nullptr; } else _M_free(_M_i._M_map[__k]); }
+        _M_i._M_off = __mid * _S_n;
+    }
+    void swap(deque &__d) noexcept
+    {
+        std::swap(_M_i._M_map, __d._M_i._M_map);
+        std::swap(_M_i._M_slots, __d._M_i._M_slots);
+        std::swap(_M_i._M_off, __d._M_i._M_off);
+        std::swap(_M_i._M_n, __d._M_i._M_n);
+        std::__alloc_swap(static_cast<_Al &>(_M_i), static_cast<_Al &>(__d._M_i));
+    }
+private:
+    struct _M_grow_guard {                                   /* takes the new ones back if one of them throws */
+        deque &_M_d;
+        size_t _M_old;
+        bool _M_on;
+        _M_grow_guard(deque &__d, size_t __n) : _M_d(__d), _M_old(__n), _M_on(true) {}
+        ~_M_grow_guard() { if (_M_on) while (_M_d._M_i._M_n > _M_old) _M_d.pop_back(); }
+        void __done() { _M_on = false; }
+    };
+    iterator _M_iter(size_t __k) const noexcept
+    {
+        if (!_M_i._M_map) return iterator();
+        __k += _M_i._M_off;
+        return iterator(_M_i._M_map + __k / _S_n, __k % _S_n);
+    }
+    void _M_flip(size_t __a, size_t __b) { while (__a + 1 < __b) { --__b; std::__swap_adl((*this)[__a], (*this)[__b]); ++__a; } }
+    void _M_turn(size_t __a, size_t __mid, size_t __b)       /* [__mid, __b) goes in front of [__a, __mid) */
+    {
+        if (__a == __mid || __mid == __b) return;
+        _M_flip(__a, __mid);
+        _M_flip(__mid, __b);
+        _M_flip(__a, __b);
+    }
+    void _M_front_to(size_t __at, size_t __n) { _M_turn(0, __n, __n + __at); }
+};
+template<class _It, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> deque(_It, _It, _Al = _Al()) -> deque<__iter_val<_It>, _Al>;
+
+template<class _Tp, class _Al> bool operator==(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return __a.size() == __b.size() && std::equal(__a.begin(), __a.end(), __b.begin()); }
+#ifdef _CXX_SPACESHIP
+template<class _Tp, class _Al> __synth3_t<_Tp> operator<=>(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return std::lexicographical_compare_three_way(__a.begin(), __a.end(), __b.begin(), __b.end(), std::__synth3way); }
+#else
+template<class _Tp, class _Al> bool operator!=(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return !(__a == __b); }
+template<class _Tp, class _Al> bool operator<(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return std::lexicographical_compare(__a.begin(), __a.end(), __b.begin(), __b.end()); }
+template<class _Tp, class _Al> bool operator>(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return __b < __a; }
+template<class _Tp, class _Al> bool operator<=(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return !(__b < __a); }
+template<class _Tp, class _Al> bool operator>=(const deque<_Tp, _Al> &__a, const deque<_Tp, _Al> &__b) { return !(__a < __b); }
+#endif
+template<class _Tp, class _Al> void swap(deque<_Tp, _Al> &__a, deque<_Tp, _Al> &__b) noexcept { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Tp, class _Al, class _Pr> size_t erase_if(deque<_Tp, _Al> &__d, _Pr __p)
+{
+    auto __to = __d.begin();
+    for (auto __i = __d.begin(); __i != __d.end(); ++__i) if (!__p(*__i)) { if (__to != __i) *__to = std::move(*__i); ++__to; }
+    const size_t __n = __d.end() - __to;
+    __d.erase(__to, __d.end());
+    return __n;
+}
+template<class _Tp, class _Al, class _Up> size_t erase(deque<_Tp, _Al> &__d, const _Up &__v) { return std::erase_if(__d, [&__v](const _Tp &__x) { return __x == __v; }); }
+#endif
+
+}
+
+#endif

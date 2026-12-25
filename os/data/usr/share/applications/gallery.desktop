@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Widget Gallery
+Comment=Every widget of the desktop's toolkit, to try out
+Exec=/usr/bin/dv-gallery %U
+Categories=Development;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=state

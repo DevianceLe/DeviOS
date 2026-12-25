@@ -1,0 +1,11 @@
+# pkg/git.pkg -- a package of DeviOS
+# A static program (no libraries needed at run time).  Empty when the self-build
+# skipped git (no tarball in ports/dl).
+name     = git
+kind     = program
+summary  = git 2.56 (compiled by DeviOS): init, add, commit, log, diff, status, branch, checkout
+section  = Commands
+default  = 1
+depends  = core
+optional = 1
+files    = $(if $(wildcard $(PORT_ROOT)/usr/bin/git),/usr/bin/git=$(PORT_ROOT)/usr/bin/git /usr/share/git-core/templates/description=$(PORT_ROOT)/usr/share/git-core/templates/description /usr/share/git-core/templates/info/exclude=$(PORT_ROOT)/usr/share/git-core/templates/info/exclude)

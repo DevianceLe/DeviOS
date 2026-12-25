@@ -1,0 +1,94 @@
+/* <sstream> -- streams that read from and write to a string (DeviOS's C++ library).
+ * The members are in the runtime, for char and wchar_t with the usual char_traits and allocator. */
+#ifndef _CXX_SSTREAM
+#define _CXX_SSTREAM
+
+#include <istream>
+
+namespace std {
+
+template<class _Ch, class _Tr, class _Al> class basic_stringbuf : public basic_streambuf<_Ch, _Tr> {
+    basic_string<_Ch, _Tr, _Al> _M_s;                       /* all of it is room; what counts ends at the furthest place written to */
+    _Ch *_M_high;
+    ios_base::openmode _M_mode;
+    void _M_begin(size_t);
+    void _M_mark() const;
+    struct _Places;
+    _Places _M_places() const;
+    void _M_set(const _Places &);
+public:
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using allocator_type = _Al;
+    using int_type = typename _Tr::int_type;
+    using pos_type = typename _Tr::pos_type;
+    using off_type = typename _Tr::off_type;
+    using __string_type = basic_string<_Ch, _Tr, _Al>;
+    basic_stringbuf() : basic_stringbuf(ios_base::in | ios_base::out) {}
+    explicit basic_stringbuf(ios_base::openmode);
+    explicit basic_stringbuf(const __string_type &, ios_base::openmode = ios_base::in | ios_base::out);
+    explicit basic_stringbuf(__string_type &&, ios_base::openmode = ios_base::in | ios_base::out);
+    basic_stringbuf(basic_stringbuf &&);
+    basic_stringbuf &operator=(basic_stringbuf &&);
+    ~basic_stringbuf() override;
+    void swap(basic_stringbuf &);
+    basic_string_view<_Ch, _Tr> __view() const;
+    __string_type str() const & { return __string_type(__view()); }
+    __string_type str() &&;
+    void str(const __string_type &);
+    void str(__string_type &&);
+#ifdef _CXX20
+    basic_string_view<_Ch, _Tr> view() const noexcept { return __view(); }
+    _Al get_allocator() const noexcept { return _M_s.get_allocator(); }
+#endif
+protected:
+    int_type underflow() override;
+    int_type pbackfail(int_type = _Tr::eof()) override;
+    int_type overflow(int_type = _Tr::eof()) override;
+    streamsize xsputn(const _Ch *, streamsize) override;
+    streamsize showmanyc() override;
+    pos_type seekoff(off_type, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out) override;
+    pos_type seekpos(pos_type, ios_base::openmode = ios_base::in | ios_base::out) override;
+};
+template<class _Ch, class _Tr, class _Al> void swap(basic_stringbuf<_Ch, _Tr, _Al> &__a, basic_stringbuf<_Ch, _Tr, _Al> &__b) { __a.swap(__b); }
+
+/* the three streams differ in the class they come from and in what they always do */
+#ifdef _CXX20
+#define _CXX_STR_VIEW basic_string_view<_Ch, _Tr> view() const noexcept { return _M_b.view(); } __string_type str() && { return static_cast<basic_stringbuf<_Ch, _Tr, _Al> &&>(_M_b).str(); } void str(__string_type &&__s) { _M_b.str(static_cast<__string_type &&>(__s)); }
+#else
+#define _CXX_STR_VIEW
+#endif
+#define _CXX_STRSTREAM(__name, __base, __always, __usual) \
+template<class _Ch, class _Tr, class _Al> class __name : public __base<_Ch, _Tr> { \
+    basic_stringbuf<_Ch, _Tr, _Al> _M_b; \
+public: \
+    using char_type = _Ch; \
+    using traits_type = _Tr; \
+    using allocator_type = _Al; \
+    using int_type = typename _Tr::int_type; \
+    using pos_type = typename _Tr::pos_type; \
+    using off_type = typename _Tr::off_type; \
+    using __string_type = basic_string<_Ch, _Tr, _Al>; \
+    __name() : _M_b(__usual) { this->init(&_M_b); } \
+    explicit __name(ios_base::openmode __m) : _M_b(__m | __always) { this->init(&_M_b); } \
+    explicit __name(const __string_type &__s, ios_base::openmode __m = __usual) : _M_b(__s, __m | __always) { this->init(&_M_b); } \
+    explicit __name(__string_type &&__s, ios_base::openmode __m = __usual) : _M_b(static_cast<__string_type &&>(__s), __m | __always) { this->init(&_M_b); } \
+    __name(__name &&__o) : __base<_Ch, _Tr>(static_cast<__base<_Ch, _Tr> &&>(__o)), _M_b(static_cast<basic_stringbuf<_Ch, _Tr, _Al> &&>(__o._M_b)) { this->set_rdbuf(&_M_b); } \
+    __name &operator=(__name &&__o) { __base<_Ch, _Tr>::operator=(static_cast<__base<_Ch, _Tr> &&>(__o)); _M_b = static_cast<basic_stringbuf<_Ch, _Tr, _Al> &&>(__o._M_b); return *this; } \
+    ~__name() override {} \
+    void swap(__name &__o) { __base<_Ch, _Tr>::swap(__o); _M_b.swap(__o._M_b); } \
+    basic_stringbuf<_Ch, _Tr, _Al> *rdbuf() const { return const_cast<basic_stringbuf<_Ch, _Tr, _Al> *>(&_M_b); } \
+    __string_type str() const & { return _M_b.str(); } \
+    void str(const __string_type &__s) { _M_b.str(__s); } \
+    _CXX_STR_VIEW \
+}; \
+template<class _Ch, class _Tr, class _Al> void swap(__name<_Ch, _Tr, _Al> &__a, __name<_Ch, _Tr, _Al> &__b) { __a.swap(__b); }
+_CXX_STRSTREAM(basic_istringstream, basic_istream, ios_base::in, ios_base::in)
+_CXX_STRSTREAM(basic_ostringstream, basic_ostream, ios_base::out, ios_base::out)
+_CXX_STRSTREAM(basic_stringstream, basic_iostream, 0, ios_base::in | ios_base::out)
+#undef _CXX_STRSTREAM
+#undef _CXX_STR_VIEW
+
+}
+
+#endif

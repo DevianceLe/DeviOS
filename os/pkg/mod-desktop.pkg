@@ -1,0 +1,12 @@
+# pkg/mod-desktop.pkg -- the desktop's links as a module (kernel/addons/desk/desk_mod.c: the screen, the pointer, windows,
+# apps, the session; the core's side is kernel/deskhook.c). A new version is swapped in while the desktop runs, with the
+# running one's data (modlive.h); one whose kept state changed shape waits for the next start.
+name     = mod-desktop
+kind     = module
+summary  = The desktop's connection to the system: screen, windows, apps (updated while it runs)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = desktop
+files    = /lib/modules/$(KABI_HASH)/desktop.ko=kernel/mod/desktop.ko

@@ -1,0 +1,26 @@
+/* <cstddef> -- sizes, offsets and std::byte (DeviOS's C++ library) */
+#ifndef _CXX_CSTDDEF
+#define _CXX_CSTDDEF
+
+#include <stddef.h>
+#include <cxx/config.h>
+
+namespace std {
+using ::max_align_t;
+
+enum class byte : unsigned char {};
+template<class _Int> constexpr auto to_integer(byte __b) noexcept -> decltype((void)(1u << _Int()), _Int()) { return _Int(__b); }
+template<class _Int> constexpr auto operator<<(byte __b, _Int __n) noexcept -> decltype((void)(1u << __n), byte()) { return byte((unsigned char)((unsigned)__b << __n)); }
+template<class _Int> constexpr auto operator>>(byte __b, _Int __n) noexcept -> decltype((void)(1u << __n), byte()) { return byte((unsigned char)((unsigned)__b >> __n)); }
+constexpr byte operator|(byte __a, byte __b) noexcept { return byte((unsigned char)((unsigned)__a | (unsigned)__b)); }
+constexpr byte operator&(byte __a, byte __b) noexcept { return byte((unsigned char)((unsigned)__a & (unsigned)__b)); }
+constexpr byte operator^(byte __a, byte __b) noexcept { return byte((unsigned char)((unsigned)__a ^ (unsigned)__b)); }
+constexpr byte operator~(byte __a) noexcept { return byte((unsigned char)~(unsigned)__a); }
+template<class _Int> constexpr auto operator<<=(byte &__b, _Int __n) noexcept -> decltype(__b = __b << __n) { return __b = __b << __n; }
+template<class _Int> constexpr auto operator>>=(byte &__b, _Int __n) noexcept -> decltype(__b = __b >> __n) { return __b = __b >> __n; }
+constexpr byte &operator|=(byte &__a, byte __b) noexcept { return __a = __a | __b; }
+constexpr byte &operator&=(byte &__a, byte __b) noexcept { return __a = __a & __b; }
+constexpr byte &operator^=(byte &__a, byte __b) noexcept { return __a = __a ^ __b; }
+}
+
+#endif

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Editor
+Comment=Edits and shows text files; files it can't change open read-only
+Exec=/usr/bin/dv-editor %U
+Icon=editor
+X-DeviOS-Extensions=.txt .c .h .md .sh .conf .asm .s .py .json .cfg .ini .log .xml .html .css .js
+Categories=Accessories;
+X-DeviOS-Instance=window
+X-DeviOS-Restore=state

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- devios-v1.xml: the two DeviOS protocols of the modular contract (v1.1, section 3.3).
+     Client side: libdvwl/libdvui.  Server side: wm.c.
+     Opcodes are the order of the requests and events below.  Original work for DeviOS. -->
+<protocol name="devios_v1">
+  <interface name="dv_session_v1" version="1">
+    <description summary="an app's link to the session manager">
+      One per client.  identify must be the first request.  The compositor checks the app id
+      against the process's manifest (/usr/share/applications/APP_ID.desktop).
+    </description>
+    <request name="identify">
+      <arg name="app_id" type="string"/>
+    </request>
+    <request name="toplevel_key">
+      <description summary="a restored window names its key (DV_RESTORE)"/>
+      <arg name="toplevel" type="object" interface="xdg_toplevel"/>
+      <arg name="key" type="string"/>
+    </request>
+    <request name="ready">
+      <description summary="state saved after prepare: the app may be ended"/>
+      <arg name="serial" type="uint"/>
+    </request>
+    <request name="keep_fd">
+      <description summary="park an fd in the fd store across the app's restart"/>
+      <arg name="name" type="string"/>
+      <arg name="fd" type="fd"/>
+    </request>
+    <request name="notify">
+      <description summary="a toast, as ui_notify"/>
+      <arg name="title" type="string"/>
+      <arg name="body" type="string"/>
+      <arg name="icon" type="string" summary="a UI_ICON_* name: info, warning, error, question, ... or empty"/>
+    </request>
+    <request name="launch">
+      <description summary="open another app (ui_app_launch, ui_open_path, ui_open_url)"/>
+      <arg name="app_id" type="string" summary="an app id, or empty: choose by the argument (a path or URL)"/>
+      <arg name="argument" type="string" summary="empty for none"/>
+    </request>
+    <event name="assign_key">
+      <arg name="toplevel" type="object" interface="xdg_toplevel"/>
+      <arg name="key" type="string"/>
+    </event>
+    <event name="prepare">
+      <description summary="save state now, then answer ready (or be ended after 2 s)"/>
+      <arg name="serial" type="uint"/>
+      <arg name="reason" type="string" summary="update, core-swap or logout"/>
+    </event>
+    <event name="kept_fd">
+      <arg name="name" type="string"/>
+      <arg name="fd" type="fd"/>
+    </event>
+    <event name="open">
+      <description summary="a second launch of a running single/window-instance app"/>
+      <arg name="argument" type="string"/>
+    </event>
+    <event name="theme">
+      <description summary="the desktop theme; sent after identify and on every change"/>
+      <arg name="dark" type="uint"/>
+      <arg name="accent" type="uint" summary="0xRRGGBB"/>
+      <arg name="animations" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="dv_shell_v1" version="1">
+    <description summary="desktop settings: Software and Settings only (the compositor checks the app id)"/>
+    <request name="set_wallpaper">
+      <arg name="path" type="string"/>
+    </request>
+    <request name="set_theme">
+      <arg name="name" type="string" summary="dusk, lilac, accent=#RRGGBB or animations=0|1"/>
+    </request>
+    <request name="app_list_changed"/>
+    <request name="restart_app">
+      <arg name="app_id" type="string"/>
+    </request>
+  </interface>
+</protocol>

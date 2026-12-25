@@ -1,0 +1,306 @@
+/* <forward_list> -- a list that can be walked forwards only (DeviOS's C++ library) */
+#ifndef _CXX_FORWARD_LIST
+#define _CXX_FORWARD_LIST
+
+#include <cxx/alloc.h>
+
+namespace std {
+
+struct __slist_link { __slist_link *_M_next; };
+template<class _Tp> struct __slist_node : __slist_link {
+    union { _Tp _M_v; };
+    __slist_node() {}
+    ~__slist_node() {}
+};
+template<class _Tp, bool _Const> class __slist_iter {
+    __slist_link *_M_p;
+    template<class, class> friend class forward_list;
+    template<class, bool> friend class __slist_iter;
+public:
+    using iterator_category = forward_iterator_tag;
+    using value_type = _Tp;
+    using difference_type = ptrdiff_t;
+    using reference = conditional_t<_Const, const _Tp &, _Tp &>;
+    using pointer = conditional_t<_Const, const _Tp *, _Tp *>;
+    __slist_iter() noexcept : _M_p(nullptr) {}
+    explicit __slist_iter(const __slist_link *__p) noexcept : _M_p(const_cast<__slist_link *>(__p)) {}
+    template<bool _Other, enable_if_t<_Const && !_Other, int> = 0> __slist_iter(const __slist_iter<_Tp, _Other> &__i) noexcept : _M_p(__i._M_p) {}
+    reference operator*() const noexcept { return static_cast<__slist_node<_Tp> *>(_M_p)->_M_v; }
+    pointer operator->() const noexcept { return __builtin_addressof(static_cast<__slist_node<_Tp> *>(_M_p)->_M_v); }
+    __slist_iter &operator++() noexcept { _M_p = _M_p->_M_next; return *this; }
+    __slist_iter operator++(int) noexcept { __slist_iter __t = *this; _M_p = _M_p->_M_next; return __t; }
+    friend bool operator==(const __slist_iter &__a, const __slist_iter &__b) noexcept { return __a._M_p == __b._M_p; }
+#ifndef _CXX_SPACESHIP
+    friend bool operator!=(const __slist_iter &__a, const __slist_iter &__b) noexcept { return __a._M_p != __b._M_p; }
+#endif
+};
+
+template<class _Tp, class _Al = allocator<_Tp>> class forward_list {
+    static_assert(is_same_v<remove_cv_t<_Tp>, _Tp>, "std::forward_list needs elements that are not const or volatile");
+    using _Node = __slist_node<_Tp>;
+    using _Nal = __rebind_to<_Al, _Node>;
+    using _Nt = allocator_traits<_Nal>;
+    struct _Impl : _Nal {
+        __slist_link _M_head;                                /* stands before the first element */
+        explicit _Impl(const _Nal &__a) noexcept : _Nal(__a) { _M_head._M_next = nullptr; }
+    } _M_i;
+    template<class... _Args> __slist_link *_M_put(__slist_link *__after, _Args &&...__args)
+    {
+        __mem_guard<_Nal> __m(_M_i, 1);
+        _Node *__p = ::new (static_cast<void *>(__m.__get())) _Node;
+        _Nt::construct(_M_i, __builtin_addressof(__p->_M_v), static_cast<_Args &&>(__args)...);
+        __m.__release();
+        __p->_M_next = __after->_M_next;
+        return __after->_M_next = __p;
+    }
+    void _M_drop_after(__slist_link *__p) noexcept
+    {
+        _Node *__n = static_cast<_Node *>(__p->_M_next);
+        __p->_M_next = __n->_M_next;
+        _Nt::destroy(_M_i, __builtin_addressof(__n->_M_v));
+        _Nt::deallocate(_M_i, __n, 1);
+    }
+    void _M_take(forward_list &__l) noexcept { _M_i._M_head._M_next = __l._M_i._M_head._M_next; __l._M_i._M_head._M_next = nullptr; }
+    static __slist_link *_M_move_after(__slist_link *__to, __slist_link *__from) noexcept     /* the one after __from goes after __to */
+    {
+        __slist_link *__n = __from->_M_next;
+        __from->_M_next = __n->_M_next;
+        __n->_M_next = __to->_M_next;
+        return __to->_M_next = __n;
+    }
+public:
+    using value_type = _Tp;
+    using allocator_type = _Al;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using pointer = typename allocator_traits<_Al>::pointer;
+    using const_pointer = typename allocator_traits<_Al>::const_pointer;
+    using iterator = __slist_iter<_Tp, false>;
+    using const_iterator = __slist_iter<_Tp, true>;
+
+    forward_list() : _M_i(_Nal(_Al())) {}
+    explicit forward_list(const _Al &__a) noexcept : _M_i(_Nal(__a)) {}
+    explicit forward_list(size_t __n, const _Al &__a = _Al()) : forward_list(__a) { while (__n--) emplace_front(); }
+    forward_list(size_t __n, const _Tp &__v, const _Al &__a = _Al()) : forward_list(__a) { insert_after(before_begin(), __n, __v); }
+    template<class _It, __need_input<_It> = 0> forward_list(_It __first, _It __last, const _Al &__a = _Al()) : forward_list(__a) { insert_after(before_begin(), __first, __last); }
+    forward_list(initializer_list<_Tp> __l, const _Al &__a = _Al()) : forward_list(__a) { insert_after(before_begin(), __l.begin(), __l.end()); }
+    forward_list(const forward_list &__l) : forward_list(_Al(_Nt::select_on_container_copy_construction(__l._M_i))) { insert_after(before_begin(), __l.begin(), __l.end()); }
+    forward_list(const forward_list &__l, const __same_type_t<_Al> &__a) : forward_list(__a) { insert_after(before_begin(), __l.begin(), __l.end()); }
+    forward_list(forward_list &&__l) noexcept : _M_i(static_cast<_Nal &&>(__l._M_i)) { _M_take(__l); }
+    forward_list(forward_list &&__l, const __same_type_t<_Al> &__a) : forward_list(__a)
+    {
+        if (std::__alloc_same<_Nal>(_M_i, __l._M_i)) _M_take(__l);
+        else insert_after(before_begin(), std::make_move_iterator(__l.begin()), std::make_move_iterator(__l.end()));
+    }
+    ~forward_list() { clear(); }
+    forward_list &operator=(const forward_list &__l)
+    {
+        if (this != __builtin_addressof(__l)) {
+            if constexpr (_Nt::propagate_on_container_copy_assignment::value) {
+                if (!std::__alloc_same<_Nal>(_M_i, __l._M_i)) clear();
+                static_cast<_Nal &>(_M_i) = static_cast<const _Nal &>(__l._M_i);
+            }
+            assign(__l.begin(), __l.end());
+        }
+        return *this;
+    }
+    forward_list &operator=(forward_list &&__l) noexcept(_Nt::propagate_on_container_move_assignment::value || _Nt::is_always_equal::value)
+    {
+        if (this == __builtin_addressof(__l)) return *this;
+        if (_Nt::propagate_on_container_move_assignment::value || std::__alloc_same<_Nal>(_M_i, __l._M_i)) {
+            clear();
+            if constexpr (_Nt::propagate_on_container_move_assignment::value) static_cast<_Nal &>(_M_i) = static_cast<_Nal &&>(__l._M_i);
+            _M_take(__l);
+        } else assign(std::make_move_iterator(__l.begin()), std::make_move_iterator(__l.end()));
+        return *this;
+    }
+    forward_list &operator=(initializer_list<_Tp> __l) { assign(__l.begin(), __l.end()); return *this; }
+    template<class _It, __need_input<_It> = 0> void assign(_It __first, _It __last)
+    {
+        iterator __b = before_begin(), __i = begin();
+        for (; __first != __last && __i != end(); ++__first, (void)++__i, (void)++__b) *__i = *__first;
+        if (__first != __last) insert_after(__b, __first, __last); else erase_after(__b, end());
+    }
+    void assign(size_t __n, const _Tp &__v)
+    {
+        iterator __b = before_begin(), __i = begin();
+        for (; __n && __i != end(); --__n, (void)++__i, (void)++__b) *__i = __v;
+        if (__n) insert_after(__b, __n, __v); else erase_after(__b, end());
+    }
+    void assign(initializer_list<_Tp> __l) { assign(__l.begin(), __l.end()); }
+    _Al get_allocator() const noexcept { return _Al(static_cast<const _Nal &>(_M_i)); }
+
+    iterator before_begin() noexcept { return iterator(&_M_i._M_head); }
+    const_iterator before_begin() const noexcept { return const_iterator(&_M_i._M_head); }
+    const_iterator cbefore_begin() const noexcept { return const_iterator(&_M_i._M_head); }
+    iterator begin() noexcept { return iterator(_M_i._M_head._M_next); }
+    const_iterator begin() const noexcept { return const_iterator(_M_i._M_head._M_next); }
+    const_iterator cbegin() const noexcept { return begin(); }
+    iterator end() noexcept { return iterator(nullptr); }
+    const_iterator end() const noexcept { return const_iterator(nullptr); }
+    const_iterator cend() const noexcept { return const_iterator(nullptr); }
+    [[nodiscard]] bool empty() const noexcept { return !_M_i._M_head._M_next; }
+    size_t max_size() const noexcept { return _Nt::max_size(_M_i); }
+    _Tp &front() noexcept { return *begin(); }
+    const _Tp &front() const noexcept { return *begin(); }
+
+    template<class... _Args> _Tp &emplace_front(_Args &&...__args) { return *iterator(_M_put(&_M_i._M_head, static_cast<_Args &&>(__args)...)); }
+    void push_front(const _Tp &__v) { _M_put(&_M_i._M_head, __v); }
+    void push_front(_Tp &&__v) { _M_put(&_M_i._M_head, static_cast<_Tp &&>(__v)); }
+    void pop_front() noexcept { _M_drop_after(&_M_i._M_head); }
+    template<class... _Args> iterator emplace_after(const_iterator __pos, _Args &&...__args) { return iterator(_M_put(__pos._M_p, static_cast<_Args &&>(__args)...)); }
+    iterator insert_after(const_iterator __pos, const _Tp &__v) { return iterator(_M_put(__pos._M_p, __v)); }
+    iterator insert_after(const_iterator __pos, _Tp &&__v) { return iterator(_M_put(__pos._M_p, static_cast<_Tp &&>(__v))); }
+    iterator insert_after(const_iterator __pos, size_t __n, const _Tp &__v)
+    {
+        forward_list __t(get_allocator());
+        __slist_link *__e = &__t._M_i._M_head;
+        while (__n--) __e = __t._M_put(__e, __v);
+        return _M_link_after(__pos, __t, __e);
+    }
+    template<class _It, __need_input<_It> = 0> iterator insert_after(const_iterator __pos, _It __first, _It __last)
+    {
+        forward_list __t(get_allocator());
+        __slist_link *__e = &__t._M_i._M_head;
+        for (; __first != __last; ++__first) __e = __t._M_put(__e, *__first);
+        return _M_link_after(__pos, __t, __e);
+    }
+    iterator insert_after(const_iterator __pos, initializer_list<_Tp> __l) { return insert_after(__pos, __l.begin(), __l.end()); }
+    iterator erase_after(const_iterator __pos) noexcept { _M_drop_after(__pos._M_p); return iterator(__pos._M_p->_M_next); }
+    iterator erase_after(const_iterator __pos, const_iterator __last) noexcept { while (__pos._M_p->_M_next != __last._M_p) _M_drop_after(__pos._M_p); return iterator(__last._M_p); }
+    void clear() noexcept { while (_M_i._M_head._M_next) _M_drop_after(&_M_i._M_head); }
+    void resize(size_t __n)
+    {
+        __slist_link *__p = &_M_i._M_head;
+        for (; __n && __p->_M_next; --__n) __p = __p->_M_next;
+        if (!__n) { while (__p->_M_next) _M_drop_after(__p); return; }
+        forward_list __t(__n, get_allocator());
+        splice_after(const_iterator(__p), __t);
+    }
+    void resize(size_t __n, const _Tp &__v)
+    {
+        __slist_link *__p = &_M_i._M_head;
+        for (; __n && __p->_M_next; --__n) __p = __p->_M_next;
+        if (!__n) { while (__p->_M_next) _M_drop_after(__p); }
+        else insert_after(const_iterator(__p), __n, __v);
+    }
+    void swap(forward_list &__l) noexcept { std::swap(_M_i._M_head._M_next, __l._M_i._M_head._M_next); std::__alloc_swap(static_cast<_Nal &>(_M_i), static_cast<_Nal &>(__l._M_i)); }
+
+    void splice_after(const_iterator __pos, forward_list &__l) noexcept
+    {
+        __slist_link *__e = &__l._M_i._M_head;
+        while (__e->_M_next) __e = __e->_M_next;
+        _M_link_after(__pos, __l, __e);
+    }
+    void splice_after(const_iterator __pos, forward_list &&__l) noexcept { splice_after(__pos, __l); }
+    void splice_after(const_iterator __pos, forward_list &, const_iterator __i) noexcept { if (__pos == __i || __pos._M_p == __i._M_p->_M_next) return; _M_move_after(__pos._M_p, __i._M_p); }
+    void splice_after(const_iterator __pos, forward_list &&__l, const_iterator __i) noexcept { splice_after(__pos, __l, __i); }
+    void splice_after(const_iterator __pos, forward_list &, const_iterator __first, const_iterator __last) noexcept
+    {
+        __slist_link *__f = __first._M_p, *__e = __f;
+        if (__f == __last._M_p || __f->_M_next == __last._M_p) return;
+        while (__e->_M_next != __last._M_p) __e = __e->_M_next;
+        __slist_link *__a = __f->_M_next;
+        __f->_M_next = __last._M_p;
+        __e->_M_next = __pos._M_p->_M_next;
+        __pos._M_p->_M_next = __a;
+    }
+    void splice_after(const_iterator __pos, forward_list &&__l, const_iterator __first, const_iterator __last) noexcept { splice_after(__pos, __l, __first, __last); }
+
+#ifdef _CXX20
+    using __removed = size_t;
+#define _CXX_REMOVED(n) return n
+#else
+    using __removed = void;
+#define _CXX_REMOVED(n) (void)n
+#endif
+    template<class _Pr> __removed remove_if(_Pr __p)
+    {
+        forward_list __gone(get_allocator());
+        size_t __n = 0;
+        for (__slist_link *__b = &_M_i._M_head; __b->_M_next; ) {
+            if (__p(*iterator(__b->_M_next))) { _M_move_after(&__gone._M_i._M_head, __b); ++__n; }
+            else __b = __b->_M_next;
+        }
+        _CXX_REMOVED(__n);
+    }
+    __removed remove(const _Tp &__v) { return remove_if([&__v](const _Tp &__x) { return __x == __v; }); }
+    template<class _Pr> __removed unique(_Pr __p)
+    {
+        forward_list __gone(get_allocator());
+        size_t __n = 0;
+        if (__slist_link *__b = _M_i._M_head._M_next) while (__b->_M_next) {
+            if (__p(*iterator(__b), *iterator(__b->_M_next))) { _M_move_after(&__gone._M_i._M_head, __b); ++__n; }
+            else __b = __b->_M_next;
+        }
+        _CXX_REMOVED(__n);
+    }
+#undef _CXX_REMOVED
+    __removed unique() { return unique(__equal()); }
+    template<class _Cmp> void merge(forward_list &__l, _Cmp __c)
+    {
+        if (this == &__l) return;
+        __slist_link *__a = &_M_i._M_head, *__b = &__l._M_i._M_head;
+        while (__a->_M_next && __b->_M_next) {
+            if (__c(*iterator(__b->_M_next), *iterator(__a->_M_next))) _M_move_after(__a, __b);
+            __a = __a->_M_next;
+        }
+        if (__b->_M_next) { __a->_M_next = __b->_M_next; __b->_M_next = nullptr; }
+    }
+    template<class _Cmp> void merge(forward_list &&__l, _Cmp __c) { merge(__l, __c); }
+    void merge(forward_list &__l) { merge(__l, __less()); }
+    void merge(forward_list &&__l) { merge(__l, __less()); }
+    template<class _Cmp> void sort(_Cmp __c)
+    {
+        __slist_link *__mid = _M_i._M_head._M_next, *__e = __mid;
+        if (!__e || !__e->_M_next) return;
+        while (__e->_M_next && __e->_M_next->_M_next) { __mid = __mid->_M_next; __e = __e->_M_next->_M_next; }
+        forward_list __back(get_allocator());
+        __back._M_i._M_head._M_next = __mid->_M_next;
+        __mid->_M_next = nullptr;
+        _CXX_TRY {
+            this->template sort<_Cmp &>(__c);
+            __back.template sort<_Cmp &>(__c);
+            this->template merge<_Cmp &>(__back, __c);
+        } _CXX_CATCH_ALL { splice_after(before_begin(), __back); _CXX_RETHROW; }
+    }
+    void sort() { sort(__less()); }
+    void reverse() noexcept
+    {
+        __slist_link *__p = _M_i._M_head._M_next, *__r = nullptr;
+        while (__p) { __slist_link *__n = __p->_M_next; __p->_M_next = __r; __r = __p; __p = __n; }
+        _M_i._M_head._M_next = __r;
+    }
+private:
+    iterator _M_link_after(const_iterator __pos, forward_list &__t, __slist_link *__e) noexcept     /* all of __t (it ends with __e) */
+    {
+        if (!__t._M_i._M_head._M_next) return iterator(__pos._M_p);
+        __e->_M_next = __pos._M_p->_M_next;
+        __pos._M_p->_M_next = __t._M_i._M_head._M_next;
+        __t._M_i._M_head._M_next = nullptr;
+        return iterator(__e);
+    }
+};
+template<class _It, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> forward_list(_It, _It, _Al = _Al()) -> forward_list<__iter_val<_It>, _Al>;
+
+template<class _Tp, class _Al> bool operator==(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return std::equal(__a.begin(), __a.end(), __b.begin(), __b.end()); }
+#ifdef _CXX_SPACESHIP
+template<class _Tp, class _Al> __synth3_t<_Tp> operator<=>(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return std::lexicographical_compare_three_way(__a.begin(), __a.end(), __b.begin(), __b.end(), std::__synth3way); }
+#else
+template<class _Tp, class _Al> bool operator!=(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return !(__a == __b); }
+template<class _Tp, class _Al> bool operator<(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return std::lexicographical_compare(__a.begin(), __a.end(), __b.begin(), __b.end()); }
+template<class _Tp, class _Al> bool operator>(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return __b < __a; }
+template<class _Tp, class _Al> bool operator<=(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return !(__b < __a); }
+template<class _Tp, class _Al> bool operator>=(const forward_list<_Tp, _Al> &__a, const forward_list<_Tp, _Al> &__b) { return !(__a < __b); }
+#endif
+template<class _Tp, class _Al> void swap(forward_list<_Tp, _Al> &__a, forward_list<_Tp, _Al> &__b) noexcept { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Tp, class _Al, class _Up> size_t erase(forward_list<_Tp, _Al> &__l, const _Up &__v) { return __l.remove_if([&__v](const _Tp &__x) { return __x == __v; }); }
+template<class _Tp, class _Al, class _Pr> size_t erase_if(forward_list<_Tp, _Al> &__l, _Pr __p) { return __l.remove_if(__p); }
+#endif
+
+}
+
+#endif

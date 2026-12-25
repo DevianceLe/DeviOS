@@ -1,0 +1,22 @@
+# pkg/pkg-sound.pkg -- a package of DeviOS
+# stage 7, sound in ring 3.  dv-sound, the daemon the kernel starts
+# with the desktop (and again if it dies), holds the kernel's raw PCM device /dev/snd/dvhw
+# (kernel/devsnd.h: the DMA ring, volume/mute) and mixes every stream into it; it plays the event
+# sounds and the boot chime, saves /etc/devios/sound.conf, and serves /dev/snd/dvsnd (play) and
+# the ALSA card for Linux programs (/dev/snd/controlC0, pcmC0D0p and, to record, pcmC0D0c: Firefox) through the kernel's
+# /dev/uchr pass-through.  `play` and `mixer` are build.dv's step `sound`.  Without this package
+# there is no sound at all (the taskbar's volume and mute still change the kernel's settings).
+name     = pkg-sound
+kind     = program
+summary  = Sound: a volume for every program, the Mixer, event sounds, and the play and mixer commands
+section  = System
+default  = 1
+depends  = core data-sounds
+files    = /usr/bin/dv-sound=build/apps/dv-sound \
+           /usr/bin/play=build/apps/play \
+           /usr/bin/mixer=build/apps/mixer \
+           /usr/bin/dv-mixer=build/apps/dv-mixer \
+           /usr/share/applications/dvsound.desktop=data/usr/share/applications/dvsound.desktop \
+           /usr/share/applications/dvmixer.desktop=data/usr/share/applications/dvmixer.desktop \
+           /usr/share/icons/hicolor/48x48/apps/dvmixer.png=data/usr/share/icons/hicolor/48x48/apps/dvmixer.png \
+           /usr/share/icons/hicolor/128x128/apps/dvmixer.png=data/usr/share/icons/hicolor/128x128/apps/dvmixer.png

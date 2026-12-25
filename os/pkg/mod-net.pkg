@@ -1,0 +1,12 @@
+# pkg/mod-net.pkg -- the network as a module (kernel/addons/net/net_mod.c: IP, TCP, UDP, sockets, the remote
+# console, dv-netd's channel, network boot once; the core's side is kernel/nethook.c). A new version is swapped in
+# with the running one's connections (modlive.h); one whose kept state changed shape waits for the next start.
+name     = mod-net
+kind     = module
+summary  = The network: internet connections (updated while it runs)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = net
+files    = /lib/modules/$(KABI_HASH)/net.ko=kernel/mod/net.ko

@@ -1,0 +1,21 @@
+# pkg/app-software.pkg -- a package of DeviOS
+# the updater and Software are the ring-3 program dv-software
+# (build.dv's step `software`, mk/software.mk): the Software window (app update),
+# the update daemon the kernel starts at boot (kernel/addons/update/devupd.c), and the commands
+# devios-update, pkg and apk, and curl and wget (the fetcher and TLS live here now).  A release that changes it installs it first, on its
+# own, and the new one does the rest of the release (the updater goes first).
+name     = app-software
+kind     = app
+summary  = Software: updates, programs and their history
+section  = Apps
+required = 1
+default  = 1
+depends  = core
+app      = update
+files    = /usr/bin/dv-software=build/apps/dv-software \
+           /usr/bin/devios-update=data/usr/bin/devios-update \
+           /usr/bin/pkg=data/usr/bin/pkg \
+           /usr/bin/apk=data/usr/bin/apk \
+           /usr/bin/curl=data/usr/bin/curl \
+           /usr/bin/wget=data/usr/bin/wget \
+           /usr/share/applications/update.desktop=data/usr/share/applications/update.desktop

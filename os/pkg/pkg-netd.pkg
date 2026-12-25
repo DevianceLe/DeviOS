@@ -1,0 +1,15 @@
+# pkg/pkg-netd.pkg -- the network's services as ring-3 daemons (build.dv's step `netd`):
+# dv-netd, the DHCP client, the DNS resolver and cache, NTP time and the clock's settings (time
+# zone, 12/24 hours, the RTC), and dv-wifi, the Wi-Fi sign-in (the saved networks, the WPA2
+# handshake, staying on).  The kernel starts them at boot (kernel/addons/net/netd.c) and again when one ends;
+# a crash loop falls back to the previous version.  Without dv-netd there are no DHCP leases and no
+# name lookups (static addresses still work); without dv-wifi Wi-Fi cannot join a network.
+name     = pkg-netd
+kind     = program
+summary  = Network services: DHCP, DNS, network time and the Wi-Fi sign-in (dv-netd, dv-wifi)
+section  = System
+required = 1
+default  = 1
+depends  = core
+files    = /usr/bin/dv-netd=build/apps/dv-netd \
+           /usr/bin/dv-wifi=build/apps/dv-wifi

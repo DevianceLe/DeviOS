@@ -1,0 +1,35 @@
+/* <print> -- format, straight to the output (C++23; DeviOS's C++ library) */
+#ifndef _CXX_PRINT
+#define _CXX_PRINT
+
+#include <format>
+
+#ifdef _CXX20
+#include <cstdio>
+#include <iosfwd>
+
+namespace std {
+
+/* in the runtime; true: and a new line */
+void __print(FILE *, string_view, const format_args &, bool);
+void __print(ostream &, string_view, const format_args &, bool);
+template<class... _Args> void print(format_string<_Args...> __f, _Args &&...__args) { std::__print(stdout, __f.get(), std::make_format_args(__args...), false); }
+template<class... _Args> void println(format_string<_Args...> __f, _Args &&...__args) { std::__print(stdout, __f.get(), std::make_format_args(__args...), true); }
+template<class... _Args> void print(FILE *__o, format_string<_Args...> __f, _Args &&...__args) { std::__print(__o, __f.get(), std::make_format_args(__args...), false); }
+template<class... _Args> void println(FILE *__o, format_string<_Args...> __f, _Args &&...__args) { std::__print(__o, __f.get(), std::make_format_args(__args...), true); }
+template<class... _Args> void print(ostream &__o, format_string<_Args...> __f, _Args &&...__args) { std::__print(__o, __f.get(), std::make_format_args(__args...), false); }
+template<class... _Args> void println(ostream &__o, format_string<_Args...> __f, _Args &&...__args) { std::__print(__o, __f.get(), std::make_format_args(__args...), true); }
+inline void println() { std::__print(stdout, string_view(), format_args(), true); }
+inline void println(FILE *__o) { std::__print(__o, string_view(), format_args(), true); }
+inline void println(ostream &__o) { std::__print(__o, string_view(), format_args(), true); }
+inline void vprint_unicode(FILE *__o, string_view __f, format_args __a) { std::__print(__o, __f, __a, false); }
+inline void vprint_unicode(string_view __f, format_args __a) { std::__print(stdout, __f, __a, false); }
+inline void vprint_unicode(ostream &__o, string_view __f, format_args __a) { std::__print(__o, __f, __a, false); }
+inline void vprint_nonunicode(FILE *__o, string_view __f, format_args __a) { std::__print(__o, __f, __a, false); }
+inline void vprint_nonunicode(string_view __f, format_args __a) { std::__print(stdout, __f, __a, false); }
+inline void vprint_nonunicode(ostream &__o, string_view __f, format_args __a) { std::__print(__o, __f, __a, false); }
+
+}
+#endif
+
+#endif

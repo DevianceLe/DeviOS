@@ -1,0 +1,77 @@
+/* <iomanip> -- setw, setprecision, setfill ... (DeviOS's C++ library; no money) */
+#ifndef _CXX_IOMANIP
+#define _CXX_IOMANIP
+
+#include <istream>
+#include <ctime>
+
+namespace std {
+
+/* each is a small object that << and >> know */
+#define _CXX_MANIP(__name, __type, __do) \
+struct __name { __type __v; }; \
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__s, __name __m) { __do; return __s; } \
+template<class _Ch, class _Tr> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__s, __name __m) { __do; return __s; }
+_CXX_MANIP(__setw, int, __s.width(__m.__v))
+_CXX_MANIP(__setprecision, int, __s.precision(__m.__v))
+_CXX_MANIP(__setiosflags, ios_base::fmtflags, __s.setf(__m.__v))
+_CXX_MANIP(__resetiosflags, ios_base::fmtflags, __s.unsetf(__m.__v))
+_CXX_MANIP(__setbase, int, __s.setf(__m.__v == 8 ? ios_base::oct : __m.__v == 10 ? ios_base::dec : __m.__v == 16 ? ios_base::hex : 0, ios_base::basefield))
+#undef _CXX_MANIP
+inline __setw setw(int __n) { return {__n}; }
+inline __setprecision setprecision(int __n) { return {__n}; }
+inline __setiosflags setiosflags(ios_base::fmtflags __f) { return {__f}; }
+inline __resetiosflags resetiosflags(ios_base::fmtflags __f) { return {__f}; }
+inline __setbase setbase(int __n) { return {__n}; }
+template<class _Ch> struct __setfill { _Ch __c; };
+template<class _Ch> __setfill<_Ch> setfill(_Ch __c) { return {__c}; }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__s, __setfill<_Ch> __m) { __s.fill(__m.__c); return __s; }
+template<class _Ch, class _Tr> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__s, __setfill<_Ch> __m) { __s.fill(__m.__c); return __s; }
+
+/* ------------------------------------------------------------------ "quoted \"text\"" */
+template<class _Ch> struct __quoted_out { const _Ch *__s; size_t __n; _Ch __q, __e; };
+template<class _Str, class _Ch> struct __quoted_in { _Str &__s; _Ch __q, __e; };
+template<class _Ch> __quoted_out<_Ch> quoted(const _Ch *__s, _Ch __q = _Ch('"'), _Ch __e = _Ch('\\')) { return {__s, char_traits<_Ch>::length(__s), __q, __e}; }
+template<class _Ch, class _Tr, class _Al> __quoted_out<_Ch> quoted(const basic_string<_Ch, _Tr, _Al> &__s, _Ch __q = _Ch('"'), _Ch __e = _Ch('\\')) { return {__s.data(), __s.size(), __q, __e}; }
+template<class _Ch, class _Tr> __quoted_out<_Ch> quoted(basic_string_view<_Ch, _Tr> __s, _Ch __q = _Ch('"'), _Ch __e = _Ch('\\')) { return {__s.data(), __s.size(), __q, __e}; }
+template<class _Ch, class _Tr, class _Al> __quoted_in<basic_string<_Ch, _Tr, _Al>, _Ch> quoted(basic_string<_Ch, _Tr, _Al> &__s, _Ch __q = _Ch('"'), _Ch __e = _Ch('\\')) { return {__s, __q, __e}; }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &__put_quoted(basic_ostream<_Ch, _Tr> &__os, const _Ch *__s, size_t __n, _Ch __q, _Ch __e)
+{
+    basic_string<_Ch, _Tr> __t(1, __q);
+    for (size_t __i = 0; __i < __n; ++__i) { if (__s[__i] == __q || __s[__i] == __e) __t.push_back(__e); __t.push_back(__s[__i]); }
+    __t.push_back(__q);
+    return __os << __t;
+}
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const __quoted_out<_Ch> &__m) { return std::__put_quoted(__os, __m.__s, __m.__n, __m.__q, __m.__e); }
+template<class _Ch, class _Tr, class _Al> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const __quoted_in<basic_string<_Ch, _Tr, _Al>, _Ch> &__m) { return std::__put_quoted(__os, __m.__s.data(), __m.__s.size(), __m.__q, __m.__e); }
+template<class _Ch, class _Tr, class _Al> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__is, const __quoted_in<basic_string<_Ch, _Tr, _Al>, _Ch> &__m)
+{
+    _Ch __c;
+    if (!(__is >> __c)) return __is;
+    if (__c != __m.__q) { __is.unget(); return __is >> __m.__s; }
+    __m.__s.clear();
+    const ios_base::fmtflags __f = __is.flags(__is.flags() & ~ios_base::skipws);
+    while ((__is >> __c) && __c != __m.__q) {
+        if (__c == __m.__e && !(__is >> __c)) break;
+        __m.__s.push_back(__c);
+    }
+    __is.flags(__f);
+    return __is;
+}
+
+/* ------------------------------------------------------------------ times */
+template<class _Ch> struct __put_time { const tm *__t; const _Ch *__f; };
+template<class _Ch> struct __get_time { tm *__t; const _Ch *__f; };
+template<class _Ch> __put_time<_Ch> put_time(const tm *__t, const _Ch *__f) { return {__t, __f}; }
+template<class _Ch> __get_time<_Ch> get_time(tm *__t, const _Ch *__f) { return {__t, __f}; }
+/* in the runtime */
+string __time_text(const tm *, const char *);
+wstring __time_text(const tm *, const wchar_t *);
+void __scan_time(istream &, tm *, const char *);
+void __scan_time(wistream &, tm *, const wchar_t *);
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, __put_time<_Ch> __m) { const basic_string<_Ch> __s = std::__time_text(__m.__t, __m.__f); __os.width(0); return __os.write(__s.data(), static_cast<streamsize>(__s.size())); }
+template<class _Ch, class _Tr> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__is, __get_time<_Ch> __m) { std::__scan_time(__is, __m.__t, __m.__f); return __is; }
+
+}
+
+#endif

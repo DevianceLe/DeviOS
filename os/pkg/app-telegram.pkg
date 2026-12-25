@@ -1,0 +1,32 @@
+# pkg/app-telegram.pkg -- written by tools/alpine/alpinepkg.py from Alpine v3.25 (verified apks);
+# its Alpine files come from the release tool (pkg/alpine-files.txt), at Alpine's own paths.
+name     = app-telegram
+kind     = app
+summary  = Telegram: the messenger (Telegram Desktop 7.4.4, from Alpine)
+section  = Apps
+required = 0
+default  = 0
+depends  = core alpine-base
+app      = telegram
+exec     = /usr/bin/Telegram
+files    = /usr/share/applications/org.telegram.desktop.desktop=data/usr/share/applications/org.telegram.desktop.desktop \
+           /usr/bin/Telegram=@deployer \
+           /usr/share/dbus-1/services/org.telegram.desktop.service=@deployer \
+           /usr/share/icons/hicolor/128x128/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/128x128@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/16x16/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/16x16@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/256x256/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/256x256@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/32x32/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/32x32@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/48x48/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/48x48@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/512x512/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/512x512@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/64x64/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/64x64@2/apps/org.telegram.desktop.png=@deployer \
+           /usr/share/icons/hicolor/symbolic/apps/org.telegram.desktop-attention-symbolic.svg=@deployer \
+           /usr/share/icons/hicolor/symbolic/apps/org.telegram.desktop-mute-symbolic.svg=@deployer \
+           /usr/share/icons/hicolor/symbolic/apps/org.telegram.desktop-symbolic.svg=@deployer \
+           /usr/share/metainfo/org.telegram.desktop.metainfo.xml=@deployer

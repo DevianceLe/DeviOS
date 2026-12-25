@@ -1,0 +1,103 @@
+/* <span> -- a piece of an array that belongs to someone else (DeviOS's C++ library; C++20) */
+#ifndef _CXX_SPAN
+#define _CXX_SPAN
+
+#include <array>
+#include <cxx/alloc.h>
+
+#ifdef _CXX20
+namespace std {
+
+inline constexpr size_t dynamic_extent = size_t(-1);
+template<class _Tp, size_t _Np = dynamic_extent> class span;
+
+template<class _Tp, size_t _Np> struct __span_data {
+    _Tp *_M_p;
+    static constexpr size_t _M_n = _Np;
+    constexpr __span_data(_Tp *__p, size_t) noexcept : _M_p(__p) {}
+};
+template<class _Tp> struct __span_data<_Tp, dynamic_extent> {
+    _Tp *_M_p;
+    size_t _M_n;
+    constexpr __span_data(_Tp *__p, size_t __n) noexcept : _M_p(__p), _M_n(__n) {}
+};
+template<class _Up> inline constexpr bool __is_span = false;
+template<class _Tp, size_t _Np> inline constexpr bool __is_span<span<_Tp, _Np>> = true;
+template<class _Up> inline constexpr bool __is_array_class = false;
+template<class _Tp, size_t _Np> inline constexpr bool __is_array_class<array<_Tp, _Np>> = true;
+/* a container with data() and size() whose elements fit */
+template<class _Rg, class _Tp, class = void> inline constexpr bool __span_from = false;
+template<class _Rg, class _Tp> inline constexpr bool __span_from<_Rg, _Tp, void_t<decltype(std::data(std::declval<_Rg &>())), decltype(std::size(std::declval<_Rg &>()))>> =
+    !__is_span<remove_cvref_t<_Rg>> && !__is_array_class<remove_cvref_t<_Rg>> && !is_array_v<remove_cvref_t<_Rg>> && (is_lvalue_reference_v<_Rg> || is_const_v<_Tp>) &&
+    is_convertible_v<remove_pointer_t<decltype(std::data(std::declval<_Rg &>()))> (*)[], _Tp (*)[]>;
+
+template<class _Tp, size_t _Np> class span {
+    __span_data<_Tp, _Np> _M_d;
+    template<class _Up> static constexpr bool __fits = is_convertible_v<_Up (*)[], _Tp (*)[]>;
+public:
+    using element_type = _Tp;
+    using value_type = remove_cv_t<_Tp>;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using pointer = _Tp *;
+    using const_pointer = const _Tp *;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using iterator = __wrap_iter<_Tp>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+#ifdef _CXX23
+    using const_iterator = __wrap_iter<const _Tp>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+    constexpr const_iterator cbegin() const noexcept { return const_iterator(_M_d._M_p); }
+    constexpr const_iterator cend() const noexcept { return const_iterator(_M_d._M_p + size()); }
+    constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(cend()); }
+    constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(cbegin()); }
+#endif
+    static constexpr size_t extent = _Np;
+
+    template<size_t _Mp = _Np, enable_if_t<_Mp == dynamic_extent || _Mp == 0, int> = 0> constexpr span() noexcept : _M_d(nullptr, 0) {}
+    template<class _It, enable_if_t<__iter_is<_It, random_access_iterator_tag>, int> = 0> constexpr explicit(_Np != dynamic_extent) span(_It __first, size_t __n) noexcept : _M_d(std::__to_address(__first), __n) {}
+    template<class _It, class _End, enable_if_t<__iter_is<_It, random_access_iterator_tag> && !is_convertible_v<_End, size_t>, int> = 0> constexpr explicit(_Np != dynamic_extent) span(_It __first, _End __last) : _M_d(std::__to_address(__first), __last - __first) {}
+    template<size_t _Mp, enable_if_t<_Np == dynamic_extent || _Np == _Mp, int> = 0> constexpr span(__same_type_t<_Tp> (&__a)[_Mp]) noexcept : _M_d(__a, _Mp) {}
+    template<class _Up, size_t _Mp, enable_if_t<(_Np == dynamic_extent || _Np == _Mp) && __fits<_Up>, int> = 0> constexpr span(array<_Up, _Mp> &__a) noexcept : _M_d(__a.data(), _Mp) {}
+    template<class _Up, size_t _Mp, enable_if_t<(_Np == dynamic_extent || _Np == _Mp) && __fits<const _Up>, int> = 0> constexpr span(const array<_Up, _Mp> &__a) noexcept : _M_d(__a.data(), _Mp) {}
+    template<class _Rg, enable_if_t<__span_from<_Rg, _Tp>, int> = 0> constexpr explicit(_Np != dynamic_extent) span(_Rg &&__r) : _M_d(std::data(__r), std::size(__r)) {}
+    template<class _Up, size_t _Mp, enable_if_t<(_Np == dynamic_extent || _Mp == dynamic_extent || _Np == _Mp) && __fits<_Up>, int> = 0> constexpr explicit(_Np != dynamic_extent && _Mp == dynamic_extent) span(const span<_Up, _Mp> &__s) noexcept : _M_d(__s.data(), __s.size()) {}
+    constexpr span(const span &) noexcept = default;
+    constexpr span &operator=(const span &) noexcept = default;
+
+    constexpr size_t size() const noexcept { return _M_d._M_n; }
+    constexpr size_t size_bytes() const noexcept { return size() * sizeof(_Tp); }
+    [[nodiscard]] constexpr bool empty() const noexcept { return size() == 0; }
+    constexpr _Tp *data() const noexcept { return _M_d._M_p; }
+    constexpr _Tp &operator[](size_t __n) const { return _M_d._M_p[__n]; }
+    constexpr _Tp &front() const { return _M_d._M_p[0]; }
+    constexpr _Tp &back() const { return _M_d._M_p[size() - 1]; }
+    constexpr iterator begin() const noexcept { return iterator(_M_d._M_p); }
+    constexpr iterator end() const noexcept { return iterator(_M_d._M_p + size()); }
+    constexpr reverse_iterator rbegin() const noexcept { return reverse_iterator(end()); }
+    constexpr reverse_iterator rend() const noexcept { return reverse_iterator(begin()); }
+    template<size_t _Cnt> constexpr span<_Tp, _Cnt> first() const { return span<_Tp, _Cnt>(data(), _Cnt); }
+    template<size_t _Cnt> constexpr span<_Tp, _Cnt> last() const { return span<_Tp, _Cnt>(data() + (size() - _Cnt), _Cnt); }
+    template<size_t _Off, size_t _Cnt = dynamic_extent> constexpr auto subspan() const
+    { return span<_Tp, _Cnt != dynamic_extent ? _Cnt : _Np != dynamic_extent ? _Np - _Off : dynamic_extent>(data() + _Off, _Cnt == dynamic_extent ? size() - _Off : _Cnt); }
+    constexpr span<_Tp> first(size_t __n) const { return span<_Tp>(data(), __n); }
+    constexpr span<_Tp> last(size_t __n) const { return span<_Tp>(data() + (size() - __n), __n); }
+    constexpr span<_Tp> subspan(size_t __o, size_t __n = dynamic_extent) const { return span<_Tp>(data() + __o, __n == dynamic_extent ? size() - __o : __n); }
+};
+template<class _It, class _End, enable_if_t<__iter_is<_It, random_access_iterator_tag>, int> = 0> span(_It, _End) -> span<remove_reference_t<__iter_ref<_It>>>;
+template<class _Tp, size_t _Np> span(_Tp (&)[_Np]) -> span<_Tp, _Np>;
+template<class _Tp, size_t _Np> span(array<_Tp, _Np> &) -> span<_Tp, _Np>;
+template<class _Tp, size_t _Np> span(const array<_Tp, _Np> &) -> span<const _Tp, _Np>;
+template<class _Rg> span(_Rg &&) -> span<remove_pointer_t<decltype(std::data(std::declval<_Rg &>()))>>;
+
+enum class byte : unsigned char;
+template<class _Tp, size_t _Np> span<const byte, _Np == dynamic_extent ? dynamic_extent : _Np * sizeof(_Tp)> as_bytes(span<_Tp, _Np> __s) noexcept
+{ return span<const byte, _Np == dynamic_extent ? dynamic_extent : _Np * sizeof(_Tp)>(reinterpret_cast<const byte *>(__s.data()), __s.size_bytes()); }
+template<class _Tp, size_t _Np, enable_if_t<!is_const_v<_Tp>, int> = 0> span<byte, _Np == dynamic_extent ? dynamic_extent : _Np * sizeof(_Tp)> as_writable_bytes(span<_Tp, _Np> __s) noexcept
+{ return span<byte, _Np == dynamic_extent ? dynamic_extent : _Np * sizeof(_Tp)>(reinterpret_cast<byte *>(__s.data()), __s.size_bytes()); }
+
+}
+#endif
+
+#endif

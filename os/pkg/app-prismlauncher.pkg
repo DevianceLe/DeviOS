@@ -1,0 +1,42 @@
+# pkg/app-prismlauncher.pkg -- written by tools/alpine/alpinepkg.py from Alpine v3.25 (verified apks);
+# its Alpine files come from the release tool (pkg/alpine-files.txt), at Alpine's own paths.
+name     = app-prismlauncher
+kind     = app
+summary  = Prism Launcher: play Minecraft with your own account (Prism Launcher 11.1.1, from Alpine)
+section  = Apps
+required = 0
+default  = 0
+depends  = core alpine-base java-21 java-25
+app      = org.prismlauncher.PrismLauncher
+exec     = /usr/bin/prism
+files    = /usr/bin/prism=data/usr/bin/prism \
+           /usr/share/PrismLauncher/devios.cfg=data/usr/share/PrismLauncher/devios.cfg \
+           /usr/share/PrismLauncher/bin/xdg-open=data/usr/share/PrismLauncher/bin/xdg-open \
+           /usr/share/applications/org.prismlauncher.PrismLauncher.desktop=data/usr/share/applications/org.prismlauncher.PrismLauncher.desktop \
+           /lib/ld-linux-x86-64.so.2=@deployer \
+           /lib/libcrypt.so.1=@deployer \
+           /lib/libgcompat.so.0=@deployer \
+           /lib/libresolv.so.2=@deployer \
+           /lib64/ld-linux-x86-64.so.2=@deployer \
+           /usr/bin/prismlauncher=@deployer \
+           /usr/lib/libQt6NetworkAuth.so.6=@deployer \
+           /usr/lib/libacl.so.1=@deployer \
+           /usr/lib/libarchive.so.13=@deployer \
+           /usr/lib/libcmark.so.0.31.2=@deployer \
+           /usr/lib/libglfw.so.3=@deployer \
+           /usr/lib/libobstack.so.1=@deployer \
+           /usr/lib/libqrencode.so.4=@deployer \
+           /usr/lib/libtomlplusplus.so.3=@deployer \
+           /usr/lib/libucontext.so.1=@deployer \
+           /usr/lib/libucontext_posix.so.1=@deployer \
+           /usr/lib/qt6/metatypes/qt6networkauth_metatypes.json=@deployer \
+           /usr/lib/qt6/modules/NetworkAuth.json=@deployer \
+           /usr/share/PrismLauncher/JavaCheck.jar=@deployer \
+           /usr/share/PrismLauncher/NewLaunch.jar=@deployer \
+           /usr/share/PrismLauncher/NewLaunchLegacy.jar=@deployer \
+           /usr/share/PrismLauncher/qtlogging.ini=@deployer \
+           /usr/share/icons/hicolor/256x256/apps/org.prismlauncher.PrismLauncher.png=@deployer \
+           /usr/share/icons/hicolor/scalable/apps/org.prismlauncher.PrismLauncher.svg=@deployer \
+           /usr/share/metainfo/org.prismlauncher.PrismLauncher.metainfo.xml=@deployer \
+           /usr/share/mime/packages/org.prismlauncher.PrismLauncher.xml=@deployer \
+           /usr/share/qlogging-categories6/prismlauncher.categories=@deployer

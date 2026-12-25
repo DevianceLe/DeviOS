@@ -1,0 +1,11 @@
+# pkg/app-editor.pkg -- a package of DeviOS
+name     = app-editor
+kind     = app
+summary  = Editor: edits and shows text files (the Text Viewer is part of it)
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = editor
+files    = /usr/share/applications/editor.desktop=data/usr/share/applications/editor.desktop \
+           /usr/bin/dv-editor=build/apps/dv-editor

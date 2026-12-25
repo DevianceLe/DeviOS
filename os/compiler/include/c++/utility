@@ -1,0 +1,75 @@
+/* <utility> -- pair, move, swap, sequences (DeviOS's C++ library) */
+#ifndef _CXX_UTILITY
+#define _CXX_UTILITY
+
+#include <cxx/pair.h>
+#include <initializer_list>
+
+namespace std {
+
+struct in_place_t { explicit in_place_t() = default; };
+template<class _Tp> struct in_place_type_t { explicit in_place_type_t() = default; };
+template<size_t _Ip> struct in_place_index_t { explicit in_place_index_t() = default; };
+inline constexpr in_place_t in_place{};
+template<class _Tp> inline constexpr in_place_type_t<_Tp> in_place_type{};
+template<size_t _Ip> inline constexpr in_place_index_t<_Ip> in_place_index{};
+template<class _Tp> inline constexpr bool __is_in_place = false;
+template<> inline constexpr bool __is_in_place<in_place_t> = true;
+template<class _Tp> inline constexpr bool __is_in_place<in_place_type_t<_Tp>> = true;
+template<size_t _Ip> inline constexpr bool __is_in_place<in_place_index_t<_Ip>> = true;
+
+namespace rel_ops {
+template<class _Tp> inline bool operator!=(const _Tp &__a, const _Tp &__b) { return !(__a == __b); }
+template<class _Tp> inline bool operator>(const _Tp &__a, const _Tp &__b) { return __b < __a; }
+template<class _Tp> inline bool operator<=(const _Tp &__a, const _Tp &__b) { return !(__b < __a); }
+template<class _Tp> inline bool operator>=(const _Tp &__a, const _Tp &__b) { return !(__a < __b); }
+}
+
+#ifdef _CXX20
+/* comparisons of numbers with different signs */
+template<class _Tp> inline constexpr bool __plain_int_v = is_integral_v<_Tp> && !is_same_v<remove_cv_t<_Tp>, bool> && !is_same_v<remove_cv_t<_Tp>, char>
+    && !is_same_v<remove_cv_t<_Tp>, wchar_t> && !is_same_v<remove_cv_t<_Tp>, char16_t> && !is_same_v<remove_cv_t<_Tp>, char32_t>;
+template<class _Tp, class _Up> constexpr bool cmp_equal(_Tp __t, _Up __u) noexcept
+{
+    static_assert(__plain_int_v<_Tp> && __plain_int_v<_Up>, "std::cmp_equal compares integers");
+    if constexpr (is_signed_v<_Tp> == is_signed_v<_Up>) return __t == __u;
+    else if constexpr (is_signed_v<_Tp>) return __t >= 0 && make_unsigned_t<_Tp>(__t) == __u;
+    else return __u >= 0 && __t == make_unsigned_t<_Up>(__u);
+}
+template<class _Tp, class _Up> constexpr bool cmp_less(_Tp __t, _Up __u) noexcept
+{
+    static_assert(__plain_int_v<_Tp> && __plain_int_v<_Up>, "std::cmp_less compares integers");
+    if constexpr (is_signed_v<_Tp> == is_signed_v<_Up>) return __t < __u;
+    else if constexpr (is_signed_v<_Tp>) return __t < 0 || make_unsigned_t<_Tp>(__t) < __u;
+    else return __u >= 0 && __t < make_unsigned_t<_Up>(__u);
+}
+template<class _Tp, class _Up> constexpr bool cmp_not_equal(_Tp __t, _Up __u) noexcept { return !std::cmp_equal(__t, __u); }
+template<class _Tp, class _Up> constexpr bool cmp_greater(_Tp __t, _Up __u) noexcept { return std::cmp_less(__u, __t); }
+template<class _Tp, class _Up> constexpr bool cmp_less_equal(_Tp __t, _Up __u) noexcept { return !std::cmp_less(__u, __t); }
+template<class _Tp, class _Up> constexpr bool cmp_greater_equal(_Tp __t, _Up __u) noexcept { return !std::cmp_less(__t, __u); }
+template<class _Rp, class _Tp> constexpr bool in_range(_Tp __t) noexcept
+{
+    static_assert(__plain_int_v<_Rp> && __plain_int_v<_Tp>, "std::in_range is for integers");
+    constexpr _Rp __max = is_signed_v<_Rp> ? static_cast<_Rp>(static_cast<make_unsigned_t<_Rp>>(-1) >> 1) : static_cast<_Rp>(-1);
+    constexpr _Rp __min = is_signed_v<_Rp> ? static_cast<_Rp>(-__max - 1) : static_cast<_Rp>(0);
+    return !std::cmp_less(__t, __min) && !std::cmp_less(__max, __t);
+}
+#endif
+#ifdef _CXX23
+template<class _Tp, class _Up> constexpr auto &&forward_like(_Up &&__u) noexcept
+{
+    using _Vp = remove_reference_t<_Up>;
+    if constexpr (is_const_v<remove_reference_t<_Tp>>) {
+        if constexpr (is_lvalue_reference_v<_Tp &&>) return static_cast<const _Vp &>(__u);
+        else return static_cast<const _Vp &&>(__u);
+    } else {
+        if constexpr (is_lvalue_reference_v<_Tp &&>) return static_cast<_Vp &>(__u);
+        else return static_cast<_Vp &&>(__u);
+    }
+}
+[[noreturn]] inline void unreachable() { __builtin_unreachable(); }
+#endif
+
+}
+
+#endif

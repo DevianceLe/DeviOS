@@ -1,0 +1,8 @@
+/* <cstdalign> -- nothing (C++ knows alignas and alignof itself) (DeviOS's C++ library) */
+#ifndef _CXX_CSTDALIGN
+#define _CXX_CSTDALIGN
+
+#include <stdalign.h>
+#include <cxx/config.h>
+
+#endif

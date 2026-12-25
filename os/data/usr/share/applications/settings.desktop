@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Comment=The control panel: appearance, sound, network, programs and the whole system
+Exec=/usr/bin/dv-settings %U
+Icon=settings
+Categories=Settings;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=state

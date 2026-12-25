@@ -1,0 +1,11 @@
+# pkg/java-common.pkg -- written by tools/alpine/alpinepkg.py from Alpine v3.25 (verified apks);
+# its Alpine files come from the release tool (pkg/alpine-files.txt), at Alpine's own paths.
+name     = java-common
+kind     = lib
+summary  = What both Java versions share: the java command
+section  = System
+required = 0
+default  = 0
+depends  = core alpine-base
+files    = /usr/bin/java=data/usr/bin/java \
+           /usr/lib/libgif.so.7=@deployer

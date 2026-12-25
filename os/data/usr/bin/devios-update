@@ -1,0 +1,3 @@
+#!/usr/bin/dv-software
+# the devios-update command is dv-software (package app-software); the kernel runs
+# /usr/bin/dv-software with this file's path, and dv-software runs devios-update by its name.

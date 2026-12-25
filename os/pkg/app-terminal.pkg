@@ -1,0 +1,15 @@
+# pkg/app-terminal.pkg -- a package of DeviOS
+name     = app-terminal
+kind     = app
+summary  = Terminal: the Unix terminal, with a shell, tabs and the system's commands
+section  = Apps
+required = 1
+default  = 1
+depends  = core, data-etc, data-fonts
+app      = terminal
+# the Terminal (dv-term), the shell and the commands (dvsh; each command's
+# /usr/bin file is the same "#!/usr/bin/dvsh -A" stub) are this package's programs
+files    = /usr/share/applications/terminal.desktop=data/usr/share/applications/terminal.desktop \
+           /etc/profile=data/etc/profile /etc/shells=data/etc/shells /etc/motd=data/etc/motd \
+           /usr/bin/dv-term=build/apps/dv-term /usr/bin/dvsh=build/apps/dvsh \
+           $(foreach c,$(TERM_CMDS),/usr/bin/$(c)=build/term/bin/$(c))

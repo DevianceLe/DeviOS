@@ -1,0 +1,59 @@
+/* <concepts> -- names for requirements on template arguments (C++20; DeviOS's C++ library) */
+#ifndef _CXX_CONCEPTS_H
+#define _CXX_CONCEPTS_H
+
+#include <type_traits>
+
+#ifdef _CXX_CONCEPTS
+namespace std {
+
+template<class _Tp, class _Up> concept __same_as = is_same_v<_Tp, _Up>;
+template<class _Tp, class _Up> concept same_as = __same_as<_Tp, _Up> && __same_as<_Up, _Tp>;
+template<class _Dp, class _Bp> concept derived_from = is_base_of_v<_Bp, _Dp> && is_convertible_v<const volatile _Dp *, const volatile _Bp *>;
+template<class _From, class _To> concept convertible_to = is_convertible_v<_From, _To> && requires { static_cast<_To>(std::declval<_From>()); };
+template<class _Tp, class _Up> concept common_reference_with = same_as<common_reference_t<_Tp, _Up>, common_reference_t<_Up, _Tp>>
+    && convertible_to<_Tp, common_reference_t<_Tp, _Up>> && convertible_to<_Up, common_reference_t<_Tp, _Up>>;
+template<class _Tp, class _Up> concept common_with = same_as<common_type_t<_Tp, _Up>, common_type_t<_Up, _Tp>>
+    && requires { static_cast<common_type_t<_Tp, _Up>>(std::declval<_Tp>()); static_cast<common_type_t<_Tp, _Up>>(std::declval<_Up>()); };
+template<class _Tp> concept integral = is_integral_v<_Tp>;
+template<class _Tp> concept signed_integral = integral<_Tp> && is_signed_v<_Tp>;
+template<class _Tp> concept unsigned_integral = integral<_Tp> && !signed_integral<_Tp>;
+template<class _Tp> concept floating_point = is_floating_point_v<_Tp>;
+template<class _Lp, class _Rp> concept assignable_from = is_lvalue_reference_v<_Lp> && requires(_Lp __l, _Rp &&__r) { { __l = static_cast<_Rp &&>(__r) } -> same_as<_Lp>; };
+template<class _Tp> concept destructible = is_nothrow_destructible_v<_Tp>;
+template<class _Tp, class... _Args> concept constructible_from = destructible<_Tp> && is_constructible_v<_Tp, _Args...>;
+template<class _Tp> concept default_initializable = constructible_from<_Tp> && requires { _Tp{}; ::new _Tp; };
+template<class _Tp> concept move_constructible = constructible_from<_Tp, _Tp> && convertible_to<_Tp, _Tp>;
+template<class _Tp> concept copy_constructible = move_constructible<_Tp> && constructible_from<_Tp, _Tp &> && convertible_to<_Tp &, _Tp>
+    && constructible_from<_Tp, const _Tp &> && convertible_to<const _Tp &, _Tp> && constructible_from<_Tp, const _Tp> && convertible_to<const _Tp, _Tp>;
+template<class _Tp> concept swappable = is_swappable_v<_Tp>;
+template<class _Tp, class _Up> concept swappable_with = is_swappable_with_v<_Tp, _Up>;
+template<class _Tp> concept movable = is_object_v<_Tp> && move_constructible<_Tp> && assignable_from<_Tp &, _Tp> && swappable<_Tp>;
+template<class _Tp> concept copyable = copy_constructible<_Tp> && movable<_Tp> && assignable_from<_Tp &, _Tp &> && assignable_from<_Tp &, const _Tp &> && assignable_from<_Tp &, const _Tp>;
+
+template<class _Tp> concept __boolish = convertible_to<_Tp, bool>;
+template<class _Tp> concept __boolean_testable = __boolish<_Tp> && requires(_Tp &&__t) { { !static_cast<_Tp &&>(__t) } -> __boolish; };
+template<class _Tp, class _Up> concept __eq_with = requires(const remove_reference_t<_Tp> &__t, const remove_reference_t<_Up> &__u)
+    { { __t == __u } -> __boolean_testable; { __t != __u } -> __boolean_testable; { __u == __t } -> __boolean_testable; { __u != __t } -> __boolean_testable; };
+template<class _Tp> concept equality_comparable = __eq_with<_Tp, _Tp>;
+template<class _Tp, class _Up> concept equality_comparable_with = equality_comparable<_Tp> && equality_comparable<_Up>
+    && common_reference_with<const remove_reference_t<_Tp> &, const remove_reference_t<_Up> &> && __eq_with<_Tp, _Up>;
+template<class _Tp, class _Up> concept __ordered_with = requires(const remove_reference_t<_Tp> &__t, const remove_reference_t<_Up> &__u)
+    { { __t < __u } -> __boolean_testable; { __t > __u } -> __boolean_testable; { __t <= __u } -> __boolean_testable; { __t >= __u } -> __boolean_testable;
+      { __u < __t } -> __boolean_testable; { __u > __t } -> __boolean_testable; { __u <= __t } -> __boolean_testable; { __u >= __t } -> __boolean_testable; };
+template<class _Tp> concept totally_ordered = equality_comparable<_Tp> && __ordered_with<_Tp, _Tp>;
+template<class _Tp, class _Up> concept totally_ordered_with = totally_ordered<_Tp> && totally_ordered<_Up> && equality_comparable_with<_Tp, _Up> && __ordered_with<_Tp, _Up>;
+template<class _Tp> concept semiregular = copyable<_Tp> && default_initializable<_Tp>;
+template<class _Tp> concept regular = semiregular<_Tp> && equality_comparable<_Tp>;
+
+template<class _Fn, class... _Args> concept invocable = is_invocable_v<_Fn, _Args...>;
+template<class _Fn, class... _Args> concept regular_invocable = invocable<_Fn, _Args...>;
+template<class _Fn, class... _Args> concept predicate = regular_invocable<_Fn, _Args...> && __boolean_testable<invoke_result_t<_Fn, _Args...>>;
+template<class _Rp, class _Tp, class _Up> concept relation = predicate<_Rp, _Tp, _Tp> && predicate<_Rp, _Up, _Up> && predicate<_Rp, _Tp, _Up> && predicate<_Rp, _Up, _Tp>;
+template<class _Rp, class _Tp, class _Up> concept equivalence_relation = relation<_Rp, _Tp, _Up>;
+template<class _Rp, class _Tp, class _Up> concept strict_weak_order = relation<_Rp, _Tp, _Up>;
+
+}
+#endif
+
+#endif

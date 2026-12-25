@@ -1,0 +1,11 @@
+# pkg/data-fonts.pkg -- a package of DeviOS
+# every interface face and the icons are files now (the kernel keeps only a
+# rescue face): devios-ui.dvf and devios-ui.dvi
+name     = data-fonts
+kind     = data
+summary  = The desktop's fonts and icons
+section  = System
+required = 1
+default  = 1
+files    = /usr/share/fonts/=data/usr/share/fonts/ \
+           /usr/share/icons/devios-ui.dvi=data/usr/share/icons/devios-ui.dvi

@@ -1,0 +1,12 @@
+# pkg/sys-updater.pkg -- was the updater as a module (updater.ko).
+# the updater is the ring-3 dv-software in app-software now;
+# this package stays, with no files, so a system that has it takes the move: the
+# update that brings this version removes updater.ko (the core stops the module
+# when its file is gone) and installs app-software's dv-software.
+name     = sys-updater
+kind     = meta
+summary  = The updater (now part of Software: app-software)
+section  = System
+required = 1
+default  = 1
+depends  = app-software

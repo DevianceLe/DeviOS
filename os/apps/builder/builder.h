@@ -1,0 +1,265 @@
+/* builder.h -- DeviBuilder's window: which file does what.
+ *
+ * DeviBuilder is two programs (docs/keeper.md).  This one is the WINDOW: the talk, the projects at the left, what the model is told and which
+ * tools it has.  It runs behind the fence and can do nothing to the computer by itself.  Everything that needs a right it asks of the other
+ * program, the KEEPER, with a message (apps/keeper/keeper.h): files of a project, building, starting, looking things up, the cards with Yes and No.
+ * Nothing here waits: ask_keeper() sends the question and names the function that gets the answer later.
+ *
+ *   the window       dv-builder.c    the window itself, mouse and keys, the timer; hides and ends when the keeper says so
+ *                    bld_looks.c     HOW IT LOOKS AND WHAT IT SAYS: the colours of the buttons, the greeting, the words in the empty window
+ *                    bld_view.c      what stands above the input: the buttons, the chips, "waiting for your click"; the ideas of the empty window
+ *                    bld_side.c      the panel at the left, and the row of buttons over the talk
+ *                    bld_chview.c    the same two for the project DeviOS: the owner's changes and their states
+ *   the keeper       bld_link.c      questions to the keeper and their answers
+ *                    bld_model.c     the language model, through the keeper
+ *                    bld_self.c      a stand-in for the keeper when this window is looked at off screen
+ *                    bld_ask.c       everything the owner has to click for: a new app, Start, the internet, actions
+ *                    bld_attach.c    what goes along with a question: the screen, a file, this computer, the clipboard
+ *   what the model   bld_about.c     what it is told: how to make apps
+ *   gets             bld_aboutos.c   what it is told in the project DeviOS: how to change DeviOS
+ *                    bld_spec.c      the list of its tools, with their arguments
+ *                    bld_tools.c     a tool's name -> the function that does it
+ *                    bld_calls.c     every call goes through here: is something missing, was it asked already, does it search in vain
+ *   its tools        bld_lookup.c    lookups about the computer: they only read
+ *                    bld_files.c     write_source, edit_source, read_source, search_source
+ *                    bld_build.c     build, go_back, kit_lookup, and what is told after a build
+ *                    bld_run.c       start_app, stop_app, app_output: the running app
+ *                    bld_look.c      look_at_app: the steps, and what the model reads afterwards;  bld_letters.c  a picture as letters
+ *                    bld_fence.c     what "the fence refused" means, in words
+ *   the projects     bld_proj.c      which there are, which one is open
+ *                    bld_osbuild.c   building DeviOS's parts, and how far it is
+ *                    bld_changes.c   the project DeviOS: the changes, offering one, taking one back, bringing them over after an update
+ *
+ * HOW TO ADD A TOOL: its description in bld_spec.c, a line in the table of bld_tools.c, the function in the file it fits in.
+ * HOW TO ADD A BUTTON: a new B_ name below, view_button(...) where it is drawn, what it does in side_press() or tools_press(). */
+#ifndef BUILDER_H
+#define BUILDER_H
+#include "chat.h"
+#include "keeper.h"
+
+/* ------------------------------------------------------------ bld_self.c: this window looked at off screen, with a small keeper of its own */
+int  self_look(int *rfd, int *wfd);
+void self_run(void);
+
+/* ------------------------------------------------------------ bld_link.c: a question to the keeper */
+struct answer {
+    uint32_t id;
+    int tool;                                   /* a call of the model's waits for it: Stop drops it */
+    struct answer **mine;                       /* the asker's pointer to it: becomes 0 when it has ended or was dropped */
+    /* what the keeper says, as it comes.  0: kept here for end() */
+    void (*line)(struct answer *a, const char *l);          /* K_LINE */
+    void (*part)(struct answer *a, struct kp_msg *m);       /* everything with fields of its own: K_PIC, K_ATTACH, K_PROJECTS ... */
+    void (*end)(struct answer *a);              /* the last word; afterwards the answer is gone */
+    /* at the end */
+    struct sb text[3];                          /* the first K_TEXTs, one each; what comes after the third is behind it */
+    int ntext;
+    struct sb lines;                            /* its K_LINEs, each with a \n, when line is 0 */
+    int rc;                                     /* 0, or -errno */
+    uint32_t more;                              /* HTTP's number, an exit code, a build */
+    char why[500];                              /* a sentence for the owner */
+    int card;                                   /* 0 no card, 1 it waits for the click, 2 the owner said yes */
+    char title[100];                            /* the card's */
+    /* the asker's own */
+    long n;
+    char name[200];
+    struct sb keep;
+};
+int  link_start(void);                          /* 0; -1: nobody started us as DeviBuilder's window */
+struct answer *ask_keeper(int type, struct kp_w *w, void (*end)(struct answer *a));      /* 0: it could not be asked */
+struct answer *ask_tool(int type, struct kp_w *w, void (*end)(struct answer *a));        /* the same for the model's call that goes on now */
+void drop_answer(struct answer *a);             /* not wanted any more: the keeper ends it, end() is not called */
+void end_answer(struct answer *a);              /* the keeper ends it; end() still comes, with -ECANCELED */
+void drop_tools(void);                          /* Stop: all that the model's call asked for */
+int  link_run(void);                            /* reads, answers, writes; 0: the keeper is gone */
+void link_watch(void);                          /* after every event: the window's loop waits for the keeper too */
+void link_wait(int ms);                         /* while there is no window */
+void link_hello(struct kp_w *w);                /* W_HELLO */
+int  link_full(void);                           /* 1: something has not gone out yet */
+int  link_say(int type, const char *t);         /* W_UP, W_BYE ...: no answer comes.  t: its one text, 0 none */
+#define TEXT(a, i) ((a)->text[i].p ? (a)->text[i].p : "")
+
+/* ------------------------------------------------------------ dv-builder.c */
+extern char win_model[96];                      /* the model's name in the settings, "" none */
+extern int win_flags;                           /* KH_*: changed, on trial, a newer DeviOS ... */
+#define FULL ((win_flags & KH_FULL) != 0)       /* Full mode: the keeper asks the owner nothing, what is called is done at once.  Only the keeper turns it on */
+extern int win_clip;                            /* the clipboard has text */
+void win_after(void);                           /* after every event: what the keeper has said, the timer, the picture */
+void win_keeper(struct kp_msg *m);              /* a message that answers no question */
+
+/* ------------------------------------------------------------ bld_model.c */
+const char *model_name(void);                   /* struct chatprog's model and net_why (apps/chat/chat.h) */
+const char *model_why(int err);
+
+/* ------------------------------------------------------------ bld_attach.c */
+void attach_ask(int button);                    /* B_SCREEN, B_FILE, B_COMPUTER, B_CLIP */
+void attach_front(int i);                       /* chip i: only the front window, or all of it again */
+const char *attach_front_title(void);
+void attach_forget(void);
+int  attach_pic(struct att *a, const char *d, uint32_t n);       /* a PNG or JPEG: its data URL, and its pixels for the window */
+
+/* ------------------------------------------------------------ bld_looks.c */
+#define LOOKS_W 1060                            /* the window, the first time it is opened */
+#define LOOKS_H 760
+uint32_t looks_colour(int id);                  /* a button's own colour, 0: the desktop's */
+const char *looks_words(int which);             /* WD_* (apps/chat/chat.h) */
+struct idea { const char *t, *say; };
+extern const struct idea idea[];                /* the last one has no t */
+
+/* ------------------------------------------------------------ bld_view.c */
+int  tools_draw(int bottom);
+int  tools_press(int id, int arg);
+int  ideas(int y, int w, int draw);
+const char *tools_question(const struct att *a);
+
+/* ------------------------------------------------------------ bld_ask.c */
+int  ask_new(struct msg *m, const char *name, int python);       /* the model's: 1, it waits for the owner's click */
+int  ask_card(int kc, const char *id, const char *name, int model);      /* KC_ADD, KC_REMOVE, KC_NET */
+int  ask_action(struct msg *m);                 /* the administrative actions (apps/actions) */
+void ask_change(struct answer *a, const char *title);               /* this answer has a card too (bld_changes.c) */
+void new_owner(void);                           /* "New app": the keeper asks for the name */
+int  card_on(void);                             /* one waits for the click */
+const char *card_title(void);
+int  card_runs(char *out, int cap);             /* 1: the owner said yes, and it is at work */
+void card_moved(struct answer *a);              /* K_CARD came */
+void card_gone(struct answer *a);               /* its answer has ended */
+void card_drop(void);                           /* not done */
+const char *card_ended(const struct answer *a); /* "You said no", "No answer, not done" ...; 0: done */
+
+/* ------------------------------------------------------------ bld_about.c, bld_aboutos.c, bld_spec.c, bld_tools.c, bld_calls.c */
+void about(struct sb *o);                       /* the system message */
+void about_devios(struct sb *o);
+void about_full(struct sb *o);                  /* in Full mode, before all else */
+void about_load(void);                          /* asks for the guides once */
+const char *tools_spec(void);                   /* the request's "tools" */
+int  act_known(const char *name);               /* one of the administrative actions */
+void spec_load(void);
+void spec_again(void);                          /* Full mode was turned on or off: the list says other things now */
+int  tools_run(struct msg *m);
+int  tools_most(void);
+int  tools_fold(const char *line);
+void tools_stop(void);
+int  tools_doing(const char *name, const char *args, int n, char *out, int cap);
+void tools_now(struct sb *o);
+void call_no(struct look *k, const char *why);  /* the answer of a call that brought nothing */
+int  call_unclear(struct msg *m);               /* 1: an argument is missing or cannot be read, and res says so */
+int  call_again(struct msg *m);                 /* 1: it was made already, and res has what it gave */
+void calls_end(struct look *k, int row);
+void calls_new_question(void);
+int call_barred(const char *name);              /* 1: this tool is not offered just now: it was called the same way again and again, or it only looks and nothing was done for long */
+int calls_barred(void);                         /* 1: there are such */
+/* small things for the tools */
+struct msg *line_add(const char *title, const char *fmt, ...);   /* a small line of our own; title: of what a click shows */
+void set_text(struct msg *m, const char *fmt, ...);              /* the call's small line, for the owner */
+void show(struct look *k, const char *title, const char *p, int n);      /* what a click on it shows */
+void arg_text(const struct look *k, const char *key, struct sb *o);      /* an argument of the call; o is freed by the caller */
+long arg_num(const struct look *k, const char *key, long dflt);
+int  tool_no(struct msg *m, const char *line, const char *why);  /* nothing done: returns 0 */
+
+/* ------------------------------------------------------------ the tools: 1 it goes on, talk_tool_done() ends it; 0 res has its answer */
+int  tool_lookup(struct msg *m);                /* bld_lookup.c */
+int  tool_write(struct msg *m);                 /* bld_files.c */
+int  tool_edit(struct msg *m);
+int  tool_read(struct msg *m);
+int  tool_search(struct msg *m);
+int  tool_diff(struct msg *m);
+void files_left(const char *file, int from);    /* older texts of a file leave the talk */
+void outline(struct sb *o, const char *file, const char *text);          /* its functions, with the line each begins in */
+int  tool_build(struct msg *m);                 /* bld_build.c */
+int  tool_back(struct msg *m);
+int  tool_kit(struct msg *m);
+void build_owner(void);                         /* the owner's button */
+void back_owner(int build);
+void build_new_question(void);
+const char *build_waits(void);                  /* the fence was just renewed: a sentence, or 0 */
+int  os_build(struct msg *m);                   /* bld_osbuild.c: building DeviOS's parts */
+void os_build_owner(void);
+void os_build_stop(void);
+int  os_build_at(char *o, int cap);             /* 1: it goes on, in words how far; 0: o has how the last one went, or "" */
+int  os_build_no(void);                         /* the last build that worked and has all that was written since; 0 none */
+void os_source_changed(void);
+void os_other(const char *what, const char *l); /* something else that builds says a line; 0: it has ended */
+int  os_look(struct msg *m);                    /* look_at_program: 0 it can be looked at; 1: not, and the call says why */
+void os_parts(struct sb *o);                    /* the parts that hang on the changes, a line each */
+int  tool_start(struct msg *m);                 /* bld_run.c */
+int  tool_stop(struct msg *m);
+int  tool_output(struct msg *m);
+void start_owner(void);
+void stop_app(void);
+int  app_runs(void);                            /* the open project's */
+void run_tick(void);
+void run_stop(void);                            /* Stop: the model does not wait for the start any more; the app stays */
+int  mend_ready(void);                          /* something can be mended */
+void mend(void);
+void mend_later(const char *question, const char *name, const struct sb *text);    /* the button "Let it be mended"; question 0: nothing any more */
+int  tool_look(struct msg *m);                  /* bld_look.c */
+int  look_doing(char *o, int cap);
+void round_new(void);                           /* a new question */
+void round_built(void);
+void round_tried(void);
+int  round_over(void);                          /* it has mended three times by itself: that is enough */
+void round_word(struct sb *o, int bad);         /* what the model should do now */
+struct seen { struct ui_rect win, can; int nwin, other, top; };          /* bld_letters.c: what stands in a window */
+void seen_scan(const char *p, struct seen *s);
+void letters_add(struct sb *o, const struct image *im, const struct seen *s);
+const char *fence_none(const char *t);          /* bld_fence.c: nothing was started, because there is no fence: a sentence for the owner, or 0 */
+void fence_none_words(struct sb *o);            /* the same for the model */
+void fence_words(struct sb *o, const char *t, int build);        /* what the refusals in t mean, for the model */
+void kit_lines(struct sb *o, const char *t);    /* the kit's lines as the model gets them */
+
+/* ------------------------------------------------------------ bld_proj.c */
+#define DEVIOS KP_DEVIOS                        /* the project that is DeviOS's own source */
+struct proj { char id[40], name[64]; int python, build, start, net; };
+extern struct proj proj[100];
+extern int nproj;
+extern char proj_open_id[40];                   /* "" none */
+struct pfile { char name[120]; int size; };
+extern struct pfile files[64];                  /* of the open project; of DeviOS only the changed ones */
+extern int nfiles;
+extern int prev_build, last_build;              /* what "go back" goes to, and the newest one; 0: nothing */
+const struct proj *proj_cur(void);
+const struct proj *proj_find(const char *id);
+int  proj_os(void);                             /* the project DeviOS is open */
+int  proj_id(const char *name, char id[40]);    /* "Egg Timer": egg-timer; 0: nothing left of it */
+void proj_refresh(void (*then)(void));          /* asks for the list and the files; then: when they are here (may be 0) */
+void proj_open(const char *id, int take);       /* take: this conversation goes along into it */
+void proj_start(void);                          /* at the start: the one that was open */
+const char *proj_loading(void);                 /* what it waits for, in words; 0 nothing */
+
+/* ------------------------------------------------------------ bld_side.c, bld_chview.c */
+#define SIDE_W 216
+void side_draw(void);
+int  side_bar(int y);                           /* the open project's buttons, over its talk; returns their bottom */
+int  side_press(int id, int arg);
+int  side_wheel(int dy);
+int  side_row(int y, const char *t, int id, int arg, int on);
+int  side_link(int y, const char *t, int id, int arg);
+int  side_text(int y, const char *t, int font, int color);
+int  os_side(int y);                           /* the changes, below "DeviOS" */
+int  os_bar(int y);
+int  os_press(int id, int arg);
+void view_source(const char *file);             /* shows a file of the open project */
+
+/* ------------------------------------------------------------ bld_changes.c: the project DeviOS */
+struct change { int id, state, kinds, flags, base; char name[80]; };     /* state: OWN_MADE ..; kinds: bits 1 << OWN_* */
+extern struct change changes[OWN_MAXCHANGE];
+extern int nchanges, change_open;               /* change_open: what is written now belongs to this one, 0 none */
+const char *change_state(const struct change *c);                /* in words: "kept", "DeviOS got an update" */
+const struct change *change_find(int id);
+void os_refresh(void);
+void os_said(struct kp_msg *m);                /* K_STATE */
+void os_back(int id);                          /* the owner's buttons; 0: all */
+void os_bring(int id);
+void os_offer(void);
+int  os_wish_ready(void);                      /* a wish about DeviOS was made in another talk: a button takes it over */
+void os_wish(void);
+int  tool_devios(struct msg *m);                /* the model's */
+int  tool_name_change(struct msg *m);
+int  tool_offer(struct msg *m);
+int  tool_take_back(struct msg *m);
+int  tool_bring(struct msg *m);
+void os_now(struct sb *o);
+
+/* the buttons (B_OWN and before: apps/chat/chat.h).  New ones at the end: the tests know the numbers */
+enum { B_PROJ = B_OWN, B_TALK, B_NEWAPP, B_START, B_STOPAPP, B_BUILD, B_BACKTO, B_ADD, B_REMOVE, B_NET, B_SRC, B_YES, B_NO, B_EXACT, B_MEND, B_HIST, B_IDEA,
+       B_CARDNO, B_CHANGE, B_TAKEBACK, B_ALLBACK, B_BRING, B_BRINGALL, B_OFFER, B_VERSIONS, B_WHAT, B_WISH, B_FULL, B_FULLOFF };
+#endif

@@ -1,0 +1,44 @@
+/* <barrier> -- threads wait for each other, again and again (C++20; DeviOS's C++ library) */
+#ifndef _CXX_BARRIER
+#define _CXX_BARRIER
+
+#include <atomic>
+#include <limits>
+#include <cxx/move.h>
+
+#ifdef _CXX20
+namespace std {
+
+struct __barrier_nothing { void operator()() const noexcept {} };
+template<class _Fn = __barrier_nothing> class barrier {
+    long _M_all, _M_left;                                   /* how many belong to it; how many have not come yet */
+    unsigned _M_phase = 0;
+    [[no_unique_address]] _Fn _M_f;
+    unsigned _M_now() const noexcept { return __atomic_load_n(&_M_phase, __ATOMIC_SEQ_CST); }
+    bool _M_come(long __k)
+    {
+        if (__atomic_sub_fetch(&_M_left, __k, __ATOMIC_SEQ_CST) != 0) return false;
+        _M_f();                                             /* the last one does this, then all go on */
+        __atomic_store_n(&_M_left, __atomic_load_n(&_M_all, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&_M_phase, 1, __ATOMIC_SEQ_CST);
+        std::__wait_wake(&_M_phase);
+        return true;
+    }
+public:
+    static constexpr ptrdiff_t max() noexcept { return numeric_limits<long>::max(); }
+    constexpr explicit barrier(ptrdiff_t __n, _Fn __f = _Fn()) : _M_all(__n), _M_left(__n), _M_f(static_cast<_Fn &&>(__f)) {}
+    barrier(const barrier &) = delete;
+    barrier &operator=(const barrier &) = delete;
+    void arrive_and_wait()
+    {
+        const unsigned __p = _M_now();
+        if (_M_come(1)) return;
+        while (_M_now() == __p) { const unsigned __t = std::__wait_begin(&_M_phase); if (_M_now() == __p) std::__wait_sleep(&_M_phase, __t); std::__wait_end(&_M_phase); }
+    }
+    void arrive_and_drop() { __atomic_fetch_sub(&_M_all, 1, __ATOMIC_SEQ_CST); _M_come(1); }
+};
+
+}
+#endif
+
+#endif

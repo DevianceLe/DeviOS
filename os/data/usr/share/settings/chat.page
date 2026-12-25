@@ -1,0 +1,24 @@
+Name=Chat
+Words=language model llm assistant computer host port
+Note=The chat asks a language model on a computer in your network.
+[row]
+Type=head
+Label=Where the model is
+[row]
+Type=text
+Label=Computer
+Note=Its address: four numbers. Empty: the one built in.
+File=/etc/devios/chat.conf
+Key=host
+[row]
+Type=text
+Label=Port
+Note=Empty: 8000.
+File=/etc/devios/chat.conf
+Key=port
+[row]
+Type=text
+Label=Model
+Note=Empty: the one that is loaded there.
+File=/etc/devios/chat.conf
+Key=model

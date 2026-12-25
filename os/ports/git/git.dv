@@ -1,0 +1,79 @@
+# ports/git/git.dv -- DeviOS: git 2.56.1, built by the OS against its
+# musl and zlib, with its generated headers made by the OS's own python3
+# (included by ports/ports.dv after python.dv).  No Rust, OpenSSL, curl, expat or
+# gettext; no sockets yet (so no network remotes); git's own regex.
+# Result: /usr/bin/git.  git-check runs it in the OS (init, add, commit, log, diff,
+# status, branch, checkout).
+GIT_V = 2.56.1
+GIT_SHA = f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f
+GIT_TXZ = $(PORTS_DL)/git-$(GIT_V).tar.xz
+GIT_SRC = build/ports/git-$(GIT_V)
+GIT_PY = $(ROOT)/$(PORT_ROOT)/usr/bin/python3
+include ports/git/git-lists.dv
+
+# from inside $(GIT_SRC); objects go to ../git-obj/<path with _ for />.o
+GIT_CFLAGS = $(PORT_CFLAGS) -I. -Icompat/regex -include $(ROOT)/ports/git/devios-config.h $(PORT_SYSINC)
+GIT_LIB_OBJS = $(addprefix ../git-obj/,$(subst /,_,$(GIT_LIB_C:.c=.o))) ../git-obj/compat_regex_regex.o
+GIT_MAIN_OBJS = ../git-obj/common-main.o ../git-obj/git.o $(addprefix ../git-obj/,$(subst /,_,$(GIT_BUILTIN_C:.c=.o)))
+# git's config for the checks: who commits, and no background maintenance
+GIT_ID = -c user.name=DeviOS -c user.email=selfbuild@devios.invalid -c maintenance.auto=false -c gc.auto=0
+
+step git
+ifeq ($(wildcard $(GIT_TXZ)),)
+echo git: $(GIT_TXZ) is not there: skipped
+else
+ifeq ($(wildcard $(PY_TXZ)),)
+echo git: needs python3 for its generated headers, and $(PY_TXZ) is not there: skipped
+else
+need $(PORT_DVTAR) $(PORT_CC) $(PORT_LD) $(PORT_AR) $(GIT_PY)
+mkdir build/ports build/ports/git-obj
+for t in $(GIT_TXZ)
+    uptodate build/ports/git.stamp $(t)
+    run $(PORT_DVTAR) -x -f $(t) --sha256 $(GIT_SHA) -C build/ports
+    write build/ports/git.stamp git $(GIT_V) unpacked
+end
+cp ports/git/version-def.h $(GIT_SRC)/version-def.h
+run $(GIT_PY) -I ports/git/genhdrs.py $(GIT_SRC)
+cd $(GIT_SRC)
+for f in $(GIT_LIB_C) $(GIT_BUILTIN_C) common-main.c git.c
+    uptodate ../git-obj/$(subst /,_,$(f:.c=.o)) $(f) ../git.stamp
+    run $(PORT_CC) $(GIT_CFLAGS) -c $(f) -o ../git-obj/$(subst /,_,$(f:.c=.o))
+end
+run $(PORT_CC) $(GIT_CFLAGS) -DGAWK -DNO_MBSUPPORT -c compat/regex/regex.c -o ../git-obj/compat_regex_regex.o
+rm ../git-obj/libgit.a
+run $(PORT_AR) rcs ../git-obj/libgit.a $(GIT_LIB_OBJS)
+run $(PORT_LD) -static $(PORT_CRT1) $(GIT_MAIN_OBJS) ../git-obj/libgit.a $(ROOT)/$(PORT_ROOT)/usr/lib/libz.a $(PORT_LIBC) $(PORT_CRTN) -o ../git-obj/git
+chmod +x ../git-obj/git
+cd .
+cp build/ports/git-obj/git $(PORT_ROOT)/usr/bin/git
+chmod +x $(PORT_ROOT)/usr/bin/git
+output $(PORT_ROOT)/usr/bin/git /usr/bin/git
+# git init's template directory (the description and info/exclude; no sample hooks)
+cp $(GIT_SRC)/templates/description $(PORT_ROOT)/usr/share/git-core/templates/description
+cp $(GIT_SRC)/templates/info/exclude $(PORT_ROOT)/usr/share/git-core/templates/info/exclude
+output $(PORT_ROOT)/usr/share/git-core/templates/description /usr/share/git-core/templates/description
+output $(PORT_ROOT)/usr/share/git-core/templates/info/exclude /usr/share/git-core/templates/info/exclude
+endif
+endif
+
+step git-check
+# git, built by the OS a moment ago, keeps a repository in the OS
+ifeq ($(wildcard build/ports/git-obj/git),)
+echo git-check: no git: skipped
+else
+rm build/ports/git-check/repo/hello.txt
+mkdir build/ports/git-check/repo
+cd build/ports/git-check/repo
+run $(ROOT)/build/ports/git-obj/git init -q -b main
+write hello.txt hello from DeviOS
+run $(ROOT)/build/ports/git-obj/git add hello.txt
+run $(ROOT)/build/ports/git-obj/git $(GIT_ID) commit -q -m first
+write hello.txt hello again from DeviOS, by its own git
+run $(ROOT)/build/ports/git-obj/git diff --stat
+run $(ROOT)/build/ports/git-obj/git $(GIT_ID) commit -q -a -m second
+# -B: the native build keeps this repository between builds, so topic may exist already
+run $(ROOT)/build/ports/git-obj/git checkout -q -B topic
+run $(ROOT)/build/ports/git-obj/git status --short --branch
+run $(ROOT)/build/ports/git-obj/git log --oneline --decorate
+cd .
+endif

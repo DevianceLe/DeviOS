@@ -1,0 +1,156 @@
+/* <ios> -- what all streams have: flags, state, errors (DeviOS's C++ library) */
+#ifndef _CXX_IOS
+#define _CXX_IOS
+
+#include <clocale>                      /* these two for the programs that use setlocale and time() without asking */
+#include <time.h>
+#include <limits>                       /* ... and numeric_limits, as with other libraries */
+#include <iosfwd>
+#include <system_error>
+#include <cxx/exc.h>
+#include <cxx/loc.h>
+
+namespace std {
+
+enum class io_errc { stream = 1 };
+template<> struct is_error_code_enum<io_errc> : true_type {};
+const error_category &iostream_category() noexcept;
+inline error_code make_error_code(io_errc __e) noexcept { return error_code(static_cast<int>(__e), iostream_category()); }
+inline error_condition make_error_condition(io_errc __e) noexcept { return error_condition(static_cast<int>(__e), iostream_category()); }
+
+class ios_base {
+public:
+    typedef unsigned fmtflags;
+    static constexpr fmtflags boolalpha = 1, dec = 2, fixed = 4, hex = 8, internal = 16, left = 32, oct = 64, right = 128, scientific = 256, showbase = 512,
+        showpoint = 1024, showpos = 2048, skipws = 4096, unitbuf = 8192, uppercase = 16384, adjustfield = internal | left | right, basefield = dec | hex | oct, floatfield = fixed | scientific;
+    typedef unsigned iostate;
+    static constexpr iostate goodbit = 0, badbit = 1, eofbit = 2, failbit = 4;
+    typedef unsigned openmode;
+    static constexpr openmode app = 1, ate = 2, binary = 4, in = 8, out = 16, trunc = 32;
+#ifdef _CXX23
+    static constexpr openmode noreplace = 64;
+#endif
+    enum seekdir { beg, cur, end };
+    class failure : public system_error {
+    public:
+        explicit failure(const string &__w, const error_code &__e = io_errc::stream) : system_error(__e, __w) {}
+        explicit failure(const char *__w, const error_code &__e = io_errc::stream) : system_error(__e, __w) {}
+        ~failure() noexcept override;
+    };
+    class Init {                        /* one in every file that includes <iostream>: the first one makes cin, cout ..., the last one writes what is left */
+    public:
+        Init();
+        Init(const Init &) : Init() {}
+        ~Init();
+        Init &operator=(const Init &) = default;
+    };
+    enum event { erase_event, imbue_event, copyfmt_event };
+    typedef void (*event_callback)(event, ios_base &, int);
+protected:
+    fmtflags _M_flags;
+    iostate _M_state, _M_except;
+    streamsize _M_width, _M_prec;
+    locale _M_loc;
+    struct _Extra;                      /* callbacks, iword and pword: few programs have them */
+    _Extra *_M_x;
+    ios_base();
+    void _M_tell(event);
+    void _M_copy_base(const ios_base &);
+    void _M_take_base(ios_base &) noexcept;
+    void _M_swap_base(ios_base &) noexcept;
+    [[noreturn]] void _M_fail(const char *) const;
+public:
+    virtual ~ios_base();
+    ios_base(const ios_base &) = delete;
+    ios_base &operator=(const ios_base &) = delete;
+    fmtflags flags() const { return _M_flags; }
+    fmtflags flags(fmtflags __f) { const fmtflags __o = _M_flags; _M_flags = __f; return __o; }
+    fmtflags setf(fmtflags __f) { const fmtflags __o = _M_flags; _M_flags |= __f; return __o; }
+    fmtflags setf(fmtflags __f, fmtflags __mask) { const fmtflags __o = _M_flags; _M_flags = (_M_flags & ~__mask) | (__f & __mask); return __o; }
+    void unsetf(fmtflags __mask) { _M_flags &= ~__mask; }
+    streamsize precision() const { return _M_prec; }
+    streamsize precision(streamsize __p) { const streamsize __o = _M_prec; _M_prec = __p; return __o; }
+    streamsize width() const { return _M_width; }
+    streamsize width(streamsize __w) { const streamsize __o = _M_width; _M_width = __w; return __o; }
+    locale imbue(const locale &);
+    locale getloc() const { return _M_loc; }
+    const locale &__loc() const { return _M_loc; }
+    static int xalloc();
+    long &iword(int);
+    void *&pword(int);
+    void register_callback(event_callback, int);
+    static bool sync_with_stdio(bool = true);
+};
+
+template<class _Ch, class _Tr> class basic_ios : public ios_base {
+    basic_streambuf<_Ch, _Tr> *_M_buf;
+    basic_ostream<_Ch, _Tr> *_M_tie;
+    _Ch _M_fill;
+public:
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using int_type = typename _Tr::int_type;
+    using pos_type = typename _Tr::pos_type;
+    using off_type = typename _Tr::off_type;
+    explicit basic_ios(basic_streambuf<_Ch, _Tr> *__b) { init(__b); }
+    ~basic_ios() override;
+    explicit operator bool() const { return !(_M_state & (badbit | failbit)); }
+    bool operator!() const { return (_M_state & (badbit | failbit)) != 0; }
+    iostate rdstate() const { return _M_state; }
+    void clear(iostate = goodbit);
+    void setstate(iostate __s) { clear(_M_state | __s); }
+    void __set_quiet(iostate __s) { _M_state |= __s; }                  /* no exception */
+    bool good() const { return _M_state == 0; }
+    bool eof() const { return (_M_state & eofbit) != 0; }
+    bool fail() const { return (_M_state & (badbit | failbit)) != 0; }
+    bool bad() const { return (_M_state & badbit) != 0; }
+    iostate exceptions() const { return _M_except; }
+    void exceptions(iostate __e) { _M_except = __e; clear(_M_state); }
+    basic_ostream<_Ch, _Tr> *tie() const { return _M_tie; }
+    basic_ostream<_Ch, _Tr> *tie(basic_ostream<_Ch, _Tr> *__t) { basic_ostream<_Ch, _Tr> *__o = _M_tie; _M_tie = __t; return __o; }
+    basic_streambuf<_Ch, _Tr> *rdbuf() const { return _M_buf; }
+    basic_streambuf<_Ch, _Tr> *rdbuf(basic_streambuf<_Ch, _Tr> *__b) { basic_streambuf<_Ch, _Tr> *__o = _M_buf; _M_buf = __b; clear(); return __o; }
+    basic_ios &copyfmt(const basic_ios &);
+    _Ch fill() const { return _M_fill; }
+    _Ch fill(_Ch __f) { const _Ch __o = _M_fill; _M_fill = __f; return __o; }
+    locale imbue(const locale &);
+    char narrow(_Ch __c, char __d) const { return static_cast<unsigned long>(__c) < 128 ? static_cast<char>(__c) : _M_narrow(__c, __d); }
+    _Ch widen(char __c) const { return static_cast<_Ch>(static_cast<unsigned char>(__c)); }
+protected:
+    basic_ios() : _M_buf(nullptr), _M_tie(nullptr), _M_fill() {}
+    void init(basic_streambuf<_Ch, _Tr> *);
+    void move(basic_ios &);
+    void move(basic_ios &&__o) { move(__o); }
+    void swap(basic_ios &) noexcept;
+    void set_rdbuf(basic_streambuf<_Ch, _Tr> *__b) { _M_buf = __b; }
+    char _M_narrow(_Ch, char) const;
+};
+
+inline ios_base &boolalpha(ios_base &__s) { __s.setf(ios_base::boolalpha); return __s; }
+inline ios_base &noboolalpha(ios_base &__s) { __s.unsetf(ios_base::boolalpha); return __s; }
+inline ios_base &showbase(ios_base &__s) { __s.setf(ios_base::showbase); return __s; }
+inline ios_base &noshowbase(ios_base &__s) { __s.unsetf(ios_base::showbase); return __s; }
+inline ios_base &showpoint(ios_base &__s) { __s.setf(ios_base::showpoint); return __s; }
+inline ios_base &noshowpoint(ios_base &__s) { __s.unsetf(ios_base::showpoint); return __s; }
+inline ios_base &showpos(ios_base &__s) { __s.setf(ios_base::showpos); return __s; }
+inline ios_base &noshowpos(ios_base &__s) { __s.unsetf(ios_base::showpos); return __s; }
+inline ios_base &skipws(ios_base &__s) { __s.setf(ios_base::skipws); return __s; }
+inline ios_base &noskipws(ios_base &__s) { __s.unsetf(ios_base::skipws); return __s; }
+inline ios_base &uppercase(ios_base &__s) { __s.setf(ios_base::uppercase); return __s; }
+inline ios_base &nouppercase(ios_base &__s) { __s.unsetf(ios_base::uppercase); return __s; }
+inline ios_base &unitbuf(ios_base &__s) { __s.setf(ios_base::unitbuf); return __s; }
+inline ios_base &nounitbuf(ios_base &__s) { __s.unsetf(ios_base::unitbuf); return __s; }
+inline ios_base &internal(ios_base &__s) { __s.setf(ios_base::internal, ios_base::adjustfield); return __s; }
+inline ios_base &left(ios_base &__s) { __s.setf(ios_base::left, ios_base::adjustfield); return __s; }
+inline ios_base &right(ios_base &__s) { __s.setf(ios_base::right, ios_base::adjustfield); return __s; }
+inline ios_base &dec(ios_base &__s) { __s.setf(ios_base::dec, ios_base::basefield); return __s; }
+inline ios_base &hex(ios_base &__s) { __s.setf(ios_base::hex, ios_base::basefield); return __s; }
+inline ios_base &oct(ios_base &__s) { __s.setf(ios_base::oct, ios_base::basefield); return __s; }
+inline ios_base &fixed(ios_base &__s) { __s.setf(ios_base::fixed, ios_base::floatfield); return __s; }
+inline ios_base &scientific(ios_base &__s) { __s.setf(ios_base::scientific, ios_base::floatfield); return __s; }
+inline ios_base &hexfloat(ios_base &__s) { __s.setf(ios_base::fixed | ios_base::scientific, ios_base::floatfield); return __s; }
+inline ios_base &defaultfloat(ios_base &__s) { __s.unsetf(ios_base::floatfield); return __s; }
+
+}
+
+#endif

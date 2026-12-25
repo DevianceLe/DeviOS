@@ -1,0 +1,117 @@
+/* <condition_variable> -- waiting until another thread has something to say (DeviOS's C++ library) */
+#ifndef _CXX_CONDITION_VARIABLE
+#define _CXX_CONDITION_VARIABLE
+
+#include <atomic>
+#include <mutex>
+#include <cxx/sharedptr.h>
+#ifdef _CXX20
+#include <stop_token>
+#endif
+
+namespace std {
+
+enum class cv_status { no_timeout, timeout };
+class condition_variable {
+    pthread_cond_t _M_c;
+public:
+    typedef pthread_cond_t *native_handle_type;
+    condition_variable();                                   /* this, and __wait_ns, are in the runtime */
+    ~condition_variable() { pthread_cond_destroy(&_M_c); }
+    condition_variable(const condition_variable &) = delete;
+    condition_variable &operator=(const condition_variable &) = delete;
+    void notify_one() noexcept { pthread_cond_signal(&_M_c); }
+    void notify_all() noexcept { pthread_cond_broadcast(&_M_c); }
+    void wait(unique_lock<mutex> &__l) noexcept { pthread_cond_wait(&_M_c, __l.mutex()->native_handle()); }
+    template<class _Pr> void wait(unique_lock<mutex> &__l, _Pr __p) { while (!__p()) wait(__l); }
+    bool __wait_ns(pthread_mutex_t *, long) noexcept;       /* false: the time is over */
+    template<class _Rp, class _Pd> cv_status wait_for(unique_lock<mutex> &__l, const chrono::duration<_Rp, _Pd> &__d) { return __wait_ns(__l.mutex()->native_handle(), std::__wait_time(__d)) ? cv_status::no_timeout : cv_status::timeout; }
+    template<class _Ck, class _Du> cv_status wait_until(unique_lock<mutex> &__l, const chrono::time_point<_Ck, _Du> &__t)
+    {
+        const auto __d = __t - _Ck::now();
+        return __wait_ns(__l.mutex()->native_handle(), std::__wait_time(__d)) || _Ck::now() < __t ? cv_status::no_timeout : cv_status::timeout;
+    }
+    template<class _Ck, class _Du, class _Pr> bool wait_until(unique_lock<mutex> &__l, const chrono::time_point<_Ck, _Du> &__t, _Pr __p) { while (!__p()) if (wait_until(__l, __t) == cv_status::timeout) return __p(); return true; }
+    template<class _Rp, class _Pd, class _Pr> bool wait_for(unique_lock<mutex> &__l, const chrono::duration<_Rp, _Pd> &__d, _Pr __p)
+    {
+        const long __n = std::__wait_time(__d);
+        if (__n == numeric_limits<long>::max()) { wait(__l, static_cast<_Pr &&>(__p)); return true; }
+        return wait_until(__l, chrono::steady_clock::now() + chrono::nanoseconds(__n), static_cast<_Pr &&>(__p));
+    }
+    native_handle_type native_handle() { return &_M_c; }
+};
+void notify_all_at_thread_exit(condition_variable &, unique_lock<mutex>);
+
+/* ... with any kind of lock: a mutex of its own closes the gap between unlock and wait */
+class condition_variable_any {
+    condition_variable _M_c;
+    shared_ptr<mutex> _M_m;
+    template<class _Lk> struct _Open { _Lk &__l; explicit _Open(_Lk &__x) : __l(__x) { __x.unlock(); } ~_Open() { __l.lock(); } };
+public:
+    condition_variable_any() : _M_m(std::make_shared<mutex>()) {}
+    condition_variable_any(const condition_variable_any &) = delete;
+    condition_variable_any &operator=(const condition_variable_any &) = delete;
+    void notify_one() noexcept { lock_guard<mutex> __g(*_M_m); _M_c.notify_one(); }
+    void notify_all() noexcept { lock_guard<mutex> __g(*_M_m); _M_c.notify_all(); }
+    template<class _Lk> void wait(_Lk &__l)
+    {
+        const shared_ptr<mutex> __m = _M_m;
+        unique_lock<mutex> __u(*__m);
+        _Open<_Lk> __o(__l);
+        unique_lock<mutex> __v(static_cast<unique_lock<mutex> &&>(__u));        /* let go before __l is locked again */
+        _M_c.wait(__v);
+    }
+    template<class _Lk, class _Pr> void wait(_Lk &__l, _Pr __p) { while (!__p()) wait(__l); }
+    template<class _Lk, class _Ck, class _Du> cv_status wait_until(_Lk &__l, const chrono::time_point<_Ck, _Du> &__t)
+    {
+        const shared_ptr<mutex> __m = _M_m;
+        unique_lock<mutex> __u(*__m);
+        _Open<_Lk> __o(__l);
+        unique_lock<mutex> __v(static_cast<unique_lock<mutex> &&>(__u));
+        return _M_c.wait_until(__v, __t);
+    }
+    template<class _Lk, class _Rp, class _Pd> cv_status wait_for(_Lk &__l, const chrono::duration<_Rp, _Pd> &__d) { return wait_until(__l, chrono::steady_clock::now() + chrono::nanoseconds(std::__wait_time(__d) >> 1 << 1)); }
+    template<class _Lk, class _Ck, class _Du, class _Pr> bool wait_until(_Lk &__l, const chrono::time_point<_Ck, _Du> &__t, _Pr __p) { while (!__p()) if (wait_until(__l, __t) == cv_status::timeout) return __p(); return true; }
+    template<class _Lk, class _Rp, class _Pd, class _Pr> bool wait_for(_Lk &__l, const chrono::duration<_Rp, _Pd> &__d, _Pr __p) { return wait_until(__l, chrono::steady_clock::now() + chrono::nanoseconds(std::__wait_time(__d)), static_cast<_Pr &&>(__p)); }
+#ifdef _CXX20
+    template<class _Lk, class _Pr> bool wait(_Lk &__l, stop_token __s, _Pr __p)
+    {
+        if (__s.stop_requested()) return __p();
+        auto __f = [this] { notify_all(); };
+        stop_callback<decltype(__f)> __c(__s, __f);
+        while (!__p()) {
+            const shared_ptr<mutex> __m = _M_m;
+            unique_lock<mutex> __u(*__m);
+            if (__s.stop_requested()) return false;
+            _Open<_Lk> __o(__l);
+            unique_lock<mutex> __v(static_cast<unique_lock<mutex> &&>(__u));
+            _M_c.wait(__v);
+        }
+        return true;
+    }
+    template<class _Lk, class _Ck, class _Du, class _Pr> bool wait_until(_Lk &__l, stop_token __s, const chrono::time_point<_Ck, _Du> &__t, _Pr __p)
+    {
+        if (__s.stop_requested()) return __p();
+        auto __f = [this] { notify_all(); };
+        stop_callback<decltype(__f)> __c(__s, __f);
+        while (!__p()) {
+            bool __end;
+            {
+                const shared_ptr<mutex> __m = _M_m;
+                unique_lock<mutex> __u(*__m);
+                if (__s.stop_requested()) return false;
+                _Open<_Lk> __o(__l);
+                unique_lock<mutex> __v(static_cast<unique_lock<mutex> &&>(__u));
+                __end = _M_c.wait_until(__v, __t) == cv_status::timeout;
+            }
+            if (__end) return __p();
+        }
+        return true;
+    }
+    template<class _Lk, class _Rp, class _Pd, class _Pr> bool wait_for(_Lk &__l, stop_token __s, const chrono::duration<_Rp, _Pd> &__d, _Pr __p) { return wait_until(__l, static_cast<stop_token &&>(__s), chrono::steady_clock::now() + chrono::nanoseconds(std::__wait_time(__d)), static_cast<_Pr &&>(__p)); }
+#endif
+};
+
+}
+
+#endif

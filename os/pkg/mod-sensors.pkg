@@ -1,0 +1,12 @@
+# pkg/mod-sensors.pkg -- the sensors driver module: CPU temperature (AMD Zen),
+# fans and fan control and the keyboard light (Dell SMM).  Default: an update installs it, and the
+# module loader starts it at once (pkg mods_reload -> mod_update_hook: a new driver for a free device).
+name     = mod-sensors
+kind     = module
+summary  = CPU temperature, fan speed and control, keyboard light (AMD Zen, Dell; module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = sensors
+files    = /lib/modules/$(KABI_HASH)/sensors.ko=kernel/mod/sensors.ko

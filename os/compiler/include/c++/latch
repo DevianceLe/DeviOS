@@ -1,0 +1,27 @@
+/* <latch> -- a door that opens when enough threads have come (C++20; DeviOS's C++ library) */
+#ifndef _CXX_LATCH
+#define _CXX_LATCH
+
+#include <atomic>
+#include <limits>
+
+#ifdef _CXX20
+namespace std {
+
+class latch {
+    long _M_n;
+public:
+    static constexpr ptrdiff_t max() noexcept { return numeric_limits<long>::max(); }
+    constexpr explicit latch(ptrdiff_t __n) noexcept : _M_n(__n) {}
+    latch(const latch &) = delete;
+    latch &operator=(const latch &) = delete;
+    void count_down(ptrdiff_t __k = 1) { if (__atomic_sub_fetch(&_M_n, __k, __ATOMIC_SEQ_CST) == 0) std::__wait_wake(&_M_n); }
+    bool try_wait() const noexcept { return __atomic_load_n(&_M_n, __ATOMIC_SEQ_CST) == 0; }
+    void wait() const { while (!try_wait()) { const unsigned __t = std::__wait_begin(&_M_n); if (!try_wait()) std::__wait_sleep(&_M_n, __t); std::__wait_end(&_M_n); } }
+    void arrive_and_wait(ptrdiff_t __k = 1) { count_down(__k); wait(); }
+};
+
+}
+#endif
+
+#endif

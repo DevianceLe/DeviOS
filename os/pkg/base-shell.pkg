@@ -1,0 +1,17 @@
+# pkg/base-shell.pkg -- the ring-3 shell: GNU bash, compiled
+# by DeviOS itself from ports/bash (port.dv).  The core keeps dvsh for the Rescue Terminal and for /bin/sh
+# when this package is not installed (user/term/shells.c).  Its own files: the binary and bash's start files;
+# /etc/profile and /etc/shells serve every shell and belong to app-terminal.
+# /usr/bin/bash comes only from the OS's own build: the self-build's ports/bash/port.dv output
+# (build/ports/root/usr/bin/bash); the PC's test build of bash is never shipped.
+name     = base-shell
+kind     = program
+summary  = GNU bash: the Terminal's shell, /bin/bash and /bin/sh, with history and Tab completion
+section  = Commands
+required = 0
+default  = 1
+depends  = core, data-etc
+files    = $(if $(wildcard build/ports/root/usr/bin/bash),/usr/bin/bash=build/ports/root/usr/bin/bash) \
+           /etc/bash.bashrc=data/etc/bash.bashrc /etc/inputrc=data/etc/inputrc /etc/termcap=data/etc/termcap \
+           /etc/deviance/shell=data/etc/deviance/shell \
+           /etc/skel/dot.bashrc=data/etc/skel/dot.bashrc

@@ -1,0 +1,41 @@
+/* <numbers> -- pi and other constants (C++20; DeviOS's C++ library) */
+#ifndef _CXX_NUMBERS
+#define _CXX_NUMBERS
+
+#include <type_traits>
+
+#ifdef _CXX20
+namespace std::numbers {
+
+template<class _Tp> using __need_real = enable_if_t<is_floating_point_v<_Tp>, _Tp>;
+template<class _Tp> inline constexpr _Tp e_v = __need_real<_Tp>(2.71828182845904523536028747135266249776L);
+template<class _Tp> inline constexpr _Tp log2e_v = __need_real<_Tp>(1.44269504088896340735992468100189213743L);
+template<class _Tp> inline constexpr _Tp log10e_v = __need_real<_Tp>(0.434294481903251827651128918916605082294L);
+template<class _Tp> inline constexpr _Tp pi_v = __need_real<_Tp>(3.14159265358979323846264338327950288420L);
+template<class _Tp> inline constexpr _Tp inv_pi_v = __need_real<_Tp>(0.318309886183790671537767526745028724069L);
+template<class _Tp> inline constexpr _Tp inv_sqrtpi_v = __need_real<_Tp>(0.564189583547756286948079451560772585844L);
+template<class _Tp> inline constexpr _Tp ln2_v = __need_real<_Tp>(0.693147180559945309417232121458176568076L);
+template<class _Tp> inline constexpr _Tp ln10_v = __need_real<_Tp>(2.30258509299404568401799145468436420760L);
+template<class _Tp> inline constexpr _Tp sqrt2_v = __need_real<_Tp>(1.41421356237309504880168872420969807857L);
+template<class _Tp> inline constexpr _Tp sqrt3_v = __need_real<_Tp>(1.73205080756887729352744634150587236694L);
+template<class _Tp> inline constexpr _Tp inv_sqrt3_v = __need_real<_Tp>(0.577350269189625764509148780501957455647L);
+template<class _Tp> inline constexpr _Tp egamma_v = __need_real<_Tp>(0.577215664901532860606512090082402431042L);
+template<class _Tp> inline constexpr _Tp phi_v = __need_real<_Tp>(1.61803398874989484820458683436563811772L);
+inline constexpr double e = e_v<double>;
+inline constexpr double log2e = log2e_v<double>;
+inline constexpr double log10e = log10e_v<double>;
+inline constexpr double pi = pi_v<double>;
+inline constexpr double inv_pi = inv_pi_v<double>;
+inline constexpr double inv_sqrtpi = inv_sqrtpi_v<double>;
+inline constexpr double ln2 = ln2_v<double>;
+inline constexpr double ln10 = ln10_v<double>;
+inline constexpr double sqrt2 = sqrt2_v<double>;
+inline constexpr double sqrt3 = sqrt3_v<double>;
+inline constexpr double inv_sqrt3 = inv_sqrt3_v<double>;
+inline constexpr double egamma = egamma_v<double>;
+inline constexpr double phi = phi_v<double>;
+
+}
+#endif
+
+#endif

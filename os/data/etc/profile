@@ -1,0 +1,19 @@
+# /etc/profile -- read by every login shell: bash (the Terminal), and the
+# built-in shell dvsh (the Rescue Terminal, the COM2 console).  Keep it POSIX.
+export PATH=/bin:/usr/bin
+export HOME="${HOME:-/home/user}" USER="${USER:-user}" LOGNAME="${LOGNAME:-user}"
+export SHELL="${SHELL:-/bin/sh}" PAGER=more EDITOR=edit
+umask 022
+PS1='\u@\h:\w\$ '
+alias ll='ls -l' la='ls -A' l='ls -CF'
+if [ -t 1 ] && [ -r /etc/motd ]; then cat /etc/motd; fi
+# an interactive bash: the system's bash settings, then your own ~/.bashrc
+# (bash itself reads them only when it is not a login shell)
+if [ -n "$BASH_VERSION" ]; then
+    case $- in
+    *i*)
+        [ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
+        [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+        ;;
+    esac
+fi

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DeviOS Browser</title>
+<link rel="stylesheet" href="devios.css">
+<style>
+body { background: #0f1f1e; color: #dff8f7; }
+.top { background: #153231; }
+.hero { padding: 26px 0 10px; }
+.hero h1 { color: #b6fffe; font-size: 34px; margin: 0 0 6px; }
+.hero p { color: #b5dcdb; margin: 0; }
+.cards { margin: 18px 0; }
+.card { display: inline-block; width: 230px; vertical-align: top; background: #16302f; border: 1px solid #3a8683;
+        border-top: 3px solid #4bbebd; padding: 10px 14px; margin: 0 10px 12px 0; }
+.card b { color: #d9ffff; }
+.card a { color: #a8fffd; }
+.card p { margin: 6px 0 0; font-size: 14px; color: #a6d0cf; }
+h2 { color: #b6fffe; border-bottom: 1px solid #275856; }
+ul.works li { margin: 3px 0; }
+.ok { color: #7fe0b0; font-weight: bold; }
+.no { color: #f0a0a0; font-weight: bold; }
+.foot { color: #88b0ae; border-top: 1px solid #275856; }
+a { color: #a8fffd; }
+code { background: #1f4240; color: #dcffff; }
+</style>
+</head>
+<body>
+<div class="top"><img src="logo.png" width="40" height="40" alt="D"><span class="name">DeviOS Browser</span></div>
+<div class="page">
+<div class="hero">
+<h1>Where to?</h1>
+<p>Type an address above, or start from one of these.</p>
+</div>
+
+<div class="cards">
+<div class="card"><b>The web</b><p><a href="http://example.com/">example.com</a> (plain HTTP)<br>
+<a href="https://example.com/">example.com</a> over HTTPS<br>
+<a href="https://text.npr.org/">text.npr.org</a> &middot; <a href="https://lite.duckduckgo.com/lite/">DuckDuckGo Lite</a><br>
+<a href="https://en.wikipedia.org/wiki/Operating_system">Wikipedia: Operating system</a></p></div>
+<div class="card"><b>Test pages</b><p><a href="text.html">Text and lists</a><br>
+<a href="css.html">Style sheets</a><br>
+<a href="images.html">Pictures</a><br>
+<a href="tables.html">Tables</a></p></div>
+<div class="card"><b>On this computer</b><p><a href="file:///usr/share/www/">This folder</a><br>
+<a href="file:///">The whole disk</a><br>
+<a href="about:blank">A blank page</a></p></div>
+</div>
+
+<h2>What works</h2>
+<ul class="works">
+<li><span class="ok">Yes</span> HTTP and HTTPS pages, redirects, gzip; <code>file:</code>, <code>data:</code> and <code>about:</code> addresses</li>
+<li><span class="ok">Yes</span> HTML with style sheets: fonts, colours, boxes, borders, lists, floats and tables</li>
+<li><span class="ok">Yes</span> PNG, JPEG, GIF and BMP pictures</li>
+<li><span class="ok">Yes</span> Back, Forward, Reload, Home; scrolling with the wheel, Page Up/Down, Space, Home and End</li>
+<li><span class="ok">Yes</span> <code>curl</code> and <code>wget</code> in the Terminal</li>
+<li><span class="no">No</span> JavaScript, forms that send data, cookies, video and sound</li>
+</ul>
+<p class="foot">DeviOS &middot; the browser is its own program and draws every page itself.</p>
+</div>
+</body>
+</html>

@@ -1,0 +1,11 @@
+# pkg/mod-r8152.pkg -- the Realtek RTL8152 USB Ethernet module (r8152.c, out of net_rtl.c): the test laptop's second NIC; the USB autoload loads it when the
+# device is on the bus.
+name     = mod-r8152
+kind     = module
+summary  = Realtek RTL8152 USB Ethernet (module)
+section  = Drivers
+required = 1
+default  = 1
+depends  = core mod-usbcore
+module   = r8152
+files    = /lib/modules/$(KABI_HASH)/r8152.ko=kernel/mod/r8152.ko

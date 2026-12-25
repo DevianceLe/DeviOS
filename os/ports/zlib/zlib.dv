@@ -1,0 +1,49 @@
+# ports/zlib/zlib.dv -- DeviOS: zlib, built by the OS against its musl
+# (included by ports/ports.dv, after musl).  Result: /usr/include/zlib.h and zconf.h,
+# /usr/lib/libz.a, and zlib's own test programs as /usr/bin/zlib-example,
+# zlib-minigzip and zlib-infcover (zlib's `make test`.
+ZLIB_V = 1.4
+ZLIB_SHA = 4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
+ZLIB_TXZ = $(PORTS_DL)/zlib-$(ZLIB_V).tar.xz
+ZLIB_SRC = build/ports/zlib-$(ZLIB_V)
+# what zlib's ./configure says on Linux (-D_LARGEFILE64_SOURCE=1, unistd.h, stdarg.h)
+ZLIB_CFLAGS = $(PORT_CFLAGS) $(PORT_SYSINC) -D_LARGEFILE64_SOURCE=1 -DHAVE_UNISTD_H -DHAVE_STDARG_H
+ZLIB_OBJS = adler32 crc32 deflate infback inffast inflate inftrees trees zutil \
+    compress uncompr gzclose gzlib gzread gzwrite
+ZLIB_TESTS = example minigzip infcover
+
+step zlib
+ifeq ($(wildcard $(ZLIB_TXZ)),)
+echo zlib: $(ZLIB_TXZ) is not there: skipped
+else
+need $(PORT_DVTAR) $(PORT_CC) $(PORT_LD) $(PORT_AR)
+mkdir build/ports $(ZLIB_SRC)
+for t in $(ZLIB_TXZ)
+    uptodate build/ports/zlib.stamp $(t)
+    run $(PORT_DVTAR) -x -f $(t) --sha256 $(ZLIB_SHA) -C build/ports
+    write build/ports/zlib.stamp zlib $(ZLIB_V) unpacked
+end
+cd $(ZLIB_SRC)
+for o in $(ZLIB_OBJS)
+    uptodate $(o).o $(o).c ../zlib.stamp
+    run $(PORT_CC) $(ZLIB_CFLAGS) -c $(o).c -o $(o).o
+end
+rm libz.a
+run $(PORT_AR) rcs libz.a $(addsuffix .o,$(ZLIB_OBJS))
+for p in $(ZLIB_TESTS)
+    run $(PORT_CC) $(ZLIB_CFLAGS) -I. -c test/$(p).c -o test-$(p).o
+    run $(PORT_LD) -static $(PORT_CRT1) test-$(p).o libz.a $(PORT_LIBC) $(PORT_CRTN) -o zlib-$(p)
+end
+cd .
+cp $(ZLIB_SRC)/zlib.h $(PORT_ROOT)/usr/include/zlib.h
+cp $(ZLIB_SRC)/zconf.h $(PORT_ROOT)/usr/include/zconf.h
+cp $(ZLIB_SRC)/libz.a $(PORT_ROOT)/usr/lib/libz.a
+for p in $(ZLIB_TESTS)
+    cp $(ZLIB_SRC)/zlib-$(p) $(PORT_ROOT)/usr/bin/zlib-$(p)
+    chmod +x $(PORT_ROOT)/usr/bin/zlib-$(p)
+    output $(PORT_ROOT)/usr/bin/zlib-$(p) /usr/bin/zlib-$(p)
+end
+output $(PORT_ROOT)/usr/include/zlib.h /usr/include/zlib.h
+output $(PORT_ROOT)/usr/include/zconf.h /usr/include/zconf.h
+output $(PORT_ROOT)/usr/lib/libz.a /usr/lib/libz.a
+endif

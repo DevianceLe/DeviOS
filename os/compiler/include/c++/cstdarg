@@ -1,0 +1,12 @@
+/* <cstdarg> -- functions with any number of arguments (DeviOS's C++ library) */
+#ifndef _CXX_CSTDARG
+#define _CXX_CSTDARG
+
+#include <stdarg.h>
+#include <cxx/config.h>
+
+namespace std {
+using ::va_list;
+}
+
+#endif

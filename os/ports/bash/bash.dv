@@ -1,0 +1,222 @@
+# ports/bash/bash.dv -- GNU bash 5.3 (with its 20 official patches), built by DeviOS's own
+# compiler, assembler and linker against musl, by dvmake.
+#
+# Run it at the root of the unpacked, patched bash source with this directory copied to deviance/:
+#   dvmake -C /usr/src/bash-5.3 -f deviance/bash.dv            (in the OS: cc, ld, ar, musl)
+# The PC's TEST build (gcc + static glibc; the generated
+# sources (syntax.c, signames.h, builtins/*.c) then come from a run of the generators in the OS,
+# because nothing from the download runs on the PC.
+#
+# What bash's configure + make would do, in dvmake's terms:
+#   config.h / buildconf.h   deviance/config.h, deviance/buildconf.h: made on the PC by
+#                            ports/bash/mkconfig.py from bash's own config.h.in and
+#                            ports/bash/config.table (x86_64, Linux ABI, musl), not by configure
+#   version.h, pathnames.h   deviance/ (what mkversion.sh and pathnames.h.in give)
+#   builtins/pipesize.h      deviance/pipesize.h (psize.sh: the kernel's pipe holds 65536 bytes)
+#   stdckdint.h              include/stdckdint.in.h (musl has no stdckdint.h; configure copies it)
+#   mksyntax, mksignames, mkbuiltins: compiled here and run here (step bash-gen)
+#   the libraries            ar archives, linked like bash's Makefile does (--start-group)
+#   patch -p0                deviance/dvpatch.c (step bash-patch, when PATCHDIR is given): GNU's
+#                            official patches applied in the OS by its own program
+# Steps: bash-patch, bash-config, bash-gen, bash-c, bash-lib, bash-link.
+
+CC ?= cc
+AR ?= ar
+OPT ?= -O1
+# LIBC=musl (the OS) or glibc (the PC test build); LINKER=ld (the OS) or gcc (the PC)
+LIBC ?= musl
+LINKER ?= ld
+GEN ?= run
+MUSL_INC ?= /usr/include
+MUSL_LIB ?= /usr/lib
+
+ifeq ($(LIBC),musl)
+# long double = double in musl's ABI as the OS compiler builds it
+ABI = -mlong-double-64 -nostdinc -isystem $(MUSL_INC)
+OSTYPE = linux-musl
+# config.table's C_ALLOCA: bash's own alloca (configure's ALLOCA = alloca.o)
+XOBJS = alloca
+else
+ABI =
+OSTYPE = linux-gnu
+XOBJS =
+endif
+
+# bash's SYSTEM_FLAGS + LOCAL_DEFS + DEFS (dvmake passes words as they are: no shell quoting)
+DEFS = -DHAVE_CONFIG_H -DSHELL -DPROGRAM="bash" -DCONF_HOSTTYPE="x86_64" -DCONF_OSTYPE="$(OSTYPE)" \
+       -DCONF_MACHTYPE="x86_64-pc-$(OSTYPE)" -DCONF_VENDOR="pc" -DLOCALEDIR="/usr/share/locale" \
+       -DPACKAGE="bash" $(OSDEFS)
+# DeviOS's choices (what distributions pass in CFLAGS): every interactive bash reads
+# /etc/bash.bashrc (config-top.h's SYS_BASHRC), the prompt and history settings live there
+OSDEFS = -DSYS_BASHRC="/etc/bash.bashrc"
+INCS = -I. -Iinclude -Ilib -Ibuiltins
+CFL = $(OPT) $(ABI) $(DEFS) $(INCS)
+# lib/termcap is built without bash's SYSTEM_FLAGS and -DSHELL (its Makefile.in)
+TFL = $(OPT) $(ABI) -DHAVE_CONFIG_H $(INCS)
+# the generators (CC_FOR_BUILD = CC: this is not a cross build)
+GFL = $(OPT) $(ABI) $(DEFS) -DBUILDTOOL $(INCS)
+
+ifeq ($(LINKER),ld)
+LINK_PRE = -static -e _start $(MUSL_LIB)/crt1.o $(MUSL_LIB)/crti.o
+LINK_POST = $(MUSL_LIB)/libc.a $(MUSL_LIB)/crtn.o
+LINK_OUT = -o
+else
+LINK_PRE = -static
+LINK_POST =
+LINK_OUT = -o
+endif
+
+# ---- the sources (bash's Makefile.in and lib/*/Makefile.in; configure's choices for this system:
+# JOBS_O=jobs.o ARRAY_O=array.o SIGLIST_O=siglist.o (no sys_siglist), SIGNAMES_O= (mksignames runs
+# here), LIBOBJS=mbschr.o (neither musl nor glibc has mbschr))
+TOP = shell eval y.tab general make_cmd print_cmd dispose_cmd execute_cmd variables copy_cmd error \
+      expr flags jobs subst hashcmd hashlib mailcheck trap input unwind_prot pathexp sig test version \
+      alias array arrayfunc assoc braces bracecomp bashhist bashline siglist list stringlib locale \
+      findcmd redir pcomplete pcomplib syntax xmalloc
+DEFNAMES = alias bind break builtin caller cd colon command common declare echo enable eval \
+      evalfile evalstring exec exit fc fg_bg hash help history jobs kill let mapfile pushd read \
+      return set setattr shift source suspend test times trap type ulimit umask wait getopts shopt \
+      printf getopt bashgetopt complete
+# the .def files that make a .c (the rest of DEFNAMES are plain .c: common evalfile evalstring getopt
+# bashgetopt), and builtins/Makefile.in's DEFSRC in its order (builtins.c and builtext.h follow it;
+# reserved.def only documents the reserved words for `help`)
+DEFS_ONLY = $(filter-out common evalfile evalstring getopt bashgetopt,$(DEFNAMES))
+DEFSRC = alias bind break builtin caller cd colon command declare echo enable eval getopts exec exit fc \
+      fg_bg hash help history jobs kill let read return set setattr shift source suspend test times trap \
+      type ulimit umask wait reserved pushd shopt printf complete mapfile
+SH = clktck clock getenv oslib setlinebuf strnlen itos zread zwrite shtty shmatch eaccess netconn \
+     netopen timeval makepath pathcanon pathphys tmpfile stringlist stringvec spell shquote strtrans \
+     snprintf mailstat fmtulong fmtullong fmtumax zcatfd zmapfd winsize wcsdup fpurge zgetline mbscmp \
+     mbsncmp uconvert ufuncs casemod input_avail mbscasecmp fnxform unicode shmbchar strvis strscpy \
+     anonfile compat utf8 random gettimeofday timers wcsnwidth mbschr
+RL = readline vi_mode funmap keymaps parens search rltty complete bind isearch display signals util \
+     kill undo macro input callback terminal text nls misc colors parse-colors xmalloc xfree compat
+HIST = history histexpand histfile histsearch shell savestring mbutil xmalloc xfree
+GLOB = glob strmatch smatch xmbsrtowcs gmisc
+TCAP = termcap tparam
+
+# the official patches: PATCHDIR=/usr/src/ports/bash (holding bash53-001 ...); none when not given
+PATCHDIR ?=
+PATCHES = bash53-001 bash53-002 bash53-003 bash53-004 bash53-005 bash53-006 bash53-007 bash53-008 \
+          bash53-009 bash53-010 bash53-011 bash53-012 bash53-013 bash53-014 bash53-015 bash53-016 \
+          bash53-017 bash53-018 bash53-019 bash53-020
+
+# ======================================================================
+step bash-patch
+# once per tree: build/patched.stamp says the patches are in (dvpatch refuses a second run anyway:
+# a patched hunk no longer matches)
+mkdir build
+ifneq ($(PATCHDIR),)
+for once in patches
+    uptodate build/patched.stamp deviance/bash.dv
+    run $(CC) $(OPT) $(ABI) -c deviance/dvpatch.c -o build/dvpatch.o
+    run $(LINKER) $(LINK_PRE) build/dvpatch.o $(LINK_POST) $(LINK_OUT) build/dvpatch
+    run build/dvpatch -d . $(addprefix $(PATCHDIR)/,$(PATCHES))
+    write build/patched.stamp $(PATCHES)
+end
+else
+echo no PATCHDIR: the tree is taken as patched
+endif
+
+# ======================================================================
+step bash-config
+# what configure would write (deviance/ holds them, made on the PC from bash's own templates)
+cp deviance/config.h config.h
+cp deviance/buildconf.h buildconf.h
+cp deviance/version.h version.h
+cp deviance/pathnames.h pathnames.h
+cp deviance/pipesize.h builtins/pipesize.h
+ifeq ($(LIBC),musl)
+cp include/stdckdint.in.h stdckdint.h
+endif
+mkdir build build/builtins build/sh build/readline build/history build/glob build/termcap build/tilde
+
+# ======================================================================
+step bash-gen
+ifeq ($(GEN),run)
+need $(CC)
+# mksyntax: syntax.c (the shell's character classes)
+run $(CC) $(GFL) -c mksyntax.c -o build/mksyntax.o
+# mksignames: signames.h (signal numbers to names, from this libc's <signal.h>)
+run $(CC) $(GFL) -c support/mksignames.c -o build/mksignames.o
+run $(CC) $(GFL) -c support/signames.c -o build/buildsignames.o
+# mkbuiltins: builtins.c, builtext.h and one .c per .def
+run $(CC) $(GFL) -c builtins/mkbuiltins.c -o build/mkbuiltins.o
+need $(LINKER)
+run $(LINKER) $(LINK_PRE) build/mksyntax.o $(LINK_POST) $(LINK_OUT) build/mksyntax
+run $(LINKER) $(LINK_PRE) build/mksignames.o build/buildsignames.o $(LINK_POST) $(LINK_OUT) build/mksignames
+run $(LINKER) $(LINK_PRE) build/mkbuiltins.o $(LINK_POST) $(LINK_OUT) builtins/mkbuiltins
+chmod +x build/mksyntax build/mksignames builtins/mkbuiltins
+run build/mksyntax -o syntax.c
+run build/mksignames lsignames.h
+cp lsignames.h signames.h
+cd builtins
+run ./mkbuiltins -externfile builtext.h -structfile builtins.c -noproduction -D . $(addsuffix .def,$(DEFSRC))
+for d in $(DEFS_ONLY)
+    run ./mkbuiltins -D . $(d).def
+end
+cd .
+else
+# GEN=given: syntax.c, signames.h and builtins/{builtins.c,builtext.h,*.c} are already there
+echo bash: generated sources given (PC test build)
+endif
+
+# ======================================================================
+step bash-c
+need $(CC)
+for f in $(TOP)
+    uptodate build/$(f).o $(f).c config.h
+    run $(CC) $(CFL) -c $(f).c -o build/$(f).o
+end
+for f in builtins $(DEFNAMES)
+    uptodate build/builtins/$(f).o builtins/$(f).c config.h
+    run $(CC) $(CFL) -c builtins/$(f).c -o build/builtins/$(f).o
+end
+for f in $(SH)
+    uptodate build/sh/$(f).o lib/sh/$(f).c config.h
+    run $(CC) $(CFL) -c lib/sh/$(f).c -o build/sh/$(f).o
+end
+for f in $(RL)
+    uptodate build/readline/$(f).o lib/readline/$(f).c config.h
+    run $(CC) $(CFL) -c lib/readline/$(f).c -o build/readline/$(f).o
+end
+for f in $(HIST)
+    uptodate build/history/$(f).o lib/readline/$(f).c config.h
+    run $(CC) $(CFL) -c lib/readline/$(f).c -o build/history/$(f).o
+end
+for f in $(GLOB)
+    uptodate build/glob/$(f).o lib/glob/$(f).c config.h
+    run $(CC) $(CFL) -c lib/glob/$(f).c -o build/glob/$(f).o
+end
+for f in $(TCAP)
+    uptodate build/termcap/$(f).o lib/termcap/$(f).c config.h
+    run $(CC) $(TFL) -c lib/termcap/$(f).c -o build/termcap/$(f).o
+end
+run $(CC) $(CFL) -c lib/tilde/tilde.c -o build/tilde/tilde.o
+for f in $(XOBJS)
+    uptodate build/$(f).o lib/malloc/$(f).c config.h
+    run $(CC) $(CFL) -c lib/malloc/$(f).c -o build/$(f).o
+end
+
+# ======================================================================
+step bash-lib
+need $(AR)
+rm build/libbuiltins.a build/libsh.a build/libreadline.a build/libhistory.a build/libglob.a build/libtermcap.a build/libtilde.a
+run $(AR) rc build/libbuiltins.a $(addprefix build/builtins/,$(addsuffix .o,builtins $(DEFNAMES)))
+run $(AR) rc build/libsh.a $(addprefix build/sh/,$(addsuffix .o,$(SH)))
+run $(AR) rc build/libreadline.a $(addprefix build/readline/,$(addsuffix .o,$(RL)))
+run $(AR) rc build/libhistory.a $(addprefix build/history/,$(addsuffix .o,$(HIST)))
+run $(AR) rc build/libglob.a $(addprefix build/glob/,$(addsuffix .o,$(GLOB)))
+run $(AR) rc build/libtermcap.a $(addprefix build/termcap/,$(addsuffix .o,$(TCAP)))
+run $(AR) rc build/libtilde.a build/tilde/tilde.o
+
+# ======================================================================
+step bash-link
+need $(LINKER)
+ifeq ($(LINKER),ld)
+run $(LINKER) $(LINK_PRE) $(addprefix build/,$(addsuffix .o,$(TOP) $(XOBJS))) --start-group build/libbuiltins.a build/libglob.a build/libsh.a build/libreadline.a build/libhistory.a build/libtermcap.a build/libtilde.a $(LINK_POST) --end-group -o bash
+else
+run $(LINKER) $(LINK_PRE) $(addprefix build/,$(addsuffix .o,$(TOP) $(XOBJS))) -Wl,--start-group build/libbuiltins.a build/libglob.a build/libsh.a build/libreadline.a build/libhistory.a build/libtermcap.a build/libtilde.a -Wl,--end-group -o bash
+endif
+chmod +x bash
+output bash /usr/bin/bash

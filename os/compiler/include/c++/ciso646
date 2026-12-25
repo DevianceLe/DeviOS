@@ -1,0 +1,7 @@
+/* <ciso646> -- nothing (C++ knows "and", "or", "not" itself) (DeviOS's C++ library) */
+#ifndef _CXX_CISO646
+#define _CXX_CISO646
+
+#include <cxx/config.h>
+
+#endif

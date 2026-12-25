@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Test: tables</title>
+<link rel="stylesheet" href="devios.css">
+<style>
+table.grid { border-collapse: collapse; margin: 10px 0; }
+table.grid th, table.grid td { border: 1px solid #b89ad6; padding: 4px 10px; }
+table.grid th { background: #e6d5f6; }
+table.grid tr.alt td { background: #f3ecfa; }
+.num { text-align: right; }
+</style></head>
+<body>
+<div class="top"><a href="index.html">&laquo; Start page</a></div>
+<div class="page">
+<h1>Tables</h1>
+<h2>A simple grid</h2>
+<table class="grid">
+<tr><th>Format</th><th>Decoder</th><th>Bytes</th></tr>
+<tr><td>PNG</td><td>all colour types, interlaced too</td><td class="num">4,895</td></tr>
+<tr class="alt"><td>JPEG</td><td>baseline and progressive</td><td class="num">10,169</td></tr>
+<tr><td>GIF</td><td>first frame</td><td class="num">2,955</td></tr>
+<tr class="alt"><td>BMP</td><td>1 to 32 bits per pixel</td><td class="num">2,489</td></tr>
+</table>
+<h2>Spanning cells</h2>
+<table border="1" cellpadding="6">
+<tr><th colspan="3">Three columns wide</th></tr>
+<tr><td rowspan="2">Two rows tall</td><td>b</td><td>c</td></tr>
+<tr><td>e</td><td>f</td></tr>
+<tr><td colspan="2">Two columns</td><td>i</td></tr>
+</table>
+<h2>Widths and alignment</h2>
+<table width="100%" border="1" cellpadding="4">
+<tr><td width="25%">25%</td><td>the rest of the width</td></tr>
+<tr><td valign="top">top</td><td>A longer cell whose text wraps onto a few lines so that the row is taller than its neighbour, which sits at the top.</td></tr>
+<tr><td align="center">centre</td><td align="right">right</td></tr>
+</table>
+<h2>A table in a table</h2>
+<table border="1" cellpadding="4"><tr><td>outer</td><td><table border="1"><tr><td>inner 1</td><td>inner 2</td></tr></table></td></tr></table>
+<p class="foot">Test page for the DeviOS browser.</p>
+</div></body></html>

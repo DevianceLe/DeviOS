@@ -1,0 +1,63 @@
+#!/bin/bash
+# c++ -- DeviOS's C++ compiler on the PC, as /usr/bin/c++ is in DeviOS: compiles and links in one go
+# (compiler/main.c is DeviOS's own driver; this one runs hostcc, hostas and hostld and knows the PC's folders).
+#
+#   compiler/c++ [-std=c++20] [-O2] [-I DIR] [-D X] [-c] hello.cpp more.o [-L DIR] [-l X] [-o hello]
+#
+# The programs are static ones on DeviOS's C library; they run on this PC and in DeviOS.
+#   MUSL    a folder with musl's include/ and lib/ (build/ports/root/usr when the ports were built)
+#   CXXLIB  the C++ library (build/cxxrt/libcxx.a, from `make cxxrt`)
+#   CXXCC   another compiler for the C++ sources, called as CXXCC -c x.cpp -o x.o ... (tests: g++)
+#   CXXLD   the linker (compiler/hostld)
+set -u
+C=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); T=$(dirname "$C")
+M=${MUSL:-$T/build/ports/root/usr}; [ -f "$M/lib/crt1.o" ]
+L=${CXXLIB:-$T/build/cxxrt/libcxx.a}
+die() { echo "c++: error: $*" >&2; exit 1; }
+opts=() items=() out= mode=link lang= nolib= n=0 ns=0
+while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+    -c) mode=c;; -E) mode=E;;
+    -o) out=${1-}; shift;;
+    -x) lang=${1-}; [ "$lang" = none ] && lang=; shift;;
+    -I|-D|-U|-isystem|-idirafter|-include) opts+=("$a" "${1-}"); shift;;
+    -L|-l|-z|-e) items+=("$a$( [ "$a" = -z ] && echo ' ')${1-}"); shift;;
+    -lstdc++|-lc++|-lsupc++|-lstdc++fs|-lc++abi|-lgcc|-lgcc_s|-lgcc_eh) ;;
+    -Wl,*) IFS=, read -ra w <<<"${a#-Wl,}"; items+=("${w[@]}");;
+    -L*|-l*) items+=("$a");;
+    -static|-pthread|-rdynamic|-MD|-MMD|-MP|-ansi|-pedantic-errors|-static-lib*|-s) ;;
+    -MF|-MT|-MQ) shift;;
+    --std=*) opts+=("${a#-}");;
+    -nostdlib|-nodefaultlibs|-nostartfiles) nolib=1;;
+    -shared|-pie|-r) die "$a: only static programs";;
+    -) die "no source from the standard input";;
+    -*) opts+=("$a");;
+    *.c|*.cpp|*.cc|*.cxx|*.C|*.c++|*.cp|*.CPP|*.s|*.S|*.i) items+=("src:$lang:$a"); ns=$((ns + 1));;
+    *) if [ -n "$lang" ]; then items+=("src:$lang:$a"); ns=$((ns + 1)); else items+=("$a"); fi;;
+    esac
+    n=$((n + 1))
+done
+[ ${#items[@]} -gt 0 ] || die "no input files"
+[ "$mode" = link ] || [ -z "$out" ] || [ $ns = 1 ] || die "-o with -$mode and more than one source"
+tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
+objs=() k=0
+for i in "${items[@]}"; do
+    case $i in
+    src:*) i=${i#src:}; x=${i%%:*}; f=${i#*:}; b=$(basename "$f"); k=$((k + 1))
+        [ -f "$f" ] || die "cannot open '$f'"
+        case $mode in c) o=${out:-${b%.*}.o};; E) o=$out;; *) o=$tmp/$k.o;; esac
+        case ${x:-$f} in
+        *.s|*.S|assembler*) "$C/hostcc" "${opts[@]}" -c "$f" -o "$o" || exit 1; objs+=("$o"); continue;;
+        esac
+        inc=(-nostdinc -isystem "$C/include/c++" -isystem "$M/include" -isystem "$C/include")
+        ${CXXCC:-"$C/hostcc" -x c++} "${opts[@]}" "${inc[@]}" "-$([ $mode = E ] && echo E || echo c)" "$f" ${o:+-o "$o"} || exit 1
+        objs+=("$o");;
+    *) objs+=($i);;
+    esac
+done
+[ "$mode" = link ] || exit 0
+if [ -n "$nolib" ]; then exec "${CXXLD:-$C/hostld}" -static "${objs[@]}" -o "${out:-a.out}"; fi
+[ -f "$M/lib/crt1.o" ] || die "no musl in $M (MUSL=)"
+[ -f "$L" ] || die "no C++ library $L (make cxxrt, or CXXLIB=)"
+"${CXXLD:-$C/hostld}" -static --eh-frame-hdr "$M/lib/crt1.o" "$M/lib/crti.o" "${objs[@]}" "$L" -L"$M/lib" -lc "$M/lib/crtn.o" -o "${out:-a.out}"

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Test: style sheets</title>
+<link rel="stylesheet" href="devios.css">
+<style>
+.b { border: 3px solid #a855d8; padding: 6px 10px; margin: 8px 0; }
+.dashed { border: 2px dashed #2ec4b6; }
+.dotted { border-style: dotted; border-width: 2px; border-color: #f28c5c; }
+#unique { background-color: #ffe9c7; }
+div.box > p { margin: 2px 0; color: #5b219a; }
+div.box p.deep { color: #0a7d6f; }
+.box p:first-child { font-weight: bold; }
+[title] { text-decoration: underline; }
+a[href^="https"] { color: #c0392b; }
+h3, h4 { color: #8e44ad; }
+.sizes span { margin-right: 10px; }
+.big { font-size: 1.5em; } .small { font-size: 75%; } .px { font-size: 20px; } .kw { font-size: x-large; }
+.serif { font-family: Georgia, serif; } .mono { font-family: monospace; }
+.lh { line-height: 2; background: #efe3fa; }
+.narrow { width: 300px; background: #e3f6f3; }
+.capped { max-width: 400px; margin: 0 auto; background: #fdeee6; }
+.ib { display: inline-block; width: 120px; height: 50px; background: #a855d8; color: white; margin: 4px; text-align: center; }
+.hide { display: none; }
+.fl { float: left; width: 110px; height: 70px; background: #2ec4b6; color: white; margin: 0 12px 6px 0; padding: 4px; }
+.fr { float: right; width: 110px; background: #f28c5c; color: white; margin: 0 0 6px 12px; padding: 4px; }
+.clear { clear: both; }
+.pre { white-space: pre; font-family: monospace; background: #f0f0f0; }
+@media (max-width: 600px) { .wide-only { display: none; } }
+@media (min-width: 601px) { .narrow-only { display: none; } }
+</style></head>
+<body>
+<div class="top"><a href="index.html">&laquo; Start page</a></div>
+<div class="page">
+<h1>Style sheets</h1>
+<h2>Borders, padding, margins</h2>
+<div class="b">A solid 3px border with padding.</div>
+<div class="b dashed">Dashed.</div>
+<div class="b dotted" id="unique">Dotted, with an id selector setting the background.</div>
+<h2>Selectors</h2>
+<div class="box"><p>First child (bold, child selector colour)</p><p>Second child</p><div><p class="deep">Descendant with a class</p></div></div>
+<p><span title="has a title">Attribute selector underlines this.</span> <a href="https://example.com/">An https link is red</a>, <a href="text.html">a relative one is not</a>.</p>
+<h3>Grouped selector (h3)</h3><h4>Grouped selector (h4)</h4>
+<h2>Fonts</h2>
+<p class="sizes"><span class="big">1.5em</span><span class="small">75%</span><span class="px">20px</span><span class="kw">x-large</span></p>
+<p class="serif">A serif paragraph (Georgia, serif).</p>
+<p class="mono">A monospace paragraph.</p>
+<p class="lh">Double line height. Double line height. Double line height. Double line height. Double line height. Double line height. Double line height.</p>
+<h2>Widths</h2>
+<div class="narrow">A 300 pixel wide block. Its text wraps inside it.</div>
+<div class="capped">A block with max-width 400px, centred with auto margins.</div>
+<h2>Inline blocks and display</h2>
+<div><span class="ib">one</span><span class="ib">two</span><span class="ib">three</span><span class="hide">you should not see this</span></div>
+<h2>Floats</h2>
+<div class="fl">Float left</div><div class="fr">Float right, with a little more text</div>
+<p>Text flows around the floats on both sides. Text flows around the floats on both sides. Text flows around the floats on both sides. Text flows around the floats on both sides. Text flows around the floats on both sides.</p>
+<p class="clear">This paragraph clears both floats.</p>
+<h2>White space and media queries</h2>
+<div class="pre">  white-space: pre
+    keeps   these   spaces</div>
+<p class="wide-only">The window is wider than 600 pixels.</p>
+<p class="narrow-only">The window is 600 pixels or narrower.</p>
+<p style="color: rgb(46, 196, 182); background: #2b1a3d; padding: 4px 8px">An inline style: rgb() text on a dark background.</p>
+<p class="foot">Test page for the DeviOS browser.</p>
+</div></body></html>

@@ -1,0 +1,11 @@
+# pkg/appkit.pkg -- a package of DeviOS
+name     = appkit
+kind     = program
+summary  = DeviBuilder's tools: they build, try and start the apps that it makes on this computer
+section  = Commands
+default  = 1
+depends  = core devtools
+files    = /usr/bin/appkit=build/apps/appkit /usr/lib/appkit/libapp.a=build/appkit/libapp.a \
+           $(foreach h,$(APPKIT_INCLUDE),/usr/lib/appkit/include/$(notdir $(h))=$(h)) \
+           /usr/lib/appkit/guide.md=apps/appkit/guide.md /usr/lib/appkit/devios.md=apps/appkit/devios.md \
+           $(foreach e,$(APPKIT_EXAMPLES),/usr/lib/appkit/examples/$(e)/main.c=apps/appkit/examples/$(e)/main.c /usr/lib/appkit/examples/$(e)/app.conf=apps/appkit/examples/$(e)/app.conf)

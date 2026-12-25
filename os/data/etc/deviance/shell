@@ -1,0 +1,4 @@
+# The shell the Terminal starts, as a login shell (the first word below).
+# The Rescue Terminal (Ctrl+Alt+Shift+T) always runs the built-in shell,
+# /bin/dvsh, and so does the Terminal when this shell cannot start.
+/bin/bash

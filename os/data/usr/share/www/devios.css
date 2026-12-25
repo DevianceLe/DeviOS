@@ -1,0 +1,13 @@
+/* devios.css -- the look of the browser's own pages */
+body { margin: 0; background: #f6f1fb; color: #152625; font-family: sans-serif; font-size: 16px; line-height: 1.45; }
+.top { background: #153231; color: #e6fbfa; padding: 14px 28px; border-bottom: 4px solid #358685; }
+.top a { color: #c2fffe; }
+.top img { vertical-align: middle; margin-right: 12px; }
+.top .name { font-size: 22px; font-weight: bold; vertical-align: middle; }
+.page { max-width: 860px; margin: 0 auto; padding: 8px 28px 32px; }
+h1 { color: #145f5d; font-size: 28px; margin: 18px 0 8px; }
+h2 { color: #1b706d; font-size: 20px; border-bottom: 1px solid #c3efee; padding-bottom: 2px; margin-top: 26px; }
+a { color: #1b7a75; }
+.note { background: #e3faf9; border-left: 4px solid #358685; padding: 8px 14px; margin: 12px 0; }
+.foot { color: #6b8f8e; font-size: 13px; margin-top: 30px; border-top: 1px solid #c3efee; padding-top: 8px; }
+code, kbd { background: #e1f5f4; padding: 0 3px; }

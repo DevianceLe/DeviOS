@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Test: pictures</title>
+<link rel="stylesheet" href="devios.css">
+<style>
+.row img { margin: 6px 10px 6px 0; vertical-align: middle; }
+.check { background: #ddd; padding: 10px; }
+figure { margin: 10px 0; }
+figcaption { font-size: 13px; color: #6b8f8e; }
+</style></head>
+<body>
+<div class="top"><a href="index.html">&laquo; Start page</a></div>
+<div class="page">
+<h1>Pictures</h1>
+<h2>Formats</h2>
+<figure><img src="sunset.jpg" alt="A purple dusk over hills"><figcaption>JPEG (progressive), 480 &times; 270</figcaption></figure>
+<p class="row"><img src="logo.png" alt="logo"> PNG with an alpha channel, drawn over the page colour.</p>
+<p class="row check"><img src="glass.png" alt="glass"><img src="stripes.gif" alt="stripes"> A translucent PNG and a GIF with a transparent background, on grey.</p>
+<h2>Sizes</h2>
+<p class="row"><img src="sunset.jpg" width="160" height="90" alt="small"> <img src="sunset.jpg" width="240" alt="width only"> <img src="logo.png" style="width: 24px; height: 24px" alt="tiny"> scaled by attributes and by CSS.</p>
+<h2>Pictures in text and links</h2>
+<p>An inline <img src="logo.png" width="20" height="20" alt="D"> picture in a sentence, and one that is a link:
+<a href="index.html"><img src="logo.png" width="32" height="32" alt="back to the start page"></a>.</p>
+<p>A missing picture shows its alt text: <img src="no-such-picture.png" alt="(this picture is missing)">.</p>
+<p class="foot">All pictures on this page were drawn for DeviOS.</p>
+</div></body></html>

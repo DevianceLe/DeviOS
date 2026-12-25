@@ -1,0 +1,14 @@
+# pkg/app-vm.pkg -- a package of DeviOS (docs/packages.md): Virtual Machines (docs/virtual-machines.md).  QEMU itself comes from Alpine's catalog: the app fetches it
+# when it is started the first time.
+name     = app-vm
+kind     = app
+summary  = Virtual Machines: runs another system in a window, from an image of its drive
+section  = Apps
+required = 0
+default  = 0
+depends  = core mod-kvm
+app      = virtual-machines
+files    = /usr/share/applications/virtual-machines.desktop=data/usr/share/applications/virtual-machines.desktop \
+           /usr/bin/dv-vm=build/apps/dv-vm \
+           /usr/share/icons/hicolor/48x48/apps/virtual-machines.png=data/usr/share/icons/hicolor/48x48/apps/virtual-machines.png \
+           /usr/share/icons/hicolor/128x128/apps/virtual-machines.png=data/usr/share/icons/hicolor/128x128/apps/virtual-machines.png

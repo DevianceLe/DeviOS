@@ -92,7 +92,24 @@ python3 emulator/serve.py docs
 
 Then open http://127.0.0.1:8020/. Only your own computer can use this server.
 
+## The whole system, for real PCs
+
+[`os/`](os) has the complete source of DeviOS as it runs on real computers. It is much bigger than the version in the web page. New since then:
+
+- **Real hardware:** SATA, USB, sound, webcams, Wi-Fi, 10-gigabit network cards, and 3D on one Radeon. It has run on three PCs so far.
+- **Linux programs**, and packages from Alpine Linux's catalog, Firefox among them.
+- **A desktop made of programs** with its own Wayland compositor, more apps, a mixer, a camera, virtual machines.
+- **Its own compiler for C and C++.** DeviOS can build itself.
+- **DeviBuilder**, which makes small apps with your own language model and keeps them behind a fence.
+- **An installer, updates and a Recovery screen.** There is no update server; you can run your own.
+
+There is no ready-made image to download. [The readme there](os/README.md) shows how to build it, try it in QEMU and put it on a drive.
+**Installing it erases that drive.**
+
 ## Change it and build it
+
+This is about the version in the web page.
+
 
 On 64-bit Linux with `gcc`, `binutils`, `nasm`, `make` and Python 3:
 
@@ -112,6 +129,7 @@ make an app of your own.
 | [`manual/`](manual/README.md) | The manual |
 | [`image/`](image) | The built kernel and disk |
 | [`docs/`](docs) | The live page |
+| [`os/`](os) | The whole system for real PCs, with its own build and documents |
 
 ## How it works
 
@@ -123,11 +141,11 @@ make an app of your own.
 More in the manual: [architecture](manual/architecture.md), [kernel](manual/kernel.md), [desktop](manual/desktop.md),
 [network](manual/network.md), [emulator](manual/emulator.md).
 
-**The limits:** this is a proof of concept. It has one processor, no sound and no 3D, and it can't run other Linux programs. The
-drivers and apps for real PCs are not part of this repository.
+**The limits:** the version in the page is a proof of concept. It has one processor, no sound and no 3D, and it can't run other Linux programs. The
+drivers and apps for real PCs are in [`os/`](os).
 
 ## Licence
 
 Do whatever you want with DeviOS and the emulator. The [MIT licence](LICENSE) says the same in legal words; it only asks you to keep
-its text with copies. Doom is under the GPL, and its level data, the fonts and the certificate list have licences of their own: see
+its text with copies. Doom and some drivers in `os/` are under the GPL, and Doom's level data, the fonts and the certificate list have licences of their own: see
 [LICENSES.md](LICENSES.md).

@@ -1,0 +1,10 @@
+# pkg/mod-usb-storage.pkg -- the USB mass storage driver module (usb_msc.c): sticks and card readers, automounted at /media/<name>.
+name     = mod-usb-storage
+kind     = module
+summary  = USB sticks and card readers (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core mod-usbcore
+module   = usb-storage
+files    = /lib/modules/$(KABI_HASH)/usb-storage.ko=kernel/mod/usb-storage.ko

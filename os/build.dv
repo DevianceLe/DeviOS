@@ -1,0 +1,1018 @@
+# build.dv -- DeviOS's build file, read by dvmake (user/build/dvmake.h), the
+# OS's own build tool: the self-build (selfbuild=1), `devios-rebuild` and
+# `dvmake` run it inside the OS (a ring-3 program since stage 9, pkg-build).  The PC keeps the Makefile; this file says the
+# same build in the OS's terms, and takes its lists and flags from the Makefile
+# itself (`include Makefile` reads only its variables), so the two cannot drift.
+#
+# Steps (each reported: "selfbuild: step NAME ok N ms"):
+#   tools    the OS's compiler (and assembler and linker, once their sources
+#            are in the tree) built with the builder's own toolchain
+#   tools2   ... rebuilt with themselves: the second generation builds the rest
+#            (the self-build contract's bootstrapping; SELFHOST=0 skips it)
+#   boot     stage 1 and the three stage 2 variants
+#   kernel-gen, kernel-c, kernel-asm, kernel-link: the kernel, with its
+#            generated sources (panic picture, symbol table) made by dvmake's
+#            built-ins instead of the PC's python tools
+#   modules the driver modules: kernel/mod/<name>.ko,
+#            installed as /lib/modules/<KABI_HASH>/<name>.ko
+#   core-patch  selfbuild/kobj.tar (this core's objects, for the next
+#            release's live patch) and this release's live patch against the
+#            previous release's kobj.tar, when the release tool gave one (PREV)
+#   apps     ring-3 apps on libdvui, the toolkit as a Wayland client
+#            (mk/apps.mk): /usr/bin/dv-gallery, dv-editor, dv-files,
+#            dv-viewer, dv-about, dv-camera (the Editor is the text viewer too)
+#   gltest   the 3D test app on libdvui (mk/gltest.mk): /usr/bin/dv-gltest
+#   chat     ring-3 apps that talk to the language model on the owner's PC (mk/chat.mk):
+#            /usr/bin/dv-chat, the chat bubble next to Start, and /usr/bin/dv-builder, DeviBuilder
+#   appkit   /usr/bin/appkit and /usr/lib/appkit, the kit that builds apps in the OS
+#            (mk/appkit.mk)
+#   compositor ring-3 compositor and Wayland server on /dev/wm (mk/compositor.mk): /usr/bin/dv-compositor
+#   shell    ring-3 desktop shell on /dev/shell (mk/shell.mk):
+#            /usr/bin/dv-shell, the taskbar, Start menu and desktop when the
+#            command line says shell=userspace
+#   software ring-3 updater and Software app on /dev/dvupdate (mk/software.mk): /usr/bin/dv-software
+#   recovery the Recovery screen (mk/recovery.mk): /usr/bin/dv-recovery
+#   browser  ring-3 web browser on libdvui, Linux sockets and its own TLS
+#            (mk/browser.mk): /usr/bin/dv-browser
+#   dvmixer the mixer app on libdvui (mk/sound.mk): /usr/bin/dv-mixer
+#   sound    ring-3 sound programs on /dev/snd/dvsnd (mk/sound.mk):
+#            /usr/bin/dv-sound (event sounds, sound.conf), play, mixer
+#   install ring-3 installer on /dev/install (mk/install.mk):
+#            /usr/bin/dv-install, which the kernel starts on an auto-install
+#            medium (/etc/devios/autoinstall)
+#   build    the build tool itself as a ring-3 program (stage 9, pkg-build,
+#            mk/buildtool.mk): /usr/bin/dvmake and /usr/bin/devios-rebuild, the
+#            program that runs this file in the OS (the kernel only starts it)
+#   bootcheck /usr/bin/devios-bootcheck, the boot's ring-3 check
+#   net      /usr/bin/dvnet and its command stubs: ip, ifconfig, ping, ...
+#   sys      /usr/bin/dvsys and its command stubs: irqstat, lsblk, ... (mk/sys.mk):
+#            the system commands that were built into the kernel
+#   session the session manager dv-session (mk/session.mk):
+#            /usr/bin/dv-session and the app, dv-open and xdg-open commands
+#   power    ring-3 power daemon on /dev/dvpower (mk/power.mk):
+#            /usr/bin/dv-power (the plans, CPU speed, fan modes, idle dim), /usr/bin/powerplan
+#   netd     ring-3 network daemons (mk/netd.mk): /usr/bin/dv-netd
+#            (DHCP, DNS, NTP, the clock's settings; /dev/netctl) and /usr/bin/dv-wifi
+#            (the Wi-Fi sign-in: saved networks, the WPA2 handshake; /dev/wifi)
+#   packages the package manifests: every
+#            pkg/<name>.pkg becomes selfbuild/pkg/<name>.json with its files'
+#            sizes and SHA-256 (the files as this build made them), and
+#            selfbuild/packages.txt lists them; the release tool versions and
+#            publishes them (docs/packages.md)
+
+include Makefile
+
+# Native build (hostmake on the PC): cc64.bin resolves its own headers through
+# /usr/lib/cc/include inside the builder VM, which does not exist on the PC, so
+# hand it the tree's compiler headers explicitly. Every kernel compile runs under
+# `cd kernel`, so ../compiler/include is the right relative path. Harmless in the
+# VM (redundant with /usr/lib/cc/include).
+KCFLAGS += -I../compiler/include
+# the apps step builds with its own DVUI_CFLAGS (-Ikernel -Iuser/include),
+# not KCFLAGS, and runs from the tree root, so it needs the compiler headers too.
+DVUI_CFLAGS += -Icompiler/include
+# the chat step builds with its own CHAT_CFLAGS (-Ikernel -Iuser/include).
+CHAT_CFLAGS += -Icompiler/include
+# ... and DeviBuilder's actions in it with ACT_CFLAGS
+KP_CFLAGS += -Icompiler/include
+ACT_CFLAGS += -Icompiler/include
+# the appkit step builds with its own APPKIT_CFLAGS and APPRT_CFLAGS.
+APPKIT_CFLAGS += -Icompiler/include
+APPRT_CFLAGS += -Icompiler/include
+APPNET_CFLAGS += -Icompiler/include
+# the shell step builds with its own SHELL_CFLAGS.
+SHELL_CFLAGS += -Icompiler/include
+# the software step builds with its own SW_CFLAGS.
+SW_CFLAGS += -Icompiler/include
+# the recovery step builds with its own REC_CFLAGS.
+REC_CFLAGS += -Icompiler/include
+# the browser step builds with its own BROWSER_CFLAGS.
+BROWSER_CFLAGS += -Icompiler/include
+# the term step builds with its own DVSH_CFLAGS and TERM_CFLAGS.
+DVSH_CFLAGS += -Icompiler/include
+TERM_CFLAGS += -Icompiler/include
+# the sound step builds with its own SOUND_CFLAGS.
+SOUND_CFLAGS += -Icompiler/include
+# the install step builds with its own INST_CFLAGS.
+INST_CFLAGS += -Icompiler/include
+# the hwtools step builds with its own HWT_CFLAGS.
+HWT_CFLAGS += -Icompiler/include
+# the discord step builds with its own DISCORD_CFLAGS.
+DISCORD_CFLAGS += -Icompiler/include
+# the build step (stage 9, pkg-build) builds with its own DVB_CFLAGS.
+DVB_CFLAGS += -Icompiler/include
+# the net step builds with its own NET_CFLAGS.
+NET_CFLAGS += -Icompiler/include
+# the sys step builds with its own SYS_CFLAGS.
+SYS_CFLAGS += -Icompiler/include
+# the power step builds with its own POWER_CFLAGS.
+POWER_CFLAGS += -Icompiler/include
+# the session step builds with its own SESS_CFLAGS.
+SESS_CFLAGS += -Icompiler/include
+# the netd step builds with its own NETD_CFLAGS.
+NETD_CFLAGS += -Icompiler/include
+# the compositor step builds with its own COMP_CFLAGS.
+COMP_CFLAGS += -Icompiler/include
+
+# ---- the tools (conventions.md section 4); the command line overrides them
+CC = cc
+AS = as
+LD = ld
+SELFHOST ?= 1
+STANDIN ?= /usr/lib/selfbuild/standin
+BUILDER ?=
+# static ELF64 programs at
+# 0x400000 with Linux system calls (the loader, real processes); flat:
+# compiler/linker.ld at 0x01000000, the i386 entry stub, int 0x80
+PROG_FORMAT ?= elf
+
+# A flat program is linked as an ELF, then made flat by the built-in elf2bin
+# (what `objcopy -O binary` does), the same on the PC and in the OS.
+ifeq ($(PROG_FORMAT),elf)
+PROG_CFLAGS = -DRT_ABI_LINUX
+PROG_LINK = -static -e _start
+PROG_FLAT = 0
+else
+PROG_CFLAGS =
+PROG_LINK = -m elf_x86_64 -T compiler/linker.ld
+PROG_FLAT = 1
+endif
+
+# the toolchain's sources: the compiler (CC64_SRCS, from the Makefile), and
+# the assembler and linker when they are in the tree (asld_host.c is the
+# PC's I/O; in the OS compiler/runtime.c provides the aio_* calls)
+AS_SRCS := $(patsubst compiler/%.c,%,$(wildcard compiler/as_*.c))
+LD_SRCS := $(patsubst compiler/%.c,%,$(wildcard compiler/ld_*.c))
+# the archiver (/usr/bin/ar), built like as and ld
+AR_SRCS := $(patsubst compiler/%.c,%,$(wildcard compiler/ar_*.c))
+ASLD_SRCS := $(patsubst compiler/%.c,%,$(filter-out compiler/asld_host.c,$(wildcard compiler/asld_*.c)))
+TOOL_SRCS := $(sort $(CC64_SRCS) $(AS_SRCS) $(LD_SRCS) $(AR_SRCS) $(ASLD_SRCS))
+CHDRS := $(wildcard compiler/*.h)
+CC64_OBJS = $(addsuffix .o,$(CC64_SRCS))
+AS_OBJS = $(addsuffix .o,$(AS_SRCS) $(ASLD_SRCS) runtime)
+LD_OBJS = $(addsuffix .o,$(LD_SRCS) $(ASLD_SRCS) runtime)
+AR_OBJS = $(addsuffix .o,$(AR_SRCS) $(ASLD_SRCS) runtime)
+
+# the kernel's objects (KOBJS and R3_ALL come from the Makefile and mk/kernel.mk)
+KHDRS := $(patsubst kernel/%,%,$(wildcard kernel/*.h))
+LM_HDRS := $(patsubst kernel/%,%,$(wildcard kernel/addons/*/*.h))
+KC_FAST = vga.o
+# mem.c and smp.c get $(R4_PROC_KOPT) (mk/kernel.mk), as in the Makefile
+KC_KOPT = kern.o mem.o smp.o
+KC_PLAIN = $(filter-out pm.o bootmods.o $(KC_FAST) $(KC_KOPT),$(KOBJS))
+
+# dvtar (ports/tools/), the
+# OS's tar/gzip/xz extractor: an OS program built like as and ld in tools/tools2 and
+# installed as /usr/bin/dvtar.  ld writes it executable: no cp or chmod, so the
+# stand-in pass (which runs every chmod line of a step) has nothing of dvtar's to do.
+DVTAR_SRCS := $(sort $(patsubst ports/tools/%.c,%,$(filter-out ports/tools/rt_host.c,$(wildcard ports/tools/*.c))))
+DVTAR_DEPS := $(wildcard ports/tools/*.h) compiler/rt.h
+ifeq ($(PROG_FLAT),1)
+DVTAR_LINKED = ports/tools/dvtar.elf
+else
+DVTAR_LINKED = ports/tools/dvtar.bin
+endif
+
+# ======================================================================
+step tools
+# generation 1: the compiler (and as, ld) built by the builder's own tools
+need $(CC)
+mkdir build/gen1
+for f in $(TOOL_SRCS)
+    uptodate build/gen1/$(f).o compiler/$(f).c $(CHDRS)
+    run $(CC) $(PCFLAGS) $(PROG_CFLAGS) -c compiler/$(f).c -o build/gen1/$(f).o
+end
+need $(LD)
+for p in cc $(if $(AS_SRCS),as) $(if $(LD_SRCS),ld) $(if $(AR_SRCS),ar)
+    run $(LD) $(PROG_LINK) $(addprefix build/gen1/,$(if $(filter cc,$(p)),$(CC64_OBJS),$(if $(filter as,$(p)),$(AS_OBJS),$(if $(filter ld,$(p)),$(LD_OBJS),$(AR_OBJS))))) -o build/gen1/$(p).elf
+    cp build/gen1/$(p).elf build/gen1/$(p)
+    ifeq ($(PROG_FLAT),1)
+    elf2bin build/gen1/$(p).elf build/gen1/$(p)
+    endif
+    chmod +x build/gen1/$(p)
+end
+# stand-ins (tests only): the builder's own compiler is generation 1
+standin $(STANDIN)/compiler/cc64.bin build/gen1/cc
+chmod +x build/gen1/cc
+ifneq ($(DVTAR_SRCS),)
+mkdir build/gen1/dvtar
+for f in $(DVTAR_SRCS)
+    uptodate build/gen1/dvtar/$(f).o ports/tools/$(f).c $(DVTAR_DEPS)
+    run $(CC) $(PCFLAGS) $(PROG_CFLAGS) -Icompiler -c ports/tools/$(f).c -o build/gen1/dvtar/$(f).o
+end
+run $(LD) $(PROG_LINK) $(addprefix build/gen1/dvtar/,$(addsuffix .o,$(DVTAR_SRCS))) build/gen1/runtime.o -o build/gen1/dvtar.elf
+endif
+
+# ======================================================================
+ifeq ($(SELFHOST),1)
+step tools2
+# generation 2: the same sources built by generation 1; it builds the rest
+CC1 = $(ROOT)/build/gen1/cc
+AS1 = $(if $(AS_SRCS),$(ROOT)/build/gen1/as,$(AS))
+LD1 = $(if $(LD_SRCS),$(ROOT)/build/gen1/ld,$(LD))
+need $(CC1)
+mkdir build/gen2
+for f in $(TOOL_SRCS)
+    uptodate build/gen2/$(f).o compiler/$(f).c $(CHDRS) build/gen1/cc
+    run $(CC1) $(PCFLAGS) $(PROG_CFLAGS) -c compiler/$(f).c -o build/gen2/$(f).o
+end
+need $(LD1)
+for p in cc64 $(if $(AS_SRCS),as) $(if $(LD_SRCS),ld) $(if $(AR_SRCS),ar)
+    run $(LD1) $(PROG_LINK) $(addprefix build/gen2/,$(if $(filter cc64,$(p)),$(CC64_OBJS),$(if $(filter as,$(p)),$(AS_OBJS),$(if $(filter ld,$(p)),$(LD_OBJS),$(AR_OBJS))))) -o compiler/$(p).elf
+    cp compiler/$(p).elf compiler/$(p).bin
+    ifeq ($(PROG_FLAT),1)
+    elf2bin compiler/$(p).elf compiler/$(p).bin
+    endif
+    chmod +x compiler/$(p).bin
+end
+standin $(STANDIN)/compiler/cc64.bin compiler/cc64.bin
+chmod +x compiler/cc64.bin
+TCC = $(ROOT)/compiler/cc64.bin
+TAS = $(if $(AS_SRCS),$(ROOT)/compiler/as.bin,$(AS))
+TLD = $(if $(LD_SRCS),$(ROOT)/compiler/ld.bin,$(LD))
+else
+step tools2
+# SELFHOST=0 (the PC check): generation 1 is the result
+cp build/gen1/cc compiler/cc64.bin
+for p in $(if $(AS_SRCS),as) $(if $(LD_SRCS),ld) $(if $(AR_SRCS),ar)
+    cp build/gen1/$(p) compiler/$(p).bin
+end
+TCC = $(CC)
+TAS = $(AS)
+TLD = $(LD)
+endif
+# dvtar, generation 2: by generation 1, like as and ld (SELFHOST=0: generation 1's objects)
+ifneq ($(DVTAR_SRCS),)
+ifeq ($(SELFHOST),1)
+mkdir build/gen2/dvtar
+for f in $(DVTAR_SRCS)
+    uptodate build/gen2/dvtar/$(f).o ports/tools/$(f).c $(DVTAR_DEPS) build/gen1/cc
+    run $(CC1) $(PCFLAGS) $(PROG_CFLAGS) -Icompiler -c ports/tools/$(f).c -o build/gen2/dvtar/$(f).o
+end
+run $(LD1) $(PROG_LINK) $(addprefix build/gen2/dvtar/,$(addsuffix .o,$(DVTAR_SRCS))) build/gen2/runtime.o -o $(DVTAR_LINKED)
+else
+run $(LD) $(PROG_LINK) $(addprefix build/gen1/dvtar/,$(addsuffix .o,$(DVTAR_SRCS))) build/gen1/runtime.o -o $(DVTAR_LINKED)
+endif
+ifeq ($(PROG_FLAT),1)
+elf2bin ports/tools/dvtar.elf ports/tools/dvtar.bin
+endif
+output ports/tools/dvtar.bin /usr/bin/dvtar
+endif
+output compiler/cc64.bin /usr/bin/cc
+ifneq ($(AS_SRCS),)
+output compiler/as.bin /usr/bin/as
+endif
+ifneq ($(LD_SRCS),)
+output compiler/ld.bin /usr/bin/ld
+endif
+ifneq ($(AR_SRCS),)
+output compiler/ar.bin /usr/bin/ar
+endif
+
+# ======================================================================
+step headers
+# the compiler's own headers (compiler/include/; before that, stdint.h)
+CC_HDRS := $(wildcard compiler/include/*.h)
+ifeq ($(CC_HDRS),)
+CC_HDRS := compiler/stdint.h
+endif
+for h in $(CC_HDRS)
+    output $(h) /usr/lib/cc/include/$(notdir $(h))
+end
+
+# ======================================================================
+step boot
+need $(TAS)
+run $(TAS) -f bin boot.asm -o boot.bin
+run $(TAS) -f bin anim.asm -o anim.bin
+run $(TAS) -f bin -DDISKBOOT anim.asm -o anim-disk.bin
+run $(TAS) -f bin -DREALHW -DRD_SRC_LBA=2048 anim.asm -o anim-memdisk.bin
+standin $(STANDIN)/boot.bin boot.bin
+standin $(STANDIN)/anim.bin anim.bin
+standin $(STANDIN)/anim-disk.bin anim-disk.bin
+standin $(STANDIN)/anim-memdisk.bin anim-memdisk.bin
+output boot.bin -
+output anim.bin -
+output anim-disk.bin -
+# the test laptop's MEMDISK stage 2 (tools/mkmemdiskimg.sh uses it as it is when it is newer than
+# anim.asm)
+output anim-memdisk.bin -
+
+# ======================================================================
+step kernel-gen
+# what the PC's python tools make: tools/art/mkpanicart.py, tools/mksyms.py,
+# tools/kabi.py (the module ABI hash, kernel/kabi.h; KABI_HASH gets its digits)
+panicart tools/art/panic.png kernel/panic_art.c
+ksyms --placeholder kernel/ksyms.bin
+# The module ABI hash.  The built-in `kabi` hashes with the BUILDER's release's
+# algorithm (Build 104's dvmake gave version-1 digits for this
+# version-2 tree, so its core and modules took another ABI name than the tree
+# meant).  It stays first only for a dry run; then the tree's OWN tool
+# (tools/kabi_tool.c on kernel/kabi_canon.c, built here by the tree's
+# compiler) rewrites kabi.h and sets KABI_HASH through build/kabi.mk.
+kabi kernel/kexports.c kernel/kabi.h KABI_HASH
+need $(TCC) $(TLD)
+mkdir build/kabi
+for o in kabi_tool runtime
+    uptodate build/kabi/$(o).o $(if $(filter runtime,$(o)),compiler/runtime.c,tools/kabi_tool.c kernel/kabi_canon.c) compiler/rt.h
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) -Icompiler -c $(if $(filter runtime,$(o)),compiler/runtime.c,tools/kabi_tool.c) -o build/kabi/$(o).o
+end
+run $(TLD) $(PROG_LINK) build/kabi/kabi_tool.o build/kabi/runtime.o -o build/kabi/kabi_tool
+chmod +x build/kabi/kabi_tool
+run $(ROOT)/build/kabi/kabi_tool kernel/kexports.c kernel/kabi.h build/kabi.mk
+-include $(ROOT)/build/kabi.mk
+
+step modules
+# every driver module is one C source compiled with
+# the kernel's flags plus -DMODULE (LM_MODULES and LM_SRC_<name> come from
+# kernel/mk/lead-modules.mk); the disk gets them in this core's directory.
+# before the kernel, whose image ends in the boot modules
+# (kernel/bootmods.asm incbins kernel/mod/<name>.ko)
+need $(TCC)
+mkdir kernel/mod
+cd kernel
+for m in $(LM_MODULES)
+    uptodate mod/$(m).ko $(LM_SRC_$(m)) $(LM_DEPS_$(m)) $(KHDRS) $(LM_HDRS) kabi.h
+    run $(TCC) $(KCFLAGS) $(R3_CFLAGS) $(LM_CFLAGS) -c $(LM_SRC_$(m)) -o mod/$(m).ko
+end
+cd .
+# (BOOT_MODULES are not installed: the core's image carries them)
+for m in $(filter-out $(BOOT_MODULES),$(LM_MODULES))
+    output kernel/mod/$(m).ko /lib/modules/$(KABI_HASH)/$(m).ko
+end
+step kernel-c
+need $(TCC)
+cd kernel
+for o in $(KC_PLAIN)
+    uptodate $(o) $(o:.o=.c) $(KHDRS)
+    run $(TCC) $(KCFLAGS) -c $(o:.o=.c) -o $(o)
+end
+for o in $(KC_FAST)
+    uptodate $(o) $(o:.o=.c) $(KHDRS)
+    run $(TCC) $(KCFLAGS) $(VGAOPT) -c $(o:.o=.c) -o $(o)
+end
+for o in $(KC_KOPT)
+    uptodate $(o) $(o:.o=.c) $(KHDRS)
+    run $(TCC) $(KCFLAGS) $(R4_PROC_KOPT) -c $(o:.o=.c) -o $(o)
+end
+for o in $(R3_ALL)
+    uptodate $(o) $(o:.o=.c) $(KHDRS)
+    run $(TCC) $(KCFLAGS) $(R3_CFLAGS) $(R3_CFLAGS_$(o:.o=)) -c $(o:.o=.c) -o $(o)
+end
+cd .
+
+step kernel-asm
+need $(TAS)
+cd kernel
+run $(TAS) -f elf64 pm.asm -o pm.o
+# the boot image's modules (the modules step made them); the symbol table in it is empty yet
+run $(TAS) -f elf64 bootmods.asm -o bootmods.o
+cd .
+
+step kernel-link
+need $(TLD)
+cd kernel
+run $(TLD) -m elf_x86_64 -T linker.ld $(KOBJS) $(R3_ALL) -o kernel.elf
+# the symbol table is data in the boot image's archive (bootmods.asm),
+# behind the core: put in, nothing it names moves, so the second pass settles
+# (tools/mksyms.py --postlink)
+repeat 3
+    ksyms kernel.elf ksyms.bin
+    run $(TAS) -f elf64 bootmods.asm -o bootmods.o
+    run $(TLD) -m elf_x86_64 -T linker.ld $(KOBJS) $(R3_ALL) -o kernel.elf
+end
+elf2bin kernel.elf kernel.bin
+cd .
+kmax kernel/kernel.bin anim.bin
+standin $(STANDIN)/kernel/kernel.bin kernel/kernel.bin
+output kernel/kernel.bin -
+
+step core-patch
+# selfbuild/kobj.tar keeps this
+# core for the next release's live patch, members in this order:
+#   release     the core's release name: "this" here (a build does not know
+#               its number); the release tool replaces it with the release's core
+#               version ("r142") when it keeps the tar for later releases
+#   kabi        the core ABI hash, once the tree has one (KABI_HASH)
+#   kernel.elf  the linked core (its symbol table: where every function is)
+#   *.o         every core object, in link order (KCFLAGS gives each function
+#               and variable its own section; the OS compiler adds .note.dvlayout)
+#   mod/*.ko    the add-ons the core's file carries (the others are
+#               files of the release)
+# With the previous release's kobj.tar (PREV: the self-build unpacks the release tool's PREV disk
+# and passes PREV=/tmp/selfbuild/prev; "-": none) dvpatch makes this release's core patch
+# selfbuild/core-patch.dvlp, from PREV's release to "this" (an output only when it is made), or
+# says why the core cannot be patched live.  selfbuild/core-patch.txt has the result; its first
+# line is the self-build's marker.  DVPATCH_FLAGS=--no-layout: gcc's objects.
+PREV ?= -
+DVPATCH_FLAGS ?=
+# (bootmods.o is the boot image's modules, data with no symbols: not the core's code)
+KOBJ_ALL = $(filter-out bootmods.o,$(KOBJS)) $(R3_ALL)
+cd .
+mkdir build/kobj selfbuild
+write build/kobj/release this
+ifneq ($(KABI_HASH),)
+write build/kobj/kabi $(KABI_HASH)
+endif
+tar selfbuild/kobj.tar release=build/kobj/release $(if $(KABI_HASH),kabi=build/kobj/kabi) kernel.elf=kernel/kernel.elf $(foreach o,$(KOBJ_ALL),$(o)=kernel/$(o)) $(foreach m,$(BOOT_MODULES),mod/$(m).ko=kernel/mod/$(m).ko)
+dvpatch $(if $(KABI_HASH),--kabi $(KABI_HASH)) $(DVPATCH_FLAGS) $(PREV) kernel selfbuild/core-patch.dvlp selfbuild/core-patch.txt $(KOBJ_ALL)
+output selfbuild/kobj.tar -
+output selfbuild/core-patch.txt -
+# the add-ons that changed, from the ones that run now (PREV/mod/<name>.ko: the release tool puts them there
+# when the running system can patch add-ons, livepatch.ko) to this build's: selfbuild/mod/<name>.dvlp, an output each
+mkdir selfbuild/mod
+dvpatch --mods $(if $(KABI_HASH),--kabi $(KABI_HASH)) $(DVPATCH_FLAGS) $(PREV) kernel/mod selfbuild/mod selfbuild/mod-patch.txt $(LM_MODULES)
+output selfbuild/mod-patch.txt -
+
+# ======================================================================
+step gpudemo
+# /usr/bin/gpudemo, a ring-3 program that drives the
+# Radeon's rings through /dev/dri (Linux's amdgpu ioctls), built by the OS's
+# own compiler with compiler/runtime.c; the gpu self-test runs it
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC)
+mkdir build/gpudemo
+uptodate build/gpudemo/gpudemo.o user/gpudemo/gpudemo.c compiler/rt.h
+run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) -Icompiler -c user/gpudemo/gpudemo.c -o build/gpudemo/gpudemo.o
+uptodate build/gpudemo/runtime.o compiler/runtime.c $(CHDRS)
+run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) -Icompiler -c compiler/runtime.c -o build/gpudemo/runtime.o
+need $(TLD)
+run $(TLD) $(PROG_LINK) build/gpudemo/gpudemo.o build/gpudemo/runtime.o -o build/gpudemo/gpudemo
+output build/gpudemo/gpudemo /usr/bin/gpudemo
+endif
+# glspin (package gl-test) comes from the PC's make only (gcc); a rebuild inside DeviOS has none
+ifneq ($(wildcard build/apps/glspin),)
+output build/apps/glspin /usr/bin/glspin
+endif
+
+# ======================================================================
+step wayland
+# the Wayland demo client (apps/wldemo, no libwayland) compiled
+# by the OS's own compiler and linker like every program;
+# `devios-rebuild --only wayland` (or `dvmake --only wayland`) rebuilds it.
+# With --only, the tools come from PATH (cc, ld) when tools2 did not set them.
+ifeq ($(PROG_FORMAT),elf)
+WL_CC = $(if $(TCC),$(TCC),$(CC))
+WL_LD = $(if $(TLD),$(TLD),$(LD))
+need $(WL_CC) $(WL_LD)
+mkdir build/wl
+for f in compiler/runtime apps/wldemo/wldemo
+    uptodate build/wl/$(notdir $(f)).o $(f).c
+    run $(WL_CC) $(PCFLAGS) $(PROG_CFLAGS) -c $(f).c -o build/wl/$(notdir $(f)).o
+end
+run $(WL_LD) $(PROG_LINK) build/wl/wldemo.o build/wl/runtime.o -o build/wl/wldemo
+chmod +x build/wl/wldemo
+output build/wl/wldemo /usr/bin/wldemo
+endif
+
+# ======================================================================
+step apps
+# the toolkit (lib/ui) built for ring 3 with -DUI_BACKEND_WAYLAND,
+# on user/libdvui (the Wayland backend), user/libdvwl (our Wayland client
+# library) and user/libdvsys (the kernel API over Linux system calls); the
+# lists are mk/apps.mk's, so `make apps` and this step build the same
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/dvui
+mkdir build/apps
+for f in $(DVUI_ALL) $(DVUI_XSRCS) $(DVUI_APPSRCS)
+    uptodate build/dvui/$(notdir $(f)).o $(f).c $(DVUI_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DVUI_CFLAGS) -c $(f).c -o build/dvui/$(notdir $(f)).o
+end
+for a in $(DVUI_APPS)
+    run $(TLD) $(PROG_LINK) build/dvui/$(notdir $(DVUI_SRC_$(a))).o $(DVUI_X_$(a)) $(DVUI_OBJS) -o build/apps/dv-$(a)
+    output build/apps/dv-$(a) /usr/bin/dv-$(a)
+end
+endif
+
+# ======================================================================
+step gltest
+# /usr/bin/dv-gltest, the "3D test" app (package gl-test), on the toolkit's objects of step
+# apps (mk/gltest.mk)
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/dvui
+mkdir build/apps
+uptodate build/dvui/gltest.o user/gltest/gltest.c $(DVUI_HDRS)
+run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DVUI_CFLAGS) -c user/gltest/gltest.c -o build/dvui/gltest.o
+run $(TLD) $(PROG_LINK) build/dvui/gltest.o $(DVUI_OBJS) -o build/apps/dv-gltest
+output build/apps/dv-gltest /usr/bin/dv-gltest
+endif
+
+# ======================================================================
+step dvmixer
+# /usr/bin/dv-mixer, the mixer (package pkg-sound), on the toolkit's objects of step apps
+# (mk/sound.mk)
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/dvui
+mkdir build/apps
+uptodate build/dvui/dvmixer.o user/dvmixer/dvmixer.c $(DVUI_HDRS)
+run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DVUI_CFLAGS) -c user/dvmixer/dvmixer.c -o build/dvui/dvmixer.o
+run $(TLD) $(PROG_LINK) build/dvui/dvmixer.o $(DVUI_OBJS) -o build/apps/dv-mixer
+output build/apps/dv-mixer /usr/bin/dv-mixer
+endif
+
+# ported software the OS compiles itself (ports/ports.dv):
+# musl (the C library of ring-3 programs), zlib, then CPython and git.  A port
+# builds only when the release tool put its upstream tarball in ports/dl/
+# (ports/sources.txt says which); without them its step logs "skipped".
+-include ports/ports.dv
+
+# ======================================================================
+step cxxrt
+# C++: the library with its runtime (compiler/cxxrt), compiled by the OS's own
+# compiler against the staged musl; /usr/bin/c++ is the compiler under its second name.
+# CXXRT in the Makefile switches all of it on or off (docs/cxx.md, "In DeviOS").
+ifeq ($(CXXRT),1)
+ifeq ($(wildcard $(CXXRT_MUSL)/lib/libc.a),)
+echo cxxrt: no musl in $(CXXRT_MUSL): skipped
+else
+need $(TCC) $(TAS)
+mkdir build/cxxrt
+CXXRT_DEPS := $(CXX_HDRS) $(wildcard compiler/include/*.h) compiler/cxxrt/rt.h
+for f in $(CXXRT_CPP)
+    uptodate build/cxxrt/$(notdir $(f)).o $(f) $(CXXRT_DEPS) $(CHDRS) compiler/cc64.bin
+    run $(TCC) -x c++ -std=c++20 $(CXXRT_OPT) $(CXXRT_INC) -c $(f) -o build/cxxrt/$(notdir $(f)).o
+end
+for f in $(CXXRT_C)
+    uptodate build/cxxrt/$(notdir $(f)).o $(f) $(CXXRT_DEPS) $(CHDRS) compiler/cc64.bin
+    run $(TCC) -mlong-double-64 $(CXXRT_OPT) $(CXXRT_INC) -c $(f) -o build/cxxrt/$(notdir $(f)).o
+end
+for f in $(CXXRT_ASM)
+    run $(TAS) -f elf64 $(f) -o build/cxxrt/$(notdir $(f)).o
+end
+rm build/cxxrt/libcxx.a
+run $(PORT_AR) rcs build/cxxrt/libcxx.a $(foreach f,$(CXXRT_CPP) $(CXXRT_C) $(CXXRT_ASM),build/cxxrt/$(notdir $(f)).o)
+output build/cxxrt/libcxx.a /usr/lib/cc/libcxx.a
+cp compiler/cc64.bin build/cxxrt/c++
+chmod +x build/cxxrt/c++
+output build/cxxrt/c++ /usr/bin/c++
+for h in $(CXX_HDRS)
+    output $(h) /usr/lib/cc/include/$(subst compiler/include/,,$(h))
+end
+endif
+endif
+
+# ======================================================================
+step chat
+# /usr/bin/dv-chat, the chat bubble app (apps/chat), and /usr/bin/dv-builder, DeviBuilder (apps/builder),
+# which shares the conversation with it, on the toolkit's objects of step apps; `devios-rebuild --only chat` (or
+# `dvmake --only chat`) rebuilds both.  The lists are mk/chat.mk's, so `make dv-chat dv-builder` builds the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/chat
+mkdir build/apps
+for f in $(CHAT_SRCS) $(BUILDER_SRCS)
+    uptodate build/chat/$(notdir $(f)).o $(f).c $(CHAT_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(CHAT_CFLAGS) -c $(f).c -o build/chat/$(notdir $(f)).o
+end
+mkdir build/actions
+for f in $(ACT_SRCS)
+    uptodate build/actions/$(notdir $(f)).o $(f).c $(ACT_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(ACT_CFLAGS) -c $(f).c -o build/actions/$(notdir $(f)).o
+end
+# (no `uptodate`: this step always compiles it itself, so the one that `make` left is never linked)
+run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(ACT_CFLAGS) -c kernel/crypto_sha256.c -o build/actions/crypto_sha256.o
+# DeviBuilder's keeper (mk/keeper.mk), /usr/bin/dv-builder; the window above is /usr/lib/devibuilder/dv-builder (docs/keeper.md)
+mkdir build/keeper
+for f in $(KEEPER_SRCS)
+    uptodate build/keeper/$(notdir $(f)).o $(f).c $(KP_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(KP_CFLAGS) -c $(f).c -o build/keeper/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(CHAT_OBJS) $(DVUI_OBJS) -o build/apps/dv-chat
+run $(TLD) $(PROG_LINK) $(BUILDER_OBJS) $(DVUI_OBJS) -o build/apps/dv-builder
+run $(TLD) $(PROG_LINK) $(KEEPER_OBJS) $(ACT_OBJS) $(DVUI_OBJS) -o build/apps/dv-keeper
+output build/apps/dv-chat /usr/bin/dv-chat
+output build/apps/dv-builder /usr/lib/devibuilder/dv-builder
+output build/apps/dv-keeper /usr/bin/dv-builder
+endif
+
+# ======================================================================
+step appkit
+# /usr/bin/appkit and libapp.a, the toolkit's objects of step apps as one archive that the apps made
+# in the OS are linked with (docs/appkit.md); the lists are mk/appkit.mk's, so `make appkit` makes the same
+ifeq ($(PROG_FORMAT),elf)
+APPKIT_AR = $(if $(filter 1,$(SELFHOST)),compiler/ar.bin,ar)
+need $(TCC) $(TLD)
+mkdir build/appkit
+mkdir build/apps
+for f in $(APPKIT_SRCS)
+    uptodate build/appkit/$(notdir $(f)).o $(f).c $(APPKIT_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(APPKIT_CFLAGS) -c $(f).c -o build/appkit/$(notdir $(f)).o
+end
+for f in $(APPRT_SRCS)
+    uptodate build/appkit/$(notdir $(f)).o $(f).c $(APPRT_HDRS)
+    run $(TCC) $(APPRT_PCFLAGS) $(PROG_CFLAGS) $(APPRT_CFLAGS) -c $(f).c -o build/appkit/$(notdir $(f)).o
+end
+for f in $(APPNET_SRCS)
+    uptodate build/appkit/$(notdir $(f)).o $(f).c $(APPNET_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(APPNET_CFLAGS) -c $(f).c -o build/appkit/$(notdir $(f)).o
+end
+run $(APPKIT_AR) rcs build/appkit/libapp.a $(APPKIT_LIBOBJS)
+run $(TLD) $(PROG_LINK) $(APPKIT_OBJS) build/appkit/libapp.a -o build/apps/appkit
+output build/apps/appkit /usr/bin/appkit
+output build/appkit/libapp.a /usr/lib/appkit/libapp.a
+for h in $(APPKIT_INCLUDE)
+    output $(h) /usr/lib/appkit/include/$(notdir $(h))
+end
+output apps/appkit/guide.md /usr/lib/appkit/guide.md
+output apps/appkit/devios.md /usr/lib/appkit/devios.md
+for e in $(APPKIT_EXAMPLES)
+    output apps/appkit/examples/$(e)/main.c /usr/lib/appkit/examples/$(e)/main.c
+    output apps/appkit/examples/$(e)/app.conf /usr/lib/appkit/examples/$(e)/app.conf
+end
+endif
+
+# ======================================================================
+step shell
+# /usr/bin/dv-shell, the desktop shell as a ring-3 program on
+# /dev/shell (kernel/devshell.h) and the toolkit (lib/ui, built
+# -DUI_BACKEND_WAYLAND); `devios-rebuild --only shell` rebuilds it.  The lists
+# are mk/shell.mk's, so `make dv-shell` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/shell
+mkdir build/apps
+for f in $(SHELL_ALL)
+    uptodate build/shell/$(notdir $(f)).o $(f).c $(SHELL_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SHELL_CFLAGS) -c $(f).c -o build/shell/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SHELL_OBJS) -o build/apps/dv-shell
+output build/apps/dv-shell /usr/bin/dv-shell
+endif
+
+# ======================================================================
+step software
+# /usr/bin/dv-software, the updater (devios-update, pkg, apk, the
+# update daemon) and the Software app as one ring-3 program on /dev/dvupdate
+# (kernel/devupd.h); `devios-rebuild --only software` rebuilds it.  The lists
+# are mk/software.mk's, so `make dv-software` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/software
+mkdir build/apps
+for f in $(SW_ALL)
+    uptodate build/software/$(notdir $(f)).o $(f).c $(SW_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SW_CFLAGS) -c $(f).c -o build/software/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SW_OBJS) -o build/apps/dv-software
+output build/apps/dv-software /usr/bin/dv-software
+endif
+
+# ======================================================================
+step recovery
+# /usr/bin/dv-recovery, the Recovery screen (user/recovery/), a
+# static program with the updater's own code inside; `devios-rebuild --only
+# recovery` rebuilds it.  The lists are mk/recovery.mk's, so `make
+# dv-recovery` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/recovery
+mkdir build/apps
+for f in $(REC_ALL)
+    uptodate build/recovery/$(notdir $(f)).o $(f).c $(REC_HDRS) lib/pkg/pkg.c
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(REC_CFLAGS) -c $(f).c -o build/recovery/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(REC_OBJS) -o build/apps/dv-recovery
+output build/apps/dv-recovery /usr/bin/dv-recovery
+endif
+
+# ======================================================================
+step browser
+# /usr/bin/dv-browser, the Browser as a ring-3
+# program (user/browser/) on the toolkit (lib/ui -DUI_BACKEND_WAYLAND),
+# Linux sockets (user/libdvsys/dvsys_net.c) and its own TLS (lib/net and
+# the crypto, -DDV_RING3); `devios-rebuild --only browser` rebuilds it.  The
+# lists are mk/browser.mk's, so `make dv-browser` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/browser
+mkdir build/apps
+for f in $(BROWSER_ALL)
+    uptodate build/browser/$(notdir $(f)).o $(f).c $(BROWSER_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(BROWSER_CFLAGS) -c $(f).c -o build/browser/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(BROWSER_OBJS) -o build/apps/dv-browser
+output build/apps/dv-browser /usr/bin/dv-browser
+endif
+step term
+# the Terminal, the shell and the commands, and Settings as ring-3
+# programs (mk/term.mk has the lists, so `make apps` and this step build the
+# same): /usr/bin/dvsh (the POSIX shell and the commands; /usr/bin/<command> are
+# "#!/usr/bin/dvsh -A" stubs), /usr/bin/dv-term (user/term/term.c on libdvui)
+# and /usr/bin/dv-settings.  `devios-rebuild --only term` rebuilds them.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/term
+mkdir build/apps
+for f in $(DVSH_SRCS) $(DVSYS_SRCS)
+    uptodate build/term/$(notdir $(f)).o $(f).c $(DVSH_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DVSH_CFLAGS) -c $(f).c -o build/term/$(notdir $(f)).o
+end
+for f in $(DVSH_KSRCS)
+    uptodate build/term/$(notdir $(f)).o $(f).c $(DVSH_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DVSH_CFLAGS) $(DVSH_KCFLAGS) -c $(f).c -o build/term/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(DVSH_OBJS) -o build/apps/dvsh
+output build/apps/dvsh /usr/bin/dvsh
+mkdir build/term/bin
+for c in $(TERM_CMDS)
+    cp user/term/cmd-stub build/term/bin/$(c)
+    chmod +x build/term/bin/$(c)
+    output build/term/bin/$(c) /usr/bin/$(c)
+end
+mkdir build/term/win
+for f in $(TERM_SRCS)
+    uptodate build/term/win/$(notdir $(f)).o $(f).c $(TERM_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(TERM_CFLAGS) -c $(f).c -o build/term/win/$(notdir $(f)).o
+end
+mkdir build/term/settings
+for f in $(SETTINGS_SRCS)
+    uptodate build/term/settings/$(notdir $(f)).o $(f).c $(TERM_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(TERM_CFLAGS) -c $(f).c -o build/term/settings/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(TERM_OBJS) $(DVUI_OBJS) -o build/apps/dv-term
+output build/apps/dv-term /usr/bin/dv-term
+run $(TLD) $(PROG_LINK) $(SETTINGS_OBJS) $(DVUI_OBJS) -o build/apps/dv-settings
+output build/apps/dv-settings /usr/bin/dv-settings
+endif
+step sound
+# /usr/bin/dv-sound (the sound daemon: the
+# mixer, event sounds, sound.conf, /dev/snd/dvsnd and the ALSA card), /usr/bin/play and
+# /usr/bin/mixer (kernel/devsnd.h, kernel/uchr.h); `devios-rebuild --only sound` rebuilds
+# them.  The lists are mk/sound.mk's, so `make dv-sound` and this step
+# build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/sound
+mkdir build/apps
+for f in $(SOUND_ALL)
+    uptodate build/sound/$(notdir $(f)).o $(f).c $(SOUND_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SOUND_CFLAGS) -c $(f).c -o build/sound/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SOUND_DOBJS) $(SOUND_COMMON) -o build/apps/dv-sound
+run $(TLD) $(PROG_LINK) build/sound/play.o $(SOUND_COMMON) -o build/apps/play
+run $(TLD) $(PROG_LINK) build/sound/mixer.o $(SOUND_COMMON) -o build/apps/mixer
+output build/apps/dv-sound /usr/bin/dv-sound
+output build/apps/play /usr/bin/play
+output build/apps/mixer /usr/bin/mixer
+endif
+step install
+# /usr/bin/dv-install, the automatic installer as a ring-3 program
+# on /dev/install (kernel/instdev.h); the kernel starts it when the boot medium
+# carries /etc/devios/autoinstall.  The lists are mk/install.mk's, so
+# `make dv-install` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/install
+mkdir build/apps
+for f in $(INST_ALL)
+    uptodate build/install/$(notdir $(f)).o $(f).c $(INST_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(INST_CFLAGS) -c $(f).c -o build/install/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(INST_OBJS) -o build/apps/dv-install
+# mkfs.xfs and xfs_info (the formatter left the kernel)
+run $(TLD) $(PROG_LINK) $(XFST_OBJS) -o build/apps/mkfs.ext4
+run $(TLD) $(PROG_LINK) $(XFST_OBJS) -o build/apps/mkfs.xfs
+run $(TLD) $(PROG_LINK) $(XFST_OBJS) -o build/apps/xfs_info
+run $(TLD) $(PROG_LINK) $(TOE4_OBJS) -o build/apps/drive-to-ext4
+output build/apps/dv-install /usr/bin/dv-install
+output build/apps/mkfs.ext4 /usr/bin/mkfs.ext4
+output build/apps/mkfs.xfs /usr/bin/mkfs.xfs
+output build/apps/xfs_info /usr/bin/xfs_info
+output build/apps/drive-to-ext4 /usr/lib/devios/drive-to-ext4
+endif
+step discord
+# Discord's own Linux app, package app-discord: /usr/bin/dv-discord fetches its installer from Discord and starts Discord behind the fence; the
+# same program is /usr/lib/discord/xdg-open.  The lists are mk/discord.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/discord
+mkdir build/apps
+for f in $(DISCORD_ALL)
+    uptodate build/discord/$(notdir $(f)).o $(f).c $(DISCORD_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DISCORD_CFLAGS) -c $(f).c -o build/discord/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(DISCORD_OBJS) -o build/apps/dv-discord
+output build/apps/dv-discord /usr/bin/dv-discord
+# a copy, because an output has one place on the disk
+cp build/apps/dv-discord build/discord/xdg-open
+output build/discord/xdg-open /usr/lib/discord/xdg-open
+endif
+step hwtools
+# /usr/bin/hwinfo (the hardware report; it was the kernel's
+# hw_survey), /usr/bin/reboot and /usr/bin/netboot-once (they were netonce.c's
+# commands), package hw-tools.  The lists are mk/hwtools.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/hwtools
+mkdir build/apps
+for f in $(HWT_ALL)
+    uptodate build/hwtools/$(notdir $(f)).o $(f).c $(HWT_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(HWT_CFLAGS) -c $(f).c -o build/hwtools/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) build/hwtools/hwinfo.o $(HWT_LIB) -o build/apps/hwinfo
+run $(TLD) $(PROG_LINK) build/hwtools/netboot_once.o $(HWT_LIB) -o build/apps/netboot-once
+run $(TLD) $(PROG_LINK) build/hwtools/netboot_once.o $(HWT_LIB) -o build/apps/reboot
+output build/apps/hwinfo /usr/bin/hwinfo
+output build/apps/netboot-once /usr/bin/netboot-once
+output build/apps/reboot /usr/bin/reboot
+endif
+step build
+# stage 9 (pkg-build): /usr/bin/dvmake and /usr/bin/devios-rebuild, DeviOS's
+# build tool (user/build/: the runner of this file, the core-patch maker and the
+# OS host) as a ring-3 program on libdvsys; devios-rebuild is the same program
+# under its other name.  The lists are mk/buildtool.mk's, so `make dvmake` and
+# this step build the same; `devios-rebuild --only build` rebuilds it.
+ifeq ($(PROG_FORMAT),elf)
+DVB_CC = $(if $(TCC),$(TCC),$(CC))
+DVB_LD = $(if $(TLD),$(TLD),$(LD))
+need $(DVB_CC) $(DVB_LD)
+mkdir build/dvbuild
+mkdir build/apps
+for f in $(DVB_ALL)
+    uptodate build/dvbuild/$(notdir $(f)).o $(f).c $(DVB_HDRS)
+    run $(DVB_CC) $(PCFLAGS) $(PROG_CFLAGS) $(DVB_CFLAGS) -c $(f).c -o build/dvbuild/$(notdir $(f)).o
+end
+run $(DVB_LD) $(PROG_LINK) $(DVB_OBJS) -o build/apps/dvmake
+cp build/apps/dvmake build/apps/devios-rebuild
+chmod +x build/apps/dvmake build/apps/devios-rebuild
+output build/apps/dvmake /usr/bin/dvmake
+output build/apps/devios-rebuild /usr/bin/devios-rebuild
+endif
+step bootcheck
+# the boot's ring-3 check, /usr/bin/devios-bootcheck (the
+# kernel runs it at boot and logs "loader: returned code=0" when it exits 0;
+# it replaced the i386 loader stub).  mk/bootcheck.mk builds the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/bootcheck
+mkdir build/apps
+for f in $(BOOTCHECK_SRCS)
+    uptodate build/bootcheck/$(notdir $(f)).o $(f).c $(BOOTCHECK_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(BOOTCHECK_CFLAGS) -c $(f).c -o build/bootcheck/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) build/bootcheck/bootcheck.o build/bootcheck/runtime.o -o build/apps/bootcheck
+output build/apps/bootcheck /usr/bin/devios-bootcheck
+endif
+
+# ======================================================================
+step net
+# the network commands, /usr/bin/dvnet (ip, ifconfig, ping, host,
+# nslookup, ntpdate, ss, netstat; /usr/bin/<command> are "#!/usr/bin/dvnet"
+# stubs); they were kernel/net_cmd.c.  mk/net.mk has the lists, so
+# `make apps` and this step build the same.  `devios-rebuild --only net`.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/net
+mkdir build/apps
+for f in $(NET_ALL)
+    uptodate build/net/$(notdir $(f)).o $(f).c $(NET_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(NET_CFLAGS) -c $(f).c -o build/net/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(NET_OBJS) -o build/apps/dvnet
+output build/apps/dvnet /usr/bin/dvnet
+mkdir build/net/bin
+for c in $(NET_CMDS)
+    cp user/net/cmd-stub build/net/bin/$(c)
+    chmod +x build/net/bin/$(c)
+    output build/net/bin/$(c) /usr/bin/$(c)
+end
+endif
+step sys
+# /usr/bin/dvsys, the system commands that were built into the kernel, as one ring-3
+# program (user/sys), and /usr/bin/<command>, the stub "#!/usr/bin/dvsys" for each.  The lists are
+# mk/sys.mk's, so `make dvsys` and this step build the same; package pkg-sys.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/sys
+mkdir build/sys/lib
+mkdir build/apps
+for f in $(SYS_SRCS)
+    uptodate build/sys/$(notdir $(f)).o $(f).c $(SYS_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SYS_CFLAGS) -c $(f).c -o build/sys/$(notdir $(f)).o
+end
+for f in $(SYS_LSRCS)
+    uptodate build/sys/lib/$(notdir $(f)).o $(f).c $(SYS_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SYS_CFLAGS) -c $(f).c -o build/sys/lib/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SYS_OBJS) -o build/apps/dvsys
+output build/apps/dvsys /usr/bin/dvsys
+mkdir build/sys/sh
+run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) -c user/sys/sh/sh.c -o build/sys/sh/sh.o
+run $(TLD) $(PROG_LINK) build/sys/sh/sh.o -o build/apps/sh
+output build/apps/sh /usr/bin/sh
+mkdir build/sys/bin
+for c in $(SYS_CMDS)
+    cp user/sys/cmd-stub build/sys/bin/$(c)
+    chmod +x build/sys/bin/$(c)
+    output build/sys/bin/$(c) /usr/bin/$(c)
+end
+endif
+step session
+# /usr/bin/dv-session, the session manager as a ring-3 daemon on
+# /dev/dvsessctl (kernel/sessctl.h), also the app, dv-open and xdg-open
+# commands; the lists are mk/session.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/session
+mkdir build/apps
+for f in $(SESS_ALL)
+    uptodate build/session/$(notdir $(f)).o $(f).c $(SESS_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SESS_CFLAGS) -c $(f).c -o build/session/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SESS_OBJS) -o build/apps/dv-session
+output build/apps/dv-session /usr/bin/dv-session
+mkdir build/session/bin
+for c in $(SESS_CMDS)
+    cp user/session/cmd-stub build/session/bin/$(c)
+    chmod +x build/session/bin/$(c)
+    output build/session/bin/$(c) /usr/bin/$(c)
+end
+endif
+step power
+# /usr/bin/dv-power, power management's policy as a ring-3
+# daemon on /dev/dvpower (kernel/powerd.h), also the `powerplan` command;
+# `devios-rebuild --only power` rebuilds it.  The lists are mk/power.mk's,
+# so `make dv-power` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/power
+mkdir build/apps
+for f in $(POWER_ALL)
+    uptodate build/power/$(notdir $(f)).o $(f).c $(POWER_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(POWER_CFLAGS) -c $(f).c -o build/power/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(POWER_OBJS) -o build/apps/dv-power
+run $(TLD) $(PROG_LINK) $(POWER_OBJS) -o build/apps/powerplan
+output build/apps/dv-power /usr/bin/dv-power
+output build/apps/powerplan /usr/bin/powerplan
+endif
+
+# ======================================================================
+step netd
+# /usr/bin/dv-netd (the DHCP client, the DNS resolver, NTP and the
+# clock's settings, on /dev/netctl, kernel/netctl.h) and /usr/bin/dv-wifi (the
+# Wi-Fi sign-in, on /dev/wifi, kernel/wifictl.h); the kernel starts both
+# (kernel/addons/net/netd.c).  The lists are mk/netd.mk's, so `make dv-netd dv-wifi`
+# and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/netd
+mkdir build/wifi
+mkdir build/apps
+for f in $(NETD_ALL)
+    uptodate build/netd/$(notdir $(f)).o $(f).c $(NETD_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(NETD_CFLAGS) -c $(f).c -o build/netd/$(notdir $(f)).o
+end
+for f in $(WIFI_ALL)
+    uptodate build/wifi/$(notdir $(f)).o $(f).c $(NETD_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(NETD_CFLAGS) -c $(f).c -o build/wifi/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(NETD_OBJS) -o build/apps/dv-netd
+run $(TLD) $(PROG_LINK) $(WIFI_OBJS) -o build/apps/dv-wifi
+output build/apps/dv-netd /usr/bin/dv-netd
+output build/apps/dv-wifi /usr/bin/dv-wifi
+endif
+
+# ======================================================================
+step compositor
+# /usr/bin/dv-compositor, the window manager, compositor and
+# Wayland server as a ring-3 program on /dev/wm, /dev/fb and /dev/input
+# (kernel/devwm.h; user/comp/ with the toolkit built -DUI_BACKEND_WAYLAND
+# -DDV_COMPOSITOR); `devios-rebuild --only compositor` rebuilds it.  The lists
+# are mk/compositor.mk's, so `make dv-compositor` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/comp
+mkdir build/apps
+for f in $(COMP_ALL)
+    uptodate build/comp/$(notdir $(f)).o $(f).c $(COMP_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(COMP_CFLAGS) -c $(f).c -o build/comp/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(COMP_OBJS) -o build/apps/dv-compositor
+output build/apps/dv-compositor /usr/bin/dv-compositor
+endif
+
+# ======================================================================
+step packages
+# last: the manifests hash the files the steps above made.  KABI_HASH again
+# (kabi writes nothing when kabi.h is unchanged): `--only packages` on the PC
+# runs this step alone, and module paths need it
+cd .
+kabi kernel/kexports.c kernel/kabi.h KABI_HASH
+# ... and the tree's own tool over it, as in kernel-gen
+need $(TCC) $(TLD)
+mkdir build/kabi
+for o in kabi_tool runtime
+    uptodate build/kabi/$(o).o $(if $(filter runtime,$(o)),compiler/runtime.c,tools/kabi_tool.c kernel/kabi_canon.c) compiler/rt.h
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) -Icompiler -c $(if $(filter runtime,$(o)),compiler/runtime.c,tools/kabi_tool.c) -o build/kabi/$(o).o
+end
+run $(TLD) $(PROG_LINK) build/kabi/kabi_tool.o build/kabi/runtime.o -o build/kabi/kabi_tool
+chmod +x build/kabi/kabi_tool
+run $(ROOT)/build/kabi/kabi_tool kernel/kexports.c kernel/kabi.h build/kabi.mk
+-include $(ROOT)/build/kabi.mk
+packages pkg selfbuild/pkg selfbuild/packages.txt
+
+# native-build trigger: first build on the no-VM path

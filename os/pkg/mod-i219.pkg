@@ -1,0 +1,13 @@
+# pkg/mod-i219.pkg -- the Intel I219 driver module (kernel/addons/net/i219.c), the network port built into Intel's chipsets
+# (the test PC).  Its hardware side (kernel/addons/net/i219_hw.c) is taken from Linux 7.3's e1000e driver: GPL-2.0, Copyright(c)
+# 1999 - 2018 Intel Corporation; so the module is GPL-2.0.  Not required and not default: an update does not put it on a computer without one; an installation
+# names it.
+name     = mod-i219
+kind     = module
+summary  = Intel I219 gigabit Ethernet driver (built into Intel's chipsets; module; GPL-2.0, parts from Linux 7.3 e1000e, (c) Intel Corporation)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core
+module   = i219
+files    = /lib/modules/$(KABI_HASH)/i219.ko=kernel/mod/i219.ko

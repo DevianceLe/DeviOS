@@ -1,0 +1,11 @@
+# pkg/mod-hwfacts.pkg -- the hardware facts as a module (kernel/addons/power/hwfacts.c): the firmware's tables and the
+# PCI bus's configuration space as read-only /sys files, for /usr/bin/hwinfo and the boot's "hw:" report.
+name     = mod-hwfacts
+kind     = module
+summary  = Hardware facts for the hardware report (updated while it runs)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = hwfacts
+files    = /lib/modules/$(KABI_HASH)/hwfacts.ko=kernel/mod/hwfacts.ko

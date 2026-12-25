@@ -1,0 +1,12 @@
+/* <cuchar> -- UTF-16 and UTF-32 characters (DeviOS's C++ library) */
+#ifndef _CXX_CUCHAR
+#define _CXX_CUCHAR
+
+#include <uchar.h>
+#include <cxx/config.h>
+
+namespace std {
+using ::mbrtoc16; using ::c16rtomb; using ::mbrtoc32; using ::c32rtomb;
+}
+
+#endif

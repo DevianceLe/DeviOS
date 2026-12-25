@@ -1,0 +1,156 @@
+/* <bitset> -- a fixed number of bits (DeviOS's C++ library) */
+#ifndef _CXX_BITSET
+#define _CXX_BITSET
+
+#include <iosfwd>
+#include <string>
+
+namespace std {
+
+template<size_t _Np> class bitset {
+    static constexpr size_t _S_n = _Np ? (_Np + 63) / 64 : 1;
+    static constexpr unsigned long _S_last = _Np % 64 ? (1UL << _Np % 64) - 1 : _Np ? ~0UL : 0UL;      /* the bits of the last word that count */
+    unsigned long _M_w[_S_n];
+    constexpr void _M_trim() noexcept { _M_w[_S_n - 1] &= _S_last; }
+    void _M_check(size_t __i, const char *__who) const { if (__i >= _Np) std::__throw_out_of_range_at(__who, __i, _Np); }
+    template<class _Ch, class _Tr> _CXX23C void _M_read(const _Ch *__s, size_t __n, _Ch __zero, _Ch __one)
+    {
+        if (__n > _Np) __n = _Np;
+        for (size_t __i = 0; __i < __n; ++__i) {
+            const _Ch __c = __s[__n - 1 - __i];
+            if (_Tr::eq(__c, __one)) _M_w[__i / 64] |= 1UL << __i % 64;
+            else if (!_Tr::eq(__c, __zero)) std::__throw_invalid_argument("bitset: a character that is neither 0 nor 1");
+        }
+    }
+public:
+    class reference {
+        friend class bitset;
+        unsigned long *_M_p;
+        unsigned long _M_m;
+        constexpr reference(unsigned long *__p, unsigned long __m) noexcept : _M_p(__p), _M_m(__m) {}
+    public:
+        reference(const reference &) = default;
+        ~reference() = default;
+        _CXX23C reference &operator=(bool __v) noexcept { if (__v) *_M_p |= _M_m; else *_M_p &= ~_M_m; return *this; }
+        _CXX23C reference &operator=(const reference &__r) noexcept { return *this = bool(__r); }
+        _CXX23C bool operator~() const noexcept { return !(*_M_p & _M_m); }
+        _CXX23C operator bool() const noexcept { return (*_M_p & _M_m) != 0; }
+        _CXX23C reference &flip() noexcept { *_M_p ^= _M_m; return *this; }
+    };
+    constexpr bitset() noexcept : _M_w() {}
+    constexpr bitset(unsigned long long __v) noexcept : _M_w{__v} { _M_trim(); }
+    template<class _Ch, class _Tr, class _Al> _CXX23C explicit bitset(const basic_string<_Ch, _Tr, _Al> &__s, size_t __pos = 0, size_t __n = size_t(-1), _Ch __zero = _Ch('0'), _Ch __one = _Ch('1')) : _M_w()
+    {
+        if (__pos > __s.size()) std::__throw_out_of_range_at("bitset", __pos, __s.size());
+        if (__n > __s.size() - __pos) __n = __s.size() - __pos;
+        _M_read<_Ch, _Tr>(__s.data() + __pos, __n, __zero, __one);
+    }
+    template<class _Ch> _CXX23C explicit bitset(const _Ch *__s, size_t __n = size_t(-1), _Ch __zero = _Ch('0'), _Ch __one = _Ch('1')) : _M_w()
+    {
+        size_t __k = 0;
+        if (__n == size_t(-1)) __k = char_traits<_Ch>::length(__s); else __k = __n;
+        _M_read<_Ch, char_traits<_Ch>>(__s, __k, __zero, __one);
+    }
+
+    _CXX23C bitset &operator&=(const bitset &__b) noexcept { for (size_t __i = 0; __i < _S_n; ++__i) _M_w[__i] &= __b._M_w[__i]; return *this; }
+    _CXX23C bitset &operator|=(const bitset &__b) noexcept { for (size_t __i = 0; __i < _S_n; ++__i) _M_w[__i] |= __b._M_w[__i]; return *this; }
+    _CXX23C bitset &operator^=(const bitset &__b) noexcept { for (size_t __i = 0; __i < _S_n; ++__i) _M_w[__i] ^= __b._M_w[__i]; return *this; }
+    _CXX23C bitset &operator<<=(size_t __n) noexcept
+    {
+        if (__n >= _Np) return reset();
+        const size_t __w = __n / 64, __s = __n % 64;
+        for (size_t __i = _S_n; __i-- > 0; ) {
+            unsigned long __v = 0;
+            if (__i >= __w) { __v = _M_w[__i - __w] << __s; if (__s && __i > __w) __v |= _M_w[__i - __w - 1] >> (64 - __s); }
+            _M_w[__i] = __v;
+        }
+        _M_trim();
+        return *this;
+    }
+    _CXX23C bitset &operator>>=(size_t __n) noexcept
+    {
+        if (__n >= _Np) return reset();
+        const size_t __w = __n / 64, __s = __n % 64;
+        for (size_t __i = 0; __i < _S_n; ++__i) {
+            unsigned long __v = 0;
+            if (__i + __w < _S_n) { __v = _M_w[__i + __w] >> __s; if (__s && __i + __w + 1 < _S_n) __v |= _M_w[__i + __w + 1] << (64 - __s); }
+            _M_w[__i] = __v;
+        }
+        return *this;
+    }
+    _CXX23C bitset operator<<(size_t __n) const noexcept { bitset __b(*this); __b <<= __n; return __b; }
+    _CXX23C bitset operator>>(size_t __n) const noexcept { bitset __b(*this); __b >>= __n; return __b; }
+    _CXX23C bitset &set() noexcept { for (unsigned long &__w : _M_w) __w = ~0UL; _M_trim(); return *this; }
+    _CXX23C bitset &set(size_t __i, bool __v = true) { _M_check(__i, "bitset::set"); (*this)[__i] = __v; return *this; }
+    _CXX23C bitset &reset() noexcept { for (unsigned long &__w : _M_w) __w = 0; return *this; }
+    _CXX23C bitset &reset(size_t __i) { _M_check(__i, "bitset::reset"); (*this)[__i] = false; return *this; }
+    _CXX23C bitset operator~() const noexcept { bitset __b(*this); __b.flip(); return __b; }
+    _CXX23C bitset &flip() noexcept { for (unsigned long &__w : _M_w) __w = ~__w; _M_trim(); return *this; }
+    _CXX23C bitset &flip(size_t __i) { _M_check(__i, "bitset::flip"); (*this)[__i].flip(); return *this; }
+
+    constexpr bool operator[](size_t __i) const { return (_M_w[__i / 64] >> __i % 64 & 1) != 0; }
+    _CXX23C reference operator[](size_t __i) { return reference(_M_w + __i / 64, 1UL << __i % 64); }
+    _CXX23C unsigned long to_ulong() const { for (size_t __i = 1; __i < _S_n; ++__i) if (_M_w[__i]) std::__throw_overflow_error("bitset::to_ulong: the number is too big"); return _M_w[0]; }
+    _CXX23C unsigned long long to_ullong() const { return to_ulong(); }
+    template<class _Ch = char, class _Tr = char_traits<_Ch>, class _Al = allocator<_Ch>> _CXX23C basic_string<_Ch, _Tr, _Al> to_string(_Ch __zero = _Ch('0'), _Ch __one = _Ch('1')) const
+    {
+        basic_string<_Ch, _Tr, _Al> __s(_Np, __zero);
+        for (size_t __i = 0; __i < _Np; ++__i) if ((*this)[__i]) __s[_Np - 1 - __i] = __one;
+        return __s;
+    }
+    _CXX23C size_t count() const noexcept { size_t __n = 0; for (unsigned long __w : _M_w) __n += __builtin_popcountl(__w); return __n; }
+    constexpr size_t size() const noexcept { return _Np; }
+    _CXX23C bool operator==(const bitset &__b) const noexcept { for (size_t __i = 0; __i < _S_n; ++__i) if (_M_w[__i] != __b._M_w[__i]) return false; return true; }
+#ifndef _CXX_SPACESHIP
+    bool operator!=(const bitset &__b) const noexcept { return !(*this == __b); }
+#endif
+    _CXX23C bool test(size_t __i) const { _M_check(__i, "bitset::test"); return (*this)[__i]; }
+    _CXX23C bool all() const noexcept { for (size_t __i = 0; __i + 1 < _S_n; ++__i) if (~_M_w[__i]) return false; return _M_w[_S_n - 1] == _S_last; }
+    _CXX23C bool any() const noexcept { for (unsigned long __w : _M_w) if (__w) return true; return false; }
+    _CXX23C bool none() const noexcept { return !any(); }
+    /* as other libraries have them: the first bit that is set, and the next one after __i; size() if there is none */
+    size_t _Find_first() const noexcept { for (size_t __k = 0; __k < _S_n; ++__k) if (_M_w[__k]) return __k * 64 + __builtin_ctzl(_M_w[__k]); return _Np; }
+    size_t _Find_next(size_t __i) const noexcept
+    {
+        if (++__i >= _Np) return _Np;
+        size_t __k = __i / 64;
+        unsigned long __w = _M_w[__k] & (~0UL << __i % 64);
+        while (!__w) { if (++__k == _S_n) return _Np; __w = _M_w[__k]; }
+        return __k * 64 + __builtin_ctzl(__w);
+    }
+    size_t __hash() const noexcept { return std::__hash_bytes(_M_w, _Np ? sizeof(_M_w) : 0); }
+};
+template<size_t _Np> _CXX23C bitset<_Np> operator&(const bitset<_Np> &__a, const bitset<_Np> &__b) noexcept { bitset<_Np> __r(__a); __r &= __b; return __r; }
+template<size_t _Np> _CXX23C bitset<_Np> operator|(const bitset<_Np> &__a, const bitset<_Np> &__b) noexcept { bitset<_Np> __r(__a); __r |= __b; return __r; }
+template<size_t _Np> _CXX23C bitset<_Np> operator^(const bitset<_Np> &__a, const bitset<_Np> &__b) noexcept { bitset<_Np> __r(__a); __r ^= __b; return __r; }
+template<size_t _Np> struct hash<bitset<_Np>> { size_t operator()(const bitset<_Np> &__b) const noexcept { return __b.__hash(); } };
+
+template<class _Ch, class _Tr, size_t _Np> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const bitset<_Np> &__b)
+{
+    return __os << __b.template to_string<_Ch, _Tr, allocator<_Ch>>(__os.widen('0'), __os.widen('1'));
+}
+template<class _Ch, class _Tr, size_t _Np> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__is, bitset<_Np> &__b)
+{
+    basic_string<_Ch, _Tr> __s;
+    typename basic_istream<_Ch, _Tr>::sentry __ok(__is);
+    if (__ok) {
+        const _Ch __zero = __is.widen('0'), __one = __is.widen('1');
+        auto __state = basic_istream<_Ch, _Tr>::goodbit;
+        while (__s.size() < _Np) {
+            const typename _Tr::int_type __c = __is.rdbuf()->sgetc();
+            if (_Tr::eq_int_type(__c, _Tr::eof())) { __state |= basic_istream<_Ch, _Tr>::eofbit; break; }
+            const _Ch __ch = _Tr::to_char_type(__c);
+            if (!_Tr::eq(__ch, __zero) && !_Tr::eq(__ch, __one)) break;
+            __s.push_back(__ch);
+            __is.rdbuf()->sbumpc();
+        }
+        if (_Np && __s.empty()) __state |= basic_istream<_Ch, _Tr>::failbit;
+        else __b = bitset<_Np>(__s, 0, _Np, __zero, __one);
+        if (__state) __is.setstate(__state);
+    }
+    return __is;
+}
+
+}
+
+#endif

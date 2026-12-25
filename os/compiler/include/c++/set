@@ -1,0 +1,45 @@
+/* <set> -- set and multiset: values in their order (DeviOS's C++ library) */
+#ifndef _CXX_SET
+#define _CXX_SET
+
+#include <tuple>
+#include <cxx/tree.h>
+
+namespace std {
+
+template<class _Key, class _Cmp = less<_Key>, class _Al = allocator<_Key>> class set : public __tree<_Key, _Key, _Cmp, _Al, false, false> {
+    using _Tree = __tree<_Key, _Key, _Cmp, _Al, false, false>;
+public:
+    using value_type = _Key;
+    using value_compare = _Cmp;
+    _CXX_TREE_MEMBERS(set, _Tree)
+    _Cmp value_comp() const { return this->key_comp(); }
+};
+template<class _Key, class _Cmp = less<_Key>, class _Al = allocator<_Key>> class multiset : public __tree<_Key, _Key, _Cmp, _Al, false, true> {
+    using _Tree = __tree<_Key, _Key, _Cmp, _Al, false, true>;
+public:
+    using value_type = _Key;
+    using value_compare = _Cmp;
+    _CXX_TREE_MEMBERS(multiset, _Tree)
+    _Cmp value_comp() const { return this->key_comp(); }
+};
+
+#define _CXX_SET_GUIDES(__name) \
+template<class _It, class _Cmp = less<__iter_val<_It>>, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, __need_cmp_al<_Cmp, _Al> = 0> __name(_It, _It, _Cmp = _Cmp(), _Al = _Al()) -> __name<__iter_val<_It>, _Cmp, _Al>; \
+template<class _Key, class _Cmp = less<_Key>, class _Al = allocator<_Key>, __need_cmp_al<_Cmp, _Al> = 0> __name(initializer_list<_Key>, _Cmp = _Cmp(), _Al = _Al()) -> __name<_Key, _Cmp, _Al>; \
+template<class _It, class _Al, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> __name(_It, _It, _Al) -> __name<__iter_val<_It>, less<__iter_val<_It>>, _Al>; \
+template<class _Key, class _Al, enable_if_t<__is_alloc_v<_Al>, int> = 0> __name(initializer_list<_Key>, _Al) -> __name<_Key, less<_Key>, _Al>;
+_CXX_SET_GUIDES(set)
+_CXX_SET_GUIDES(multiset)
+#undef _CXX_SET_GUIDES
+
+template<class _Key, class _Cmp, class _Al> void swap(set<_Key, _Cmp, _Al> &__a, set<_Key, _Cmp, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Key, class _Cmp, class _Al> void swap(multiset<_Key, _Cmp, _Al> &__a, multiset<_Key, _Cmp, _Al> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+#ifdef _CXX20
+template<class _Key, class _Cmp, class _Al, class _Pr> size_t erase_if(set<_Key, _Cmp, _Al> &__s, _Pr __p) { return __s.__erase_if(__p); }
+template<class _Key, class _Cmp, class _Al, class _Pr> size_t erase_if(multiset<_Key, _Cmp, _Al> &__s, _Pr __p) { return __s.__erase_if(__p); }
+#endif
+
+}
+
+#endif

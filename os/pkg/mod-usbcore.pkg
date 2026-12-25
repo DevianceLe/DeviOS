@@ -1,0 +1,11 @@
+# pkg/mod-usbcore.pkg -- the USB core module (usbcore.c: xhci.c + usb.c): xHCI controllers, hubs, enumeration, hot-plug, lsusb. The USB driver modules
+# (usb-hid, usb-storage, uvcvideo, r8152) need it; an update reloads it with them (MOD_F_CASCADE).
+name     = mod-usbcore
+kind     = module
+summary  = USB controllers and devices: hubs, hot-plug, lsusb (module)
+section  = Drivers
+required = 1
+default  = 1
+depends  = core
+module   = usbcore
+files    = /lib/modules/$(KABI_HASH)/usbcore.ko=kernel/mod/usbcore.ko

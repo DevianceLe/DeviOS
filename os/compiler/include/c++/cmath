@@ -1,0 +1,228 @@
+/* <cmath> -- mathematics, for every type of number (DeviOS's C++ library) */
+#ifndef _CXX_CMATH
+#define _CXX_CMATH
+
+#include_next <math.h>
+#include <cstdlib>
+#include <limits>
+#include <type_traits>
+#include <cxx/minmax.h>
+
+#undef fpclassify
+#undef isfinite
+#undef isinf
+#undef isnan
+#undef isnormal
+#undef signbit
+#undef isgreater
+#undef isgreaterequal
+#undef isless
+#undef islessequal
+#undef islessgreater
+#undef isunordered
+/* the C library may make them by dividing by zero, and then a NaN has a sign */
+#undef NAN
+#undef INFINITY
+#undef HUGE_VAL
+#undef HUGE_VALF
+#undef HUGE_VALL
+#define NAN (__builtin_nanf(""))
+#define INFINITY (__builtin_huge_valf())
+#define HUGE_VAL (__builtin_huge_val())
+#define HUGE_VALF (__builtin_huge_valf())
+#define HUGE_VALL (__builtin_huge_vall())
+
+namespace std {
+using ::float_t; using ::double_t;
+using ::acos; using ::acosf; using ::acosl; using ::acosh; using ::acoshf; using ::acoshl; using ::asin;
+using ::asinf; using ::asinl; using ::asinh; using ::asinhf; using ::asinhl; using ::atan; using ::atanf;
+using ::atanl; using ::atanh; using ::atanhf; using ::atanhl; using ::cbrt; using ::cbrtf; using ::cbrtl;
+using ::ceil; using ::ceilf; using ::ceill; using ::cos; using ::cosf; using ::cosl; using ::cosh; using ::coshf;
+using ::coshl; using ::erf; using ::erff; using ::erfl; using ::erfc; using ::erfcf; using ::erfcl; using ::exp;
+using ::expf; using ::expl; using ::exp2; using ::exp2f; using ::exp2l; using ::expm1; using ::expm1f;
+using ::expm1l; using ::floor; using ::floorf; using ::floorl; using ::lgamma; using ::lgammaf; using ::lgammal;
+using ::log; using ::logf; using ::logl; using ::log10; using ::log10f; using ::log10l; using ::log1p;
+using ::log1pf; using ::log1pl; using ::log2; using ::log2f; using ::log2l; using ::logb; using ::logbf;
+using ::logbl; using ::nearbyint; using ::nearbyintf; using ::nearbyintl; using ::rint; using ::rintf;
+using ::rintl; using ::round; using ::roundf; using ::roundl; using ::sin; using ::sinf; using ::sinl;
+using ::sinh; using ::sinhf; using ::sinhl; using ::tan; using ::tanf; using ::tanl; using ::tanh; using ::tanhf;
+using ::tanhl; using ::tgamma; using ::tgammaf; using ::tgammal; using ::trunc; using ::truncf; using ::truncl;
+using ::sqrt; using ::sqrtf; using ::sqrtl; using ::fabs; using ::fabsf; using ::fabsl; using ::ilogb;
+using ::ilogbf; using ::ilogbl; using ::lrint; using ::lrintf; using ::lrintl; using ::lround; using ::lroundf;
+using ::lroundl; using ::llrint; using ::llrintf; using ::llrintl; using ::llround; using ::llroundf;
+using ::llroundl; using ::atan2; using ::atan2f; using ::atan2l; using ::fdim; using ::fdimf; using ::fdiml;
+using ::fmax; using ::fmaxf; using ::fmaxl; using ::fmin; using ::fminf; using ::fminl; using ::fmod;
+using ::fmodf; using ::fmodl; using ::hypot; using ::hypotf; using ::hypotl; using ::nextafter; using ::nextafterf;
+using ::nextafterl; using ::pow; using ::powf; using ::powl; using ::remainder; using ::remainderf;
+using ::remainderl; using ::copysign; using ::copysignf; using ::copysignl; using ::fma; using ::fmaf;
+using ::fmal; using ::frexp; using ::frexpf; using ::frexpl; using ::ldexp; using ::ldexpf; using ::ldexpl;
+using ::modf; using ::modff; using ::modfl; using ::nexttoward; using ::nexttowardf; using ::nexttowardl;
+using ::remquo; using ::remquof; using ::remquol; using ::scalbln; using ::scalblnf; using ::scalblnl;
+using ::scalbn; using ::scalbnf; using ::scalbnl; using ::nan; using ::nanf; using ::nanl;
+
+/* whole numbers count as double; of two or three types the biggest wins */
+float __math_type(float);
+double __math_type(double);
+long double __math_type(long double);
+template<class _Tp> enable_if_t<is_integral_v<_Tp>, double> __math_type(_Tp);
+template<class _Tp> using __math_int = enable_if_t<is_integral_v<_Tp>, double>;
+template<class _Tp, class _Up> using __math2 = decltype(std::__math_type(_Tp()) + std::__math_type(_Up()));
+template<class _Tp, class _Up, class _Vp> using __math3 = decltype(std::__math_type(_Tp()) + std::__math_type(_Up()) + std::__math_type(_Vp()));
+
+#define _CXX_MATH1(__ret_f, __ret_d, __ret_l, __ret_i, __name) \
+inline __ret_f __name(float __x) { return ::__name##f(__x); } \
+inline __ret_l __name(long double __x) { return ::__name##l(__x); } \
+template<class _Tp> inline __ret_i __name(_Tp __x) { return ::__name(double(__x)); }
+#define _CXX_MATH1F(__name) _CXX_MATH1(float, double, long double, __math_int<_Tp>, __name)
+#define _CXX_MATH1I(__type, __name) _CXX_MATH1(__type, __type, __type, enable_if_t<is_integral_v<_Tp> _CXX_COMMA __type>, __name)
+#define _CXX_COMMA ,
+#define _CXX_MATH2(__name) \
+inline float __name(float __x, float __y) { return ::__name##f(__x, __y); } \
+inline long double __name(long double __x, long double __y) { return ::__name##l(__x, __y); } \
+template<class _Tp, class _Up> inline __math2<_Tp, _Up> __name(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::__name(_Rp(__x), _Rp(__y)); }
+#define _CXX_MATHP(__name, __type) \
+inline float __name(float __x, __type __y) { return ::__name##f(__x, __y); } \
+inline long double __name(long double __x, __type __y) { return ::__name##l(__x, __y); } \
+template<class _Tp> inline __math_int<_Tp> __name(_Tp __x, __type __y) { return ::__name(double(__x), __y); }
+
+_CXX_MATH1F(acos)
+_CXX_MATH1F(acosh)
+_CXX_MATH1F(asin)
+_CXX_MATH1F(asinh)
+_CXX_MATH1F(atan)
+_CXX_MATH1F(atanh)
+_CXX_MATH1F(cbrt)
+_CXX_MATH1F(ceil)
+_CXX_MATH1F(cos)
+_CXX_MATH1F(cosh)
+_CXX_MATH1F(erf)
+_CXX_MATH1F(erfc)
+_CXX_MATH1F(exp)
+_CXX_MATH1F(exp2)
+_CXX_MATH1F(expm1)
+_CXX_MATH1F(floor)
+_CXX_MATH1F(lgamma)
+_CXX_MATH1F(log)
+_CXX_MATH1F(log10)
+_CXX_MATH1F(log1p)
+_CXX_MATH1F(log2)
+_CXX_MATH1F(logb)
+_CXX_MATH1F(nearbyint)
+_CXX_MATH1F(rint)
+_CXX_MATH1F(round)
+_CXX_MATH1F(sin)
+_CXX_MATH1F(sinh)
+_CXX_MATH1F(tan)
+_CXX_MATH1F(tanh)
+_CXX_MATH1F(tgamma)
+_CXX_MATH1F(trunc)
+_CXX_MATH1I(int, ilogb)
+_CXX_MATH1I(long, lrint)
+_CXX_MATH1I(long, lround)
+_CXX_MATH1I(long long, llrint)
+_CXX_MATH1I(long long, llround)
+_CXX_MATH2(atan2)
+_CXX_MATH2(fdim)
+_CXX_MATH2(fmax)
+_CXX_MATH2(fmin)
+_CXX_MATH2(fmod)
+_CXX_MATH2(hypot)
+_CXX_MATH2(nextafter)
+_CXX_MATH2(pow)
+_CXX_MATH2(remainder)
+_CXX_MATHP(ldexp, int)
+_CXX_MATHP(scalbn, int)
+_CXX_MATHP(scalbln, long)
+_CXX_MATHP(frexp, int *)
+_CXX_MATHP(nexttoward, long double)
+#undef _CXX_MATH1
+#undef _CXX_MATH1F
+#undef _CXX_MATH1I
+#undef _CXX_COMMA
+#undef _CXX_MATH2
+#undef _CXX_MATHP
+
+/* these are one instruction of the machine */
+inline float sqrt(float __x) { return __builtin_sqrtf(__x); }
+inline long double sqrt(long double __x) { return ::sqrtl(__x); }
+template<class _Tp> inline __math_int<_Tp> sqrt(_Tp __x) { return __builtin_sqrt(double(__x)); }
+inline float fabs(float __x) { return __builtin_fabsf(__x); }
+inline long double fabs(long double __x) { return __builtin_fabsl(__x); }
+template<class _Tp> inline __math_int<_Tp> fabs(_Tp __x) { return __builtin_fabs(double(__x)); }
+inline float copysign(float __x, float __y) { return __builtin_copysignf(__x, __y); }
+inline long double copysign(long double __x, long double __y) { return __builtin_copysignl(__x, __y); }
+template<class _Tp, class _Up> inline __math2<_Tp, _Up> copysign(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::copysign(_Rp(__x), _Rp(__y)); }
+
+inline float modf(float __x, float *__whole) { return ::modff(__x, __whole); }
+inline long double modf(long double __x, long double *__whole) { return ::modfl(__x, __whole); }
+inline float remquo(float __x, float __y, int *__q) { return ::remquof(__x, __y, __q); }
+inline long double remquo(long double __x, long double __y, int *__q) { return ::remquol(__x, __y, __q); }
+template<class _Tp, class _Up> inline __math2<_Tp, _Up> remquo(_Tp __x, _Up __y, int *__q) { using _Rp = __math2<_Tp, _Up>; return std::remquo(_Rp(__x), _Rp(__y), __q); }
+inline float fma(float __x, float __y, float __z) { return ::fmaf(__x, __y, __z); }
+inline long double fma(long double __x, long double __y, long double __z) { return ::fmal(__x, __y, __z); }
+template<class _Tp, class _Up, class _Vp> inline __math3<_Tp, _Up, _Vp> fma(_Tp __x, _Up __y, _Vp __z) { using _Rp = __math3<_Tp, _Up, _Vp>; return std::fma(_Rp(__x), _Rp(__y), _Rp(__z)); }
+
+/* the length of (x, y, z), without overflow on the way */
+template<class _Tp> inline _Tp __hypot3(_Tp __x, _Tp __y, _Tp __z)
+{
+    __x = std::fabs(__x); __y = std::fabs(__y); __z = std::fabs(__z);
+    _Tp __m = __x < __y ? (__y < __z ? __z : __y) : (__x < __z ? __z : __x);
+    if (!(__m > 0) || __m + __m == __m) return __x + __y + __z;       /* 0, infinite or not a number */
+    __x /= __m; __y /= __m; __z /= __m;
+    return __m * std::sqrt(__x * __x + __y * __y + __z * __z);
+}
+inline float hypot(float __x, float __y, float __z) { return std::__hypot3(__x, __y, __z); }
+inline double hypot(double __x, double __y, double __z) { return std::__hypot3(__x, __y, __z); }
+inline long double hypot(long double __x, long double __y, long double __z) { return std::__hypot3(__x, __y, __z); }
+template<class _Tp, class _Up, class _Vp> inline __math3<_Tp, _Up, _Vp> hypot(_Tp __x, _Up __y, _Vp __z) { using _Rp = __math3<_Tp, _Up, _Vp>; return std::__hypot3(_Rp(__x), _Rp(__y), _Rp(__z)); }
+
+/* what kind of number */
+#define _CXX_MATHC(__type, __min, __max) \
+constexpr bool isnan(__type __x) { return __builtin_isnan(__x); } \
+constexpr bool isinf(__type __x) { return __builtin_isinf(__x); } \
+constexpr bool isfinite(__type __x) { return __builtin_isfinite(__x); } \
+constexpr bool isnormal(__type __x) { return (__x < 0 ? -__x : __x) >= __min && (__x < 0 ? -__x : __x) <= __max; } \
+constexpr int fpclassify(__type __x) { return __builtin_isnan(__x) ? FP_NAN : __builtin_isinf(__x) ? FP_INFINITE : __x == 0 ? FP_ZERO : (__x < 0 ? -__x : __x) < __min ? FP_SUBNORMAL : FP_NORMAL; } \
+constexpr bool isgreater(__type __x, __type __y) { return __builtin_isgreater(__x, __y); } \
+constexpr bool isgreaterequal(__type __x, __type __y) { return __builtin_isgreaterequal(__x, __y); } \
+constexpr bool isless(__type __x, __type __y) { return __builtin_isless(__x, __y); } \
+constexpr bool islessequal(__type __x, __type __y) { return __builtin_islessequal(__x, __y); } \
+constexpr bool islessgreater(__type __x, __type __y) { return __builtin_islessgreater(__x, __y); } \
+constexpr bool isunordered(__type __x, __type __y) { return __builtin_isunordered(__x, __y); }
+_CXX_MATHC(float, __FLT_MIN__, __FLT_MAX__)
+_CXX_MATHC(double, __DBL_MIN__, __DBL_MAX__)
+_CXX_MATHC(long double, __LDBL_MIN__, __LDBL_MAX__)
+#undef _CXX_MATHC
+constexpr bool signbit(float __x) { return __builtin_signbitf(__x); }
+constexpr bool signbit(double __x) { return __builtin_signbit(__x); }
+constexpr bool signbit(long double __x) { return __builtin_signbitl(__x); }
+template<class _Tp> constexpr enable_if_t<is_integral_v<_Tp>, bool> isnan(_Tp) { return false; }
+template<class _Tp> constexpr enable_if_t<is_integral_v<_Tp>, bool> isinf(_Tp) { return false; }
+template<class _Tp> constexpr enable_if_t<is_integral_v<_Tp>, bool> isfinite(_Tp) { return true; }
+template<class _Tp> constexpr enable_if_t<is_integral_v<_Tp>, bool> isnormal(_Tp __x) { return __x != 0; }
+template<class _Tp> constexpr enable_if_t<is_integral_v<_Tp>, bool> signbit(_Tp __x) { return double(__x) < 0; }
+template<class _Tp> constexpr enable_if_t<is_integral_v<_Tp>, int> fpclassify(_Tp __x) { return __x != 0 ? FP_NORMAL : FP_ZERO; }
+template<class _Tp, class _Up> constexpr decltype(__math2<_Tp, _Up>(), bool()) isgreater(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::isgreater(_Rp(__x), _Rp(__y)); }
+template<class _Tp, class _Up> constexpr decltype(__math2<_Tp, _Up>(), bool()) isgreaterequal(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::isgreaterequal(_Rp(__x), _Rp(__y)); }
+template<class _Tp, class _Up> constexpr decltype(__math2<_Tp, _Up>(), bool()) isless(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::isless(_Rp(__x), _Rp(__y)); }
+template<class _Tp, class _Up> constexpr decltype(__math2<_Tp, _Up>(), bool()) islessequal(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::islessequal(_Rp(__x), _Rp(__y)); }
+template<class _Tp, class _Up> constexpr decltype(__math2<_Tp, _Up>(), bool()) islessgreater(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::islessgreater(_Rp(__x), _Rp(__y)); }
+template<class _Tp, class _Up> constexpr decltype(__math2<_Tp, _Up>(), bool()) isunordered(_Tp __x, _Up __y) { using _Rp = __math2<_Tp, _Up>; return std::isunordered(_Rp(__x), _Rp(__y)); }
+
+#if _CXX20
+/* the point __t of the way from __a to __b: exact at both ends, and never turning back */
+template<class _Tp> constexpr _Tp __lerp(_Tp __a, _Tp __b, _Tp __t) noexcept
+{
+    if ((__a <= 0 && __b >= 0) || (__a >= 0 && __b <= 0)) return __t * __b + (1 - __t) * __a;
+    if (__t == 1) return __b;
+    const _Tp __x = __a + __t * (__b - __a);
+    return (__t > 1) == (__b > __a) ? (__b < __x ? __x : __b) : (__x < __b ? __x : __b);
+}
+constexpr float lerp(float __a, float __b, float __t) noexcept { return std::__lerp(__a, __b, __t); }
+constexpr double lerp(double __a, double __b, double __t) noexcept { return std::__lerp(__a, __b, __t); }
+constexpr long double lerp(long double __a, long double __b, long double __t) noexcept { return std::__lerp(__a, __b, __t); }
+template<class _Tp, class _Up, class _Vp> constexpr __math3<_Tp, _Up, _Vp> lerp(_Tp __a, _Up __b, _Vp __t) noexcept { using _Rp = __math3<_Tp, _Up, _Vp>; return std::__lerp(_Rp(__a), _Rp(__b), _Rp(__t)); }
+#endif
+}
+
+#endif

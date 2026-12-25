@@ -1,0 +1,108 @@
+/* <any> -- a value of any type that can be copied (DeviOS's C++ library) */
+#ifndef _CXX_ANY
+#define _CXX_ANY
+
+#include <cxx/exc.h>
+#include <initializer_list>
+#include <new>
+#include <typeinfo>
+#include <utility>
+
+namespace std {
+
+class bad_any_cast : public bad_cast {
+public:
+    ~bad_any_cast() noexcept override;
+    const char *what() const noexcept override;
+};
+
+class any {
+    /* small values lie in it, others elsewhere */
+    union _Room { void *_M_p; alignas(void *) char _M_c[sizeof(void *)]; };
+    enum _Do { _S_type, _S_copy, _S_move, _S_end };
+    using _Manage = const void *(*)(_Do, _Room *, _Room *);
+    _Room _M_r;
+    _Manage _M_m;
+    template<class _Tp> static constexpr bool _S_small = sizeof(_Tp) <= sizeof(_Room) && alignof(_Tp) <= alignof(_Room) && is_nothrow_move_constructible_v<_Tp>;
+    template<class _Tp> static _Tp *_S_at(_Room *__r) noexcept
+    {
+        if constexpr (_S_small<_Tp>) return static_cast<_Tp *>(static_cast<void *>(__r));
+        else return static_cast<_Tp *>(__r->_M_p);
+    }
+    template<class _Tp, class... _Args> static void _S_put(_Room *__r, _Args &&...__args)
+    {
+        if constexpr (_S_small<_Tp>) ::new (static_cast<void *>(__r)) _Tp(static_cast<_Args &&>(__args)...);
+        else __r->_M_p = new _Tp(static_cast<_Args &&>(__args)...);
+    }
+    template<class _Tp> static const void *_S_manage(_Do __what, _Room *__r, _Room *__to)
+    {
+        switch (__what) {
+        case _S_type:
+#ifdef _CXX_RTTI
+            return &typeid(_Tp);
+#else
+            break;
+#endif
+        case _S_copy: _S_put<_Tp>(__to, *static_cast<const _Tp *>(_S_at<_Tp>(__r))); break;
+        case _S_move:
+            if constexpr (_S_small<_Tp>) { ::new (static_cast<void *>(__to)) _Tp(static_cast<_Tp &&>(*_S_at<_Tp>(__r))); _S_at<_Tp>(__r)->~_Tp(); }
+            else __to->_M_p = __r->_M_p;
+            break;
+        case _S_end:
+            if constexpr (_S_small<_Tp>) _S_at<_Tp>(__r)->~_Tp();
+            else delete _S_at<_Tp>(__r);
+            break;
+        }
+        return nullptr;
+    }
+    template<class _Tp> friend const _Tp *any_cast(const any *) noexcept;
+public:
+    constexpr any() noexcept : _M_r(), _M_m(nullptr) {}
+    any(const any &__a) : _M_m(nullptr) { if (__a._M_m) { __a._M_m(_S_copy, const_cast<_Room *>(&__a._M_r), &_M_r); _M_m = __a._M_m; } }
+    any(any &&__a) noexcept : _M_m(__a._M_m) { if (_M_m) { _M_m(_S_move, &__a._M_r, &_M_r); __a._M_m = nullptr; } }
+    template<class _Tp, class _Vp = decay_t<_Tp>, enable_if_t<!is_same_v<_Vp, any> && !__is_in_place<_Vp> && is_copy_constructible_v<_Vp>, int> = 0> any(_Tp &&__v) : _M_m(nullptr) { _S_put<_Vp>(&_M_r, static_cast<_Tp &&>(__v)); _M_m = &_S_manage<_Vp>; }
+    template<class _Tp, class... _Args, class _Vp = decay_t<_Tp>, enable_if_t<is_copy_constructible_v<_Vp> && is_constructible_v<_Vp, _Args...>, int> = 0> explicit any(in_place_type_t<_Tp>, _Args &&...__args) : _M_m(nullptr) { _S_put<_Vp>(&_M_r, static_cast<_Args &&>(__args)...); _M_m = &_S_manage<_Vp>; }
+    template<class _Tp, class _Up, class... _Args, class _Vp = decay_t<_Tp>, enable_if_t<is_copy_constructible_v<_Vp> && is_constructible_v<_Vp, initializer_list<_Up> &, _Args...>, int> = 0> explicit any(in_place_type_t<_Tp>, initializer_list<_Up> __l, _Args &&...__args) : _M_m(nullptr) { _S_put<_Vp>(&_M_r, __l, static_cast<_Args &&>(__args)...); _M_m = &_S_manage<_Vp>; }
+    ~any() { reset(); }
+    any &operator=(const any &__a) { any(__a).swap(*this); return *this; }
+    any &operator=(any &&__a) noexcept { any(static_cast<any &&>(__a)).swap(*this); return *this; }
+    template<class _Tp, class _Vp = decay_t<_Tp>, enable_if_t<!is_same_v<_Vp, any> && is_copy_constructible_v<_Vp>, int> = 0> any &operator=(_Tp &&__v) { any(static_cast<_Tp &&>(__v)).swap(*this); return *this; }
+    template<class _Tp, class... _Args, class _Vp = decay_t<_Tp>, enable_if_t<is_copy_constructible_v<_Vp> && is_constructible_v<_Vp, _Args...>, int> = 0> _Vp &emplace(_Args &&...__args) { reset(); _S_put<_Vp>(&_M_r, static_cast<_Args &&>(__args)...); _M_m = &_S_manage<_Vp>; return *_S_at<_Vp>(&_M_r); }
+    template<class _Tp, class _Up, class... _Args, class _Vp = decay_t<_Tp>, enable_if_t<is_copy_constructible_v<_Vp> && is_constructible_v<_Vp, initializer_list<_Up> &, _Args...>, int> = 0> _Vp &emplace(initializer_list<_Up> __l, _Args &&...__args) { reset(); _S_put<_Vp>(&_M_r, __l, static_cast<_Args &&>(__args)...); _M_m = &_S_manage<_Vp>; return *_S_at<_Vp>(&_M_r); }
+    void reset() noexcept { if (_M_m) { _M_m(_S_end, &_M_r, nullptr); _M_m = nullptr; } }
+    void swap(any &__a) noexcept
+    {
+        any __t(static_cast<any &&>(__a));
+        if (_M_m) { _M_m(_S_move, &_M_r, &__a._M_r); __a._M_m = _M_m; }
+        if (__t._M_m) __t._M_m(_S_move, &__t._M_r, &_M_r);
+        _M_m = __t._M_m;
+        __t._M_m = nullptr;
+    }
+    bool has_value() const noexcept { return _M_m != nullptr; }
+#ifdef _CXX_RTTI
+    const type_info &type() const noexcept { return _M_m ? *static_cast<const type_info *>(_M_m(_S_type, nullptr, nullptr)) : typeid(void); }
+#endif
+};
+template<class _Tp> const _Tp *any_cast(const any *__a) noexcept
+{
+    static_assert(!is_void_v<_Tp>, "any_cast needs a type");
+    if constexpr (is_same_v<decay_t<_Tp>, _Tp> && is_copy_constructible_v<_Tp>) {
+        if (__a && (__a->_M_m == &any::_S_manage<_Tp>
+#ifdef _CXX_RTTI
+                    || (__a->_M_m && __a->type() == typeid(_Tp))
+#endif
+                    )) return any::_S_at<_Tp>(const_cast<any::_Room *>(&__a->_M_r));
+    }
+    return nullptr;
+}
+template<class _Tp> _Tp *any_cast(any *__a) noexcept { return const_cast<_Tp *>(std::any_cast<remove_cv_t<_Tp>>(static_cast<const any *>(__a))); }
+template<class _Tp> _Tp any_cast(const any &__a) { const auto *__p = std::any_cast<__remove_cvref_t<_Tp>>(&__a); if (!__p) std::__throw_bad_any_cast(); return static_cast<_Tp>(*__p); }
+template<class _Tp> _Tp any_cast(any &__a) { auto *__p = std::any_cast<__remove_cvref_t<_Tp>>(&__a); if (!__p) std::__throw_bad_any_cast(); return static_cast<_Tp>(*__p); }
+template<class _Tp> _Tp any_cast(any &&__a) { auto *__p = std::any_cast<__remove_cvref_t<_Tp>>(&__a); if (!__p) std::__throw_bad_any_cast(); return static_cast<_Tp>(std::move(*__p)); }
+template<class _Tp, class... _Args> any make_any(_Args &&...__args) { return any(in_place_type<_Tp>, static_cast<_Args &&>(__args)...); }
+template<class _Tp, class _Up, class... _Args> any make_any(initializer_list<_Up> __l, _Args &&...__args) { return any(in_place_type<_Tp>, __l, static_cast<_Args &&>(__args)...); }
+inline void swap(any &__a, any &__b) noexcept { __a.swap(__b); }
+
+}
+
+#endif

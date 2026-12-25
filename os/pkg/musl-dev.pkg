@@ -1,0 +1,10 @@
+# pkg/musl-dev.pkg -- a package of DeviOS
+# Empty when the self-build skipped musl (no tarball in ports/dl).
+name     = musl-dev
+kind     = lib
+summary  = The C library (musl 1.2.6, compiled by DeviOS): headers, libc.a and crt files for cc
+section  = Commands
+default  = 0
+depends  = devtools
+optional = 1
+files    = $(if $(wildcard $(PORT_ROOT)/usr/lib/libc.a),$(foreach h,$(MUSL_HDRS) $(addprefix bits/,$(MUSL_BITS_GENERIC) $(MUSL_BITS_ARCH) alltypes.h syscall.h),/usr/include/$(h)=$(PORT_ROOT)/usr/include/$(h)) $(foreach o,crt1.o crti.o crtn.o libc.a $(addsuffix .a,$(addprefix lib,$(MUSL_EMPTY_LIBS))),/usr/lib/$(o)=$(PORT_ROOT)/usr/lib/$(o)))

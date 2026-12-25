@@ -1,0 +1,22 @@
+# pkg/app-devibuilder.pkg -- a package of DeviOS
+# DeviBuilder is two programs (docs/keeper.md): the keeper (apps/keeper), which asks and does, keeps the name /usr/bin/dv-builder; the window (apps/builder)
+# runs behind the fence.  Both from build.dv's step `chat`; appkit builds, starts and tries the apps.  A default package: an update brings it to every computer
+# that does not have it yet, unless the owner removed it there.
+name     = app-devibuilder
+kind     = app
+summary  = DeviBuilder: makes apps on this computer with you, and helps you look after it
+section  = Apps
+required = 0
+default  = 1
+depends  = core appkit
+app      = devibuilder
+exec     = /usr/bin/dv-builder
+files    = /usr/bin/dv-builder=build/apps/dv-keeper \
+           /usr/lib/devibuilder/dv-builder=build/apps/dv-builder \
+           /usr/share/applications/devibuilder.desktop=data/usr/share/applications/devibuilder.desktop \
+           /usr/share/applications/devibuilder-original.desktop=data/usr/share/applications/devibuilder-original.desktop \
+           /usr/share/applications/my-devibuilder.desktop=data/usr/share/applications/my-devibuilder.desktop \
+           /usr/share/settings/devibuilder.page=data/usr/share/settings/devibuilder.page \
+           /usr/share/devios/boot-jobs.d/devibuilder=data/usr/share/devios/boot-jobs.d/devibuilder \
+           /usr/share/icons/hicolor/48x48/apps/devibuilder.png=data/usr/share/icons/hicolor/48x48/apps/devibuilder.png \
+           /usr/share/icons/hicolor/128x128/apps/devibuilder.png=data/usr/share/icons/hicolor/128x128/apps/devibuilder.png

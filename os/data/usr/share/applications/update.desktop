@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Software
+Comment=Updates, programs and their history
+Exec=/usr/bin/dv-software %U
+Icon=installer
+Categories=System;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=state

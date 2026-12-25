@@ -1,0 +1,7 @@
+#!/bin/sh
+# java: the newest Java installed (packages java-21, java-25), or $JAVA_HOME's
+for j in "$JAVA_HOME" /usr/lib/jvm/java-25-openjdk /usr/lib/jvm/java-21-openjdk; do
+    if [ -n "$j" ] && [ -x "$j/bin/java" ]; then exec "$j/bin/java" "$@"; fi
+done
+echo "java: no Java is installed (install Java 21 or Java 25 from Software)" >&2
+exit 127

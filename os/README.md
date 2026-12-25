@@ -1,0 +1,121 @@
+# DeviOS
+
+A 64-bit operating system written from scratch: its own kernel, desktop, programs and compiler. This folder is the whole system for real PCs. The smaller
+version that runs [in a web page](https://deviancele.github.io/DeviOS/) is in [`system/`](../system).
+
+It is a hobby system. It works, people have fun with it, and it can still lose your work: **don't put it where something matters.**
+
+## What it has
+
+- **A desktop** with windows, a taskbar, a start menu, themes and event sounds, drawn by its own Wayland compositor.
+- **Programs of its own:** Files, Editor, Browser, Terminal, Settings, Mixer, Camera, Image Viewer, Software, Virtual Machines, a chat with your own language
+  model, and DeviBuilder, which writes small apps with that model and keeps them behind a fence.
+- **Linux programs.** Static and dynamic programs for 64-bit Linux run on it. It can install packages from Alpine Linux's catalog, Firefox among them.
+- **A small kernel.** Drivers and most other parts are add-ons that can be exchanged while the computer runs.
+- **Its own compiler** for C and C++, with assembler and linker. DeviOS can build itself.
+- **Recovery** when a start goes wrong, two kernels side by side, and updates from a feed that you run yourself.
+
+## What it runs on
+
+A 64-bit PC (no AVX needed) with 2 GB of memory or more; 4 GB is better. **It has run on three real PCs so far**, and in QEMU:
+
+| | What has a driver |
+|---|---|
+| Start | BIOS; UEFI with [`boot/efi`](boot/efi/README.md); from memory over the network |
+| Drives | SATA (AHCI), old IDE, USB sticks; NVMe: reading only |
+| File systems | ext4 and XFS; FAT on USB sticks |
+| Network | Intel I219 and e1000, Realtek RTL8101 to 8169 and RTL8152 (USB), Aquantia AQC113 (10 Gbit/s), Qualcomm QCA9377 Wi-Fi |
+| Graphics | any screen the firmware sets up; 3D on the Radeon Vega 8 (Raven) only |
+| Sound | Intel HD Audio, tried with Realtek codecs |
+| USB | xHCI: keyboards, mice, touchscreens, sticks, webcams |
+| Virtual machines | Intel VT-x and AMD-V |
+
+Other computers may start, may lack the network or the sound, or may not start at all.
+
+## Build it
+
+On 64-bit Linux with `gcc`, `binutils`, `nasm`, `make`, `git` and Python 3:
+
+```bash
+git clone https://github.com/DevianceLe/DeviOS.git
+cd DeviOS/os
+make -j4 image
+```
+
+That takes about a minute and makes `devios.img`, a disk with everything on it. The file looks 3 GB large but takes about 30 MB.
+
+## Try it in QEMU
+
+```bash
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4G -vga std \
+    -drive file=devios.img,format=raw,if=ide,snapshot=on \
+    -nic user,model=e1000 -device intel-hda -device hda-duplex
+```
+
+The desktop is up after a few seconds. What you change is gone after a restart. <kbd>F1</kbd> compiles `/hello.c` with DeviOS's own compiler, runs
+it and tells you how it went. In the Terminal `help` lists the commands and `man ls` explains one.
+
+## Install it on a drive
+
+> **Installing erases the drive.** An image made with `make install-image` asks nothing: whatever computer starts from it, **its first SATA drive is erased**,
+> with every system and file on it, and DeviOS goes there. Never leave such an image on a stick or a server where another computer could start from it.
+> Unplug the drives you want to keep.
+
+Try it in a virtual machine first, with an empty drive:
+
+```bash
+make install-image
+truncate -s 12G drive.img
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4G -vga std -nic none \
+    -drive file=devios-install.img,format=raw,if=ide,snapshot=on \
+    -device ich9-ahci,id=a0 -drive file=drive.img,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=a0.0
+```
+
+It takes a few seconds, then the desktop runs from the new drive. Afterwards start it without the installer:
+
+```bash
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4G -vga std -nic user,model=e1000 \
+    -device ich9-ahci,id=a0 -drive file=drive.img,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=a0.0,bootindex=0
+```
+
+**On a real PC** it has been installed over the network: PXELINUX and MEMDISK start the small form of the image, which
+`tools/mkmemdiskimg.sh devios-install.img devios-install-ram.img` makes (it prints MEMDISK's options). Starting it from a USB stick has not been tried. On a PC with UEFI only,
+`devios.efi` starts an installed drive, or the whole system from memory without touching a drive: [boot/efi/README.md](boot/efi/README.md).
+
+DeviOS writes to the drive it was installed on and to USB sticks. All other fixed drives stay read-only.
+
+## Settings worth knowing
+
+- **Updates:** there is no update server behind DeviOS, so it looks for none. [Your own feed](docs/update-contract.md) needs a key pair and a small web server.
+- **Chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Put its address into the
+  settings of Chat. Without one they do nothing.
+- **The clock** starts in the time zone of New York. Settings > Date and time changes it.
+- **Programs run as the administrator**, except the apps DeviBuilder makes, which run behind [the fence](docs/fence.md). Treat DeviOS as a system without users and passwords.
+
+## Find your way
+
+| Folder | What is in it |
+|---|---|
+| `boot.asm`, `anim.asm`, `boot/efi/` | the start |
+| `kernel/` | the core; `kernel/addons/` the add-ons: disks, network, sound, graphics, USB, Linux programs, virtual machines |
+| `user/` | the desktop and the programs |
+| `apps/` | Chat, DeviBuilder, the kit that builds apps |
+| `lib/` | the toolkit, the network and TLS code, packages |
+| `compiler/` | the C and C++ compiler, assembler, linker and archiver |
+| `ports/` | build rules for musl, zlib, Python, git and bash; `ports/fetch.sh` gets their sources (only DeviOS's own build uses them) |
+| `pkg/` | what belongs to which package |
+| `data/` | files that go onto the disk as they are |
+| `mk/`, `Makefile`, `build.dv` | the build: `make` on Linux, `build.dv` inside DeviOS |
+| `tools/` | scripts that make fonts, icons, sounds and images |
+| `docs/` | [technical documents](docs/README.md) |
+
+There are no tests in this repository.
+
+**A program of your own:** the kit's guide is [`apps/appkit/guide.md`](apps/appkit/guide.md), with examples beside it. Inside DeviOS: `appkit new`, `appkit build`, `appkit run`.
+
+## Licence
+
+DeviOS is under the [MIT licence](../LICENSE): do what you like with it. Some drivers borrow code from Linux and are under the GPL, and firmware, fonts and certificates
+have licences of their own. [LICENSES.md](LICENSES.md) lists each of them.
+
+Made by [@deviancele](https://x.com/deviancele).

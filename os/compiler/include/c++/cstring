@@ -1,0 +1,38 @@
+/* <cstring> -- C strings and blocks of memory (DeviOS's C++ library) */
+#ifndef _CXX_CSTRING
+#define _CXX_CSTRING
+
+#include <string.h>
+#include <cxx/config.h>
+
+#undef memchr
+#undef memcmp
+#undef memcpy
+#undef memmove
+#undef memset
+#undef strcat
+#undef strchr
+#undef strcmp
+#undef strcoll
+#undef strcpy
+#undef strcspn
+#undef strerror
+#undef strlen
+#undef strncat
+#undef strncmp
+#undef strncpy
+#undef strpbrk
+#undef strrchr
+#undef strspn
+#undef strstr
+#undef strtok
+#undef strxfrm
+
+namespace std {
+using ::memchr; using ::memcmp; using ::memcpy; using ::memmove; using ::memset; using ::strcat;
+using ::strchr; using ::strcmp; using ::strcoll; using ::strcpy; using ::strcspn; using ::strerror; using ::strlen;
+using ::strncat; using ::strncmp; using ::strncpy; using ::strpbrk; using ::strrchr; using ::strspn;
+using ::strstr; using ::strtok; using ::strxfrm;
+}
+
+#endif

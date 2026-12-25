@@ -1,0 +1,13 @@
+# the test laptop's display (page flips, cursor plane, backlight), the SDMA, GFX and compute
+# engines, GPU memory and /dev/dri (Linux's amdgpu interface, for RADV).  Its firmware is
+# firmware-amdgpu (/firmware/amdgpu/, the data package); without the module the core presents
+# through VBE.
+name     = mod-amdgpu
+kind     = module
+summary  = AMD Radeon Vega (Raven) display and GPU driver (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = amdgpu
+files    = /lib/modules/$(KABI_HASH)/amdgpu.ko=kernel/mod/amdgpu.ko

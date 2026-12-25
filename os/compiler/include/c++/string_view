@@ -1,0 +1,220 @@
+/* <string_view> -- a piece of text that belongs to someone else (DeviOS's C++ library) */
+#ifndef _CXX_STRING_VIEW
+#define _CXX_STRING_VIEW
+
+#include <cxx/iter.h>
+#include <cxx/algobase.h>
+#include <cxx/traits.h>
+#include <cxx/hash.h>
+#include <iosfwd>
+
+namespace std {
+
+/* finding in text; __p: where to start, __n: how long the text is (npos: not found).  string uses them too */
+template<class _Tr, class _Ch> constexpr size_t __str_find(const _Ch *__s, size_t __n, const _Ch *__t, size_t __p, size_t __m) noexcept
+{
+    if (!__m) return __p <= __n ? __p : size_t(-1);
+    if (__p >= __n || __n - __p < __m) return size_t(-1);
+    const _Ch *__f = __s + __p;
+    for (size_t __left = __n - __p; __left >= __m; __left = __s + __n - ++__f) {
+        __f = _Tr::find(__f, __left - __m + 1, __t[0]);
+        if (!__f) return size_t(-1);
+        if (_Tr::compare(__f, __t, __m) == 0) return __f - __s;
+    }
+    return size_t(-1);
+}
+template<class _Tr, class _Ch> constexpr size_t __str_find(const _Ch *__s, size_t __n, _Ch __c, size_t __p) noexcept
+{
+    if (__p >= __n) return size_t(-1);
+    const _Ch *__f = _Tr::find(__s + __p, __n - __p, __c);
+    return __f ? size_t(__f - __s) : size_t(-1);
+}
+template<class _Tr, class _Ch> constexpr size_t __str_rfind(const _Ch *__s, size_t __n, const _Ch *__t, size_t __p, size_t __m) noexcept
+{
+    if (__m > __n) return size_t(-1);
+    for (size_t __k = __n - __m < __p ? __n - __m : __p; ; --__k) {
+        if (_Tr::compare(__s + __k, __t, __m) == 0) return __k;
+        if (!__k) return size_t(-1);
+    }
+}
+template<class _Tr, class _Ch> constexpr size_t __str_rfind(const _Ch *__s, size_t __n, _Ch __c, size_t __p) noexcept
+{
+    for (size_t __k = __p < __n ? __p + 1 : __n; __k; ) if (_Tr::eq(__s[--__k], __c)) return __k;
+    return size_t(-1);
+}
+/* the first or last character that is (__in) or is not in a set */
+template<class _Tr, class _Ch> constexpr size_t __str_first(const _Ch *__s, size_t __n, const _Ch *__t, size_t __p, size_t __m, bool __in) noexcept
+{
+    for (; __p < __n; ++__p) if ((_Tr::find(__t, __m, __s[__p]) != nullptr) == __in) return __p;
+    return size_t(-1);
+}
+template<class _Tr, class _Ch> constexpr size_t __str_last(const _Ch *__s, size_t __n, const _Ch *__t, size_t __p, size_t __m, bool __in) noexcept
+{
+    for (size_t __k = __p < __n ? __p + 1 : __n; __k; ) if ((_Tr::find(__t, __m, __s[--__k]) != nullptr) == __in) return __k;
+    return size_t(-1);
+}
+template<class _Tr, class _Ch> constexpr int __str_compare(const _Ch *__a, size_t __n, const _Ch *__b, size_t __m) noexcept
+{
+    const int __r = _Tr::compare(__a, __b, __n < __m ? __n : __m);
+    if (__r) return __r;
+    const ptrdiff_t __d = ptrdiff_t(__n - __m);
+    return __d > 2147483647 ? 2147483647 : __d < -2147483647 - 1 ? -2147483647 - 1 : int(__d);
+}
+
+#ifdef _CXX_SPACESHIP
+template<class, class = void> struct __order_of { using type = weak_ordering; };
+template<class _Tr> struct __order_of<_Tr, void_t<typename _Tr::comparison_category>> { using type = typename _Tr::comparison_category; };
+#endif
+
+template<class _Ch, class _Tr> class basic_string_view {
+    size_t _M_n;
+    const _Ch *_M_p;
+    constexpr size_t _M_left(size_t __p, size_t __n, const char *__who) const { if (__p > _M_n) std::__throw_out_of_range_at(__who, __p, _M_n); return __n < _M_n - __p ? __n : _M_n - __p; }
+public:
+    using traits_type = _Tr;
+    using value_type = _Ch;
+    using pointer = _Ch *;
+    using const_pointer = const _Ch *;
+    using reference = _Ch &;
+    using const_reference = const _Ch &;
+    using const_iterator = __wrap_iter<const _Ch>;
+    using iterator = const_iterator;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+    using reverse_iterator = const_reverse_iterator;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    static constexpr size_t npos = size_t(-1);
+
+    constexpr basic_string_view() noexcept : _M_n(0), _M_p(nullptr) {}
+    constexpr basic_string_view(const basic_string_view &) noexcept = default;
+    constexpr basic_string_view(const _Ch *__s) : _M_n(_Tr::length(__s)), _M_p(__s) {}
+#ifdef _CXX23
+    /* everything that keeps its characters in one piece: vector<char>, span<char> ... */
+    template<class _Rg> requires (!is_same_v<remove_cvref_t<_Rg>, basic_string_view> && !is_convertible_v<_Rg, const _Ch *>)
+        && requires(_Rg &__r) { std::size(__r); requires is_same_v<remove_cvref_t<decltype(*std::data(__r))>, _Ch>; requires !requires { __r.operator basic_string_view(); }; }
+    constexpr explicit basic_string_view(_Rg &&__r) : _M_n(std::size(__r)), _M_p(std::data(__r)) {}
+#endif
+    constexpr basic_string_view(const _Ch *__s, size_t __n) noexcept : _M_n(__n), _M_p(__s) {}
+#ifdef _CXX20
+    template<class _It, class _End, enable_if_t<__iter_is<_It, random_access_iterator_tag> && is_same_v<__iter_val<_It>, _Ch> && !is_convertible_v<_End, size_t>, int> = 0>
+    constexpr basic_string_view(_It __first, _End __last) : _M_n(__last - __first), _M_p(__first == __last ? nullptr : __builtin_addressof(*__first)) {}
+#endif
+#ifdef _CXX23
+    basic_string_view(nullptr_t) = delete;
+#endif
+    constexpr basic_string_view &operator=(const basic_string_view &) noexcept = default;
+
+    constexpr const_iterator begin() const noexcept { return const_iterator(_M_p); }
+    constexpr const_iterator end() const noexcept { return const_iterator(_M_p + _M_n); }
+    constexpr const_iterator cbegin() const noexcept { return const_iterator(_M_p); }
+    constexpr const_iterator cend() const noexcept { return const_iterator(_M_p + _M_n); }
+    constexpr const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    constexpr const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    constexpr const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    constexpr const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+    constexpr size_t size() const noexcept { return _M_n; }
+    constexpr size_t length() const noexcept { return _M_n; }
+    constexpr size_t max_size() const noexcept { return (npos - sizeof(size_t) - sizeof(void *)) / sizeof(_Ch) / 4; }
+    [[nodiscard]] constexpr bool empty() const noexcept { return _M_n == 0; }
+    constexpr const _Ch &operator[](size_t __k) const noexcept { return _M_p[__k]; }
+    constexpr const _Ch &at(size_t __k) const { if (__k >= _M_n) std::__throw_out_of_range_at("std::string_view::at", __k, _M_n); return _M_p[__k]; }
+    constexpr const _Ch &front() const noexcept { return _M_p[0]; }
+    constexpr const _Ch &back() const noexcept { return _M_p[_M_n - 1]; }
+    constexpr const _Ch *data() const noexcept { return _M_p; }
+    constexpr void remove_prefix(size_t __k) noexcept { _M_p += __k; _M_n -= __k; }
+    constexpr void remove_suffix(size_t __k) noexcept { _M_n -= __k; }
+    constexpr void swap(basic_string_view &__v) noexcept { basic_string_view __t = *this; *this = __v; __v = __t; }
+
+    _CXX20C size_t copy(_Ch *__d, size_t __n, size_t __p = 0) const { __n = _M_left(__p, __n, "std::string_view::copy"); _Tr::copy(__d, _M_p + __p, __n); return __n; }
+    constexpr basic_string_view substr(size_t __p = 0, size_t __n = npos) const { __n = _M_left(__p, __n, "std::string_view::substr"); return basic_string_view(_M_p + __p, __n); }
+    constexpr int compare(basic_string_view __v) const noexcept { return std::__str_compare<_Tr>(_M_p, _M_n, __v._M_p, __v._M_n); }
+    constexpr int compare(size_t __p, size_t __n, basic_string_view __v) const { return substr(__p, __n).compare(__v); }
+    constexpr int compare(size_t __p, size_t __n, basic_string_view __v, size_t __q, size_t __m) const { return substr(__p, __n).compare(__v.substr(__q, __m)); }
+    constexpr int compare(const _Ch *__s) const { return compare(basic_string_view(__s)); }
+    constexpr int compare(size_t __p, size_t __n, const _Ch *__s) const { return substr(__p, __n).compare(basic_string_view(__s)); }
+    constexpr int compare(size_t __p, size_t __n, const _Ch *__s, size_t __m) const { return substr(__p, __n).compare(basic_string_view(__s, __m)); }
+#ifdef _CXX20
+    constexpr bool starts_with(basic_string_view __v) const noexcept { return _M_n >= __v._M_n && _Tr::compare(_M_p, __v._M_p, __v._M_n) == 0; }
+    constexpr bool starts_with(_Ch __c) const noexcept { return _M_n && _Tr::eq(_M_p[0], __c); }
+    constexpr bool starts_with(const _Ch *__s) const { return starts_with(basic_string_view(__s)); }
+    constexpr bool ends_with(basic_string_view __v) const noexcept { return _M_n >= __v._M_n && _Tr::compare(_M_p + _M_n - __v._M_n, __v._M_p, __v._M_n) == 0; }
+    constexpr bool ends_with(_Ch __c) const noexcept { return _M_n && _Tr::eq(_M_p[_M_n - 1], __c); }
+    constexpr bool ends_with(const _Ch *__s) const { return ends_with(basic_string_view(__s)); }
+#endif
+#ifdef _CXX23
+    constexpr bool contains(basic_string_view __v) const noexcept { return find(__v) != npos; }
+    constexpr bool contains(_Ch __c) const noexcept { return find(__c) != npos; }
+    constexpr bool contains(const _Ch *__s) const { return find(__s) != npos; }
+#endif
+    constexpr size_t find(basic_string_view __v, size_t __p = 0) const noexcept { return std::__str_find<_Tr>(_M_p, _M_n, __v._M_p, __p, __v._M_n); }
+    constexpr size_t find(_Ch __c, size_t __p = 0) const noexcept { return std::__str_find<_Tr>(_M_p, _M_n, __c, __p); }
+    constexpr size_t find(const _Ch *__s, size_t __p, size_t __m) const { return std::__str_find<_Tr>(_M_p, _M_n, __s, __p, __m); }
+    constexpr size_t find(const _Ch *__s, size_t __p = 0) const { return std::__str_find<_Tr>(_M_p, _M_n, __s, __p, _Tr::length(__s)); }
+    constexpr size_t rfind(basic_string_view __v, size_t __p = npos) const noexcept { return std::__str_rfind<_Tr>(_M_p, _M_n, __v._M_p, __p, __v._M_n); }
+    constexpr size_t rfind(_Ch __c, size_t __p = npos) const noexcept { return std::__str_rfind<_Tr>(_M_p, _M_n, __c, __p); }
+    constexpr size_t rfind(const _Ch *__s, size_t __p, size_t __m) const { return std::__str_rfind<_Tr>(_M_p, _M_n, __s, __p, __m); }
+    constexpr size_t rfind(const _Ch *__s, size_t __p = npos) const { return std::__str_rfind<_Tr>(_M_p, _M_n, __s, __p, _Tr::length(__s)); }
+    constexpr size_t find_first_of(basic_string_view __v, size_t __p = 0) const noexcept { return std::__str_first<_Tr>(_M_p, _M_n, __v._M_p, __p, __v._M_n, true); }
+    constexpr size_t find_first_of(_Ch __c, size_t __p = 0) const noexcept { return find(__c, __p); }
+    constexpr size_t find_first_of(const _Ch *__s, size_t __p, size_t __m) const { return std::__str_first<_Tr>(_M_p, _M_n, __s, __p, __m, true); }
+    constexpr size_t find_first_of(const _Ch *__s, size_t __p = 0) const { return std::__str_first<_Tr>(_M_p, _M_n, __s, __p, _Tr::length(__s), true); }
+    constexpr size_t find_last_of(basic_string_view __v, size_t __p = npos) const noexcept { return std::__str_last<_Tr>(_M_p, _M_n, __v._M_p, __p, __v._M_n, true); }
+    constexpr size_t find_last_of(_Ch __c, size_t __p = npos) const noexcept { return rfind(__c, __p); }
+    constexpr size_t find_last_of(const _Ch *__s, size_t __p, size_t __m) const { return std::__str_last<_Tr>(_M_p, _M_n, __s, __p, __m, true); }
+    constexpr size_t find_last_of(const _Ch *__s, size_t __p = npos) const { return std::__str_last<_Tr>(_M_p, _M_n, __s, __p, _Tr::length(__s), true); }
+    constexpr size_t find_first_not_of(basic_string_view __v, size_t __p = 0) const noexcept { return std::__str_first<_Tr>(_M_p, _M_n, __v._M_p, __p, __v._M_n, false); }
+    constexpr size_t find_first_not_of(_Ch __c, size_t __p = 0) const noexcept { return std::__str_first<_Tr>(_M_p, _M_n, &__c, __p, 1, false); }
+    constexpr size_t find_first_not_of(const _Ch *__s, size_t __p, size_t __m) const { return std::__str_first<_Tr>(_M_p, _M_n, __s, __p, __m, false); }
+    constexpr size_t find_first_not_of(const _Ch *__s, size_t __p = 0) const { return std::__str_first<_Tr>(_M_p, _M_n, __s, __p, _Tr::length(__s), false); }
+    constexpr size_t find_last_not_of(basic_string_view __v, size_t __p = npos) const noexcept { return std::__str_last<_Tr>(_M_p, _M_n, __v._M_p, __p, __v._M_n, false); }
+    constexpr size_t find_last_not_of(_Ch __c, size_t __p = npos) const noexcept { return std::__str_last<_Tr>(_M_p, _M_n, &__c, __p, 1, false); }
+    constexpr size_t find_last_not_of(const _Ch *__s, size_t __p, size_t __m) const { return std::__str_last<_Tr>(_M_p, _M_n, __s, __p, __m, false); }
+    constexpr size_t find_last_not_of(const _Ch *__s, size_t __p = npos) const { return std::__str_last<_Tr>(_M_p, _M_n, __s, __p, _Tr::length(__s), false); }
+
+    /* friends, not templates: one side may be anything that turns into a string_view */
+    friend constexpr bool operator==(basic_string_view __a, basic_string_view __b) noexcept { return __a._M_n == __b._M_n && _Tr::compare(__a._M_p, __b._M_p, __a._M_n) == 0; }
+#ifdef _CXX_SPACESHIP
+    friend constexpr typename __order_of<_Tr>::type operator<=>(basic_string_view __a, basic_string_view __b) noexcept { return static_cast<typename __order_of<_Tr>::type>(__a.compare(__b) <=> 0); }
+#else
+    friend constexpr bool operator!=(basic_string_view __a, basic_string_view __b) noexcept { return !(__a == __b); }
+    friend constexpr bool operator<(basic_string_view __a, basic_string_view __b) noexcept { return __a.compare(__b) < 0; }
+    friend constexpr bool operator>(basic_string_view __a, basic_string_view __b) noexcept { return __a.compare(__b) > 0; }
+    friend constexpr bool operator<=(basic_string_view __a, basic_string_view __b) noexcept { return __a.compare(__b) <= 0; }
+    friend constexpr bool operator>=(basic_string_view __a, basic_string_view __b) noexcept { return __a.compare(__b) >= 0; }
+#endif
+};
+#ifdef _CXX20
+template<class _It, class _End> basic_string_view(_It, _End) -> basic_string_view<__iter_val<_It>>;
+#endif
+
+typedef basic_string_view<char> string_view;
+typedef basic_string_view<wchar_t> wstring_view;
+typedef basic_string_view<char16_t> u16string_view;
+typedef basic_string_view<char32_t> u32string_view;
+template<class _Cp, class _Tr> inline constexpr bool __slow_hash<hash<basic_string_view<_Cp, _Tr>>> = true;
+template<> struct hash<string_view> { size_t operator()(string_view __s) const noexcept { return std::__hash_bytes(__s.data(), __s.size()); } };
+template<> struct hash<wstring_view> { size_t operator()(wstring_view __s) const noexcept { return std::__hash_bytes(__s.data(), __s.size() * sizeof(wchar_t)); } };
+template<> struct hash<u16string_view> { size_t operator()(u16string_view __s) const noexcept { return std::__hash_bytes(__s.data(), __s.size() * 2); } };
+template<> struct hash<u32string_view> { size_t operator()(u32string_view __s) const noexcept { return std::__hash_bytes(__s.data(), __s.size() * 4); } };
+#ifdef __cpp_char8_t
+typedef basic_string_view<char8_t> u8string_view;
+template<> struct hash<u8string_view> { size_t operator()(u8string_view __s) const noexcept { return std::__hash_bytes(__s.data(), __s.size()); } };
+#endif
+
+inline namespace literals {
+inline namespace string_view_literals {
+constexpr string_view operator""sv(const char *__s, size_t __n) noexcept { return string_view(__s, __n); }
+constexpr wstring_view operator""sv(const wchar_t *__s, size_t __n) noexcept { return wstring_view(__s, __n); }
+constexpr u16string_view operator""sv(const char16_t *__s, size_t __n) noexcept { return u16string_view(__s, __n); }
+constexpr u32string_view operator""sv(const char32_t *__s, size_t __n) noexcept { return u32string_view(__s, __n); }
+#ifdef __cpp_char8_t
+constexpr u8string_view operator""sv(const char8_t *__s, size_t __n) noexcept { return u8string_view(__s, __n); }
+#endif
+}
+}
+
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &, basic_string_view<_Ch, _Tr>);    /* in <ostream> */
+
+}
+
+#endif

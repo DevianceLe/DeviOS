@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Telegram
+Comment=Chat and call with Telegram Desktop
+Exec=/usr/bin/Telegram -- %u
+Categories=Network;Chat;InstantMessaging;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

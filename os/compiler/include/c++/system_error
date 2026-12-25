@@ -1,0 +1,114 @@
+/* <system_error> -- error numbers with their meaning (DeviOS's C++ library) */
+#ifndef _CXX_SYSTEM_ERROR
+#define _CXX_SYSTEM_ERROR
+
+#include <cxx/errc.h>
+#include <iosfwd>
+#include <stdexcept>
+#include <string>
+
+namespace std {
+
+class error_code;
+class error_condition;
+template<class _Tp> struct is_error_code_enum : false_type {};
+template<class _Tp> struct is_error_condition_enum : false_type {};
+template<class _Tp> inline constexpr bool is_error_code_enum_v = is_error_code_enum<_Tp>::value;
+template<class _Tp> inline constexpr bool is_error_condition_enum_v = is_error_condition_enum<_Tp>::value;
+
+template<> struct is_error_condition_enum<errc> : true_type {};
+
+class error_category {
+public:
+    constexpr error_category() noexcept {}
+    virtual ~error_category();
+    error_category(const error_category &) = delete;
+    error_category &operator=(const error_category &) = delete;
+    virtual const char *name() const noexcept = 0;
+    virtual error_condition default_error_condition(int) const noexcept;
+    virtual bool equivalent(int, const error_condition &) const noexcept;
+    virtual bool equivalent(const error_code &, int) const noexcept;
+    virtual string message(int) const = 0;
+    bool operator==(const error_category &__c) const noexcept { return this == &__c; }
+#ifdef _CXX_SPACESHIP
+    strong_ordering operator<=>(const error_category &__c) const noexcept { return this < &__c ? strong_ordering::less : this == &__c ? strong_ordering::equal : strong_ordering::greater; }
+#else
+    bool operator!=(const error_category &__c) const noexcept { return this != &__c; }
+    bool operator<(const error_category &__c) const noexcept { return this < &__c; }
+#endif
+};
+const error_category &generic_category() noexcept;
+const error_category &system_category() noexcept;
+/* the program's own error enumerations have a make_error_code (make_error_condition) in their namespace */
+error_code make_error_code(errc) noexcept;
+error_condition make_error_condition(errc) noexcept;
+
+class error_condition {
+    int _M_v;
+    const error_category *_M_c;
+public:
+    error_condition() noexcept : _M_v(0), _M_c(&generic_category()) {}
+    error_condition(int __v, const error_category &__c) noexcept : _M_v(__v), _M_c(&__c) {}
+    template<class _En, enable_if_t<is_error_condition_enum_v<_En>, int> = 0> error_condition(_En __e) noexcept { *this = make_error_condition(__e); }
+    void assign(int __v, const error_category &__c) noexcept { _M_v = __v; _M_c = &__c; }
+    template<class _En, enable_if_t<is_error_condition_enum_v<_En>, int> = 0> error_condition &operator=(_En __e) noexcept { return *this = make_error_condition(__e); }
+    void clear() noexcept { *this = error_condition(); }
+    int value() const noexcept { return _M_v; }
+    const error_category &category() const noexcept { return *_M_c; }
+    string message() const { return _M_c->message(_M_v); }
+    explicit operator bool() const noexcept { return _M_v != 0; }
+};
+class error_code {
+    int _M_v;
+    const error_category *_M_c;
+public:
+    error_code() noexcept : _M_v(0), _M_c(&system_category()) {}
+    error_code(int __v, const error_category &__c) noexcept : _M_v(__v), _M_c(&__c) {}
+    template<class _En, enable_if_t<is_error_code_enum_v<_En>, int> = 0> error_code(_En __e) noexcept { *this = make_error_code(__e); }
+    void assign(int __v, const error_category &__c) noexcept { _M_v = __v; _M_c = &__c; }
+    template<class _En, enable_if_t<is_error_code_enum_v<_En>, int> = 0> error_code &operator=(_En __e) noexcept { return *this = make_error_code(__e); }
+    void clear() noexcept { *this = error_code(); }
+    int value() const noexcept { return _M_v; }
+    const error_category &category() const noexcept { return *_M_c; }
+    error_condition default_error_condition() const noexcept { return _M_c->default_error_condition(_M_v); }
+    string message() const { return _M_c->message(_M_v); }
+    explicit operator bool() const noexcept { return _M_v != 0; }
+};
+inline error_code make_error_code(errc __e) noexcept { return error_code(static_cast<int>(__e), generic_category()); }
+inline error_condition make_error_condition(errc __e) noexcept { return error_condition(static_cast<int>(__e), generic_category()); }
+
+inline bool operator==(const error_code &__a, const error_code &__b) noexcept { return __a.category() == __b.category() && __a.value() == __b.value(); }
+inline bool operator==(const error_code &__a, const error_condition &__b) noexcept { return __a.category().equivalent(__a.value(), __b) || __b.category().equivalent(__a, __b.value()); }
+inline bool operator==(const error_condition &__a, const error_condition &__b) noexcept { return __a.category() == __b.category() && __a.value() == __b.value(); }
+#ifdef _CXX_SPACESHIP
+inline strong_ordering operator<=>(const error_code &__a, const error_code &__b) noexcept { if (auto __c = __a.category() <=> __b.category(); __c != 0) return __c; return __a.value() <=> __b.value(); }
+inline strong_ordering operator<=>(const error_condition &__a, const error_condition &__b) noexcept { if (auto __c = __a.category() <=> __b.category(); __c != 0) return __c; return __a.value() <=> __b.value(); }
+#else
+inline bool operator==(const error_condition &__a, const error_code &__b) noexcept { return __b == __a; }
+inline bool operator!=(const error_code &__a, const error_code &__b) noexcept { return !(__a == __b); }
+inline bool operator!=(const error_code &__a, const error_condition &__b) noexcept { return !(__a == __b); }
+inline bool operator!=(const error_condition &__a, const error_code &__b) noexcept { return !(__b == __a); }
+inline bool operator!=(const error_condition &__a, const error_condition &__b) noexcept { return !(__a == __b); }
+inline bool operator<(const error_code &__a, const error_code &__b) noexcept { return __a.category() < __b.category() || (__a.category() == __b.category() && __a.value() < __b.value()); }
+inline bool operator<(const error_condition &__a, const error_condition &__b) noexcept { return __a.category() < __b.category() || (__a.category() == __b.category() && __a.value() < __b.value()); }
+#endif
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const error_code &__e) { return __os << __e.category().name() << ':' << __e.value(); }
+template<> struct hash<error_code> { size_t operator()(const error_code &__e) const noexcept { return hash<const void *>()(&__e.category()) + static_cast<size_t>(__e.value()); } };
+template<> struct hash<error_condition> { size_t operator()(const error_condition &__e) const noexcept { return hash<const void *>()(&__e.category()) + static_cast<size_t>(__e.value()); } };
+
+class system_error : public runtime_error {
+    error_code _M_e;
+public:
+    system_error(error_code __e, const string &__w) : runtime_error(__w + ": " + __e.message()), _M_e(__e) {}
+    system_error(error_code __e, const char *__w) : runtime_error(__w + (": " + __e.message())), _M_e(__e) {}
+    system_error(error_code __e) : runtime_error(__e.message()), _M_e(__e) {}
+    system_error(int __v, const error_category &__c, const string &__w) : system_error(error_code(__v, __c), __w) {}
+    system_error(int __v, const error_category &__c, const char *__w) : system_error(error_code(__v, __c), __w) {}
+    system_error(int __v, const error_category &__c) : system_error(error_code(__v, __c)) {}
+    ~system_error() noexcept override;
+    const error_code &code() const noexcept { return _M_e; }
+};
+
+}
+
+#endif

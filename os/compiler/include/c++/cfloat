@@ -1,0 +1,8 @@
+/* <cfloat> -- the limits of the floating-point types (DeviOS's C++ library) */
+#ifndef _CXX_CFLOAT
+#define _CXX_CFLOAT
+
+#include <float.h>
+#include <cxx/config.h>
+
+#endif

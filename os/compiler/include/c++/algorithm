@@ -1,0 +1,464 @@
+/* <algorithm> -- searching, changing, sorting (DeviOS's C++ library; no execution policies) */
+#ifndef _CXX_ALGORITHM
+#define _CXX_ALGORITHM
+
+#include <cstdlib>
+#include <limits>
+#include <cxx/algobase.h>
+#include <cxx/randint.h>
+#include <cxx/sort.h>
+#include <initializer_list>
+
+namespace std {
+
+/* ------------------------------------------------------------------ looking */
+template<class _It, class _Pr> _CXX20C bool all_of(_It __first, _It __last, _Pr __p) { for (; __first != __last; ++__first) if (!__p(*__first)) return false; return true; }
+template<class _It, class _Pr> _CXX20C bool any_of(_It __first, _It __last, _Pr __p) { for (; __first != __last; ++__first) if (__p(*__first)) return true; return false; }
+template<class _It, class _Pr> _CXX20C bool none_of(_It __first, _It __last, _Pr __p) { for (; __first != __last; ++__first) if (__p(*__first)) return false; return true; }
+template<class _It, class _Fn> _CXX20C _Fn for_each(_It __first, _It __last, _Fn __f) { for (; __first != __last; ++__first) __f(*__first); return __f; }
+template<class _It, class _Size, class _Fn> _CXX20C _It for_each_n(_It __first, _Size __n, _Fn __f) { for (; __n > 0; --__n, (void)++__first) __f(*__first); return __first; }
+template<class _It, class _Tp> _CXX20C __iter_diff<_It> count(_It __first, _It __last, const _Tp &__v) { __iter_diff<_It> __n = 0; for (; __first != __last; ++__first) if (*__first == __v) ++__n; return __n; }
+template<class _It, class _Pr> _CXX20C __iter_diff<_It> count_if(_It __first, _It __last, _Pr __p) { __iter_diff<_It> __n = 0; for (; __first != __last; ++__first) if (__p(*__first)) ++__n; return __n; }
+template<class _It, class _Tp> _CXX20C _It find(_It __first, _It __last, const _Tp &__v) { for (; __first != __last; ++__first) if (*__first == __v) break; return __first; }
+template<class _It, class _Pr> _CXX20C _It find_if(_It __first, _It __last, _Pr __p) { for (; __first != __last; ++__first) if (__p(*__first)) break; return __first; }
+template<class _It, class _Pr> _CXX20C _It find_if_not(_It __first, _It __last, _Pr __p) { for (; __first != __last; ++__first) if (!__p(*__first)) break; return __first; }
+template<class _Ia, class _Ib, class _Pr> _CXX20C _Ia find_first_of(_Ia __first, _Ia __last, _Ib __b, _Ib __endb, _Pr __p)
+{
+    for (; __first != __last; ++__first) for (_Ib __i = __b; __i != __endb; ++__i) if (__p(*__first, *__i)) return __first;
+    return __first;
+}
+template<class _Ia, class _Ib> _CXX20C _Ia find_first_of(_Ia __first, _Ia __last, _Ib __b, _Ib __endb) { return std::find_first_of(__first, __last, __b, __endb, __equal()); }
+template<class _It, class _Pr> _CXX20C _It adjacent_find(_It __first, _It __last, _Pr __p)
+{
+    if (__first == __last) return __last;
+    for (_It __i = __first; ++__i != __last; __first = __i) if (__p(*__first, *__i)) return __first;
+    return __last;
+}
+template<class _It> _CXX20C _It adjacent_find(_It __first, _It __last) { return std::adjacent_find(__first, __last, __equal()); }
+template<class _Ia, class _Ib, class _Pr> _CXX20C _Ia search(_Ia __first, _Ia __last, _Ib __b, _Ib __endb, _Pr __p)
+{
+    for (;; ++__first) {
+        _Ia __i = __first;
+        for (_Ib __j = __b; ; ++__i, (void)++__j) {
+            if (__j == __endb) return __first;
+            if (__i == __last) return __last;
+            if (!__p(*__i, *__j)) break;
+        }
+    }
+}
+template<class _Ia, class _Ib> _CXX20C _Ia search(_Ia __first, _Ia __last, _Ib __b, _Ib __endb) { return std::search(__first, __last, __b, __endb, __equal()); }
+template<class _It, class _Search> _CXX20C _It search(_It __first, _It __last, const _Search &__s) { return __s(__first, __last).first; }
+template<class _It, class _Size, class _Tp, class _Pr> _CXX20C _It search_n(_It __first, _It __last, _Size __n, const _Tp &__v, _Pr __p)
+{
+    if (__n <= 0) return __first;
+    for (; __first != __last; ++__first) {
+        if (!__p(*__first, __v)) continue;
+        _It __start = __first;
+        for (_Size __k = 1; ; ++__k) {
+            if (__k == __n) return __start;
+            if (++__first == __last) return __last;
+            if (!__p(*__first, __v)) break;
+        }
+    }
+    return __last;
+}
+template<class _It, class _Size, class _Tp> _CXX20C _It search_n(_It __first, _It __last, _Size __n, const _Tp &__v) { return std::search_n(__first, __last, __n, __v, __equal()); }
+template<class _Ia, class _Ib, class _Pr> _CXX20C _Ia find_end(_Ia __first, _Ia __last, _Ib __b, _Ib __endb, _Pr __p)
+{
+    if (__b == __endb) return __last;
+    _Ia __found = __last;
+    for (;; ++__first) {
+        __first = std::search<_Ia, _Ib, _Pr &>(__first, __last, __b, __endb, __p);
+        if (__first == __last) return __found;
+        __found = __first;
+    }
+}
+template<class _Ia, class _Ib> _CXX20C _Ia find_end(_Ia __first, _Ia __last, _Ib __b, _Ib __endb) { return std::find_end(__first, __last, __b, __endb, __equal()); }
+
+/* ------------------------------------------------------------------ copying with a choice, changing */
+template<class _In, class _Out, class _Pr> _CXX20C _Out copy_if(_In __first, _In __last, _Out __to, _Pr __p) { for (; __first != __last; ++__first) if (__p(*__first)) { *__to = *__first; ++__to; } return __to; }
+template<class _In, class _Out, class _Fn> _CXX20C _Out transform(_In __first, _In __last, _Out __to, _Fn __f) { for (; __first != __last; ++__first, (void)++__to) *__to = __f(*__first); return __to; }
+template<class _Ia, class _Ib, class _Out, class _Fn> _CXX20C _Out transform(_Ia __a, _Ia __enda, _Ib __b, _Out __to, _Fn __f) { for (; __a != __enda; ++__a, (void)++__b, (void)++__to) *__to = __f(*__a, *__b); return __to; }
+template<class _It, class _Fn> _CXX20C void generate(_It __first, _It __last, _Fn __f) { for (; __first != __last; ++__first) *__first = __f(); }
+template<class _It, class _Size, class _Fn> _CXX20C _It generate_n(_It __first, _Size __n, _Fn __f) { for (; __n > 0; --__n, (void)++__first) *__first = __f(); return __first; }
+template<class _It, class _Tp> _CXX20C void replace(_It __first, _It __last, const _Tp &__old, const _Tp &__new) { for (; __first != __last; ++__first) if (*__first == __old) *__first = __new; }
+template<class _It, class _Pr, class _Tp> _CXX20C void replace_if(_It __first, _It __last, _Pr __p, const _Tp &__new) { for (; __first != __last; ++__first) if (__p(*__first)) *__first = __new; }
+template<class _In, class _Out, class _Tp> _CXX20C _Out replace_copy(_In __first, _In __last, _Out __to, const _Tp &__old, const _Tp &__new)
+{
+    for (; __first != __last; ++__first, (void)++__to) { if (*__first == __old) *__to = __new; else *__to = *__first; }
+    return __to;
+}
+template<class _In, class _Out, class _Pr, class _Tp> _CXX20C _Out replace_copy_if(_In __first, _In __last, _Out __to, _Pr __p, const _Tp &__new)
+{
+    for (; __first != __last; ++__first, (void)++__to) { if (__p(*__first)) *__to = __new; else *__to = *__first; }
+    return __to;
+}
+template<class _It, class _Pr> _CXX20C _It remove_if(_It __first, _It __last, _Pr __p)
+{
+    while (__first != __last && !__p(*__first)) ++__first;
+    if (__first == __last) return __first;
+    for (_It __i = __first; ++__i != __last; ) if (!__p(*__i)) { *__first = std::move(*__i); ++__first; }
+    return __first;
+}
+template<class _It, class _Tp> _CXX20C _It remove(_It __first, _It __last, const _Tp &__v)
+{
+    while (__first != __last && !(*__first == __v)) ++__first;
+    if (__first == __last) return __first;
+    for (_It __i = __first; ++__i != __last; ) if (!(*__i == __v)) { *__first = std::move(*__i); ++__first; }
+    return __first;
+}
+template<class _In, class _Out, class _Tp> _CXX20C _Out remove_copy(_In __first, _In __last, _Out __to, const _Tp &__v) { for (; __first != __last; ++__first) if (!(*__first == __v)) { *__to = *__first; ++__to; } return __to; }
+template<class _In, class _Out, class _Pr> _CXX20C _Out remove_copy_if(_In __first, _In __last, _Out __to, _Pr __p) { for (; __first != __last; ++__first) if (!__p(*__first)) { *__to = *__first; ++__to; } return __to; }
+template<class _It, class _Pr> _CXX20C _It unique(_It __first, _It __last, _Pr __p)
+{
+    __first = std::adjacent_find<_It, _Pr &>(__first, __last, __p);
+    if (__first == __last) return __last;
+    _It __i = __first;
+    for (++__i; ++__i != __last; ) if (!__p(*__first, *__i)) *++__first = std::move(*__i);
+    return ++__first;
+}
+template<class _It> _CXX20C _It unique(_It __first, _It __last) { return std::unique(__first, __last, __equal()); }
+template<class _In, class _Out, class _Pr> _CXX20C _Out unique_copy(_In __first, _In __last, _Out __to, _Pr __p)
+{
+    if (__first == __last) return __to;
+    if constexpr (__iter_is<_In, forward_iterator_tag>) {
+        *__to = *__first;
+        for (_In __i = __first; ++__i != __last; ) if (!__p(*__first, *__i)) { __first = __i; *++__to = *__first; }
+    } else {
+        __iter_val<_In> __v = *__first;
+        *__to = __v;
+        while (++__first != __last) if (!__p(__v, *__first)) { __v = *__first; *++__to = __v; }
+    }
+    return ++__to;
+}
+template<class _In, class _Out> _CXX20C _Out unique_copy(_In __first, _In __last, _Out __to) { return std::unique_copy(__first, __last, __to, __equal()); }
+template<class _It> _CXX20C void reverse(_It __first, _It __last) { std::__reverse(std::__base(__first), std::__base(__last)); }
+template<class _In, class _Out> _CXX20C _Out reverse_copy(_In __first, _In __last, _Out __to) { for (; __first != __last; ++__to) *__to = *--__last; return __to; }
+template<class _It> _CXX20C _It rotate(_It __first, _It __mid, _It __last) { return std::__rotate(__first, __mid, __last); }
+template<class _In, class _Out> _CXX20C _Out rotate_copy(_In __first, _In __mid, _In __last, _Out __to) { return std::copy(__first, __mid, std::copy(__mid, __last, __to)); }
+#ifdef _CXX20
+template<class _It> constexpr _It shift_left(_It __first, _It __last, __iter_diff<_It> __n)
+{
+    if (__n <= 0) return __last;
+    _It __m = __first;
+    if constexpr (__iter_is<_It, random_access_iterator_tag>) { if (__n >= __last - __first) return __first; __m += __n; }
+    else for (; __n > 0; --__n, (void)++__m) if (__m == __last) return __first;
+    return std::move(__m, __last, __first);
+}
+template<class _It> constexpr _It shift_right(_It __first, _It __last, __iter_diff<_It> __n)
+{
+    if (__n <= 0) return __first;
+    if constexpr (__iter_is<_It, bidirectional_iterator_tag>) {
+        _It __m = __last;
+        for (; __n > 0; --__n, (void)--__m) if (__m == __first) return __last;
+        return std::move_backward(__first, __m, __last);
+    } else {
+        __iter_diff<_It> __len = std::distance(__first, __last);
+        if (__n >= __len) return __last;
+        return std::rotate(__first, std::next(__first, __len - __n), __last);
+    }
+}
+#endif
+template<class _It, class _Gen> void shuffle(_It __first, _It __last, _Gen &&__g)
+{
+    if (__first == __last) return;
+    for (_It __i = __first + 1; __i != __last; ++__i) std::iter_swap(__i, __first + static_cast<__iter_diff<_It>>(std::__rand_upto(__g, static_cast<unsigned long>(__i - __first))));
+}
+template<class _In, class _Out, class _Dist, class _Gen> _Out sample(_In __first, _In __last, _Out __to, _Dist __n, _Gen &&__g)
+{
+    if constexpr (__iter_is<_In, forward_iterator_tag>) {
+        unsigned long __left = std::distance(__first, __last), __want = __n < 0 ? 0 : __n;
+        if (__want > __left) __want = __left;
+        for (; __want; ++__first, (void)--__left) if (std::__rand_upto(__g, __left - 1) < __want) { *__to = *__first; ++__to; --__want; }
+        return __to;
+    } else {
+        _Dist __k = 0;
+        for (; __first != __last && __k < __n; ++__first, (void)++__k) __to[__k] = *__first;
+        for (unsigned long __seen = __k; __first != __last; ++__first) { const unsigned long __i = std::__rand_upto(__g, __seen++); if (__i < static_cast<unsigned long>(__n)) __to[__i] = *__first; }
+        return __to + __k;
+    }
+}
+
+/* ------------------------------------------------------------------ two groups */
+template<class _It, class _Pr> _CXX20C bool is_partitioned(_It __first, _It __last, _Pr __p)
+{
+    while (__first != __last && __p(*__first)) ++__first;
+    for (; __first != __last; ++__first) if (__p(*__first)) return false;
+    return true;
+}
+template<class _It, class _Pr> _CXX20C _It partition(_It __first, _It __last, _Pr __p)
+{
+    if constexpr (__iter_is<_It, bidirectional_iterator_tag>) {
+        for (;; ++__first) {
+            for (;; ++__first) { if (__first == __last) return __first; if (!__p(*__first)) break; }
+            do if (__first == --__last) return __first; while (!__p(*__last));
+            std::iter_swap(__first, __last);
+        }
+    } else {
+        while (__first != __last && __p(*__first)) ++__first;
+        if (__first == __last) return __first;
+        for (_It __i = __first; ++__i != __last; ) if (__p(*__i)) { std::iter_swap(__first, __i); ++__first; }
+        return __first;
+    }
+}
+template<class _In, class _Oa, class _Ob, class _Pr> _CXX20C pair<_Oa, _Ob> partition_copy(_In __first, _In __last, _Oa __yes, _Ob __no, _Pr __p)
+{
+    for (; __first != __last; ++__first) { if (__p(*__first)) { *__yes = *__first; ++__yes; } else { *__no = *__first; ++__no; } }
+    return pair<_Oa, _Ob>(__yes, __no);
+}
+template<class _It, class _Pr> _It __stable_partition(_It __first, _It __last, __iter_diff<_It> __n, _Pr &__p, __temp_room<__iter_val<_It>> &__room)
+{
+    if (__n == 1) { if (__p(*__first)) ++__first; return __first; }
+    if (__n <= __room.__size()) {
+        _It __to = __first;
+        __room.__clear();
+        for (; __first != __last; ++__first) { if (__p(*__first)) { if (__to != __first) *__to = std::move(*__first); ++__to; } else __room.__add(std::move(*__first)); }
+        std::__move(__room.begin(), __room.end(), __to);
+        return __to;
+    }
+    _It __mid = std::next(__first, __n / 2);
+    _It __a = std::__stable_partition(__first, __mid, __n / 2, __p, __room);
+    _It __b = std::__stable_partition(__mid, __last, __n - __n / 2, __p, __room);
+    return std::__rotate(__a, __mid, __b);
+}
+template<class _It, class _Pr> _It stable_partition(_It __first, _It __last, _Pr __p)
+{
+    while (__first != __last && __p(*__first)) ++__first;
+    if (__first == __last) return __first;
+    const __iter_diff<_It> __n = std::distance(__first, __last);
+    __temp_room<__iter_val<_It>> __room(__n);
+    return std::__stable_partition(__first, __last, __n, __p, __room);
+}
+template<class _It, class _Pr> _CXX20C _It partition_point(_It __first, _It __last, _Pr __p)
+{
+    __iter_diff<_It> __n = std::distance(__first, __last);
+    while (__n > 0) {
+        const __iter_diff<_It> __half = __n / 2;
+        _It __m = std::next(__first, __half);
+        if (__p(*__m)) { __first = ++__m; __n -= __half + 1; }
+        else __n = __half;
+    }
+    return __first;
+}
+
+/* ------------------------------------------------------------------ sorting */
+template<class _It, class _Cmp> _CXX20C void sort(_It __first, _It __last, _Cmp __c) { std::__sort(std::__base(__first), std::__base(__last), __c); }
+template<class _It> _CXX20C void sort(_It __first, _It __last) { __less __c; std::__sort(std::__base(__first), std::__base(__last), __c); }
+template<class _It, class _Cmp> void stable_sort(_It __first, _It __last, _Cmp __c)
+{
+    const __iter_diff<_It> __n = __last - __first;
+    if (__n < 2) return;
+    __temp_room<__iter_val<_It>> __room(__n <= 12 ? 0 : (__n + 1) / 2);
+    std::__stable_sort(std::__base(__first), std::__base(__last), __n, __room, __c);
+}
+template<class _It> void stable_sort(_It __first, _It __last) { std::stable_sort(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C void partial_sort(_It __first, _It __mid, _It __last, _Cmp __c) { std::__partial_sort(std::__base(__first), std::__base(__mid), std::__base(__last), __c); }
+template<class _It> _CXX20C void partial_sort(_It __first, _It __mid, _It __last) { std::partial_sort(__first, __mid, __last, __less()); }
+template<class _In, class _Out, class _Cmp> _CXX20C _Out partial_sort_copy(_In __first, _In __last, _Out __to, _Out __end, _Cmp __c)
+{
+    if (__to == __end) return __to;
+    _Out __i = __to;
+    for (; __first != __last && __i != __end; ++__first, (void)++__i) *__i = *__first;
+    std::__make_heap(__to, __i, __c);
+    for (; __first != __last; ++__first) if (__c(*__first, *__to)) { __iter_val<_Out> __v(*__first); std::__heap_down(__to, __iter_diff<_Out>(0), __i - __to, std::move(__v), __c); }
+    std::__sort_heap(__to, __i, __c);
+    return __i;
+}
+template<class _In, class _Out> _CXX20C _Out partial_sort_copy(_In __first, _In __last, _Out __to, _Out __end) { return std::partial_sort_copy(__first, __last, __to, __end, __less()); }
+template<class _It, class _Cmp> _CXX20C void nth_element(_It __first, _It __nth, _It __last, _Cmp __c) { std::__nth_element(std::__base(__first), std::__base(__nth), std::__base(__last), __c); }
+template<class _It> _CXX20C void nth_element(_It __first, _It __nth, _It __last) { std::nth_element(__first, __nth, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C _It is_sorted_until(_It __first, _It __last, _Cmp __c)
+{
+    if (__first == __last) return __last;
+    for (_It __i = __first; ++__i != __last; __first = __i) if (__c(*__i, *__first)) return __i;
+    return __last;
+}
+template<class _It> _CXX20C _It is_sorted_until(_It __first, _It __last) { return std::is_sorted_until(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C bool is_sorted(_It __first, _It __last, _Cmp __c) { return std::is_sorted_until<_It, _Cmp &>(__first, __last, __c) == __last; }
+template<class _It> _CXX20C bool is_sorted(_It __first, _It __last) { return std::is_sorted_until(__first, __last, __less()) == __last; }
+
+/* ------------------------------------------------------------------ in sorted ranges */
+template<class _It, class _Tp, class _Cmp> _CXX20C _It lower_bound(_It __first, _It __last, const _Tp &__v, _Cmp __c) { return std::__lower(__first, __last, __v, __c); }
+template<class _It, class _Tp> _CXX20C _It lower_bound(_It __first, _It __last, const _Tp &__v) { __less __c; return std::__lower(__first, __last, __v, __c); }
+template<class _It, class _Tp, class _Cmp> _CXX20C _It upper_bound(_It __first, _It __last, const _Tp &__v, _Cmp __c) { return std::__upper(__first, __last, __v, __c); }
+template<class _It, class _Tp> _CXX20C _It upper_bound(_It __first, _It __last, const _Tp &__v) { __less __c; return std::__upper(__first, __last, __v, __c); }
+template<class _It, class _Tp, class _Cmp> _CXX20C bool binary_search(_It __first, _It __last, const _Tp &__v, _Cmp __c) { __first = std::__lower(__first, __last, __v, __c); return __first != __last && !__c(__v, *__first); }
+template<class _It, class _Tp> _CXX20C bool binary_search(_It __first, _It __last, const _Tp &__v) { return std::binary_search(__first, __last, __v, __less()); }
+template<class _It, class _Tp, class _Cmp> _CXX20C pair<_It, _It> equal_range(_It __first, _It __last, const _Tp &__v, _Cmp __c) { __first = std::__lower(__first, __last, __v, __c); return pair<_It, _It>(__first, std::__upper(__first, __last, __v, __c)); }
+template<class _It, class _Tp> _CXX20C pair<_It, _It> equal_range(_It __first, _It __last, const _Tp &__v) { return std::equal_range(__first, __last, __v, __less()); }
+
+template<class _Ia, class _Ib, class _Out, class _Cmp> _CXX20C _Out merge(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to, _Cmp __c) { return std::__merge(__a, __enda, __b, __endb, __to, __c); }
+template<class _Ia, class _Ib, class _Out> _CXX20C _Out merge(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to) { __less __c; return std::__merge(__a, __enda, __b, __endb, __to, __c); }
+template<class _It, class _Cmp> void inplace_merge(_It __first, _It __mid, _It __last, _Cmp __c)
+{
+    if (__first == __mid || __mid == __last) return;
+    const __iter_diff<_It> __na = std::distance(__first, __mid), __nb = std::distance(__mid, __last);
+    __temp_room<__iter_val<_It>> __room(__na < __nb ? __na : __nb);
+    std::__merge_in(__first, __mid, __last, __na, __nb, __room, __c);
+}
+template<class _It> void inplace_merge(_It __first, _It __mid, _It __last) { std::inplace_merge(__first, __mid, __last, __less()); }
+
+template<class _Ia, class _Ib, class _Cmp> _CXX20C bool includes(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Cmp __c)
+{
+    for (; __b != __endb; ++__a) {
+        if (__a == __enda || __c(*__b, *__a)) return false;
+        if (!__c(*__a, *__b)) ++__b;
+    }
+    return true;
+}
+template<class _Ia, class _Ib> _CXX20C bool includes(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb) { return std::includes(__a, __enda, __b, __endb, __less()); }
+template<class _Ia, class _Ib, class _Out, class _Cmp> _CXX20C _Out set_union(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to, _Cmp __c)
+{
+    for (; __a != __enda && __b != __endb; ++__to) {
+        if (__c(*__a, *__b)) { *__to = *__a; ++__a; }
+        else if (__c(*__b, *__a)) { *__to = *__b; ++__b; }
+        else { *__to = *__a; ++__a; ++__b; }
+    }
+    return std::copy(__b, __endb, std::copy(__a, __enda, __to));
+}
+template<class _Ia, class _Ib, class _Out> _CXX20C _Out set_union(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to) { return std::set_union(__a, __enda, __b, __endb, __to, __less()); }
+template<class _Ia, class _Ib, class _Out, class _Cmp> _CXX20C _Out set_intersection(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to, _Cmp __c)
+{
+    while (__a != __enda && __b != __endb) {
+        if (__c(*__a, *__b)) ++__a;
+        else if (__c(*__b, *__a)) ++__b;
+        else { *__to = *__a; ++__to; ++__a; ++__b; }
+    }
+    return __to;
+}
+template<class _Ia, class _Ib, class _Out> _CXX20C _Out set_intersection(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to) { return std::set_intersection(__a, __enda, __b, __endb, __to, __less()); }
+template<class _Ia, class _Ib, class _Out, class _Cmp> _CXX20C _Out set_difference(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to, _Cmp __c)
+{
+    while (__a != __enda && __b != __endb) {
+        if (__c(*__a, *__b)) { *__to = *__a; ++__to; ++__a; }
+        else if (__c(*__b, *__a)) ++__b;
+        else { ++__a; ++__b; }
+    }
+    return std::copy(__a, __enda, __to);
+}
+template<class _Ia, class _Ib, class _Out> _CXX20C _Out set_difference(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to) { return std::set_difference(__a, __enda, __b, __endb, __to, __less()); }
+template<class _Ia, class _Ib, class _Out, class _Cmp> _CXX20C _Out set_symmetric_difference(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to, _Cmp __c)
+{
+    while (__a != __enda && __b != __endb) {
+        if (__c(*__a, *__b)) { *__to = *__a; ++__to; ++__a; }
+        else if (__c(*__b, *__a)) { *__to = *__b; ++__to; ++__b; }
+        else { ++__a; ++__b; }
+    }
+    return std::copy(__b, __endb, std::copy(__a, __enda, __to));
+}
+template<class _Ia, class _Ib, class _Out> _CXX20C _Out set_symmetric_difference(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Out __to) { return std::set_symmetric_difference(__a, __enda, __b, __endb, __to, __less()); }
+
+/* ------------------------------------------------------------------ heaps */
+template<class _It, class _Cmp> _CXX20C void push_heap(_It __first, _It __last, _Cmp __c) { std::__push_heap(std::__base(__first), std::__base(__last), __c); }
+template<class _It> _CXX20C void push_heap(_It __first, _It __last) { std::push_heap(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C void pop_heap(_It __first, _It __last, _Cmp __c) { std::__pop_heap(std::__base(__first), std::__base(__last), __c); }
+template<class _It> _CXX20C void pop_heap(_It __first, _It __last) { std::pop_heap(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C void make_heap(_It __first, _It __last, _Cmp __c) { std::__make_heap(std::__base(__first), std::__base(__last), __c); }
+template<class _It> _CXX20C void make_heap(_It __first, _It __last) { std::make_heap(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C void sort_heap(_It __first, _It __last, _Cmp __c) { std::__sort_heap(std::__base(__first), std::__base(__last), __c); }
+template<class _It> _CXX20C void sort_heap(_It __first, _It __last) { std::sort_heap(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C _It is_heap_until(_It __first, _It __last, _Cmp __c)
+{
+    const __iter_diff<_It> __n = __last - __first;
+    for (__iter_diff<_It> __i = 1; __i < __n; ++__i) if (__c(__first[(__i - 1) / 2], __first[__i])) return __first + __i;
+    return __last;
+}
+template<class _It> _CXX20C _It is_heap_until(_It __first, _It __last) { return std::is_heap_until(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C bool is_heap(_It __first, _It __last, _Cmp __c) { return std::is_heap_until<_It, _Cmp &>(__first, __last, __c) == __last; }
+template<class _It> _CXX20C bool is_heap(_It __first, _It __last) { return std::is_heap_until(__first, __last, __less()) == __last; }
+
+/* ------------------------------------------------------------------ the smallest and the biggest */
+template<class _It, class _Cmp> constexpr _It min_element(_It __first, _It __last, _Cmp __c) { if (__first == __last) return __last; for (_It __i = __first; ++__i != __last; ) if (__c(*__i, *__first)) __first = __i; return __first; }
+template<class _It> constexpr _It min_element(_It __first, _It __last) { return std::min_element(__first, __last, __less()); }
+template<class _It, class _Cmp> constexpr _It max_element(_It __first, _It __last, _Cmp __c) { if (__first == __last) return __last; for (_It __i = __first; ++__i != __last; ) if (__c(*__first, *__i)) __first = __i; return __first; }
+template<class _It> constexpr _It max_element(_It __first, _It __last) { return std::max_element(__first, __last, __less()); }
+template<class _It, class _Cmp> constexpr pair<_It, _It> minmax_element(_It __first, _It __last, _Cmp __c)
+{
+    pair<_It, _It> __r(__first, __first);
+    if (__first == __last) return __r;
+    while (++__first != __last) {
+        /* two at a time: three comparisons for them */
+        _It __i = __first;
+        if (++__first == __last) { if (__c(*__i, *__r.first)) __r.first = __i; else if (!__c(*__i, *__r.second)) __r.second = __i; break; }
+        if (__c(*__first, *__i)) { if (__c(*__first, *__r.first)) __r.first = __first; if (!__c(*__i, *__r.second)) __r.second = __i; }
+        else { if (__c(*__i, *__r.first)) __r.first = __i; if (!__c(*__first, *__r.second)) __r.second = __first; }
+    }
+    return __r;
+}
+template<class _It> constexpr pair<_It, _It> minmax_element(_It __first, _It __last) { return std::minmax_element(__first, __last, __less()); }
+template<class _Tp, class _Cmp> constexpr _Tp min(initializer_list<_Tp> __l, _Cmp __c) { return *std::min_element<const _Tp *, _Cmp &>(__l.begin(), __l.end(), __c); }
+template<class _Tp> constexpr _Tp min(initializer_list<_Tp> __l) { return *std::min_element(__l.begin(), __l.end(), __less()); }
+template<class _Tp, class _Cmp> constexpr _Tp max(initializer_list<_Tp> __l, _Cmp __c) { return *std::max_element<const _Tp *, _Cmp &>(__l.begin(), __l.end(), __c); }
+template<class _Tp> constexpr _Tp max(initializer_list<_Tp> __l) { return *std::max_element(__l.begin(), __l.end(), __less()); }
+template<class _Tp, class _Cmp> constexpr pair<const _Tp &, const _Tp &> minmax(const _Tp &__a, const _Tp &__b, _Cmp __c) { return __c(__b, __a) ? pair<const _Tp &, const _Tp &>(__b, __a) : pair<const _Tp &, const _Tp &>(__a, __b); }
+template<class _Tp> constexpr pair<const _Tp &, const _Tp &> minmax(const _Tp &__a, const _Tp &__b) { return std::minmax(__a, __b, __less()); }
+template<class _Tp, class _Cmp> constexpr pair<_Tp, _Tp> minmax(initializer_list<_Tp> __l, _Cmp __c) { pair<const _Tp *, const _Tp *> __r = std::minmax_element<const _Tp *, _Cmp &>(__l.begin(), __l.end(), __c); return pair<_Tp, _Tp>(*__r.first, *__r.second); }
+template<class _Tp> constexpr pair<_Tp, _Tp> minmax(initializer_list<_Tp> __l) { return std::minmax(__l, __less()); }
+template<class _Tp, class _Cmp> constexpr const _Tp &clamp(const _Tp &__v, const _Tp &__lo, const _Tp &__hi, _Cmp __c) { return __c(__v, __lo) ? __lo : __c(__hi, __v) ? __hi : __v; }
+template<class _Tp> constexpr const _Tp &clamp(const _Tp &__v, const _Tp &__lo, const _Tp &__hi) { return __v < __lo ? __lo : __hi < __v ? __hi : __v; }
+
+/* ------------------------------------------------------------------ orders of the same elements */
+template<class _Ia, class _Ib, class _Pr> _CXX20C bool __same_elements(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Pr &__p)
+{
+    for (; __a != __enda && __b != __endb && __p(*__a, *__b); ++__a) ++__b;
+    if (std::distance(__a, __enda) != std::distance(__b, __endb)) return false;
+    for (_Ia __i = __a; __i != __enda; ++__i) {
+        _Ia __j = __a;
+        while (__j != __i && !__p(*__j, *__i)) ++__j;
+        if (__j != __i) continue;               /* this value was counted before */
+        size_t __n = 0;
+        for (_Ib __k = __b; __k != __endb; ++__k) if (__p(*__i, *__k)) ++__n;
+        if (!__n) return false;
+        for (__j = __i; __j != __enda; ++__j) if (__p(*__i, *__j)) { if (!__n) return false; --__n; }
+        if (__n) return false;
+    }
+    return true;
+}
+template<class _Ia, class _Ib, class _Pr, enable_if_t<!__iter_is<_Pr, input_iterator_tag>, int> = 0> _CXX20C bool is_permutation(_Ia __a, _Ia __enda, _Ib __b, _Pr __p) { return std::__same_elements(__a, __enda, __b, std::next(__b, std::distance(__a, __enda)), __p); }
+template<class _Ia, class _Ib> _CXX20C bool is_permutation(_Ia __a, _Ia __enda, _Ib __b) { __equal __p; return std::__same_elements(__a, __enda, __b, std::next(__b, std::distance(__a, __enda)), __p); }
+template<class _Ia, class _Ib, class _Pr> _CXX20C bool is_permutation(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb, _Pr __p) { return std::__same_elements(__a, __enda, __b, __endb, __p); }
+template<class _Ia, class _Ib, enable_if_t<__iter_is<_Ib, input_iterator_tag>, int> = 0> _CXX20C bool is_permutation(_Ia __a, _Ia __enda, _Ib __b, _Ib __endb) { __equal __p; return std::__same_elements(__a, __enda, __b, __endb, __p); }
+template<class _It, class _Cmp> _CXX20C bool next_permutation(_It __first, _It __last, _Cmp __c)
+{
+    if (__first == __last) return false;
+    _It __i = __last;
+    if (__first == --__i) return false;
+    for (;;) {
+        _It __behind = __i;
+        if (__c(*--__i, *__behind)) {
+            _It __j = __last;
+            while (!__c(*__i, *--__j)) {}
+            std::iter_swap(__i, __j);
+            std::reverse(__behind, __last);
+            return true;
+        }
+        if (__i == __first) { std::reverse(__first, __last); return false; }
+    }
+}
+template<class _It> _CXX20C bool next_permutation(_It __first, _It __last) { return std::next_permutation(__first, __last, __less()); }
+template<class _It, class _Cmp> _CXX20C bool prev_permutation(_It __first, _It __last, _Cmp __c)
+{
+    if (__first == __last) return false;
+    _It __i = __last;
+    if (__first == --__i) return false;
+    for (;;) {
+        _It __behind = __i;
+        if (__c(*__behind, *--__i)) {
+            _It __j = __last;
+            while (!__c(*--__j, *__i)) {}
+            std::iter_swap(__i, __j);
+            std::reverse(__behind, __last);
+            return true;
+        }
+        if (__i == __first) { std::reverse(__first, __last); return false; }
+    }
+}
+template<class _It> _CXX20C bool prev_permutation(_It __first, _It __last) { return std::prev_permutation(__first, __last, __less()); }
+
+}
+
+#ifdef _CXX_CONCEPTS
+#include <cxx/rangealgo.h>
+#endif
+
+#endif

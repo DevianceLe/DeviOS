@@ -1,0 +1,31 @@
+/* <initializer_list> -- the array behind { a, b, c } (DeviOS's C++ library)
+ * The compiler makes these objects itself: it fills in the two members in this order. */
+#ifndef _CXX_INITIALIZER_LIST
+#define _CXX_INITIALIZER_LIST
+
+#include <cxx/config.h>
+
+namespace std {
+
+template<class _Ep> class initializer_list {
+    const _Ep *_M_array;
+    size_t _M_len;
+    constexpr initializer_list(const _Ep *__a, size_t __n) noexcept : _M_array(__a), _M_len(__n) {}
+public:
+    using value_type = _Ep;
+    using reference = const _Ep &;
+    using const_reference = const _Ep &;
+    using size_type = size_t;
+    using iterator = const _Ep *;
+    using const_iterator = const _Ep *;
+    constexpr initializer_list() noexcept : _M_array(nullptr), _M_len(0) {}
+    constexpr size_t size() const noexcept { return _M_len; }
+    constexpr const _Ep *begin() const noexcept { return _M_array; }
+    constexpr const _Ep *end() const noexcept { return _M_array + _M_len; }
+};
+template<class _Ep> constexpr const _Ep *begin(initializer_list<_Ep> __l) noexcept { return __l.begin(); }
+template<class _Ep> constexpr const _Ep *end(initializer_list<_Ep> __l) noexcept { return __l.end(); }
+
+}
+
+#endif

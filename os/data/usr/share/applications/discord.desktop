@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+Comment=Talk, write and call: Discord's own app
+Exec=/usr/bin/dv-discord %u
+Icon=/var/lib/devios/discord/discord.png
+Categories=Network;Chat;InstantMessaging;
+MimeType=x-scheme-handler/discord;
+X-DeviOS-Fence=1
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=relaunch

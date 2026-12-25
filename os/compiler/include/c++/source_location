@@ -1,0 +1,33 @@
+/* <source_location> -- the place a function was called from (DeviOS's C++ library; no column) */
+#ifndef _CXX_SOURCE_LOCATION
+#define _CXX_SOURCE_LOCATION
+
+#include <cxx/config.h>
+#ifdef _CXX20
+#include <stdint.h>
+
+namespace std {
+
+class source_location {
+    const char *_M_file = "", *_M_function = "";
+    unsigned _M_line = 0;
+public:
+    /* the default values are worked out where current() is called, or where a default argument with it is used */
+#ifdef __cpp_consteval
+    consteval
+#else
+    constexpr
+#endif
+    static source_location current(const char *__file = __builtin_FILE(), const char *__function = __builtin_FUNCTION(), unsigned __line = __builtin_LINE()) noexcept
+    { source_location __l; __l._M_file = __file; __l._M_function = __function; __l._M_line = __line; return __l; }
+    constexpr source_location() noexcept = default;
+    constexpr uint_least32_t line() const noexcept { return _M_line; }
+    constexpr uint_least32_t column() const noexcept { return 0; }
+    constexpr const char *file_name() const noexcept { return _M_file; }
+    constexpr const char *function_name() const noexcept { return _M_function; }
+};
+
+}
+#endif
+
+#endif

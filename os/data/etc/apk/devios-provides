@@ -1,0 +1,37 @@
+# /etc/apk/devios-provides -- names in Alpine's catalog that DeviOS's own
+# packages provide.  `apk` never fetches these: a dependency on one is met.
+# One name per line; a DeviOS package that adds a provide adds its line here.
+# (python3 is not here: Alpine's python3 3.14 installs beside DeviOS's 3.15,
+# and only its clashing names, such as /usr/bin/python3, are skipped.)
+
+# the shell and the base commands
+busybox
+busybox-binsh
+busybox-suid
+busybox-openrc
+busybox-mdev-openrc
+/bin/sh
+cmd:sh
+bash
+cmd:bash
+/bin/bash
+
+# the root layout, keys, release file, package manager and services
+alpine-baselayout
+alpine-baselayout-data
+alpine-release
+alpine-keys
+apk-tools
+openrc
+ifupdown-ng
+
+# certificates (data-ca)
+ca-certificates
+ca-certificates-bundle
+
+# DeviOS's own static musl and its headers (the lib-musl)
+musl-dev
+
+# DeviOS's git
+git
+cmd:git

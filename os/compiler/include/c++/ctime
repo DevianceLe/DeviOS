@@ -1,0 +1,14 @@
+/* <ctime> -- the calendar and the clock, the C way (DeviOS's C++ library) */
+#ifndef _CXX_CTIME
+#define _CXX_CTIME
+
+#include <time.h>
+#include <cxx/config.h>
+
+namespace std {
+using ::clock_t; using ::time_t; using ::tm; using ::timespec; using ::clock; using ::difftime; using ::mktime;
+using ::time; using ::asctime; using ::ctime; using ::gmtime; using ::localtime; using ::strftime;
+using ::timespec_get;
+}
+
+#endif

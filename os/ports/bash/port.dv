@@ -1,0 +1,151 @@
+# ports/bash/port.dv -- DeviOS: GNU bash 5.3 with its 20 official patches, built by the
+# OS itself (its cc, as, ld, ar) against the staged musl.  Included by ports/ports.dv after musl.
+# Result: /usr/bin/bash (package base-shell, pkg/base-shell.pkg).
+# Configure's part is ports/bash/config.h + buildconf.h (mkconfig.py from bash's config.h.in and
+# config.table), version.h, pathnames.h, pipesize.h; the generators run here; GNU's patches go in
+# with ports/bash/dvpatch.c, compiled here.  (ports/bash/bash.dv is the PC test build's recipe.)
+BASH_V = 5.3
+BASH_SHA = 0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba
+BASH_TGZ = $(PORTS_DL)/bash-$(BASH_V).tar.gz
+BASH_SRC = build/ports/bash-$(BASH_V)
+BASH_PATCHES = bash53-001 bash53-002 bash53-003 bash53-004 bash53-005 bash53-006 bash53-007 bash53-008 \
+          bash53-009 bash53-010 bash53-011 bash53-012 bash53-013 bash53-014 bash53-015 bash53-016 \
+          bash53-017 bash53-018 bash53-019 bash53-020
+BASH_HAVE = $(if $(wildcard $(BASH_TGZ)),$(wildcard $(PORTS_DL)/bash53-020))
+
+# bash's SYSTEM_FLAGS + LOCAL_DEFS + DEFS (dvmake passes words as they are: no shell quoting)
+BASH_DEFS = -DHAVE_CONFIG_H -DSHELL -DPROGRAM="bash" -DCONF_HOSTTYPE="x86_64" -DCONF_OSTYPE="linux-musl" \
+    -DCONF_MACHTYPE="x86_64-pc-linux-musl" -DCONF_VENDOR="pc" -DLOCALEDIR="/usr/share/locale" \
+    -DPACKAGE="bash" -DSYS_BASHRC="/etc/bash.bashrc"
+BASH_INCS = -I. -Iinclude -Ilib -Ibuiltins
+BASH_CFL = $(PORT_CFLAGS) $(PORT_SYSINC) $(BASH_DEFS) $(BASH_INCS)
+# lib/termcap without SYSTEM_FLAGS and -DSHELL (its Makefile.in); the generators with -DBUILDTOOL
+BASH_TFL = $(PORT_CFLAGS) $(PORT_SYSINC) -DHAVE_CONFIG_H $(BASH_INCS)
+BASH_GFL = $(BASH_CFL) -DBUILDTOOL
+
+# the sources (bash's Makefile.in and lib/*/Makefile.in; configure's choices: jobs.o, array.o,
+# siglist.o, mbschr.o; alloca.o for config.table's C_ALLOCA)
+BASH_TOP = shell eval y.tab general make_cmd print_cmd dispose_cmd execute_cmd variables copy_cmd error \
+      expr flags jobs subst hashcmd hashlib mailcheck trap input unwind_prot pathexp sig test version \
+      alias array arrayfunc assoc braces bracecomp bashhist bashline siglist list stringlib locale \
+      findcmd redir pcomplete pcomplib syntax xmalloc alloca
+BASH_DEFNAMES = alias bind break builtin caller cd colon command common declare echo enable eval \
+      evalfile evalstring exec exit fc fg_bg hash help history jobs kill let mapfile pushd read \
+      return set setattr shift source suspend test times trap type ulimit umask wait getopts shopt \
+      printf getopt bashgetopt complete
+BASH_DEFS_ONLY = $(filter-out common evalfile evalstring getopt bashgetopt,$(BASH_DEFNAMES))
+BASH_DEFSRC = alias bind break builtin caller cd colon command declare echo enable eval getopts exec exit fc \
+      fg_bg hash help history jobs kill let read return set setattr shift source suspend test times trap \
+      type ulimit umask wait reserved pushd shopt printf complete mapfile
+BASH_SH = clktck clock getenv oslib setlinebuf strnlen itos zread zwrite shtty shmatch eaccess netconn \
+     netopen timeval makepath pathcanon pathphys tmpfile stringlist stringvec spell shquote strtrans \
+     snprintf mailstat fmtulong fmtullong fmtumax zcatfd zmapfd winsize wcsdup fpurge zgetline mbscmp \
+     mbsncmp uconvert ufuncs casemod input_avail mbscasecmp fnxform unicode shmbchar strvis strscpy \
+     anonfile compat utf8 random gettimeofday timers wcsnwidth mbschr
+BASH_RL = readline vi_mode funmap keymaps parens search rltty complete bind isearch display signals util \
+     kill undo macro input callback terminal text nls misc colors parse-colors xmalloc xfree compat
+BASH_HIST = history histexpand histfile histsearch shell savestring mbutil xmalloc xfree
+BASH_GLOB = glob strmatch smatch xmbsrtowcs gmisc
+BASH_TCAP = termcap tparam
+BASH_LIBS = libbuiltins.a libglob.a libsh.a libreadline.a libhistory.a libtermcap.a libtilde.a
+
+step bash
+ifeq ($(BASH_HAVE),)
+echo bash: $(BASH_TGZ) or its patches (ports/sources.txt) are not there: skipped
+else
+need $(PORT_DVTAR) $(PORT_CC) $(PORT_LD) $(PORT_AR)
+mkdir build/ports
+# unpack (dvtar checks the SHA-256), then GNU's patches with dvpatch, built here
+for t in $(BASH_TGZ)
+    uptodate build/ports/bash.stamp $(t) ports/bash/port.dv
+    run $(PORT_DVTAR) -x -f $(t) --sha256 $(BASH_SHA) -C build/ports
+    mkdir $(addprefix $(BASH_SRC)/build/,. builtins sh readline history glob termcap tilde)
+    run $(PORT_CC) $(PORT_CFLAGS) $(PORT_SYSINC) -c ports/bash/dvpatch.c -o $(BASH_SRC)/build/dvpatch.o
+    run $(PORT_LD) -static $(PORT_CRT1) $(BASH_SRC)/build/dvpatch.o $(PORT_LIBC) $(PORT_CRTN) -o $(BASH_SRC)/build/dvpatch
+    chmod +x $(BASH_SRC)/build/dvpatch
+    run $(ROOT)/$(BASH_SRC)/build/dvpatch -d $(ROOT)/$(BASH_SRC) $(addprefix $(ROOT)/$(PORTS_DL)/,$(BASH_PATCHES))
+    # what configure would write
+    cp ports/bash/config.h $(BASH_SRC)/config.h
+    cp ports/bash/buildconf.h $(BASH_SRC)/buildconf.h
+    cp ports/bash/version.h $(BASH_SRC)/version.h
+    cp ports/bash/pathnames.h $(BASH_SRC)/pathnames.h
+    cp ports/bash/pipesize.h $(BASH_SRC)/builtins/pipesize.h
+    # the ckd_* macros without _Generic or __builtin_*_overflow (the OS cc has neither)
+    cp ports/bash/stdckdint.h $(BASH_SRC)/stdckdint.h
+    # the generators, compiled and run here: syntax.c, signames.h, builtins.c, builtext.h, builtins/*.c
+    cd $(BASH_SRC)
+    run $(PORT_CC) $(BASH_GFL) -c mksyntax.c -o build/mksyntax.o
+    run $(PORT_CC) $(BASH_GFL) -c support/mksignames.c -o build/mksignames.o
+    run $(PORT_CC) $(BASH_GFL) -c support/signames.c -o build/buildsignames.o
+    run $(PORT_CC) $(BASH_GFL) -c builtins/mkbuiltins.c -o build/mkbuiltins.o
+    run $(PORT_LD) -static $(PORT_CRT1) build/mksyntax.o $(PORT_LIBC) $(PORT_CRTN) -o build/mksyntax
+    run $(PORT_LD) -static $(PORT_CRT1) build/mksignames.o build/buildsignames.o $(PORT_LIBC) $(PORT_CRTN) -o build/mksignames
+    run $(PORT_LD) -static $(PORT_CRT1) build/mkbuiltins.o $(PORT_LIBC) $(PORT_CRTN) -o builtins/mkbuiltins
+    chmod +x build/mksyntax build/mksignames builtins/mkbuiltins
+    run $(ROOT)/$(BASH_SRC)/build/mksyntax -o syntax.c
+    run $(ROOT)/$(BASH_SRC)/build/mksignames signames.h
+    cd $(BASH_SRC)/builtins
+    run $(ROOT)/$(BASH_SRC)/builtins/mkbuiltins -externfile builtext.h -structfile builtins.c -noproduction -D . $(addsuffix .def,$(BASH_DEFSRC))
+    for d in $(BASH_DEFS_ONLY)
+        run $(ROOT)/$(BASH_SRC)/builtins/mkbuiltins -D . $(d).def
+    end
+    cd .
+    write build/ports/bash.stamp bash $(BASH_V) patched and generated
+end
+cd $(BASH_SRC)
+for f in $(filter-out alloca,$(BASH_TOP))
+    uptodate build/$(f).o $(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_CFL) -c $(f).c -o build/$(f).o
+end
+# bash's C alloca calls free() undeclared (pre-C99): the OS cc wants a declaration
+run $(PORT_CC) $(BASH_CFL) -include stdlib.h -c lib/malloc/alloca.c -o build/alloca.o
+for f in builtins $(BASH_DEFNAMES)
+    uptodate build/builtins/$(f).o builtins/$(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_CFL) -c builtins/$(f).c -o build/builtins/$(f).o
+end
+for f in $(BASH_SH)
+    uptodate build/sh/$(f).o lib/sh/$(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_CFL) -c lib/sh/$(f).c -o build/sh/$(f).o
+end
+for f in $(BASH_RL)
+    uptodate build/readline/$(f).o lib/readline/$(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_CFL) -c lib/readline/$(f).c -o build/readline/$(f).o
+end
+for f in $(BASH_HIST)
+    uptodate build/history/$(f).o lib/readline/$(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_CFL) -c lib/readline/$(f).c -o build/history/$(f).o
+end
+for f in $(BASH_GLOB)
+    uptodate build/glob/$(f).o lib/glob/$(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_CFL) -c lib/glob/$(f).c -o build/glob/$(f).o
+end
+for f in $(BASH_TCAP)
+    uptodate build/termcap/$(f).o lib/termcap/$(f).c ../bash.stamp
+    run $(PORT_CC) $(BASH_TFL) -c lib/termcap/$(f).c -o build/termcap/$(f).o
+end
+run $(PORT_CC) $(BASH_CFL) -c lib/tilde/tilde.c -o build/tilde/tilde.o
+rm build/libbuiltins.a build/libsh.a build/libreadline.a build/libhistory.a build/libglob.a build/libtermcap.a build/libtilde.a
+run $(PORT_AR) rcs build/libbuiltins.a $(addprefix build/builtins/,$(addsuffix .o,builtins $(BASH_DEFNAMES)))
+run $(PORT_AR) rcs build/libsh.a $(addprefix build/sh/,$(addsuffix .o,$(BASH_SH)))
+run $(PORT_AR) rcs build/libreadline.a $(addprefix build/readline/,$(addsuffix .o,$(BASH_RL)))
+run $(PORT_AR) rcs build/libhistory.a $(addprefix build/history/,$(addsuffix .o,$(BASH_HIST)))
+run $(PORT_AR) rcs build/libglob.a $(addprefix build/glob/,$(addsuffix .o,$(BASH_GLOB)))
+run $(PORT_AR) rcs build/libtermcap.a $(addprefix build/termcap/,$(addsuffix .o,$(BASH_TCAP)))
+run $(PORT_AR) rcs build/libtilde.a build/tilde/tilde.o
+run $(PORT_LD) -static $(PORT_CRT1) $(addprefix build/,$(addsuffix .o,$(BASH_TOP))) --start-group $(addprefix build/,$(BASH_LIBS)) $(PORT_LIBC) --end-group $(PORT_CRTN) -o bash
+chmod +x bash
+cd .
+cp $(BASH_SRC)/bash $(PORT_ROOT)/usr/bin/bash
+chmod +x $(PORT_ROOT)/usr/bin/bash
+output $(PORT_ROOT)/usr/bin/bash /usr/bin/bash
+endif
+
+step bash-check
+# the OS-built bash runs ports/bash/check.sh: pipes, redirection, subshells, functions, arrays,
+# $(...), floats in printf; it exits 1 on any wrong answer
+ifeq ($(BASH_HAVE),)
+echo bash-check: skipped (no bash)
+else
+run $(ROOT)/$(BASH_SRC)/bash --version
+run $(ROOT)/$(BASH_SRC)/bash $(ROOT)/ports/bash/check.sh
+endif

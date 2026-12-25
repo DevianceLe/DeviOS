@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Browser
+Comment=A web browser (HTTP and HTTPS)
+Exec=/usr/bin/dv-browser %U
+Icon=browser
+MimeType=x-scheme-handler/http;x-scheme-handler/https;
+X-DeviOS-Extensions=.html .htm
+Categories=Internet;
+X-DeviOS-Instance=window
+X-DeviOS-Restore=none
+X-DeviOS-Pinned=true

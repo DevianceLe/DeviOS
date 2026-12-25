@@ -1,0 +1,9 @@
+name     = mod-e1000
+kind     = module
+summary  = Intel 8254x Ethernet driver (QEMU's network card; module)
+section  = Drivers
+required = 1
+default  = 1
+depends  = core
+module   = e1000
+files    = /lib/modules/$(KABI_HASH)/e1000.ko=kernel/mod/e1000.ko

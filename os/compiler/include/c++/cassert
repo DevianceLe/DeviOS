@@ -1,0 +1,3 @@
+/* <cassert> -- assert(); may be included again with another NDEBUG (DeviOS's C++ library) */
+#include <assert.h>
+#include <cxx/config.h>

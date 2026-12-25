@@ -1,0 +1,17 @@
+# pkg/gl-test.pkg -- the OpenGL check program.
+# with the "3D test" app (dv-gltest): the same with clicks.
+# optional: only the PC can build glspin (gcc; it is a dynamic musl program), so a rebuild inside DeviOS leaves it out.
+name     = gl-test
+kind     = app
+summary  = 3D test: who draws 3D here, the Radeon or the processor, is the picture right, and how fast
+section  = Apps
+required = 0
+default  = 0
+optional = 1
+depends  = core alpine-base
+app      = gltest
+files    = $(if $(wildcard build/apps/glspin),/usr/bin/glspin=build/apps/glspin \
+           /usr/bin/dv-gltest=build/apps/dv-gltest \
+           /usr/share/applications/gltest.desktop=data/usr/share/applications/gltest.desktop \
+           /usr/share/icons/hicolor/48x48/apps/gltest.png=data/usr/share/icons/hicolor/48x48/apps/gltest.png \
+           /usr/share/icons/hicolor/128x128/apps/gltest.png=data/usr/share/icons/hicolor/128x128/apps/gltest.png)

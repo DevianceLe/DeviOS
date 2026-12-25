@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+Comment=Live picture from the webcam; take photos
+Exec=/usr/bin/dv-camera
+Icon=image
+Categories=Multimedia;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

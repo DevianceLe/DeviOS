@@ -1,0 +1,87 @@
+/* <fstream> -- streams for files (DeviOS's C++ library).
+ * The members of the buffer are in the runtime, for char and wchar_t (which stands in the file as UTF-8). */
+#ifndef _CXX_FSTREAM
+#define _CXX_FSTREAM
+
+#include <istream>
+
+namespace std {
+
+struct __file_conv;                                         /* wchar_t only: bytes that are not converted yet */
+template<class _Ch, class _Tr> class basic_filebuf : public basic_streambuf<_Ch, _Tr> {
+    int _M_fd;                                              /* -1: closed */
+    ios_base::openmode _M_mode;
+    _Ch *_M_buf;
+    streamsize _M_size;
+    bool _M_own, _M_writing;
+    _Ch _M_one[2];                                          /* the buffer when there is to be none */
+    __file_conv *_M_cv;
+    bool _M_write(const _Ch *, streamsize);
+    streamsize _M_read(_Ch *, streamsize);
+    bool _M_stop_reading();
+    bool _M_empty_out();
+    void _M_room();
+public:
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using int_type = typename _Tr::int_type;
+    using pos_type = typename _Tr::pos_type;
+    using off_type = typename _Tr::off_type;
+    basic_filebuf();
+    basic_filebuf(basic_filebuf &&);
+    basic_filebuf &operator=(basic_filebuf &&);
+    ~basic_filebuf() override;
+    void swap(basic_filebuf &);
+    bool is_open() const noexcept { return _M_fd >= 0; }
+    basic_filebuf *open(const char *, ios_base::openmode);
+    basic_filebuf *open(const string &__s, ios_base::openmode __m) { return open(__s.c_str(), __m); }
+    template<class _Pa, class = typename _Pa::__is_path> basic_filebuf *open(const _Pa &__p, ios_base::openmode __m) { return open(__p.c_str(), __m); }
+    basic_filebuf *close();
+    int __fd() const noexcept { return _M_fd; }
+protected:
+    int_type underflow() override;
+    int_type pbackfail(int_type = _Tr::eof()) override;
+    int_type overflow(int_type = _Tr::eof()) override;
+    streamsize xsgetn(_Ch *, streamsize) override;
+    streamsize xsputn(const _Ch *, streamsize) override;
+    streamsize showmanyc() override;
+    basic_streambuf<_Ch, _Tr> *setbuf(_Ch *, streamsize) override;
+    pos_type seekoff(off_type, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out) override;
+    pos_type seekpos(pos_type, ios_base::openmode = ios_base::in | ios_base::out) override;
+    int sync() override;
+};
+template<class _Ch, class _Tr> void swap(basic_filebuf<_Ch, _Tr> &__a, basic_filebuf<_Ch, _Tr> &__b) { __a.swap(__b); }
+
+#define _CXX_FSTREAM_CLASS(__name, __base, __always, __usual) \
+template<class _Ch, class _Tr> class __name : public __base<_Ch, _Tr> { \
+    basic_filebuf<_Ch, _Tr> _M_b; \
+public: \
+    using char_type = _Ch; \
+    using traits_type = _Tr; \
+    using int_type = typename _Tr::int_type; \
+    using pos_type = typename _Tr::pos_type; \
+    using off_type = typename _Tr::off_type; \
+    __name() { this->init(&_M_b); } \
+    explicit __name(const char *__s, ios_base::openmode __m = __usual) { this->init(&_M_b); open(__s, __m); } \
+    explicit __name(const string &__s, ios_base::openmode __m = __usual) { this->init(&_M_b); open(__s.c_str(), __m); } \
+    template<class _Pa, class = typename _Pa::__is_path> explicit __name(const _Pa &__p, ios_base::openmode __m = __usual) { this->init(&_M_b); open(__p.c_str(), __m); } \
+    __name(__name &&__o) : __base<_Ch, _Tr>(static_cast<__base<_Ch, _Tr> &&>(__o)), _M_b(static_cast<basic_filebuf<_Ch, _Tr> &&>(__o._M_b)) { this->set_rdbuf(&_M_b); } \
+    __name &operator=(__name &&__o) { __base<_Ch, _Tr>::operator=(static_cast<__base<_Ch, _Tr> &&>(__o)); _M_b = static_cast<basic_filebuf<_Ch, _Tr> &&>(__o._M_b); return *this; } \
+    ~__name() override {} \
+    void swap(__name &__o) { __base<_Ch, _Tr>::swap(__o); _M_b.swap(__o._M_b); } \
+    basic_filebuf<_Ch, _Tr> *rdbuf() const { return const_cast<basic_filebuf<_Ch, _Tr> *>(&_M_b); } \
+    bool is_open() const { return _M_b.is_open(); } \
+    void open(const char *__s, ios_base::openmode __m = __usual) { if (_M_b.open(__s, __m | __always)) this->clear(); else this->setstate(ios_base::failbit); } \
+    void open(const string &__s, ios_base::openmode __m = __usual) { open(__s.c_str(), __m); } \
+    template<class _Pa, class = typename _Pa::__is_path> void open(const _Pa &__p, ios_base::openmode __m = __usual) { open(__p.c_str(), __m); } \
+    void close() { if (!_M_b.close()) this->setstate(ios_base::failbit); } \
+}; \
+template<class _Ch, class _Tr> void swap(__name<_Ch, _Tr> &__a, __name<_Ch, _Tr> &__b) { __a.swap(__b); }
+_CXX_FSTREAM_CLASS(basic_ifstream, basic_istream, ios_base::in, ios_base::in)
+_CXX_FSTREAM_CLASS(basic_ofstream, basic_ostream, ios_base::out, ios_base::out)
+_CXX_FSTREAM_CLASS(basic_fstream, basic_iostream, 0, ios_base::in | ios_base::out)
+#undef _CXX_FSTREAM_CLASS
+
+}
+
+#endif

@@ -1,0 +1,13 @@
+# pkg/devtools.pkg -- a package of DeviOS
+name     = devtools
+kind     = program
+summary  = The C and C++ compiler, assembler and linker, and their headers
+section  = Commands
+default  = 1
+depends  = core
+files    = /usr/bin/cc=compiler/cc64.bin $(if $(AS_SRCS),/usr/bin/as=compiler/as.bin) \
+           $(if $(LD_SRCS),/usr/bin/ld=compiler/ld.bin) \
+           $(foreach h,$(if $(wildcard compiler/include/*.h),$(wildcard compiler/include/*.h),compiler/stdint.h),/usr/lib/cc/include/$(notdir $(h))=$(h)) \
+           /compiler/stdint.h=compiler/stdint.h /hello.c=compiler/hello.c \
+           $(if $(filter 1,$(CXXRT)),$(if $(wildcard build/cxxrt/libcxx.a),/usr/bin/c++=build/cxxrt/c++ /usr/lib/cc/libcxx.a=build/cxxrt/libcxx.a \
+           $(foreach h,$(CXX_HDRS),/usr/lib/cc/include/$(subst compiler/include/,,$(h))=$(h))))

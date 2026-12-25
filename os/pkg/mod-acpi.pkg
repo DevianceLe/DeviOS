@@ -1,0 +1,12 @@
+# pkg/mod-acpi.pkg -- the machine's power as a module (kernel/addons/power/acpi_mod.c: switching off, the safe shutdown
+# with its screen, the power button, the power daemon's device; the core's side is kernel/devhook.c). A new version is
+# swapped in while it runs (modlive.h).
+name     = mod-acpi
+kind     = module
+summary  = Power: switching off, the power button, the power plans' kernel side (updated while it runs)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = acpi
+files    = /lib/modules/$(KABI_HASH)/acpi.ko=kernel/mod/acpi.ko

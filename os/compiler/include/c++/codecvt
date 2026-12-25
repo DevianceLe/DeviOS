@@ -1,0 +1,22 @@
+/* <codecvt> -- UTF-8 as a facet of its own (old, but many programs use it; DeviOS's C++ library).
+ * The two marks (consume_header, generate_header) and the upper limit are not there. */
+#ifndef _CXX_CODECVT
+#define _CXX_CODECVT
+
+#include <locale>
+
+namespace std {
+
+template<class _Wc> using __utf8_base = codecvt<_Wc, char, mbstate_t>;
+/* wchar_t and char32_t: one unit is one character; char16_t: UTF-16 */
+template<class _Wc> class codecvt_utf8 : public __utf8_base<_Wc> { public: explicit codecvt_utf8(size_t __r = 0) : __utf8_base<_Wc>(__r) {} ~codecvt_utf8() override {} };
+template<class _Wc> class codecvt_utf8_utf16 : public codecvt<char16_t, char, mbstate_t> {
+    static_assert(is_same_v<_Wc, char16_t>, "codecvt_utf8_utf16 is there for char16_t only");
+public:
+    explicit codecvt_utf8_utf16(size_t __r = 0) : codecvt<char16_t, char, mbstate_t>(__r) {}
+    ~codecvt_utf8_utf16() override {}
+};
+
+}
+
+#endif

@@ -1,0 +1,385 @@
+/* <vector> -- an array that grows (DeviOS's C++ library) */
+#ifndef _CXX_VECTOR
+#define _CXX_VECTOR
+
+#include <limits>
+#include <tuple>
+#include <cxx/alloc.h>
+
+namespace std {
+
+template<class _Tp, class _Al = allocator<_Tp>> class vector {
+    static_assert(is_same_v<remove_cv_t<_Tp>, _Tp>, "std::vector needs elements that are not const or volatile");
+    using _At = allocator_traits<_Al>;
+    static_assert(is_same_v<typename _At::value_type, _Tp>, "std::vector's allocator must be one for its elements");
+    static_assert(is_same_v<typename _At::pointer, _Tp *>, "this library's containers need allocators with plain pointers");
+    struct _Impl : _Al {
+        _Tp *_M_first, *_M_last, *_M_end;
+        _CXX20C _Impl() noexcept(is_nothrow_default_constructible_v<_Al>) : _Al(), _M_first(nullptr), _M_last(nullptr), _M_end(nullptr) {}
+        _CXX20C explicit _Impl(const _Al &__a) noexcept : _Al(__a), _M_first(nullptr), _M_last(nullptr), _M_end(nullptr) {}
+        _CXX20C explicit _Impl(_Al &&__a) noexcept : _Al(static_cast<_Al &&>(__a)), _M_first(nullptr), _M_last(nullptr), _M_end(nullptr) {}
+        _CXX20C ~_Impl() { if (_M_first) _At::deallocate(*this, _M_first, _M_end - _M_first); }
+    } _M_i;
+    _CXX20C _Al &_M_al() noexcept { return _M_i; }
+    _CXX20C void _M_take(vector &__v) noexcept { _M_i._M_first = __v._M_i._M_first; _M_i._M_last = __v._M_i._M_last; _M_i._M_end = __v._M_i._M_end; __v._M_i._M_first = __v._M_i._M_last = __v._M_i._M_end = nullptr; }
+    _CXX20C void _M_room(size_t __n)                         /* memory for __n elements; the vector has none yet */
+    {
+        if (__n > max_size()) std::__throw_length_error("std::vector: too many elements");
+        if (__n) { _M_i._M_first = _M_i._M_last = _At::allocate(_M_i, __n); _M_i._M_end = _M_i._M_first + __n; }
+    }
+    _CXX20C size_t _M_grown(size_t __more) const
+    {
+        const size_t __n = size();
+        if (max_size() - __n < __more) std::__throw_length_error("std::vector: too many elements");
+        const size_t __c = __n + (__n > __more ? __n : __more);
+        return __c < __n || __c > max_size() ? max_size() : __c;
+    }
+    _CXX20C void _M_replace_all(_Tp *__first, _Tp *__last, _Tp *__end) noexcept
+    {
+        std::__destroy_a(_M_i._M_first, _M_i._M_last, _M_al());
+        if (_M_i._M_first) _At::deallocate(_M_i, _M_i._M_first, _M_i._M_end - _M_i._M_first);
+        _M_i._M_first = __first; _M_i._M_last = __last; _M_i._M_end = __end;
+    }
+    _CXX20C void _M_move_to(size_t __cap)                    /* the elements go to memory for __cap */
+    {
+        __mem_guard<_Al> __m(_M_al(), __cap);
+        _Tp *__p = __m.__get(), *__e = std::__move_house(_M_i._M_first, _M_i._M_last, __p, _M_al());
+        __m.__release();
+        _M_replace_all(__p, __e, __p + __cap);
+    }
+    template<class... _Args> _CXX20C void _M_grow_emplace(size_t __at, _Args &&...__args)      /* one more at __at, in new memory */
+    {
+        const size_t __cap = _M_grown(1);
+        __mem_guard<_Al> __m(_M_al(), __cap);
+        _Tp *__p = __m.__get(), *__new = __p + __at, *__cur = __new;
+        _At::construct(_M_i, __new, static_cast<_Args &&>(__args)...);
+        ++__cur;
+        __made_guard_a<_Tp, _Al> __g1(_M_al(), __new, __cur);
+        _Tp *__low = std::__move_house(_M_i._M_first, _M_i._M_first + __at, __p, _M_al());
+        __made_guard_a<_Tp, _Al> __g2(_M_al(), __p, __low);
+        _Tp *__e = std::__move_house(_M_i._M_first + __at, _M_i._M_last, __new + 1, _M_al());
+        __g2.__done();
+        __g1.__done();
+        __m.__release();
+        _M_replace_all(__p, __e, __p + __cap);
+    }
+    _CXX20C void _M_shift(_Tp *__p, size_t __n)              /* the elements from __p on (more than __n) go up by __n; there is room */
+    {
+        _Tp *__old = _M_i._M_last;
+        _M_i._M_last = std::__make_copies_a(std::make_move_iterator(__old - __n), std::make_move_iterator(__old), __old, _M_al());
+        std::__move_back(__p, __old - __n, __old);
+    }
+    template<class _It> _CXX20C void _M_insert_range(size_t __at, _It __first, _It __last, size_t __n)
+    {
+        if (!__n) return;
+        if (size_t(_M_i._M_end - _M_i._M_last) >= __n) {
+            _Tp *__p = _M_i._M_first + __at, *__old = _M_i._M_last;
+            const size_t __after = __old - __p;
+            if (__after > __n) {
+                _M_shift(__p, __n);
+                std::copy(__first, __last, __p);
+            } else {
+                _It __mid = __first;
+                std::advance(__mid, __after);
+                _M_i._M_last = std::__make_copies_a(__mid, __last, __old, _M_al());
+                _M_i._M_last = std::__make_copies_a(std::make_move_iterator(__p), std::make_move_iterator(__old), _M_i._M_last, _M_al());
+                std::copy(__first, __mid, __p);
+            }
+        } else {
+            const size_t __cap = _M_grown(__n);
+            __mem_guard<_Al> __m(_M_al(), __cap);
+            _Tp *__p = __m.__get(), *__new = __p + __at;
+            _Tp *__cur = std::__make_copies_a(__first, __last, __new, _M_al());
+            __made_guard_a<_Tp, _Al> __g1(_M_al(), __new, __cur);
+            _Tp *__low = std::__move_house(_M_i._M_first, _M_i._M_first + __at, __p, _M_al());
+            __made_guard_a<_Tp, _Al> __g2(_M_al(), __p, __low);
+            _Tp *__e = std::__move_house(_M_i._M_first + __at, _M_i._M_last, __cur, _M_al());
+            __g2.__done();
+            __g1.__done();
+            __m.__release();
+            _M_replace_all(__p, __e, __p + __cap);
+        }
+    }
+    template<class _It> _CXX20C void _M_assign_range(_It __first, _It __last, size_t __n)
+    {
+        if (__n > capacity()) {
+            if (__n > max_size()) std::__throw_length_error("std::vector: too many elements");
+            __mem_guard<_Al> __m(_M_al(), __n);
+            _Tp *__p = __m.__get(), *__e = std::__make_copies_a(__first, __last, __p, _M_al());
+            __m.__release();
+            _M_replace_all(__p, __e, __p + __n);
+        } else if (__n > size()) {
+            _It __mid = __first;
+            std::advance(__mid, size());
+            std::copy(__first, __mid, _M_i._M_first);
+            _M_i._M_last = std::__make_copies_a(__mid, __last, _M_i._M_last, _M_al());
+        } else _M_cut(std::__base(std::copy(__first, __last, _M_i._M_first)));
+    }
+    _CXX20C void _M_cut(_Tp *__p) noexcept { std::__destroy_a(__p, _M_i._M_last, _M_al()); _M_i._M_last = __p; }
+public:
+    using value_type = _Tp;
+    using allocator_type = _Al;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = _Tp &;
+    using const_reference = const _Tp &;
+    using pointer = _Tp *;
+    using const_pointer = const _Tp *;
+    using iterator = __wrap_iter<_Tp>;
+    using const_iterator = __wrap_iter<const _Tp>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+
+    vector() = default;
+    _CXX20C explicit vector(const _Al &__a) noexcept : _M_i(__a) {}
+    _CXX20C explicit vector(size_t __n, const _Al &__a = _Al()) : _M_i(__a) { _M_room(__n); _M_i._M_last = std::__make_n_a(_M_i._M_first, __n, _M_al()); }
+    _CXX20C vector(size_t __n, const _Tp &__v, const _Al &__a = _Al()) : _M_i(__a) { _M_room(__n); _M_i._M_last = std::__make_n_a(_M_i._M_first, __n, _M_al(), __v); }
+    template<class _It, __need_input<_It> = 0> _CXX20C vector(_It __first, _It __last, const _Al &__a = _Al()) : vector(__a)
+    {
+        if constexpr (__iter_is<_It, forward_iterator_tag>) { _M_room(std::distance(__first, __last)); _M_i._M_last = std::__make_copies_a(__first, __last, _M_i._M_first, _M_al()); }
+        else _M_fill_from(__first, __last);
+    }
+    _CXX20C vector(initializer_list<_Tp> __l, const _Al &__a = _Al()) : _M_i(__a) { _M_room(__l.size()); _M_i._M_last = std::__make_copies_a(__l.begin(), __l.end(), _M_i._M_first, _M_al()); }
+    _CXX20C vector(const vector &__v) : _M_i(_At::select_on_container_copy_construction(__v._M_i)) { _M_room(__v.size()); _M_i._M_last = std::__make_copies_a(static_cast<const _Tp *>(__v._M_i._M_first), static_cast<const _Tp *>(__v._M_i._M_last), _M_i._M_first, _M_al()); }
+    _CXX20C vector(vector &&__v) noexcept : _M_i(static_cast<_Al &&>(__v._M_i)) { _M_take(__v); }
+    _CXX20C vector(const vector &__v, const __same_type_t<_Al> &__a) : _M_i(__a) { _M_room(__v.size()); _M_i._M_last = std::__make_copies_a(static_cast<const _Tp *>(__v._M_i._M_first), static_cast<const _Tp *>(__v._M_i._M_last), _M_i._M_first, _M_al()); }
+    _CXX20C vector(vector &&__v, const __same_type_t<_Al> &__a) : _M_i(__a)
+    {
+        if (std::__alloc_same(__a, __v._M_al())) _M_take(__v);
+        else { _M_room(__v.size()); _M_i._M_last = std::__make_copies_a(std::make_move_iterator(__v._M_i._M_first), std::make_move_iterator(__v._M_i._M_last), _M_i._M_first, _M_al()); }
+    }
+    _CXX20C ~vector() { std::__destroy_a(_M_i._M_first, _M_i._M_last, _M_al()); }
+    _CXX20C vector &operator=(const vector &__v)
+    {
+        if (this != __builtin_addressof(__v)) {
+            if constexpr (_At::propagate_on_container_copy_assignment::value) {
+                if (!std::__alloc_same(_M_al(), const_cast<vector &>(__v)._M_al())) _M_replace_all(nullptr, nullptr, nullptr);
+                _M_al() = const_cast<vector &>(__v)._M_al();
+            }
+            _M_assign_range(static_cast<const _Tp *>(__v._M_i._M_first), static_cast<const _Tp *>(__v._M_i._M_last), __v.size());
+        }
+        return *this;
+    }
+    _CXX20C vector &operator=(vector &&__v) noexcept(_At::propagate_on_container_move_assignment::value || _At::is_always_equal::value)
+    {
+        if constexpr (!_At::propagate_on_container_move_assignment::value) {
+            if (!std::__alloc_same(_M_al(), __v._M_al())) { _M_assign_range(std::make_move_iterator(__v._M_i._M_first), std::make_move_iterator(__v._M_i._M_last), __v.size()); return *this; }
+        }
+        vector __old(_M_al());                               /* ends the old elements last: __v may be inside one of them */
+        __old._M_take(*this);
+        _M_take(__v);
+        if constexpr (_At::propagate_on_container_move_assignment::value) _M_al() = static_cast<_Al &&>(__v._M_al());
+        return *this;
+    }
+    _CXX20C vector &operator=(initializer_list<_Tp> __l) { _M_assign_range(__l.begin(), __l.end(), __l.size()); return *this; }
+    _CXX20C void assign(size_t __n, const _Tp &__v)
+    {
+        if (__n > capacity()) { vector __t(__n, __v, _M_al()); std::swap(_M_i._M_first, __t._M_i._M_first); std::swap(_M_i._M_last, __t._M_i._M_last); std::swap(_M_i._M_end, __t._M_i._M_end); }
+        else if (__n > size()) { std::__fill(_M_i._M_first, _M_i._M_last, __v); _M_i._M_last = std::__make_n_a(_M_i._M_last, __n - size(), _M_al(), __v); }
+        else _M_cut(std::fill_n(_M_i._M_first, __n, __v));
+    }
+    template<class _It, __need_input<_It> = 0> _CXX20C void assign(_It __first, _It __last)
+    {
+        if constexpr (__iter_is<_It, forward_iterator_tag>) _M_assign_range(__first, __last, std::distance(__first, __last));
+        else { _Tp *__p = _M_i._M_first; for (; __p != _M_i._M_last && __first != __last; ++__p, (void)++__first) *__p = *__first; if (__first == __last) _M_cut(__p); else _M_fill_from(__first, __last); }
+    }
+    _CXX20C void assign(initializer_list<_Tp> __l) { _M_assign_range(__l.begin(), __l.end(), __l.size()); }
+    _CXX20C _Al get_allocator() const noexcept { return _M_i; }
+
+    _CXX20C iterator begin() noexcept { return iterator(_M_i._M_first); }
+    _CXX20C const_iterator begin() const noexcept { return const_iterator(_M_i._M_first); }
+    _CXX20C iterator end() noexcept { return iterator(_M_i._M_last); }
+    _CXX20C const_iterator end() const noexcept { return const_iterator(_M_i._M_last); }
+    _CXX20C const_iterator cbegin() const noexcept { return const_iterator(_M_i._M_first); }
+    _CXX20C const_iterator cend() const noexcept { return const_iterator(_M_i._M_last); }
+    _CXX20C reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    _CXX20C const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    _CXX20C reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    _CXX20C const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    _CXX20C const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    _CXX20C const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+
+    _CXX20C size_t size() const noexcept { return size_t(_M_i._M_last - _M_i._M_first); }
+    _CXX20C size_t max_size() const noexcept { return _At::max_size(_M_i); }
+    _CXX20C size_t capacity() const noexcept { return size_t(_M_i._M_end - _M_i._M_first); }
+    [[nodiscard]] _CXX20C bool empty() const noexcept { return _M_i._M_first == _M_i._M_last; }
+    _CXX20C void reserve(size_t __n)
+    {
+        if (__n > max_size()) std::__throw_length_error("std::vector::reserve: too many elements");
+        if (__n > capacity()) _M_move_to(__n);
+    }
+    _CXX20C void shrink_to_fit() { if (size() < capacity()) { if (empty()) _M_replace_all(nullptr, nullptr, nullptr); else _M_move_to(size()); } }
+    _CXX20C void resize(size_t __n)
+    {
+        if (__n < size()) return _M_cut(_M_i._M_first + __n);
+        const size_t __more = __n - size();
+        if (size_t(_M_i._M_end - _M_i._M_last) < __more) {
+            const size_t __cap = _M_grown(__more);
+            __mem_guard<_Al> __m(_M_al(), __cap);
+            _Tp *__p = __m.__get(), *__new = __p + size();
+            _Tp *__cur = std::__make_n_a(__new, __more, _M_al());
+            __made_guard_a<_Tp, _Al> __g(_M_al(), __new, __cur);
+            std::__move_house(_M_i._M_first, _M_i._M_last, __p, _M_al());
+            __g.__done();
+            __m.__release();
+            _M_replace_all(__p, __cur, __p + __cap);
+        } else _M_i._M_last = std::__make_n_a(_M_i._M_last, __more, _M_al());
+    }
+    _CXX20C void resize(size_t __n, const _Tp &__v)
+    {
+        if (__n < size()) _M_cut(_M_i._M_first + __n);
+        else insert(end(), __n - size(), __v);
+    }
+
+    _CXX20C _Tp &operator[](size_t __n) noexcept { return _M_i._M_first[__n]; }
+    _CXX20C const _Tp &operator[](size_t __n) const noexcept { return _M_i._M_first[__n]; }
+    _CXX20C _Tp &at(size_t __n) { if (__n >= size()) std::__throw_out_of_range_at("std::vector::at", __n, size()); return _M_i._M_first[__n]; }
+    _CXX20C const _Tp &at(size_t __n) const { if (__n >= size()) std::__throw_out_of_range_at("std::vector::at", __n, size()); return _M_i._M_first[__n]; }
+    _CXX20C _Tp &front() noexcept { return *_M_i._M_first; }
+    _CXX20C const _Tp &front() const noexcept { return *_M_i._M_first; }
+    _CXX20C _Tp &back() noexcept { return _M_i._M_last[-1]; }
+    _CXX20C const _Tp &back() const noexcept { return _M_i._M_last[-1]; }
+    _CXX20C _Tp *data() noexcept { return _M_i._M_first; }
+    _CXX20C const _Tp *data() const noexcept { return _M_i._M_first; }
+
+    template<class... _Args> _CXX20C _Tp &emplace_back(_Args &&...__args)
+    {
+        if (_M_i._M_last != _M_i._M_end) { _At::construct(_M_i, _M_i._M_last, static_cast<_Args &&>(__args)...); ++_M_i._M_last; }
+        else _M_grow_emplace(size(), static_cast<_Args &&>(__args)...);
+        return _M_i._M_last[-1];
+    }
+    _CXX20C void push_back(const _Tp &__v)
+    {
+        if (_M_i._M_last != _M_i._M_end) { _At::construct(_M_i, _M_i._M_last, __v); ++_M_i._M_last; }
+        else _M_grow_emplace(size(), __v);
+    }
+    _CXX20C void push_back(_Tp &&__v)
+    {
+        if (_M_i._M_last != _M_i._M_end) { _At::construct(_M_i, _M_i._M_last, static_cast<_Tp &&>(__v)); ++_M_i._M_last; }
+        else _M_grow_emplace(size(), static_cast<_Tp &&>(__v));
+    }
+    _CXX20C void pop_back() noexcept { --_M_i._M_last; _At::destroy(_M_i, _M_i._M_last); }
+
+    template<class... _Args> _CXX20C iterator emplace(const_iterator __pos, _Args &&...__args)
+    {
+        const size_t __at = __pos.base() - _M_i._M_first;
+        if (_M_i._M_last == _M_i._M_end) _M_grow_emplace(__at, static_cast<_Args &&>(__args)...);
+        else if (__pos.base() == _M_i._M_last) { _At::construct(_M_i, _M_i._M_last, static_cast<_Args &&>(__args)...); ++_M_i._M_last; }
+        else {
+            _Tp __t(static_cast<_Args &&>(__args)...);       /* first: the arguments may be elements */
+            _Tp *__p = _M_i._M_first + __at;
+            _At::construct(_M_i, _M_i._M_last, std::move(_M_i._M_last[-1]));
+            ++_M_i._M_last;
+            std::__move_back(__p, _M_i._M_last - 2, _M_i._M_last - 1);
+            *__p = std::move(__t);
+        }
+        return iterator(_M_i._M_first + __at);
+    }
+    _CXX20C iterator insert(const_iterator __pos, const _Tp &__v) { return emplace(__pos, __v); }
+    _CXX20C iterator insert(const_iterator __pos, _Tp &&__v) { return emplace(__pos, static_cast<_Tp &&>(__v)); }
+    _CXX20C iterator insert(const_iterator __pos, size_t __n, const _Tp &__v)
+    {
+        const size_t __at = __pos.base() - _M_i._M_first;
+        if (!__n) return iterator(_M_i._M_first + __at);
+        if (size_t(_M_i._M_end - _M_i._M_last) >= __n) {
+            _Tp __t(__v);
+            _Tp *__p = _M_i._M_first + __at, *__old = _M_i._M_last;
+            const size_t __after = __old - __p;
+            if (__after > __n) { _M_shift(__p, __n); std::fill_n(__p, __n, __t); }
+            else {
+                _M_i._M_last = std::__make_n_a(__old, __n - __after, _M_al(), __t);
+                _M_i._M_last = std::__make_copies_a(std::make_move_iterator(__p), std::make_move_iterator(__old), _M_i._M_last, _M_al());
+                std::__fill(__p, __old, __t);
+            }
+        } else {
+            const size_t __cap = _M_grown(__n);
+            __mem_guard<_Al> __m(_M_al(), __cap);
+            _Tp *__p = __m.__get(), *__new = __p + __at;
+            _Tp *__cur = std::__make_n_a(__new, __n, _M_al(), __v);
+            __made_guard_a<_Tp, _Al> __g1(_M_al(), __new, __cur);
+            _Tp *__low = std::__move_house(_M_i._M_first, _M_i._M_first + __at, __p, _M_al());
+            __made_guard_a<_Tp, _Al> __g2(_M_al(), __p, __low);
+            _Tp *__e = std::__move_house(_M_i._M_first + __at, _M_i._M_last, __cur, _M_al());
+            __g2.__done();
+            __g1.__done();
+            __m.__release();
+            _M_replace_all(__p, __e, __p + __cap);
+        }
+        return iterator(_M_i._M_first + __at);
+    }
+    template<class _It, __need_input<_It> = 0> _CXX20C iterator insert(const_iterator __pos, _It __first, _It __last)
+    {
+        const size_t __at = __pos.base() - _M_i._M_first;
+        if constexpr (__iter_is<_It, forward_iterator_tag>) _M_insert_range(__at, __first, __last, std::distance(__first, __last));
+        else { vector __t(__first, __last, _M_al()); _M_insert_range(__at, std::make_move_iterator(__t._M_i._M_first), std::make_move_iterator(__t._M_i._M_last), __t.size()); }
+        return iterator(_M_i._M_first + __at);
+    }
+    _CXX20C iterator insert(const_iterator __pos, initializer_list<_Tp> __l) { return insert(__pos, __l.begin(), __l.end()); }
+    _CXX20C iterator erase(const_iterator __pos)
+    {
+        _Tp *__p = const_cast<_Tp *>(__pos.base());
+        std::__move(__p + 1, _M_i._M_last, __p);
+        pop_back();
+        return iterator(__p);
+    }
+    _CXX20C iterator erase(const_iterator __first, const_iterator __last)
+    {
+        _Tp *__p = const_cast<_Tp *>(__first.base());
+        if (__first != __last) _M_cut(std::__move(const_cast<_Tp *>(__last.base()), _M_i._M_last, __p));
+        return iterator(__p);
+    }
+    _CXX20C void clear() noexcept { _M_cut(_M_i._M_first); }
+    _CXX20C void swap(vector &__v) noexcept
+    {
+        std::swap(_M_i._M_first, __v._M_i._M_first);
+        std::swap(_M_i._M_last, __v._M_i._M_last);
+        std::swap(_M_i._M_end, __v._M_i._M_end);
+        std::__alloc_swap(_M_al(), __v._M_al());
+    }
+#ifdef _CXX23
+    template<class _Rg> _CXX20C void append_range(_Rg &&__r) { for (auto &&__e : __r) emplace_back(static_cast<decltype(__e) &&>(__e)); }
+#endif
+private:
+    template<class _It> _CXX20C void _M_fill_from(_It __first, _It __last) { for (; __first != __last; ++__first) emplace_back(*__first); }
+};
+template<class _It, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> vector(_It, _It, _Al = _Al()) -> vector<__iter_val<_It>, _Al>;
+
+template<class _Tp, class _Al> _CXX20C bool operator==(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b) { return __a.size() == __b.size() && std::__equal_to(__a.data(), __a.data() + __a.size(), __b.data()); }
+#ifdef _CXX_SPACESHIP
+template<class _Tp, class _Al> constexpr __synth3_t<_Tp> operator<=>(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b)
+{ return std::lexicographical_compare_three_way(__a.begin(), __a.end(), __b.begin(), __b.end(), std::__synth3way); }
+#else
+template<class _Tp, class _Al> bool operator<(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b) { return std::lexicographical_compare(__a.begin(), __a.end(), __b.begin(), __b.end()); }
+template<class _Tp, class _Al> bool operator!=(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b) { return !(__a == __b); }
+template<class _Tp, class _Al> bool operator>(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b) { return __b < __a; }
+template<class _Tp, class _Al> bool operator<=(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b) { return !(__b < __a); }
+template<class _Tp, class _Al> bool operator>=(const vector<_Tp, _Al> &__a, const vector<_Tp, _Al> &__b) { return !(__a < __b); }
+#endif
+template<class _Tp, class _Al> _CXX20C void swap(vector<_Tp, _Al> &__a, vector<_Tp, _Al> &__b) noexcept { __a.swap(__b); }
+
+}
+
+#include <cxx/bvector.h>
+
+#ifdef _CXX20
+namespace std {
+template<class _Tp, class _Al, class _Up> constexpr size_t erase(vector<_Tp, _Al> &__v, const _Up &__x)
+{
+    auto __to = __v.begin();
+    for (auto __i = __v.begin(); __i != __v.end(); ++__i) if (!(*__i == __x)) { if (__to != __i) *__to = std::move(*__i); ++__to; }
+    const size_t __n = __v.end() - __to;
+    __v.erase(__to, __v.end());
+    return __n;
+}
+template<class _Tp, class _Al, class _Pr> constexpr size_t erase_if(vector<_Tp, _Al> &__v, _Pr __p)
+{
+    auto __to = __v.begin();
+    for (auto __i = __v.begin(); __i != __v.end(); ++__i) if (!__p(*__i)) { if (__to != __i) *__to = std::move(*__i); ++__to; }
+    const size_t __n = __v.end() - __to;
+    __v.erase(__to, __v.end());
+    return __n;
+}
+}
+#endif
+
+#endif

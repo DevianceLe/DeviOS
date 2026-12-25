@@ -1,0 +1,13 @@
+# pkg/mod-update.pkg -- writing updates as a module (kernel/addons/update/update_mod.c: /dev/dvupdate, the
+# boot area, the kernel slots and the confirmation of a new core, the core swap; the core's side is kernel/updhook.c).
+# A new version takes over with the running one's data (modlive.h), 5 s after the update that brought it. A start whose
+# installed file does not load uses the copy Recovery keeps (kernel/module.c), so the next update can still come.
+name     = mod-update
+kind     = module
+summary  = Installing updates: the boot area, the kernel slots, the switch to a new core
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = update
+files    = /lib/modules/$(KABI_HASH)/update.ko=kernel/mod/update.ko

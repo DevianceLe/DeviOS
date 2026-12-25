@@ -1,0 +1,176 @@
+/* <mutex> -- locks (DeviOS's C++ library; they are the C library's) */
+#ifndef _CXX_MUTEX
+#define _CXX_MUTEX
+
+#include <chrono>
+#include <pthread.h>
+#include <system_error>
+#include <tuple>
+
+namespace std {
+
+/* how long to wait, in nanoseconds: at least 0, and what is too much for a long is "for ever" */
+template<class _Rp, class _Pd> constexpr long __wait_time(const chrono::duration<_Rp, _Pd> &__d)
+{
+    if (!(__d > __d.zero())) return 0;
+    if (chrono::duration<double>(__d).count() > 9e9) return numeric_limits<long>::max();
+    return chrono::ceil<chrono::nanoseconds>(__d).count();
+}
+/* in the runtime */
+bool __mutex_timed(pthread_mutex_t *, long);                /* false: the time is over */
+void __mutex_recursive(pthread_mutex_t *);
+
+class mutex {
+    pthread_mutex_t _M_m = PTHREAD_MUTEX_INITIALIZER;
+public:
+    typedef pthread_mutex_t *native_handle_type;
+    constexpr mutex() noexcept = default;
+    mutex(const mutex &) = delete;
+    mutex &operator=(const mutex &) = delete;
+    void lock() { if (const int __e = pthread_mutex_lock(&_M_m)) std::__throw_system_error(__e); }
+    bool try_lock() noexcept { return pthread_mutex_trylock(&_M_m) == 0; }
+    void unlock() { pthread_mutex_unlock(&_M_m); }
+    native_handle_type native_handle() noexcept { return &_M_m; }
+};
+/* the mutexes that can wait for a limited time; _Rec: the same thread may lock it again */
+template<bool _Rec> class __mutex_more {
+    pthread_mutex_t _M_m = PTHREAD_MUTEX_INITIALIZER;
+public:
+    typedef pthread_mutex_t *native_handle_type;
+    __mutex_more() { if constexpr (_Rec) std::__mutex_recursive(&_M_m); }
+    ~__mutex_more() { pthread_mutex_destroy(&_M_m); }
+    __mutex_more(const __mutex_more &) = delete;
+    __mutex_more &operator=(const __mutex_more &) = delete;
+    void lock() { if (const int __e = pthread_mutex_lock(&_M_m)) std::__throw_system_error(__e); }
+    bool try_lock() noexcept { return pthread_mutex_trylock(&_M_m) == 0; }
+    void unlock() { pthread_mutex_unlock(&_M_m); }
+    native_handle_type native_handle() noexcept { return &_M_m; }
+};
+class recursive_mutex : public __mutex_more<true> {};
+template<bool _Rec> class __mutex_timed_class : public __mutex_more<_Rec> {
+public:
+    template<class _Rp, class _Pd> bool try_lock_for(const chrono::duration<_Rp, _Pd> &__d) { return std::__mutex_timed(this->native_handle(), std::__wait_time(__d)); }
+    template<class _Ck, class _Du> bool try_lock_until(const chrono::time_point<_Ck, _Du> &__t)
+    {
+        for (;;) { const auto __n = _Ck::now(); if (try_lock_for(__t - __n)) return true; if (_Ck::now() >= __t) return false; }
+    }
+};
+class timed_mutex : public __mutex_timed_class<false> {};
+class recursive_timed_mutex : public __mutex_timed_class<true> {};
+
+struct defer_lock_t { explicit defer_lock_t() = default; };
+struct try_to_lock_t { explicit try_to_lock_t() = default; };
+struct adopt_lock_t { explicit adopt_lock_t() = default; };
+inline constexpr defer_lock_t defer_lock{};
+inline constexpr try_to_lock_t try_to_lock{};
+inline constexpr adopt_lock_t adopt_lock{};
+
+template<class _Mx> class lock_guard {
+    _Mx &_M_m;
+public:
+    using mutex_type = _Mx;
+    explicit lock_guard(_Mx &__m) : _M_m(__m) { __m.lock(); }
+    lock_guard(_Mx &__m, adopt_lock_t) noexcept : _M_m(__m) {}
+    ~lock_guard() { _M_m.unlock(); }
+    lock_guard(const lock_guard &) = delete;
+    lock_guard &operator=(const lock_guard &) = delete;
+};
+
+template<class _Mx> class unique_lock {
+    _Mx *_M_m;
+    bool _M_own;
+    void _M_may() const { if (!_M_m) std::__throw_system_error(1); if (_M_own) std::__throw_system_error(35); }     /* EPERM, EDEADLK */
+public:
+    using mutex_type = _Mx;
+    unique_lock() noexcept : _M_m(nullptr), _M_own(false) {}
+    explicit unique_lock(_Mx &__m) : _M_m(__builtin_addressof(__m)), _M_own(false) { __m.lock(); _M_own = true; }
+    unique_lock(_Mx &__m, defer_lock_t) noexcept : _M_m(__builtin_addressof(__m)), _M_own(false) {}
+    unique_lock(_Mx &__m, try_to_lock_t) : _M_m(__builtin_addressof(__m)), _M_own(__m.try_lock()) {}
+    unique_lock(_Mx &__m, adopt_lock_t) noexcept : _M_m(__builtin_addressof(__m)), _M_own(true) {}
+    template<class _Ck, class _Du> unique_lock(_Mx &__m, const chrono::time_point<_Ck, _Du> &__t) : _M_m(__builtin_addressof(__m)), _M_own(__m.try_lock_until(__t)) {}
+    template<class _Rp, class _Pd> unique_lock(_Mx &__m, const chrono::duration<_Rp, _Pd> &__d) : _M_m(__builtin_addressof(__m)), _M_own(__m.try_lock_for(__d)) {}
+    unique_lock(unique_lock &&__l) noexcept : _M_m(__l._M_m), _M_own(__l._M_own) { __l._M_m = nullptr; __l._M_own = false; }
+    unique_lock &operator=(unique_lock &&__l) noexcept { unique_lock(static_cast<unique_lock &&>(__l)).swap(*this); return *this; }
+    ~unique_lock() { if (_M_own) _M_m->unlock(); }
+    void lock() { _M_may(); _M_m->lock(); _M_own = true; }
+    bool try_lock() { _M_may(); return _M_own = _M_m->try_lock(); }
+    template<class _Rp, class _Pd> bool try_lock_for(const chrono::duration<_Rp, _Pd> &__d) { _M_may(); return _M_own = _M_m->try_lock_for(__d); }
+    template<class _Ck, class _Du> bool try_lock_until(const chrono::time_point<_Ck, _Du> &__t) { _M_may(); return _M_own = _M_m->try_lock_until(__t); }
+    void unlock() { if (!_M_own) std::__throw_system_error(1); _M_m->unlock(); _M_own = false; }
+    void swap(unique_lock &__l) noexcept { _Mx *__m = _M_m; _M_m = __l._M_m; __l._M_m = __m; const bool __o = _M_own; _M_own = __l._M_own; __l._M_own = __o; }
+    _Mx *release() noexcept { _Mx *__m = _M_m; _M_m = nullptr; _M_own = false; return __m; }
+    bool owns_lock() const noexcept { return _M_own; }
+    explicit operator bool() const noexcept { return _M_own; }
+    _Mx *mutex() const noexcept { return _M_m; }
+};
+template<class _Mx> void swap(unique_lock<_Mx> &__a, unique_lock<_Mx> &__b) noexcept { __a.swap(__b); }
+
+/* ------------------------------------------------------------------ several at once, without a deadlock */
+struct __any_lock { void *__m; void (*__lock)(void *); bool (*__try)(void *); void (*__unlock)(void *); };
+template<class _Lk> struct __lock_calls {
+    static void __lock(void *__p) { static_cast<_Lk *>(__p)->lock(); }
+    static bool __try(void *__p) { return static_cast<_Lk *>(__p)->try_lock(); }
+    static void __unlock(void *__p) { static_cast<_Lk *>(__p)->unlock(); }
+};
+void __lock_all(const __any_lock *, int);                   /* in the runtime */
+int __try_lock_all(const __any_lock *, int);                /* -1: all locked; else which one was not to be had */
+template<class _L1, class _L2, class... _Ls> void lock(_L1 &__a, _L2 &__b, _Ls &...__c)
+{
+    const __any_lock __all[] = {{__builtin_addressof(__a), &__lock_calls<_L1>::__lock, &__lock_calls<_L1>::__try, &__lock_calls<_L1>::__unlock}, {__builtin_addressof(__b), &__lock_calls<_L2>::__lock, &__lock_calls<_L2>::__try, &__lock_calls<_L2>::__unlock},
+        {__builtin_addressof(__c), &__lock_calls<_Ls>::__lock, &__lock_calls<_Ls>::__try, &__lock_calls<_Ls>::__unlock}...};
+    std::__lock_all(__all, 2 + sizeof...(_Ls));
+}
+template<class _L1, class _L2, class... _Ls> int try_lock(_L1 &__a, _L2 &__b, _Ls &...__c)
+{
+    const __any_lock __all[] = {{__builtin_addressof(__a), &__lock_calls<_L1>::__lock, &__lock_calls<_L1>::__try, &__lock_calls<_L1>::__unlock}, {__builtin_addressof(__b), &__lock_calls<_L2>::__lock, &__lock_calls<_L2>::__try, &__lock_calls<_L2>::__unlock},
+        {__builtin_addressof(__c), &__lock_calls<_Ls>::__lock, &__lock_calls<_Ls>::__try, &__lock_calls<_Ls>::__unlock}...};
+    return std::__try_lock_all(__all, 2 + sizeof...(_Ls));
+}
+template<class... _Ms> class scoped_lock {
+    tuple<_Ms &...> _M_m;
+public:
+    explicit scoped_lock(_Ms &...__m) : _M_m(__m...) { std::lock(__m...); }
+    explicit scoped_lock(adopt_lock_t, _Ms &...__m) noexcept : _M_m(__m...) {}
+    ~scoped_lock() { std::apply([](_Ms &...__m) { (__m.unlock(), ...); }, _M_m); }
+    scoped_lock(const scoped_lock &) = delete;
+    scoped_lock &operator=(const scoped_lock &) = delete;
+};
+template<class _Mx> class scoped_lock<_Mx> {
+    _Mx &_M_m;
+public:
+    using mutex_type = _Mx;
+    explicit scoped_lock(_Mx &__m) : _M_m(__m) { __m.lock(); }
+    explicit scoped_lock(adopt_lock_t, _Mx &__m) noexcept : _M_m(__m) {}
+    ~scoped_lock() { _M_m.unlock(); }
+    scoped_lock(const scoped_lock &) = delete;
+    scoped_lock &operator=(const scoped_lock &) = delete;
+};
+template<> class scoped_lock<> {
+public:
+    explicit scoped_lock() {}
+    explicit scoped_lock(adopt_lock_t) noexcept {}
+    scoped_lock(const scoped_lock &) = delete;
+    scoped_lock &operator=(const scoped_lock &) = delete;
+};
+
+/* ------------------------------------------------------------------ only once in a program */
+struct once_flag {
+    int _M_s = 0;                                           /* 1: somebody is at it, 2: done */
+    constexpr once_flag() noexcept {}
+    once_flag(const once_flag &) = delete;
+    once_flag &operator=(const once_flag &) = delete;
+};
+bool __once_begin(int *);                                   /* true: do it, then say __once_end */
+void __once_end(int *, bool) noexcept;
+struct __once_doing { int *__s; bool __ok; ~__once_doing() { std::__once_end(__s, __ok); } };
+template<class _Fn, class... _Args> void call_once(once_flag &__f, _Fn &&__fn, _Args &&...__args)
+{
+    if (__atomic_load_n(&__f._M_s, __ATOMIC_ACQUIRE) == 2 || !std::__once_begin(&__f._M_s)) return;
+    __once_doing __d{&__f._M_s, false};
+    std::__invoke(static_cast<_Fn &&>(__fn), static_cast<_Args &&>(__args)...);
+    __d.__ok = true;
+}
+
+}
+
+#endif

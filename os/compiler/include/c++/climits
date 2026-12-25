@@ -1,0 +1,8 @@
+/* <climits> -- the limits of the integers (DeviOS's C++ library) */
+#ifndef _CXX_CLIMITS
+#define _CXX_CLIMITS
+
+#include <limits.h>
+#include <cxx/config.h>
+
+#endif

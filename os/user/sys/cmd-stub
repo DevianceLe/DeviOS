@@ -1,0 +1,2 @@
+#!/usr/bin/dvsys
+# One of dvsys's commands: the name of this file says which (user/sys/cmds.h).  mk/lead-kcmd.mk copies it once per command.

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Comment=The Unix terminal, with a shell and the system's commands
+Exec=/usr/bin/dv-term
+Categories=System;
+X-DeviOS-Builtin=terminal
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=state

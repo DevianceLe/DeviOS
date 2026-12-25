@@ -1,0 +1,17 @@
+/* <iostream> -- cin, cout, cerr, clog (DeviOS's C++ library) */
+#ifndef _CXX_IOSTREAM
+#define _CXX_IOSTREAM
+
+#include <istream>
+
+namespace std {
+
+extern istream cin;
+extern ostream cout, cerr, clog;
+extern wistream wcin;
+extern wostream wcout, wcerr, wclog;
+static ios_base::Init __ios_init;
+
+}
+
+#endif

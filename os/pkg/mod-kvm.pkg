@@ -1,0 +1,11 @@
+# pkg/mod-kvm.pkg -- a package of DeviOS (docs/packages.md): /dev/kvm (kernel/addons/kvm, docs/kvm.md).  Nothing loads it by itself: Virtual Machines does
+# (modload kvm) when it starts a machine.  On a processor without VT-x or SVM it says so and stays out.
+name     = mod-kvm
+kind     = module
+summary  = Virtual machines at the processor's own speed, /dev/kvm (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core sys-linux
+module   = kvm
+files    = /lib/modules/$(KABI_HASH)/kvm.ko=kernel/mod/kvm.ko

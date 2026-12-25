@@ -1,0 +1,11 @@
+# pkg/app-viewer.pkg -- a package of DeviOS
+name     = app-viewer
+kind     = app
+summary  = Image Viewer: shows BMP, PNG, JPEG, GIF and PPM pictures
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = viewer
+files    = /usr/share/applications/viewer.desktop=data/usr/share/applications/viewer.desktop \
+           /usr/bin/dv-viewer=build/apps/dv-viewer

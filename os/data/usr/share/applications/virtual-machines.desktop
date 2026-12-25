@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Virtual Machines
+Comment=Runs another system in a window, from an image of its drive
+Exec=/usr/bin/dv-vm
+Icon=virtual-machines
+Categories=System;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

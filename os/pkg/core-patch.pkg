@@ -1,0 +1,17 @@
+# pkg/core-patch.pkg -- the live patch from the previous release's
+# core to this one.
+# The self-build makes selfbuild/core-patch.dvlp when the release tool gives it the
+# previous release's kobj.tar (the PREV disk); the release tool writes the new core's
+# version into it and puts it in the release at /boot/core-patch.dvlp.  A release
+# without one leaves this package out, and its core waits for a restart (the
+# quick core swap).  pkg.c applies it live before the core package.
+# the release tool also puts the add-ons' live patches into this
+# package, /boot/patch/<name>.dvlp, one for each add-on that changed and can be
+# patched (they are not listed here: which ones there are, only the build knows).
+name     = core-patch
+kind     = core-patch
+summary  = The core's changes, applied live: no restart
+section  = System
+default  = 1
+depends  = core
+files    = /boot/core-patch.dvlp=@deployer

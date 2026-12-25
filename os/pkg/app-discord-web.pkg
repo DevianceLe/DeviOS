@@ -1,0 +1,13 @@
+# pkg/app-discord-web.pkg -- Discord as a web app in Firefox (Firefox, Telegram,
+# Signal, Discord). Discord's official Linux build is glibc-only Electron; the web app needs nothing but Firefox.
+# It needs app-firefox (Firefox from Alpine, as a DeviOS package).
+name     = app-discord-web
+kind     = app
+summary  = Discord: chat, voice and video in Firefox (discord.com/app)
+section  = Apps
+required = 0
+default  = 0
+depends  = core app-firefox
+app      = discord-web
+exec     = /usr/lib/firefox/firefox --new-window https://discord.com/app
+files    = /usr/share/applications/discord-web.desktop=data/usr/share/applications/discord-web.desktop

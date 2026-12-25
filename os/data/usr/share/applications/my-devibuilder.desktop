@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=DeviBuilder
+Comment=The window of DeviBuilder, behind its fence: the name and the icon for it. Start opens /usr/bin/dv-builder
+Exec=/usr/bin/dv-builder
+Icon=devibuilder
+NoDisplay=true
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none

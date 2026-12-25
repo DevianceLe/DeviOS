@@ -1,0 +1,10 @@
+# pkg/zlib-dev.pkg -- a package of DeviOS
+# Empty when the self-build skipped zlib (no tarball in ports/dl).
+name     = zlib-dev
+kind     = lib
+summary  = zlib 1.4 (compiled by DeviOS): zlib.h and libz.a for cc, and zlib's two test programs
+section  = Commands
+default  = 0
+depends  = musl-dev
+optional = 1
+files    = $(if $(wildcard $(PORT_ROOT)/usr/lib/libz.a),/usr/include/zlib.h=$(PORT_ROOT)/usr/include/zlib.h /usr/include/zconf.h=$(PORT_ROOT)/usr/include/zconf.h /usr/lib/libz.a=$(PORT_ROOT)/usr/lib/libz.a $(foreach p,$(ZLIB_TESTS),/usr/bin/zlib-$(p)=$(PORT_ROOT)/usr/bin/zlib-$(p)))

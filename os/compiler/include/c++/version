@@ -1,0 +1,7 @@
+/* <version> -- what this C++ library has: the macros __cpp_lib_... (DeviOS's C++ library) */
+#ifndef _CXX_VERSION
+#define _CXX_VERSION
+
+#include <cxx/config.h>
+
+#endif

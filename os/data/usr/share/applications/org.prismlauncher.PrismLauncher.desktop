@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Prism Launcher
+Comment=Install and play Minecraft with your own account
+Exec=/usr/bin/prism %U
+Icon=org.prismlauncher.PrismLauncher
+StartupWMClass=org.prismlauncher.PrismLauncher
+Categories=Game;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

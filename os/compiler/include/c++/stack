@@ -1,0 +1,39 @@
+/* <stack> -- last in, first out, on top of another container (DeviOS's C++ library) */
+#ifndef _CXX_STACK
+#define _CXX_STACK
+
+#include <deque>
+#include <cxx/adaptor.h>
+
+namespace std {
+
+template<class _Tp, class _Seq = deque<_Tp>> class stack {
+    _CXX_ADAPTOR_TYPES(_Seq)
+    stack() = default;
+    explicit stack(const _Seq &__s) : c(__s) {}
+    explicit stack(_Seq &&__s) : c(static_cast<_Seq &&>(__s)) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> explicit stack(const _Al &__a) : c(__a) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> stack(const _Seq &__s, const _Al &__a) : c(__s, __a) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> stack(_Seq &&__s, const _Al &__a) : c(static_cast<_Seq &&>(__s), __a) {}
+#ifdef _CXX23
+    template<class _It, __need_input<_It> = 0> stack(_It __first, _It __last) : c(__first, __last) {}
+#endif
+    [[nodiscard]] bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+    reference top() { return c.back(); }
+    const_reference top() const { return c.back(); }
+    void push(const value_type &__v) { c.push_back(__v); }
+    void push(value_type &&__v) { c.push_back(static_cast<value_type &&>(__v)); }
+    template<class... _Args> decltype(auto) emplace(_Args &&...__args) { return c.emplace_back(static_cast<_Args &&>(__args)...); }
+    void pop() { c.pop_back(); }
+    void swap(stack &__s) noexcept(is_nothrow_swappable_v<_Seq>) { std::__swap_adl(c, __s.c); }
+    _CXX_ADAPTOR_OPS(stack, _Tp, _Seq)
+};
+template<class _Seq, enable_if_t<!__is_alloc_v<_Seq>, int> = 0> stack(_Seq) -> stack<typename _Seq::value_type, _Seq>;
+template<class _Seq, class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> stack(_Seq, _Al) -> stack<typename _Seq::value_type, _Seq>;
+template<class _Tp, class _Seq> void swap(stack<_Tp, _Seq> &__a, stack<_Tp, _Seq> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Tp, class _Seq, class _Al> struct uses_allocator<stack<_Tp, _Seq>, _Al> : uses_allocator<_Seq, _Al> {};
+
+}
+
+#endif

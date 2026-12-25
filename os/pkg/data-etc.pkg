@@ -1,0 +1,8 @@
+# pkg/data-etc.pkg -- a package of DeviOS
+name     = data-etc
+kind     = data
+summary  = The system's settings files: users, groups, the host name
+section  = System
+required = 1
+default  = 1
+files    = /etc/group=data/etc/group /etc/hostname=data/etc/hostname /etc/passwd=data/etc/passwd

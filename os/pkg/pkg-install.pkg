@@ -1,0 +1,14 @@
+# pkg/pkg-install.pkg -- a package of DeviOS
+# dv-install, the automatic installer as a ring-3 program (build.dv's step
+# `install` makes build/apps/dv-install).  The kernel starts it when the boot medium
+# carries /etc/devios/autoinstall (the auto-install image, the USB installer stick); its
+# device is /dev/install (kernel/instdev.h).  Installed by default, so every system
+# carries the installer that the next medium made from it uses.
+name     = pkg-install
+kind     = program
+summary  = The installer: puts DeviOS on this computer's internal disk from an install medium
+section  = System
+required = 0
+default  = 1
+depends  = core, mod-install
+files    = /usr/bin/dv-install=build/apps/dv-install /usr/bin/mkfs.ext4=build/apps/mkfs.ext4 /usr/bin/mkfs.xfs=build/apps/mkfs.xfs /usr/bin/xfs_info=build/apps/xfs_info

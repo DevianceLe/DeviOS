@@ -1,0 +1,15 @@
+# pkg/pkg-shell.pkg -- a package of DeviOS
+# dv-shell, the desktop shell as a ring-3 program: the taskbar,
+# Start menu, desktop, window frames, Alt+Tab, popup menus and notifications (build.dv's step
+# `shell` makes build/apps/dv-shell).  Since stage 5 it is the shell: the kernel starts it at boot
+# unless the command line says shell=kernel, and falls back to its own shell when dv-shell is
+# missing or ends.  It replaces pkg-taskbar (the kernel's shell); base depends on it.
+name     = pkg-shell
+kind     = program
+summary  = The desktop shell: taskbar, Start menu, desktop, window frames, Alt+Tab, menus, notifications
+section  = System
+required = 1
+default  = 1
+depends  = core
+files    = /usr/bin/dv-shell=build/apps/dv-shell \
+           /usr/share/applications/dvshell.desktop=data/usr/share/applications/dvshell.desktop

@@ -1,0 +1,151 @@
+/* <complex> -- complex numbers (DeviOS's C++ library).  The functions are computed in double, in the runtime. */
+#ifndef _CXX_COMPLEX
+#define _CXX_COMPLEX
+
+#include <cmath>
+#include <iosfwd>
+
+namespace std {
+
+template<class _Tp> class complex {
+    _Tp _M_r, _M_i;
+public:
+    using value_type = _Tp;
+    constexpr complex(const _Tp &__r = _Tp(), const _Tp &__i = _Tp()) : _M_r(__r), _M_i(__i) {}
+    constexpr complex(const complex &) = default;
+    /* from a smaller type by itself, from a larger one only when asked */
+    template<class _Up, enable_if_t<!is_same_v<_Up, _Tp> && (sizeof(_Up) <= sizeof(_Tp)), int> = 0> constexpr complex(const complex<_Up> &__z) : _M_r(static_cast<_Tp>(__z.real())), _M_i(static_cast<_Tp>(__z.imag())) {}
+    template<class _Up, enable_if_t<!is_same_v<_Up, _Tp> && !(sizeof(_Up) <= sizeof(_Tp)), int> = 0> constexpr explicit complex(const complex<_Up> &__z) : _M_r(static_cast<_Tp>(__z.real())), _M_i(static_cast<_Tp>(__z.imag())) {}
+    constexpr _Tp real() const { return _M_r; }
+    constexpr _Tp imag() const { return _M_i; }
+    constexpr void real(_Tp __r) { _M_r = __r; }
+    constexpr void imag(_Tp __i) { _M_i = __i; }
+    _CXX20C complex &operator=(const complex &) = default;
+    _CXX20C complex &operator=(const _Tp &__r) { _M_r = __r; _M_i = _Tp(); return *this; }
+    _CXX20C complex &operator+=(const _Tp &__r) { _M_r += __r; return *this; }
+    _CXX20C complex &operator-=(const _Tp &__r) { _M_r -= __r; return *this; }
+    _CXX20C complex &operator*=(const _Tp &__r) { _M_r *= __r; _M_i *= __r; return *this; }
+    _CXX20C complex &operator/=(const _Tp &__r) { _M_r /= __r; _M_i /= __r; return *this; }
+    template<class _Up> _CXX20C complex &operator=(const complex<_Up> &__z) { _M_r = static_cast<_Tp>(__z.real()); _M_i = static_cast<_Tp>(__z.imag()); return *this; }
+    template<class _Up> _CXX20C complex &operator+=(const complex<_Up> &__z) { _M_r += static_cast<_Tp>(__z.real()); _M_i += static_cast<_Tp>(__z.imag()); return *this; }
+    template<class _Up> _CXX20C complex &operator-=(const complex<_Up> &__z) { _M_r -= static_cast<_Tp>(__z.real()); _M_i -= static_cast<_Tp>(__z.imag()); return *this; }
+    template<class _Up> _CXX20C complex &operator*=(const complex<_Up> &);
+    template<class _Up> _CXX20C complex &operator/=(const complex<_Up> &);
+};
+
+/* in the runtime */
+complex<double> __c_mul(double, double, double, double);    /* when the simple way gave no number: infinite values */
+complex<double> __c_div(double, double, double, double);
+#define _CXX_CFN(__name) complex<double> __c_##__name(const complex<double> &);
+_CXX_CFN(exp) _CXX_CFN(log) _CXX_CFN(sqrt) _CXX_CFN(sin) _CXX_CFN(cos) _CXX_CFN(tan) _CXX_CFN(sinh) _CXX_CFN(cosh) _CXX_CFN(tanh)
+_CXX_CFN(asin) _CXX_CFN(acos) _CXX_CFN(atan) _CXX_CFN(asinh) _CXX_CFN(acosh) _CXX_CFN(atanh)
+#undef _CXX_CFN
+
+template<class _Tp> template<class _Up> _CXX20C complex<_Tp> &complex<_Tp>::operator*=(const complex<_Up> &__z)
+{
+    const _Tp __a = _M_r, __b = _M_i, __c = static_cast<_Tp>(__z.real()), __d = static_cast<_Tp>(__z.imag());
+    _M_r = __a * __c - __b * __d;
+    _M_i = __a * __d + __b * __c;
+    if constexpr (is_floating_point_v<_Tp>) if (_M_r != _M_r && _M_i != _M_i) {
+        const complex<double> __w = std::__c_mul(static_cast<double>(__a), static_cast<double>(__b), static_cast<double>(__c), static_cast<double>(__d));
+        _M_r = static_cast<_Tp>(__w.real()); _M_i = static_cast<_Tp>(__w.imag());
+    }
+    return *this;
+}
+template<class _Tp> template<class _Up> _CXX20C complex<_Tp> &complex<_Tp>::operator/=(const complex<_Up> &__z)
+{
+    const _Tp __a = _M_r, __b = _M_i, __c = static_cast<_Tp>(__z.real()), __d = static_cast<_Tp>(__z.imag());
+    if (is_floating_point_v<_Tp> && !__builtin_is_constant_evaluated()) {
+        const complex<double> __w = std::__c_div(static_cast<double>(__a), static_cast<double>(__b), static_cast<double>(__c), static_cast<double>(__d));
+        _M_r = static_cast<_Tp>(__w.real()); _M_i = static_cast<_Tp>(__w.imag());
+    } else { const _Tp __n = __c * __c + __d * __d; _M_r = (__a * __c + __b * __d) / __n; _M_i = (__b * __c - __a * __d) / __n; }
+    return *this;
+}
+
+#define _CXX_COP(__op) \
+    template<class _Tp> _CXX20C complex<_Tp> operator __op(const complex<_Tp> &__a, const complex<_Tp> &__b) { complex<_Tp> __z = __a; __z __op##= __b; return __z; } \
+    template<class _Tp> _CXX20C complex<_Tp> operator __op(const complex<_Tp> &__a, const _Tp &__b) { complex<_Tp> __z = __a; __z __op##= __b; return __z; }
+_CXX_COP(+)
+_CXX_COP(-)
+_CXX_COP(*)
+_CXX_COP(/)
+#undef _CXX_COP
+template<class _Tp> _CXX20C complex<_Tp> operator+(const _Tp &__a, const complex<_Tp> &__b) { return complex<_Tp>(__a + __b.real(), __b.imag()); }
+template<class _Tp> _CXX20C complex<_Tp> operator-(const _Tp &__a, const complex<_Tp> &__b) { return complex<_Tp>(__a - __b.real(), -__b.imag()); }
+template<class _Tp> _CXX20C complex<_Tp> operator*(const _Tp &__a, const complex<_Tp> &__b) { return complex<_Tp>(__a * __b.real(), __a * __b.imag()); }
+template<class _Tp> _CXX20C complex<_Tp> operator/(const _Tp &__a, const complex<_Tp> &__b) { complex<_Tp> __z(__a); __z /= __b; return __z; }
+template<class _Tp> constexpr complex<_Tp> operator+(const complex<_Tp> &__z) { return __z; }
+template<class _Tp> constexpr complex<_Tp> operator-(const complex<_Tp> &__z) { return complex<_Tp>(-__z.real(), -__z.imag()); }
+template<class _Tp> constexpr bool operator==(const complex<_Tp> &__a, const complex<_Tp> &__b) { return __a.real() == __b.real() && __a.imag() == __b.imag(); }
+template<class _Tp> constexpr bool operator==(const complex<_Tp> &__a, const _Tp &__b) { return __a.real() == __b && __a.imag() == _Tp(); }
+#ifndef _CXX20
+template<class _Tp> constexpr bool operator==(const _Tp &__a, const complex<_Tp> &__b) { return __b == __a; }
+template<class _Tp> constexpr bool operator!=(const complex<_Tp> &__a, const complex<_Tp> &__b) { return !(__a == __b); }
+template<class _Tp> constexpr bool operator!=(const complex<_Tp> &__a, const _Tp &__b) { return !(__a == __b); }
+template<class _Tp> constexpr bool operator!=(const _Tp &__a, const complex<_Tp> &__b) { return !(__b == __a); }
+#endif
+
+/* (1,2) in a stream; the width counts for the whole */
+template<class _Ch, class _Tr> void __c_put(basic_ostream<_Ch, _Tr> &, long double, long double);
+template<class _Ch, class _Tr> bool __c_get(basic_istream<_Ch, _Tr> &, long double *);
+template<class _Tp, class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__o, const complex<_Tp> &__z) { std::__c_put(__o, static_cast<long double>(__z.real()), static_cast<long double>(__z.imag())); return __o; }
+template<class _Tp, class _Ch, class _Tr> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__i, complex<_Tp> &__z)
+{
+    long double __v[2];
+    if (std::__c_get(__i, __v)) __z = complex<_Tp>(static_cast<_Tp>(__v[0]), static_cast<_Tp>(__v[1]));
+    return __i;
+}
+
+template<class _Tp> constexpr _Tp real(const complex<_Tp> &__z) { return __z.real(); }
+template<class _Tp> constexpr _Tp imag(const complex<_Tp> &__z) { return __z.imag(); }
+template<class _Tp> _Tp abs(const complex<_Tp> &__z) { return static_cast<_Tp>(std::hypot(__z.real(), __z.imag())); }
+template<class _Tp> _Tp arg(const complex<_Tp> &__z) { return static_cast<_Tp>(std::atan2(__z.imag(), __z.real())); }
+template<class _Tp> _CXX20C _Tp norm(const complex<_Tp> &__z) { return __z.real() * __z.real() + __z.imag() * __z.imag(); }
+template<class _Tp> _CXX20C complex<_Tp> conj(const complex<_Tp> &__z) { return complex<_Tp>(__z.real(), -__z.imag()); }
+template<class _Tp> complex<_Tp> proj(const complex<_Tp> &__z) { return std::isinf(__z.real()) || std::isinf(__z.imag()) ? complex<_Tp>(numeric_limits<_Tp>::infinity(), std::copysign(_Tp(), __z.imag())) : __z; }
+template<class _Tp> complex<_Tp> polar(const _Tp &__r, const _Tp &__a = _Tp()) { return complex<_Tp>(static_cast<_Tp>(__r * std::cos(__a)), static_cast<_Tp>(__r * std::sin(__a))); }
+#define _CXX_CFN(__name) template<class _Tp> complex<_Tp> __name(const complex<_Tp> &__z) { return complex<_Tp>(std::__c_##__name(complex<double>(__z))); }
+_CXX_CFN(exp) _CXX_CFN(log) _CXX_CFN(sqrt) _CXX_CFN(sin) _CXX_CFN(cos) _CXX_CFN(tan) _CXX_CFN(sinh) _CXX_CFN(cosh) _CXX_CFN(tanh)
+_CXX_CFN(asin) _CXX_CFN(acos) _CXX_CFN(atan) _CXX_CFN(asinh) _CXX_CFN(acosh) _CXX_CFN(atanh)
+#undef _CXX_CFN
+template<class _Tp> complex<_Tp> log10(const complex<_Tp> &__z) { return std::log(__z) / static_cast<_Tp>(2.302585092994045684017991454684364208L); }
+template<class _Tp> complex<_Tp> pow(const complex<_Tp> &__a, const complex<_Tp> &__b) { return std::exp(__b * std::log(__a)); }
+template<class _Tp> complex<_Tp> pow(const complex<_Tp> &__a, const _Tp &__b)
+{
+    if (__a.imag() == _Tp() && __a.real() > _Tp()) return complex<_Tp>(static_cast<_Tp>(std::pow(__a.real(), __b)));
+    const complex<_Tp> __l = std::log(__a);
+    return std::polar<_Tp>(static_cast<_Tp>(std::exp(__b * __l.real())), __b * __l.imag());
+}
+template<class _Tp> complex<_Tp> pow(const _Tp &__a, const complex<_Tp> &__b)
+{
+    if (!(__a > _Tp())) return std::pow(complex<_Tp>(__a), __b);
+    return std::polar<_Tp>(static_cast<_Tp>(std::pow(__a, __b.real())), __b.imag() * static_cast<_Tp>(std::log(__a)));
+}
+/* two different types: in the larger one */
+template<class _Ta, class _Tb> using __c_both = decltype((is_integral_v<_Ta> ? 0.0 : _Ta()) + (is_integral_v<_Tb> ? 0.0 : _Tb()));
+template<class _Ta, class _Tb, enable_if_t<!is_same_v<_Ta, _Tb>, int> = 0> complex<__c_both<_Ta, _Tb>> pow(const complex<_Ta> &__a, const complex<_Tb> &__b) { using _Tp = __c_both<_Ta, _Tb>; return std::pow(complex<_Tp>(__a), complex<_Tp>(__b)); }
+template<class _Ta, class _Tb, enable_if_t<!is_same_v<_Ta, _Tb> && is_arithmetic_v<_Tb>, int> = 0> complex<__c_both<_Ta, _Tb>> pow(const complex<_Ta> &__a, const _Tb &__b) { using _Tp = __c_both<_Ta, _Tb>; return std::pow(complex<_Tp>(__a), static_cast<_Tp>(__b)); }
+template<class _Ta, class _Tb, enable_if_t<!is_same_v<_Ta, _Tb> && is_arithmetic_v<_Ta>, int> = 0> complex<__c_both<_Ta, _Tb>> pow(const _Ta &__a, const complex<_Tb> &__b) { using _Tp = __c_both<_Ta, _Tb>; return std::pow(static_cast<_Tp>(__a), complex<_Tp>(__b)); }
+/* a plain number is a complex one too */
+template<class _Tp> using __c_num = enable_if_t<is_arithmetic_v<_Tp>, conditional_t<is_integral_v<_Tp>, double, _Tp>>;
+template<class _Tp> constexpr __c_num<_Tp> real(_Tp __x) { return static_cast<__c_num<_Tp>>(__x); }
+template<class _Tp> constexpr __c_num<_Tp> imag(_Tp) { return 0; }
+template<class _Tp> __c_num<_Tp> arg(_Tp __x) { return static_cast<__c_num<_Tp>>(std::atan2(0.0, static_cast<double>(__x))); }
+template<class _Tp> _CXX20C __c_num<_Tp> norm(_Tp __x) { return static_cast<__c_num<_Tp>>(__x) * static_cast<__c_num<_Tp>>(__x); }
+template<class _Tp> _CXX20C complex<__c_num<_Tp>> conj(_Tp __x) { return complex<__c_num<_Tp>>(static_cast<__c_num<_Tp>>(__x), -__c_num<_Tp>()); }
+template<class _Tp> complex<__c_num<_Tp>> proj(_Tp __x) { return std::proj(complex<__c_num<_Tp>>(static_cast<__c_num<_Tp>>(__x))); }
+
+inline namespace literals {
+inline namespace complex_literals {
+constexpr complex<double> operator""i(long double __x) { return complex<double>(0.0, static_cast<double>(__x)); }
+constexpr complex<double> operator""i(unsigned long long __x) { return complex<double>(0.0, static_cast<double>(__x)); }
+constexpr complex<float> operator""if(long double __x) { return complex<float>(0.0f, static_cast<float>(__x)); }
+constexpr complex<float> operator""if(unsigned long long __x) { return complex<float>(0.0f, static_cast<float>(__x)); }
+constexpr complex<long double> operator""il(long double __x) { return complex<long double>(0.0L, __x); }
+constexpr complex<long double> operator""il(unsigned long long __x) { return complex<long double>(0.0L, static_cast<long double>(__x)); }
+}
+}
+
+}
+
+#endif

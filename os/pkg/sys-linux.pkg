@@ -1,0 +1,14 @@
+# pkg/sys-linux.pkg -- the Linux program layer as a package
+# (kernel/addons/linux/linux_mod.c: linux.c, linux_fs.c, elf.c; the core's side is
+# kernel/uxcore.c).  A new version is swapped in while Linux programs run
+# (modlive.h: it adopts the running version's data); one whose kept state
+# changed shape waits until no Linux program runs.
+name     = sys-linux
+kind     = module
+summary  = Linux programs: the system calls, signals and program loading (updated while programs run)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = linux
+files    = /lib/modules/$(KABI_HASH)/linux.ko=kernel/mod/linux.ko

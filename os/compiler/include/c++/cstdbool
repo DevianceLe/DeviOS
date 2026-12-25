@@ -1,0 +1,8 @@
+/* <cstdbool> -- nothing (C++ knows bool itself) (DeviOS's C++ library) */
+#ifndef _CXX_CSTDBOOL
+#define _CXX_CSTDBOOL
+
+#include <stdbool.h>
+#include <cxx/config.h>
+
+#endif

@@ -1,0 +1,121 @@
+/* <numeric> -- sums and other sequences of numbers (DeviOS's C++ library; no execution policies) */
+#ifndef _CXX_NUMERIC
+#define _CXX_NUMERIC
+
+#include <cxx/iter.h>
+#include <cxx/func.h>
+#ifdef _CXX23
+#include <cxx/rangebase.h>
+#endif
+
+namespace std {
+
+template<class _It, class _Tp> _CXX20C _Tp accumulate(_It __first, _It __last, _Tp __v) { for (; __first != __last; ++__first) __v = std::move(__v) + *__first; return __v; }
+template<class _It, class _Tp, class _Op> _CXX20C _Tp accumulate(_It __first, _It __last, _Tp __v, _Op __op) { for (; __first != __last; ++__first) __v = __op(std::move(__v), *__first); return __v; }
+template<class _It, class _Tp, class _Op> _CXX20C _Tp reduce(_It __first, _It __last, _Tp __v, _Op __op) { for (; __first != __last; ++__first) __v = __op(std::move(__v), *__first); return __v; }
+template<class _It, class _Tp> _CXX20C _Tp reduce(_It __first, _It __last, _Tp __v) { return std::reduce(__first, __last, std::move(__v), plus<>()); }
+template<class _It> _CXX20C __iter_val<_It> reduce(_It __first, _It __last) { return std::reduce(__first, __last, __iter_val<_It>{}, plus<>()); }
+template<class _Ia, class _Ib, class _Tp> _CXX20C _Tp inner_product(_Ia __a, _Ia __enda, _Ib __b, _Tp __v) { for (; __a != __enda; ++__a, (void)++__b) __v = std::move(__v) + *__a * *__b; return __v; }
+template<class _Ia, class _Ib, class _Tp, class _Op, class _Fn> _CXX20C _Tp inner_product(_Ia __a, _Ia __enda, _Ib __b, _Tp __v, _Op __op, _Fn __f) { for (; __a != __enda; ++__a, (void)++__b) __v = __op(std::move(__v), __f(*__a, *__b)); return __v; }
+template<class _Ia, class _Ib, class _Tp, class _Op, class _Fn> _CXX20C _Tp transform_reduce(_Ia __a, _Ia __enda, _Ib __b, _Tp __v, _Op __op, _Fn __f) { for (; __a != __enda; ++__a, (void)++__b) __v = __op(std::move(__v), __f(*__a, *__b)); return __v; }
+template<class _Ia, class _Ib, class _Tp, __need_input<_Ib> = 0> _CXX20C _Tp transform_reduce(_Ia __a, _Ia __enda, _Ib __b, _Tp __v) { return std::transform_reduce(__a, __enda, __b, std::move(__v), plus<>(), multiplies<>()); }
+template<class _It, class _Tp, class _Op, class _Fn, enable_if_t<!__iter_is<_Tp, input_iterator_tag> || !is_invocable_v<_Fn, __iter_ref<_It>, __iter_ref<_It>>, int> = 0> _CXX20C _Tp transform_reduce(_It __first, _It __last, _Tp __v, _Op __op, _Fn __f) { for (; __first != __last; ++__first) __v = __op(std::move(__v), __f(*__first)); return __v; }
+
+template<class _In, class _Out, class _Op> _CXX20C _Out partial_sum(_In __first, _In __last, _Out __to, _Op __op)
+{
+    if (__first == __last) return __to;
+    __iter_val<_In> __v = *__first;
+    *__to = __v;
+    while (++__first != __last) { __v = __op(std::move(__v), *__first); *++__to = __v; }
+    return ++__to;
+}
+template<class _In, class _Out> _CXX20C _Out partial_sum(_In __first, _In __last, _Out __to) { return std::partial_sum(__first, __last, __to, plus<>()); }
+template<class _In, class _Out, class _Op> _CXX20C _Out adjacent_difference(_In __first, _In __last, _Out __to, _Op __op)
+{
+    if (__first == __last) return __to;
+    __iter_val<_In> __v = *__first;
+    *__to = __v;
+    while (++__first != __last) { __iter_val<_In> __w = *__first; *++__to = __op(__w, std::move(__v)); __v = std::move(__w); }
+    return ++__to;
+}
+template<class _In, class _Out> _CXX20C _Out adjacent_difference(_In __first, _In __last, _Out __to) { return std::adjacent_difference(__first, __last, __to, minus<>()); }
+template<class _In, class _Out, class _Op, class _Fn, class _Tp> _CXX20C _Out transform_inclusive_scan(_In __first, _In __last, _Out __to, _Op __op, _Fn __f, _Tp __v) { for (; __first != __last; ++__first, (void)++__to) *__to = __v = __op(__v, __f(*__first)); return __to; }
+template<class _In, class _Out, class _Op, class _Fn> _CXX20C _Out transform_inclusive_scan(_In __first, _In __last, _Out __to, _Op __op, _Fn __f)
+{
+    if (__first == __last) return __to;
+    auto __v = __f(*__first);
+    *__to = __v;
+    return std::transform_inclusive_scan(++__first, __last, ++__to, __op, __f, std::move(__v));
+}
+template<class _In, class _Out, class _Op, class _Tp> _CXX20C _Out inclusive_scan(_In __first, _In __last, _Out __to, _Op __op, _Tp __v) { for (; __first != __last; ++__first, (void)++__to) *__to = __v = __op(__v, *__first); return __to; }
+template<class _In, class _Out, class _Op> _CXX20C _Out inclusive_scan(_In __first, _In __last, _Out __to, _Op __op)
+{
+    if (__first == __last) return __to;
+    __iter_val<_In> __v = *__first;
+    *__to = __v;
+    return std::inclusive_scan(++__first, __last, ++__to, __op, std::move(__v));
+}
+template<class _In, class _Out> _CXX20C _Out inclusive_scan(_In __first, _In __last, _Out __to) { return std::inclusive_scan(__first, __last, __to, plus<>()); }
+template<class _In, class _Out, class _Tp, class _Op, class _Fn> _CXX20C _Out transform_exclusive_scan(_In __first, _In __last, _Out __to, _Tp __v, _Op __op, _Fn __f)
+{
+    for (; __first != __last; ++__first, (void)++__to) { _Tp __next = __op(__v, __f(*__first)); *__to = std::move(__v); __v = std::move(__next); }
+    return __to;
+}
+template<class _In, class _Out, class _Tp, class _Op> _CXX20C _Out exclusive_scan(_In __first, _In __last, _Out __to, _Tp __v, _Op __op)
+{
+    for (; __first != __last; ++__first, (void)++__to) { _Tp __next = __op(__v, *__first); *__to = std::move(__v); __v = std::move(__next); }
+    return __to;
+}
+template<class _In, class _Out, class _Tp> _CXX20C _Out exclusive_scan(_In __first, _In __last, _Out __to, _Tp __v) { return std::exclusive_scan(__first, __last, __to, std::move(__v), plus<>()); }
+template<class _It, class _Tp> _CXX20C void iota(_It __first, _It __last, _Tp __v) { for (; __first != __last; ++__first, (void)++__v) *__first = __v; }
+
+/* the size of a number without its sign */
+template<class _Rp, class _Tp> constexpr make_unsigned_t<_Rp> __abs_as(_Tp __v) noexcept { if constexpr (is_signed_v<_Tp>) { if (__v < 0) return -static_cast<make_unsigned_t<_Rp>>(__v); } return static_cast<make_unsigned_t<_Rp>>(__v); }
+template<class _Tp, class _Up> constexpr common_type_t<_Tp, _Up> gcd(_Tp __m, _Up __n) noexcept
+{
+    static_assert(is_integral_v<_Tp> && is_integral_v<_Up> && !is_same_v<remove_cv_t<_Tp>, bool> && !is_same_v<remove_cv_t<_Up>, bool>, "std::gcd is for integers");
+    using _Rp = common_type_t<_Tp, _Up>;
+    make_unsigned_t<_Rp> __a = std::__abs_as<_Rp>(__m), __b = std::__abs_as<_Rp>(__n);
+    while (__b) { const make_unsigned_t<_Rp> __r = __a % __b; __a = __b; __b = __r; }
+    return static_cast<_Rp>(__a);
+}
+template<class _Tp, class _Up> constexpr common_type_t<_Tp, _Up> lcm(_Tp __m, _Up __n) noexcept
+{
+    using _Rp = common_type_t<_Tp, _Up>;
+    if (__m == 0 || __n == 0) return 0;
+    return static_cast<_Rp>(std::__abs_as<_Rp>(__m) / static_cast<make_unsigned_t<_Rp>>(std::gcd(__m, __n)) * std::__abs_as<_Rp>(__n));
+}
+#ifdef _CXX20
+template<class _Tp> constexpr enable_if_t<is_arithmetic_v<_Tp> && !is_same_v<remove_cv_t<_Tp>, bool>, _Tp> midpoint(_Tp __a, _Tp __b) noexcept
+{
+    if constexpr (is_integral_v<_Tp>) {
+        using _Up = make_unsigned_t<_Tp>;
+        return __a > __b ? static_cast<_Tp>(__a - static_cast<_Tp>(static_cast<_Up>(static_cast<_Up>(__a) - static_cast<_Up>(__b)) / 2)) : static_cast<_Tp>(__a + static_cast<_Tp>(static_cast<_Up>(static_cast<_Up>(__b) - static_cast<_Up>(__a)) / 2));
+    } else {
+        /* half of the sum, unless that would leave the range of the type */
+        constexpr _Tp __big = is_same_v<_Tp, float> ? static_cast<_Tp>(__FLT_MAX__ / 2) : is_same_v<_Tp, double> ? static_cast<_Tp>(__DBL_MAX__ / 2) : static_cast<_Tp>(__LDBL_MAX__ / 2);
+        constexpr _Tp __small = is_same_v<_Tp, float> ? static_cast<_Tp>(__FLT_MIN__ * 2) : is_same_v<_Tp, double> ? static_cast<_Tp>(__DBL_MIN__ * 2) : static_cast<_Tp>(__LDBL_MIN__ * 2);
+        const _Tp __aa = __a < 0 ? -__a : __a, __ab = __b < 0 ? -__b : __b;
+        if (__aa <= __big && __ab <= __big) return (__a + __b) / 2;
+        if (__aa < __small) return __a + __b / 2;
+        if (__ab < __small) return __a / 2 + __b;
+        return __a / 2 + __b / 2;
+    }
+}
+template<class _Tp, enable_if_t<is_object_v<_Tp>, int> = 0> constexpr _Tp *midpoint(_Tp *__a, _Tp *__b) noexcept { return __a + (__b - __a) / 2; }
+#endif
+
+#ifdef _CXX23
+namespace ranges {
+template<class _Out, class _Tp> using iota_result = out_value_result<_Out, _Tp>;
+struct __iota_fn {
+    template<input_or_output_iterator _Out, sentinel_for<_Out> _End, weakly_incrementable _Tp> requires indirectly_writable<_Out, const _Tp &> constexpr iota_result<_Out, _Tp> operator()(_Out __o, _End __e, _Tp __v) const { for (; __o != __e; ++__o, (void)++__v) *__o = static_cast<const _Tp &>(__v); return {std::move(__o), std::move(__v)}; }
+    template<weakly_incrementable _Tp, output_range<const _Tp &> _Rg> constexpr iota_result<borrowed_iterator_t<_Rg>, _Tp> operator()(_Rg &&__r, _Tp __v) const { return (*this)(ranges::begin(__r), ranges::end(__r), std::move(__v)); }
+};
+inline constexpr __iota_fn iota{};
+}
+#endif
+
+}
+
+#endif

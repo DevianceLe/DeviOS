@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Discord
+Comment=Discord in Firefox (the web app at discord.com/app)
+Exec=/usr/lib/firefox/firefox --new-window https://discord.com/app
+Categories=Network;Chat;
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=relaunch

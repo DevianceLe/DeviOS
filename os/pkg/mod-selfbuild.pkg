@@ -1,0 +1,12 @@
+# pkg/mod-selfbuild.pkg -- starts the self-build when the command line asks for it
+# (selfbuild=1 on QEMU's, selfbuild.rebuild= there or in /etc/devios/cmdline).  The core loads it then, once the
+# desktop is up (debug.c).  Every image of a build has the file; not installed by default.
+name     = mod-selfbuild
+kind     = module
+summary  = Starts the self-build that the command line asks for (for testing)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core
+module   = selfbuild
+files    = /lib/modules/$(KABI_HASH)/selfbuild.ko=kernel/mod/selfbuild.ko

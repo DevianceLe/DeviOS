@@ -1,0 +1,543 @@
+/* <string> -- text that grows (DeviOS's C++ library)
+ *
+ * 32 bytes: where the text is, how long it is, and either the text itself (up to 15 chars) or
+ * how much memory there is.  A 0 always follows the text. */
+#ifndef _CXX_STRING
+#define _CXX_STRING
+
+#include <cctype>                       /* many programs take these from here: isspace, errno, printf, exit */
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cxx/alloc.h>
+#include <string_view>
+
+namespace std {
+
+template<class _Ch, class _Tr, class _Al> class basic_string {
+    using _At = allocator_traits<_Al>;
+    using _View = basic_string_view<_Ch, _Tr>;
+    static_assert(is_same_v<typename _At::value_type, _Ch>, "std::basic_string's allocator must be one for its characters");
+    static_assert(is_same_v<typename _At::pointer, _Ch *>, "this library's containers need allocators with plain pointers");
+    static constexpr size_t _S_own = 15 / sizeof(_Ch);       /* as much fits inside */
+    struct _Hold : _Al {
+        _Ch *_M_p;
+        _CXX20C _Hold(const _Al &__a, _Ch *__p) : _Al(__a), _M_p(__p) {}
+        _CXX20C _Hold(_Al &&__a, _Ch *__p) : _Al(static_cast<_Al &&>(__a)), _M_p(__p) {}
+    } _M_h;
+    size_t _M_n;
+    union { _Ch _M_own[_S_own + 1]; size_t _M_cap; };
+
+    _CXX20C _Al &_M_al() noexcept { return _M_h; }
+    _CXX20C bool _M_inside() const noexcept { return _M_h._M_p == _M_own; }
+    _CXX20C void _M_len(size_t __n) noexcept { _M_n = __n; _Tr::assign(_M_h._M_p[__n], _Ch()); }
+    _CXX20C void _M_no_text() noexcept                       /* back to the empty text inside */
+    {
+        _M_h._M_p = _M_own;
+        if (__builtin_is_constant_evaluated()) for (size_t __k = 0; __k <= _S_own; ++__k) _M_own[__k] = _Ch();
+        _M_n = 0;
+        _M_own[0] = _Ch();
+    }
+    _CXX20C void _M_free() noexcept { if (!_M_inside()) _At::deallocate(_M_h, _M_h._M_p, _M_cap + 1); }
+    _CXX20C _Ch *_M_alloc(size_t &__cap, size_t __old)       /* at least __cap; grows by doubling */
+    {
+        if (__cap > max_size()) std::__throw_length_error("std::string: too long");
+        if (__cap > __old && __cap < 2 * __old) { __cap = 2 * __old; if (__cap > max_size()) __cap = max_size(); }
+        _Ch *__p = _At::allocate(_M_h, __cap + 1);
+        if (__builtin_is_constant_evaluated()) for (size_t __k = 0; __k <= __cap; ++__k) _CXX_CONSTRUCT(__p + __k, _Ch());
+        return __p;
+    }
+    _CXX20C void _M_start(size_t __n)                        /* for a new string: room for __n */
+    {
+        _M_no_text();
+        if (__n > _S_own) { size_t __cap = __n; _M_h._M_p = _M_alloc(__cap, 0); _M_cap = __cap; }
+    }
+    _CXX20C void _M_make(const _Ch *__s, size_t __n) { _M_start(__n); _Tr::copy(_M_h._M_p, __s, __n); _M_len(__n); }
+    static _CXX20C const _Ch *_M_good(const _Ch *__s) { if (!__s) std::__throw_logic_error("std::string: made from a null pointer"); return __s; }
+    _CXX20C size_t _M_at(size_t __p, const char *__who) const { if (__p > _M_n) std::__throw_out_of_range_at(__who, __p, _M_n); return __p; }
+    _CXX20C size_t _M_most(size_t __p, size_t __n) const noexcept { return __n < _M_n - __p ? __n : _M_n - __p; }
+    /* the text gets a gap of __m in place of __n characters at __p; the gap's content is not set */
+    _CXX20C void _M_gap_new(size_t __p, size_t __n, const _Ch *__s, size_t __m)     /* ... in new memory, with __s in the gap if there is one */
+    {
+        size_t __cap = _M_n - __n + __m;
+        _Ch *__d = _M_alloc(__cap, capacity());
+        _Tr::copy(__d, _M_h._M_p, __p);
+        if (__s) _Tr::copy(__d + __p, __s, __m);
+        _Tr::copy(__d + __p + __m, _M_h._M_p + __p + __n, _M_n - __p - __n);
+        _M_free();
+        _M_h._M_p = __d;
+        _M_cap = __cap;
+    }
+    _CXX20C void _M_check_grow(size_t __n, size_t __m) const { if (__m > __n && max_size() - (_M_n - __n) < __m) std::__throw_length_error("std::string: too long"); }
+    _CXX20C basic_string &_M_put(size_t __p, size_t __n, const _Ch *__s, size_t __m)
+    {
+        _M_check_grow(__n, __m);
+        const size_t __new = _M_n - __n + __m, __tail = _M_n - __p - __n;
+        if (__new <= capacity()) {
+            _Ch *__d = _M_h._M_p + __p;
+            bool __apart = true;                             /* is __s outside this text? */
+            if (__builtin_is_constant_evaluated()) { for (size_t __k = 0; __k <= _M_n; ++__k) if (_M_h._M_p + __k == __s) __apart = false; }
+            else __apart = __s < _M_h._M_p || __s > _M_h._M_p + _M_n;
+            if (__apart || !__m) {
+                if (__tail && __n != __m) _Tr::move(__d + __m, __d + __n, __tail);
+                if (__m) _Tr::copy(__d, __s, __m);
+            } else {
+                const basic_string __t(__s, __m, _M_al());
+                if (__tail && __n != __m) _Tr::move(__d + __m, __d + __n, __tail);
+                _Tr::copy(__d, __t._M_h._M_p, __m);
+            }
+        } else _M_gap_new(__p, __n, __s, __m);
+        _M_len(__new);
+        return *this;
+    }
+    _CXX20C basic_string &_M_put(size_t __p, size_t __n, size_t __m, _Ch __c)
+    {
+        _M_check_grow(__n, __m);
+        const size_t __new = _M_n - __n + __m, __tail = _M_n - __p - __n;
+        if (__new > capacity()) _M_gap_new(__p, __n, nullptr, __m);
+        else if (__tail && __n != __m) _Tr::move(_M_h._M_p + __p + __m, _M_h._M_p + __p + __n, __tail);
+        if (__m) _Tr::assign(_M_h._M_p + __p, __m, __c);
+        _M_len(__new);
+        return *this;
+    }
+    template<class _It> _CXX20C void _M_add_range(_It __first, _It __last) { for (; __first != __last; ++__first) push_back(*__first); }
+    template<class _Sv> using __need_view = enable_if_t<is_convertible_v<const _Sv &, _View> && !is_convertible_v<const _Sv &, const _Ch *>, int>;
+    template<class _It> static constexpr bool __is_text = is_same_v<_It, _Ch *> || is_same_v<_It, const _Ch *> || is_same_v<_It, __wrap_iter<_Ch>> || is_same_v<_It, __wrap_iter<const _Ch>>;
+public:
+    using traits_type = _Tr;
+    using value_type = _Ch;
+    using allocator_type = _Al;
+    using size_type = size_t;
+    using difference_type = ptrdiff_t;
+    using reference = _Ch &;
+    using const_reference = const _Ch &;
+    using pointer = _Ch *;
+    using const_pointer = const _Ch *;
+    using iterator = __wrap_iter<_Ch>;
+    using const_iterator = __wrap_iter<const _Ch>;
+    using reverse_iterator = std::reverse_iterator<iterator>;
+    using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+    static constexpr size_t npos = size_t(-1);
+
+    _CXX20C basic_string() noexcept(is_nothrow_default_constructible_v<_Al>) : _M_h(_Al(), nullptr) { _M_no_text(); }
+    _CXX20C explicit basic_string(const _Al &__a) noexcept : _M_h(__a, nullptr) { _M_no_text(); }
+    _CXX20C basic_string(const basic_string &__s) : _M_h(_At::select_on_container_copy_construction(__s._M_h), nullptr) { _M_make(__s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string(basic_string &&__s) noexcept : _M_h(static_cast<_Al &&>(__s._M_al()), nullptr) { _M_steal(__s); }
+    _CXX20C basic_string(const basic_string &__s, const __same_type_t<_Al> &__a) : _M_h(__a, nullptr) { _M_make(__s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string(basic_string &&__s, const __same_type_t<_Al> &__a) : _M_h(__a, nullptr) { if (std::__alloc_same(__a, __s._M_al())) _M_steal(__s); else _M_make(__s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string(const basic_string &__s, size_t __p, const _Al &__a = _Al()) : _M_h(__a, nullptr) { __s._M_at(__p, "std::string::string"); _M_make(__s._M_h._M_p + __p, __s._M_n - __p); }
+    _CXX20C basic_string(const basic_string &__s, size_t __p, size_t __n, const _Al &__a = _Al()) : _M_h(__a, nullptr) { __s._M_at(__p, "std::string::string"); _M_make(__s._M_h._M_p + __p, __s._M_most(__p, __n)); }
+    _CXX20C basic_string(const _Ch *__s, size_t __n, const _Al &__a = _Al()) : _M_h(__a, nullptr) { if (__n) _M_good(__s); _M_make(__s, __n); }
+    _CXX20C basic_string(const _Ch *__s, const _Al &__a = _Al()) : _M_h(__a, nullptr) { _M_good(__s); _M_make(__s, _Tr::length(__s)); }
+    _CXX20C basic_string(size_t __n, _Ch __c, const _Al &__a = _Al()) : _M_h(__a, nullptr) { _M_start(__n); if (__n) _Tr::assign(_M_h._M_p, __n, __c); _M_len(__n); }
+    template<class _It, __need_input<_It> = 0> _CXX20C basic_string(_It __first, _It __last, const _Al &__a = _Al()) : basic_string(__a)
+    {
+        if constexpr (__is_text<_It>) { if (__first != __last) assign(std::__to_address(__first), __last - __first); }
+        else if constexpr (__iter_is<_It, forward_iterator_tag>) { size_t __n = std::distance(__first, __last); if (__n > _S_own) _M_start(__n); for (size_t __k = 0; __k < __n; ++__k, (void)++__first) _Tr::assign(_M_h._M_p[__k], *__first); _M_len(__n); }
+        else _M_add_range(__first, __last);
+    }
+    _CXX20C basic_string(initializer_list<_Ch> __l, const _Al &__a = _Al()) : _M_h(__a, nullptr) { _M_make(__l.begin(), __l.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C explicit basic_string(const _Sv &__v, const _Al &__a = _Al()) : _M_h(__a, nullptr) { _View __w = __v; _M_make(__w.data(), __w.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string(const _Sv &__v, size_t __p, size_t __n, const _Al &__a = _Al()) : _M_h(__a, nullptr) { _View __w = _View(__v).substr(__p, __n); _M_make(__w.data(), __w.size()); }
+#ifdef _CXX23
+    basic_string(nullptr_t) = delete;
+    basic_string &operator=(nullptr_t) = delete;
+#endif
+    _CXX20C ~basic_string() { _M_free(); }
+
+    _CXX20C basic_string &operator=(const basic_string &__s)
+    {
+        if (this == __builtin_addressof(__s)) return *this;
+        if constexpr (_At::propagate_on_container_copy_assignment::value) {
+            if (!std::__alloc_same(_M_al(), const_cast<basic_string &>(__s)._M_al())) { _M_free(); _M_no_text(); }
+            _M_al() = const_cast<basic_string &>(__s)._M_al();
+        }
+        return _M_put(0, _M_n, __s._M_h._M_p, __s._M_n);
+    }
+    _CXX20C basic_string &operator=(basic_string &&__s) noexcept(_At::propagate_on_container_move_assignment::value || _At::is_always_equal::value)
+    {
+        if (this == __builtin_addressof(__s)) return *this;
+        if constexpr (!_At::propagate_on_container_move_assignment::value) {
+            if (!std::__alloc_same(_M_al(), __s._M_al())) return _M_put(0, _M_n, __s._M_h._M_p, __s._M_n);
+        }
+        if (__s._M_inside()) {
+            if constexpr (_At::propagate_on_container_move_assignment::value && !_At::is_always_equal::value) { if (!std::__alloc_same(_M_al(), __s._M_al())) { _M_free(); _M_no_text(); } }
+            if (__s._M_n) _Tr::copy(_M_h._M_p, __s._M_h._M_p, __s._M_n);
+            _M_len(__s._M_n);
+        } else {
+            _Ch *__old = _M_h._M_p;                          /* it gets our memory in exchange */
+            const size_t __cap = _M_inside() ? 0 : _M_cap;
+            if constexpr (_At::propagate_on_container_move_assignment::value && !_At::is_always_equal::value) { if (__cap && !std::__alloc_same(_M_al(), __s._M_al())) { _M_free(); __old = nullptr; } }
+            const bool __give = __cap && __old;
+            _M_h._M_p = __s._M_h._M_p;
+            _M_n = __s._M_n;
+            _M_cap = __s._M_cap;
+            if (__give) { __s._M_h._M_p = __old; __s._M_cap = __cap; __s._M_len(0); } else __s._M_no_text();
+        }
+        if constexpr (_At::propagate_on_container_move_assignment::value) _M_al() = static_cast<_Al &&>(__s._M_al());
+        if (__s._M_n) __s._M_len(0);
+        return *this;
+    }
+    _CXX20C basic_string &operator=(const _Ch *__s) { return _M_put(0, _M_n, __s, _Tr::length(__s)); }
+    _CXX20C basic_string &operator=(_Ch __c) { return _M_put(0, _M_n, size_t(1), __c); }
+    _CXX20C basic_string &operator=(initializer_list<_Ch> __l) { return _M_put(0, _M_n, __l.begin(), __l.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &operator=(const _Sv &__v) { _View __w = __v; return _M_put(0, _M_n, __w.data(), __w.size()); }
+    _CXX20C basic_string &assign(const basic_string &__s) { return *this = __s; }
+    _CXX20C basic_string &assign(basic_string &&__s) noexcept(_At::propagate_on_container_move_assignment::value || _At::is_always_equal::value) { return *this = static_cast<basic_string &&>(__s); }
+    _CXX20C basic_string &assign(const basic_string &__s, size_t __p, size_t __n = npos) { __s._M_at(__p, "std::string::assign"); return _M_put(0, _M_n, __s._M_h._M_p + __p, __s._M_most(__p, __n)); }
+    _CXX20C basic_string &assign(const _Ch *__s, size_t __n) { return _M_put(0, _M_n, __s, __n); }
+    _CXX20C basic_string &assign(const _Ch *__s) { return _M_put(0, _M_n, __s, _Tr::length(__s)); }
+    _CXX20C basic_string &assign(size_t __n, _Ch __c) { return _M_put(0, _M_n, __n, __c); }
+    _CXX20C basic_string &assign(initializer_list<_Ch> __l) { return _M_put(0, _M_n, __l.begin(), __l.size()); }
+    template<class _It, __need_input<_It> = 0> _CXX20C basic_string &assign(_It __first, _It __last) { return replace(begin(), end(), __first, __last); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &assign(const _Sv &__v) { _View __w = __v; return _M_put(0, _M_n, __w.data(), __w.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &assign(const _Sv &__v, size_t __p, size_t __n = npos) { _View __w = _View(__v).substr(__p, __n); return _M_put(0, _M_n, __w.data(), __w.size()); }
+    _CXX20C _Al get_allocator() const noexcept { return _M_h; }
+    _CXX20C operator _View() const noexcept { return _View(_M_h._M_p, _M_n); }
+
+    _CXX20C iterator begin() noexcept { return iterator(_M_h._M_p); }
+    _CXX20C const_iterator begin() const noexcept { return const_iterator(_M_h._M_p); }
+    _CXX20C iterator end() noexcept { return iterator(_M_h._M_p + _M_n); }
+    _CXX20C const_iterator end() const noexcept { return const_iterator(_M_h._M_p + _M_n); }
+    _CXX20C const_iterator cbegin() const noexcept { return begin(); }
+    _CXX20C const_iterator cend() const noexcept { return end(); }
+    _CXX20C reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+    _CXX20C const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+    _CXX20C reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+    _CXX20C const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+    _CXX20C const_reverse_iterator crbegin() const noexcept { return const_reverse_iterator(end()); }
+    _CXX20C const_reverse_iterator crend() const noexcept { return const_reverse_iterator(begin()); }
+
+    _CXX20C size_t size() const noexcept { return _M_n; }
+    _CXX20C size_t length() const noexcept { return _M_n; }
+    _CXX20C size_t max_size() const noexcept { const size_t __m = _At::max_size(_M_h); return (__m < size_t(-1) / 2 / sizeof(_Ch) ? __m : size_t(-1) / 2 / sizeof(_Ch)) - 1; }
+    _CXX20C size_t capacity() const noexcept { return _M_inside() ? _S_own : _M_cap; }
+    [[nodiscard]] _CXX20C bool empty() const noexcept { return _M_n == 0; }
+    _CXX20C void clear() noexcept { _M_len(0); }
+    _CXX20C void resize(size_t __n, _Ch __c) { if (__n <= _M_n) _M_len(__n); else _M_put(_M_n, 0, __n - _M_n, __c); }
+    _CXX20C void resize(size_t __n) { resize(__n, _Ch()); }
+    _CXX20C void reserve(size_t __n)
+    {
+        if (__n <= capacity()) return;
+        size_t __cap = __n;
+        _Ch *__d = _M_alloc(__cap, capacity());
+        _Tr::copy(__d, _M_h._M_p, _M_n + 1);
+        _M_free();
+        _M_h._M_p = __d;
+        _M_cap = __cap;
+    }
+#ifdef _CXX20
+    [[deprecated("use shrink_to_fit()")]]
+#endif
+    _CXX20C void reserve() { shrink_to_fit(); }
+    _CXX20C void shrink_to_fit()
+    {
+        if (_M_inside() || _M_n == _M_cap) return;
+        basic_string __t(_M_h._M_p, _M_n, _M_al());
+        _M_free();
+        _M_steal(__t);
+    }
+#ifdef _CXX23
+    template<class _Op> constexpr void resize_and_overwrite(size_t __n, _Op __op) { reserve(__n); _M_len(static_cast<_Op &&>(__op)(_M_h._M_p, __n)); }
+#endif
+
+    _CXX20C _Ch &operator[](size_t __k) noexcept { return _M_h._M_p[__k]; }
+    _CXX20C const _Ch &operator[](size_t __k) const noexcept { return _M_h._M_p[__k]; }
+    _CXX20C _Ch &at(size_t __k) { if (__k >= _M_n) std::__throw_out_of_range_at("std::string::at", __k, _M_n); return _M_h._M_p[__k]; }
+    _CXX20C const _Ch &at(size_t __k) const { if (__k >= _M_n) std::__throw_out_of_range_at("std::string::at", __k, _M_n); return _M_h._M_p[__k]; }
+    _CXX20C _Ch &front() noexcept { return _M_h._M_p[0]; }
+    _CXX20C const _Ch &front() const noexcept { return _M_h._M_p[0]; }
+    _CXX20C _Ch &back() noexcept { return _M_h._M_p[_M_n - 1]; }
+    _CXX20C const _Ch &back() const noexcept { return _M_h._M_p[_M_n - 1]; }
+    _CXX20C const _Ch *c_str() const noexcept { return _M_h._M_p; }
+    _CXX20C const _Ch *data() const noexcept { return _M_h._M_p; }
+    _CXX20C _Ch *data() noexcept { return _M_h._M_p; }
+
+    _CXX20C void push_back(_Ch __c)
+    {
+        const size_t __n = _M_n;
+        if (__n == capacity()) _M_gap_new(__n, 0, nullptr, 1);
+        _Tr::assign(_M_h._M_p[__n], __c);
+        _M_len(__n + 1);
+    }
+    _CXX20C void pop_back() noexcept { _M_len(_M_n - 1); }
+    _CXX20C basic_string &append(const _Ch *__s, size_t __n)
+    {
+        _M_check_grow(0, __n);
+        const size_t __new = _M_n + __n;
+        if (__new <= capacity()) { if (__n) _Tr::copy(_M_h._M_p + _M_n, __s, __n); }
+        else _M_gap_new(_M_n, 0, __s, __n);
+        _M_len(__new);
+        return *this;
+    }
+    _CXX20C basic_string &append(const basic_string &__s) { return append(__s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string &append(const basic_string &__s, size_t __p, size_t __n = npos) { __s._M_at(__p, "std::string::append"); return append(__s._M_h._M_p + __p, __s._M_most(__p, __n)); }
+    _CXX20C basic_string &append(const _Ch *__s) { return append(__s, _Tr::length(__s)); }
+    _CXX20C basic_string &append(size_t __n, _Ch __c) { return _M_put(_M_n, 0, __n, __c); }
+    _CXX20C basic_string &append(initializer_list<_Ch> __l) { return append(__l.begin(), __l.size()); }
+    template<class _It, __need_input<_It> = 0> _CXX20C basic_string &append(_It __first, _It __last) { return replace(end(), end(), __first, __last); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &append(const _Sv &__v) { _View __w = __v; return append(__w.data(), __w.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &append(const _Sv &__v, size_t __p, size_t __n = npos) { _View __w = _View(__v).substr(__p, __n); return append(__w.data(), __w.size()); }
+    _CXX20C basic_string &operator+=(const basic_string &__s) { return append(__s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string &operator+=(const _Ch *__s) { return append(__s, _Tr::length(__s)); }
+    _CXX20C basic_string &operator+=(_Ch __c) { push_back(__c); return *this; }
+    _CXX20C basic_string &operator+=(initializer_list<_Ch> __l) { return append(__l.begin(), __l.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &operator+=(const _Sv &__v) { _View __w = __v; return append(__w.data(), __w.size()); }
+
+    _CXX20C basic_string &insert(size_t __p, const basic_string &__s) { return _M_put(_M_at(__p, "std::string::insert"), 0, __s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string &insert(size_t __p, const basic_string &__s, size_t __q, size_t __n = npos) { __s._M_at(__q, "std::string::insert"); return _M_put(_M_at(__p, "std::string::insert"), 0, __s._M_h._M_p + __q, __s._M_most(__q, __n)); }
+    _CXX20C basic_string &insert(size_t __p, const _Ch *__s, size_t __n) { return _M_put(_M_at(__p, "std::string::insert"), 0, __s, __n); }
+    _CXX20C basic_string &insert(size_t __p, const _Ch *__s) { return _M_put(_M_at(__p, "std::string::insert"), 0, __s, _Tr::length(__s)); }
+    _CXX20C basic_string &insert(size_t __p, size_t __n, _Ch __c) { return _M_put(_M_at(__p, "std::string::insert"), 0, __n, __c); }
+    _CXX20C iterator insert(const_iterator __i, _Ch __c) { const size_t __p = __i - begin(); _M_put(__p, 0, size_t(1), __c); return begin() + __p; }
+    _CXX20C iterator insert(const_iterator __i, size_t __n, _Ch __c) { const size_t __p = __i - begin(); _M_put(__p, 0, __n, __c); return begin() + __p; }
+    template<class _It, __need_input<_It> = 0> _CXX20C iterator insert(const_iterator __i, _It __first, _It __last) { const size_t __p = __i - begin(); replace(__i, __i, __first, __last); return begin() + __p; }
+    _CXX20C iterator insert(const_iterator __i, initializer_list<_Ch> __l) { const size_t __p = __i - begin(); _M_put(__p, 0, __l.begin(), __l.size()); return begin() + __p; }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &insert(size_t __p, const _Sv &__v) { _View __w = __v; return _M_put(_M_at(__p, "std::string::insert"), 0, __w.data(), __w.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &insert(size_t __p, const _Sv &__v, size_t __q, size_t __n = npos) { _View __w = _View(__v).substr(__q, __n); return _M_put(_M_at(__p, "std::string::insert"), 0, __w.data(), __w.size()); }
+
+    _CXX20C basic_string &erase(size_t __p = 0, size_t __n = npos)
+    {
+        _M_at(__p, "std::string::erase");
+        __n = _M_most(__p, __n);
+        if (__n) { if (_M_n - __p - __n) _Tr::move(_M_h._M_p + __p, _M_h._M_p + __p + __n, _M_n - __p - __n); _M_len(_M_n - __n); }
+        return *this;
+    }
+    _CXX20C iterator erase(const_iterator __i) { const size_t __p = __i - begin(); erase(__p, 1); return begin() + __p; }
+    _CXX20C iterator erase(const_iterator __i, const_iterator __e) { const size_t __p = __i - begin(); erase(__p, __e - __i); return begin() + __p; }
+
+    _CXX20C basic_string &replace(size_t __p, size_t __n, const basic_string &__s) { _M_at(__p, "std::string::replace"); return _M_put(__p, _M_most(__p, __n), __s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string &replace(size_t __p, size_t __n, const basic_string &__s, size_t __q, size_t __m = npos) { _M_at(__p, "std::string::replace"); __s._M_at(__q, "std::string::replace"); return _M_put(__p, _M_most(__p, __n), __s._M_h._M_p + __q, __s._M_most(__q, __m)); }
+    _CXX20C basic_string &replace(size_t __p, size_t __n, const _Ch *__s, size_t __m) { _M_at(__p, "std::string::replace"); return _M_put(__p, _M_most(__p, __n), __s, __m); }
+    _CXX20C basic_string &replace(size_t __p, size_t __n, const _Ch *__s) { return replace(__p, __n, __s, _Tr::length(__s)); }
+    _CXX20C basic_string &replace(size_t __p, size_t __n, size_t __m, _Ch __c) { _M_at(__p, "std::string::replace"); return _M_put(__p, _M_most(__p, __n), __m, __c); }
+    _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, const basic_string &__s) { return _M_put(__i - begin(), __e - __i, __s._M_h._M_p, __s._M_n); }
+    _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, const _Ch *__s, size_t __m) { return _M_put(__i - begin(), __e - __i, __s, __m); }
+    _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, const _Ch *__s) { return _M_put(__i - begin(), __e - __i, __s, _Tr::length(__s)); }
+    _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, size_t __m, _Ch __c) { return _M_put(__i - begin(), __e - __i, __m, __c); }
+    _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, initializer_list<_Ch> __l) { return _M_put(__i - begin(), __e - __i, __l.begin(), __l.size()); }
+    template<class _It, __need_input<_It> = 0> _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, _It __first, _It __last)
+    {
+        if constexpr (__is_text<_It>) return _M_put(__i - begin(), __e - __i, __first == __last ? nullptr : std::__to_address(__first), __last - __first);
+        else { const basic_string __t(__first, __last, _M_al()); return _M_put(__i - begin(), __e - __i, __t._M_h._M_p, __t._M_n); }
+    }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &replace(size_t __p, size_t __n, const _Sv &__v) { _View __w = __v; return replace(__p, __n, __w.data(), __w.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &replace(size_t __p, size_t __n, const _Sv &__v, size_t __q, size_t __m = npos) { _View __w = _View(__v).substr(__q, __m); return replace(__p, __n, __w.data(), __w.size()); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C basic_string &replace(const_iterator __i, const_iterator __e, const _Sv &__v) { _View __w = __v; return _M_put(__i - begin(), __e - __i, __w.data(), __w.size()); }
+
+    _CXX20C size_t copy(_Ch *__d, size_t __n, size_t __p = 0) const { _M_at(__p, "std::string::copy"); __n = _M_most(__p, __n); if (__n) _Tr::copy(__d, _M_h._M_p + __p, __n); return __n; }
+    _CXX20C basic_string substr(size_t __p = 0, size_t __n = npos) const { _M_at(__p, "std::string::substr"); return basic_string(_M_h._M_p + __p, _M_most(__p, __n)); }
+    _CXX20C void swap(basic_string &__s) noexcept
+    {
+        if (this == __builtin_addressof(__s)) return;
+        if (!_M_inside() && !__s._M_inside()) { std::swap(_M_h._M_p, __s._M_h._M_p); std::swap(_M_n, __s._M_n); std::swap(_M_cap, __s._M_cap); }
+        else {
+            basic_string __t(_M_al());
+            __t._M_steal(*this);
+            _M_steal(__s);
+            __s._M_steal(__t);
+        }
+        std::__alloc_swap(_M_al(), __s._M_al());
+    }
+
+    _CXX20C int compare(const basic_string &__s) const noexcept { return std::__str_compare<_Tr>(_M_h._M_p, _M_n, __s._M_h._M_p, __s._M_n); }
+    _CXX20C int compare(size_t __p, size_t __n, const basic_string &__s) const { return _View(*this).substr(__p, __n).compare(_View(__s)); }
+    _CXX20C int compare(size_t __p, size_t __n, const basic_string &__s, size_t __q, size_t __m = npos) const { return _View(*this).substr(__p, __n).compare(_View(__s).substr(__q, __m)); }
+    _CXX20C int compare(const _Ch *__s) const { return _View(*this).compare(_View(__s)); }
+    _CXX20C int compare(size_t __p, size_t __n, const _Ch *__s) const { return _View(*this).substr(__p, __n).compare(_View(__s)); }
+    _CXX20C int compare(size_t __p, size_t __n, const _Ch *__s, size_t __m) const { return _View(*this).substr(__p, __n).compare(_View(__s, __m)); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C int compare(const _Sv &__v) const { return _View(*this).compare(_View(__v)); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C int compare(size_t __p, size_t __n, const _Sv &__v) const { return _View(*this).substr(__p, __n).compare(_View(__v)); }
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C int compare(size_t __p, size_t __n, const _Sv &__v, size_t __q, size_t __m = npos) const { return _View(*this).substr(__p, __n).compare(_View(__v).substr(__q, __m)); }
+#ifdef _CXX20
+    constexpr bool starts_with(_View __v) const noexcept { return _View(*this).starts_with(__v); }
+    constexpr bool starts_with(_Ch __c) const noexcept { return _View(*this).starts_with(__c); }
+    constexpr bool starts_with(const _Ch *__s) const { return _View(*this).starts_with(__s); }
+    constexpr bool ends_with(_View __v) const noexcept { return _View(*this).ends_with(__v); }
+    constexpr bool ends_with(_Ch __c) const noexcept { return _View(*this).ends_with(__c); }
+    constexpr bool ends_with(const _Ch *__s) const { return _View(*this).ends_with(__s); }
+#endif
+#ifdef _CXX23
+    constexpr bool contains(_View __v) const noexcept { return find(__v) != npos; }
+    constexpr bool contains(_Ch __c) const noexcept { return find(__c) != npos; }
+    constexpr bool contains(const _Ch *__s) const { return find(__s) != npos; }
+#endif
+
+#define _CXX_FINDS(name, function, from, more) \
+    _CXX20C size_t name(const basic_string &__s, size_t __p = from) const noexcept { return std::function<_Tr>(_M_h._M_p, _M_n, __s._M_h._M_p, __p, __s._M_n more); } \
+    _CXX20C size_t name(const _Ch *__s, size_t __p, size_t __n) const noexcept { return std::function<_Tr>(_M_h._M_p, _M_n, __s, __p, __n more); } \
+    _CXX20C size_t name(const _Ch *__s, size_t __p = from) const { return std::function<_Tr>(_M_h._M_p, _M_n, __s, __p, _Tr::length(__s) more); } \
+    template<class _Sv, __need_view<_Sv> = 0> _CXX20C size_t name(const _Sv &__v, size_t __p = from) const noexcept { _View __w = __v; return std::function<_Tr>(_M_h._M_p, _M_n, __w.data(), __p, __w.size() more); }
+#define _CXX_IN , true
+#define _CXX_NOT_IN , false
+    _CXX_FINDS(find, __str_find, 0, )
+    _CXX_FINDS(rfind, __str_rfind, npos, )
+    _CXX_FINDS(find_first_of, __str_first, 0, _CXX_IN)
+    _CXX_FINDS(find_last_of, __str_last, npos, _CXX_IN)
+    _CXX_FINDS(find_first_not_of, __str_first, 0, _CXX_NOT_IN)
+    _CXX_FINDS(find_last_not_of, __str_last, npos, _CXX_NOT_IN)
+#undef _CXX_IN
+#undef _CXX_NOT_IN
+#undef _CXX_FINDS
+    _CXX20C size_t find(_Ch __c, size_t __p = 0) const noexcept { return std::__str_find<_Tr>(_M_h._M_p, _M_n, __c, __p); }
+    _CXX20C size_t rfind(_Ch __c, size_t __p = npos) const noexcept { return std::__str_rfind<_Tr>(_M_h._M_p, _M_n, __c, __p); }
+    _CXX20C size_t find_first_of(_Ch __c, size_t __p = 0) const noexcept { return find(__c, __p); }
+    _CXX20C size_t find_last_of(_Ch __c, size_t __p = npos) const noexcept { return rfind(__c, __p); }
+    _CXX20C size_t find_first_not_of(_Ch __c, size_t __p = 0) const noexcept { return _View(*this).find_first_not_of(__c, __p); }
+    _CXX20C size_t find_last_not_of(_Ch __c, size_t __p = npos) const noexcept { return _View(*this).find_last_not_of(__c, __p); }
+private:
+    _CXX20C void _M_steal(basic_string &__s) noexcept        /* its text becomes ours (we have none); it is left empty */
+    {
+        if (__s._M_inside()) { _M_no_text(); _Tr::copy(_M_own, __s._M_own, _S_own + 1); }
+        else { _M_h._M_p = __s._M_h._M_p; _M_cap = __s._M_cap; }
+        _M_n = __s._M_n;
+        __s._M_no_text();
+    }
+};
+template<class _It, class _Al = allocator<__iter_val<_It>>, __need_input<_It> = 0, enable_if_t<__is_alloc_v<_Al>, int> = 0> basic_string(_It, _It, _Al = _Al()) -> basic_string<__iter_val<_It>, char_traits<__iter_val<_It>>, _Al>;
+template<class _Ch, class _Tr, class _Al = allocator<_Ch>> explicit basic_string(basic_string_view<_Ch, _Tr>, const _Al & = _Al()) -> basic_string<_Ch, _Tr, _Al>;
+
+typedef basic_string<char> string;
+typedef basic_string<wchar_t> wstring;
+typedef basic_string<char16_t> u16string;
+typedef basic_string<char32_t> u32string;
+#ifdef __cpp_char8_t
+typedef basic_string<char8_t> u8string;
+#endif
+
+/* ------------------------------------------------------------------ a + b */
+template<class _Ch, class _Tr, class _Al> _CXX20C basic_string<_Ch, _Tr, _Al> __str_join(const _Ch *__a, size_t __n, const _Ch *__b, size_t __m, const _Al &__al)
+{
+    basic_string<_Ch, _Tr, _Al> __r(allocator_traits<_Al>::select_on_container_copy_construction(__al));
+    __r.reserve(__n + __m);
+    __r.append(__a, __n);
+    __r.append(__b, __m);
+    return __r;
+}
+#define _CXX_STR template<class _Ch, class _Tr, class _Al> _CXX20C basic_string<_Ch, _Tr, _Al>
+_CXX_STR operator+(const basic_string<_Ch, _Tr, _Al> &__a, const basic_string<_Ch, _Tr, _Al> &__b) { return std::__str_join<_Ch, _Tr, _Al>(__a.data(), __a.size(), __b.data(), __b.size(), __a.get_allocator()); }
+_CXX_STR operator+(const _Ch *__a, const basic_string<_Ch, _Tr, _Al> &__b) { return std::__str_join<_Ch, _Tr, _Al>(__a, _Tr::length(__a), __b.data(), __b.size(), __b.get_allocator()); }
+_CXX_STR operator+(_Ch __a, const basic_string<_Ch, _Tr, _Al> &__b) { return std::__str_join<_Ch, _Tr, _Al>(&__a, 1, __b.data(), __b.size(), __b.get_allocator()); }
+_CXX_STR operator+(const basic_string<_Ch, _Tr, _Al> &__a, const _Ch *__b) { return std::__str_join<_Ch, _Tr, _Al>(__a.data(), __a.size(), __b, _Tr::length(__b), __a.get_allocator()); }
+_CXX_STR operator+(const basic_string<_Ch, _Tr, _Al> &__a, _Ch __b) { return std::__str_join<_Ch, _Tr, _Al>(__a.data(), __a.size(), &__b, 1, __a.get_allocator()); }
+_CXX_STR operator+(basic_string<_Ch, _Tr, _Al> &&__a, const basic_string<_Ch, _Tr, _Al> &__b) { return std::move(__a.append(__b)); }
+_CXX_STR operator+(const basic_string<_Ch, _Tr, _Al> &__a, basic_string<_Ch, _Tr, _Al> &&__b) { return std::move(__b.insert(0, __a)); }
+_CXX_STR operator+(basic_string<_Ch, _Tr, _Al> &&__a, basic_string<_Ch, _Tr, _Al> &&__b)
+{
+    if (__a.size() + __b.size() > __a.capacity() && __a.size() + __b.size() <= __b.capacity()) return std::move(__b.insert(0, __a));
+    return std::move(__a.append(__b));
+}
+_CXX_STR operator+(const _Ch *__a, basic_string<_Ch, _Tr, _Al> &&__b) { return std::move(__b.insert(0, __a)); }
+_CXX_STR operator+(_Ch __a, basic_string<_Ch, _Tr, _Al> &&__b) { return std::move(__b.insert(0, 1, __a)); }
+_CXX_STR operator+(basic_string<_Ch, _Tr, _Al> &&__a, const _Ch *__b) { return std::move(__a.append(__b)); }
+_CXX_STR operator+(basic_string<_Ch, _Tr, _Al> &&__a, _Ch __b) { __a.push_back(__b); return std::move(__a); }
+#undef _CXX_STR
+
+/* ------------------------------------------------------------------ comparing */
+template<class _Ch, class _Tr, class _Al> _CXX20C bool operator==(const basic_string<_Ch, _Tr, _Al> &__a, const basic_string<_Ch, _Tr, _Al> &__b) noexcept { return __a.size() == __b.size() && _Tr::compare(__a.data(), __b.data(), __a.size()) == 0; }
+template<class _Ch, class _Tr, class _Al> _CXX20C bool operator==(const basic_string<_Ch, _Tr, _Al> &__a, const _Ch *__b) { const size_t __n = _Tr::length(__b); return __a.size() == __n && _Tr::compare(__a.data(), __b, __n) == 0; }
+#ifdef _CXX_SPACESHIP
+template<class _Ch, class _Tr, class _Al> constexpr auto operator<=>(const basic_string<_Ch, _Tr, _Al> &__a, const basic_string<_Ch, _Tr, _Al> &__b) noexcept { return static_cast<typename __order_of<_Tr>::type>(__a.compare(__b) <=> 0); }
+template<class _Ch, class _Tr, class _Al> constexpr auto operator<=>(const basic_string<_Ch, _Tr, _Al> &__a, const _Ch *__b) { return static_cast<typename __order_of<_Tr>::type>(__a.compare(__b) <=> 0); }
+#else
+template<class _Ch, class _Tr, class _Al> bool operator==(const _Ch *__a, const basic_string<_Ch, _Tr, _Al> &__b) { return __b == __a; }
+template<class _Ch, class _Tr, class _Al> bool operator!=(const basic_string<_Ch, _Tr, _Al> &__a, const basic_string<_Ch, _Tr, _Al> &__b) noexcept { return !(__a == __b); }
+template<class _Ch, class _Tr, class _Al> bool operator!=(const basic_string<_Ch, _Tr, _Al> &__a, const _Ch *__b) { return !(__a == __b); }
+template<class _Ch, class _Tr, class _Al> bool operator!=(const _Ch *__a, const basic_string<_Ch, _Tr, _Al> &__b) { return !(__b == __a); }
+#define _CXX_STR_OP(op, back) \
+    template<class _Ch, class _Tr, class _Al> bool operator op(const basic_string<_Ch, _Tr, _Al> &__a, const basic_string<_Ch, _Tr, _Al> &__b) noexcept { return __a.compare(__b) op 0; } \
+    template<class _Ch, class _Tr, class _Al> bool operator op(const basic_string<_Ch, _Tr, _Al> &__a, const _Ch *__b) { return __a.compare(__b) op 0; } \
+    template<class _Ch, class _Tr, class _Al> bool operator op(const _Ch *__a, const basic_string<_Ch, _Tr, _Al> &__b) { return __b.compare(__a) back 0; }
+_CXX_STR_OP(<, >)
+_CXX_STR_OP(>, <)
+_CXX_STR_OP(<=, >=)
+_CXX_STR_OP(>=, <=)
+#undef _CXX_STR_OP
+#endif
+template<class _Ch, class _Tr, class _Al> _CXX20C void swap(basic_string<_Ch, _Tr, _Al> &__a, basic_string<_Ch, _Tr, _Al> &__b) noexcept { __a.swap(__b); }
+
+template<class _Cp, class _Tr, class _Al> inline constexpr bool __slow_hash<hash<basic_string<_Cp, _Tr, _Al>>> = true;
+template<class _Al> struct hash<basic_string<char, char_traits<char>, _Al>> { size_t operator()(const basic_string<char, char_traits<char>, _Al> &__s) const noexcept { return std::__hash_bytes(__s.data(), __s.size()); } };
+template<class _Al> struct hash<basic_string<wchar_t, char_traits<wchar_t>, _Al>> { size_t operator()(const basic_string<wchar_t, char_traits<wchar_t>, _Al> &__s) const noexcept { return std::__hash_bytes(__s.data(), __s.size() * sizeof(wchar_t)); } };
+template<class _Al> struct hash<basic_string<char16_t, char_traits<char16_t>, _Al>> { size_t operator()(const basic_string<char16_t, char_traits<char16_t>, _Al> &__s) const noexcept { return std::__hash_bytes(__s.data(), __s.size() * 2); } };
+template<class _Al> struct hash<basic_string<char32_t, char_traits<char32_t>, _Al>> { size_t operator()(const basic_string<char32_t, char_traits<char32_t>, _Al> &__s) const noexcept { return std::__hash_bytes(__s.data(), __s.size() * 4); } };
+#ifdef __cpp_char8_t
+template<class _Al> struct hash<basic_string<char8_t, char_traits<char8_t>, _Al>> { size_t operator()(const basic_string<char8_t, char_traits<char8_t>, _Al> &__s) const noexcept { return std::__hash_bytes(__s.data(), __s.size()); } };
+#endif
+
+/* ------------------------------------------------------------------ numbers (in the runtime) */
+int stoi(const string &, size_t * = nullptr, int = 10);
+long stol(const string &, size_t * = nullptr, int = 10);
+unsigned long stoul(const string &, size_t * = nullptr, int = 10);
+long long stoll(const string &, size_t * = nullptr, int = 10);
+unsigned long long stoull(const string &, size_t * = nullptr, int = 10);
+float stof(const string &, size_t * = nullptr);
+double stod(const string &, size_t * = nullptr);
+long double stold(const string &, size_t * = nullptr);
+string to_string(int);
+string to_string(unsigned);
+string to_string(long);
+string to_string(unsigned long);
+string to_string(long long);
+string to_string(unsigned long long);
+string to_string(float);
+string to_string(double);
+string to_string(long double);
+int stoi(const wstring &, size_t * = nullptr, int = 10);
+long stol(const wstring &, size_t * = nullptr, int = 10);
+unsigned long stoul(const wstring &, size_t * = nullptr, int = 10);
+long long stoll(const wstring &, size_t * = nullptr, int = 10);
+unsigned long long stoull(const wstring &, size_t * = nullptr, int = 10);
+float stof(const wstring &, size_t * = nullptr);
+double stod(const wstring &, size_t * = nullptr);
+long double stold(const wstring &, size_t * = nullptr);
+wstring to_wstring(int);
+wstring to_wstring(unsigned);
+wstring to_wstring(long);
+wstring to_wstring(unsigned long);
+wstring to_wstring(long long);
+wstring to_wstring(unsigned long long);
+wstring to_wstring(float);
+wstring to_wstring(double);
+wstring to_wstring(long double);
+
+inline namespace literals {
+inline namespace string_literals {
+_CXX20C inline string operator""s(const char *__s, size_t __n) { return string(__s, __n); }
+_CXX20C inline wstring operator""s(const wchar_t *__s, size_t __n) { return wstring(__s, __n); }
+_CXX20C inline u16string operator""s(const char16_t *__s, size_t __n) { return u16string(__s, __n); }
+_CXX20C inline u32string operator""s(const char32_t *__s, size_t __n) { return u32string(__s, __n); }
+#ifdef __cpp_char8_t
+_CXX20C inline u8string operator""s(const char8_t *__s, size_t __n) { return u8string(__s, __n); }
+#endif
+}
+}
+
+/* ------------------------------------------------------------------ streams: in <istream> and <ostream> */
+template<class _Ch, class _Tr, class _Al> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &, const basic_string<_Ch, _Tr, _Al> &);
+template<class _Ch, class _Tr, class _Al> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &, basic_string<_Ch, _Tr, _Al> &);
+template<class _Ch, class _Tr, class _Al> basic_istream<_Ch, _Tr> &getline(basic_istream<_Ch, _Tr> &, basic_string<_Ch, _Tr, _Al> &, _Ch);
+template<class _Ch, class _Tr, class _Al> basic_istream<_Ch, _Tr> &getline(basic_istream<_Ch, _Tr> &, basic_string<_Ch, _Tr, _Al> &);
+template<class _Ch, class _Tr, class _Al> basic_istream<_Ch, _Tr> &getline(basic_istream<_Ch, _Tr> &&, basic_string<_Ch, _Tr, _Al> &, _Ch);
+template<class _Ch, class _Tr, class _Al> basic_istream<_Ch, _Tr> &getline(basic_istream<_Ch, _Tr> &&, basic_string<_Ch, _Tr, _Al> &);
+
+#ifdef _CXX20
+template<class _Ch, class _Tr, class _Al, class _Up> constexpr size_t erase(basic_string<_Ch, _Tr, _Al> &__s, const _Up &__x)
+{
+    size_t __to = 0, __n = __s.size();
+    for (size_t __k = 0; __k < __n; ++__k) if (!(__s[__k] == __x)) __s[__to++] = __s[__k];
+    __s.resize(__to);
+    return __n - __to;
+}
+template<class _Ch, class _Tr, class _Al, class _Pr> constexpr size_t erase_if(basic_string<_Ch, _Tr, _Al> &__s, _Pr __p)
+{
+    size_t __to = 0, __n = __s.size();
+    for (size_t __k = 0; __k < __n; ++__k) if (!__p(__s[__k])) __s[__to++] = __s[__k];
+    __s.resize(__to);
+    return __n - __to;
+}
+#endif
+
+}
+
+#endif

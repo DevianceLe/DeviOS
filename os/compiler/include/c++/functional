@@ -1,0 +1,319 @@
+/* <functional> -- things that can be called: function, bind, ref, mem_fn, not_fn, invoke; the operators as objects; hash
+ * (DeviOS's C++ library) */
+#ifndef _CXX_FUNCTIONAL
+#define _CXX_FUNCTIONAL
+
+#include <cxx/exc.h>
+#include <cxx/func.h>
+#include <cxx/hash.h>
+#include <cxx/iter.h>
+#include <cxx/refwrap.h>
+#include <cxx/box.h>
+#include <new>
+#include <tuple>
+#include <typeinfo>
+
+namespace std {
+
+template<class _Fn, class... _Args> _CXX20C invoke_result_t<_Fn, _Args...> invoke(_Fn &&__f, _Args &&...__args) noexcept(is_nothrow_invocable_v<_Fn, _Args...>) { return std::__invoke(static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...); }
+#ifdef _CXX23
+template<class _Rp, class _Fn, class... _Args, enable_if_t<is_invocable_r_v<_Rp, _Fn, _Args...>, int> = 0> constexpr _Rp invoke_r(_Fn &&__f, _Args &&...__args) noexcept(is_nothrow_invocable_r_v<_Rp, _Fn, _Args...>) { return std::__invoke_to<_Rp>(static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...); }
+#endif
+
+/* ------------------------------------------------------------------ mem_fn, not_fn, bind_front */
+template<class _Mp> class __mem_fn {
+    _Mp _M_m;
+public:
+    _CXX20C explicit __mem_fn(_Mp __m) noexcept : _M_m(__m) {}
+    template<class... _Args> _CXX20C auto operator()(_Args &&...__args) const noexcept(noexcept(std::__invoke(_M_m, static_cast<_Args &&>(__args)...))) -> decltype(std::__invoke(_M_m, static_cast<_Args &&>(__args)...)) { return std::__invoke(_M_m, static_cast<_Args &&>(__args)...); }
+};
+template<class _Rp, class _Tp> _CXX20C __mem_fn<_Rp _Tp::*> mem_fn(_Rp _Tp::*__m) noexcept { return __mem_fn<_Rp _Tp::*>(__m); }
+
+template<class _Fn> class __not_fn {
+    _Fn _M_f;
+public:
+    template<class _Up> _CXX20C explicit __not_fn(in_place_t, _Up &&__f) : _M_f(static_cast<_Up &&>(__f)) {}
+#define _CXX_NOT_CALL(__q, __type) \
+    template<class... _Args> _CXX20C auto operator()(_Args &&...__args) __q noexcept(noexcept(!std::__invoke(std::declval<__type>(), std::declval<_Args>()...))) -> decltype(!std::__invoke(std::declval<__type>(), std::declval<_Args>()...)) { return !std::__invoke(static_cast<__type>(_M_f), static_cast<_Args &&>(__args)...); }
+    _CXX_NOT_CALL(&, _Fn &)
+    _CXX_NOT_CALL(const &, const _Fn &)
+    _CXX_NOT_CALL(&&, _Fn &&)
+    _CXX_NOT_CALL(const &&, const _Fn &&)
+#undef _CXX_NOT_CALL
+};
+template<class _Fn> _CXX20C __not_fn<decay_t<_Fn>> not_fn(_Fn &&__f) { return __not_fn<decay_t<_Fn>>(in_place, static_cast<_Fn &&>(__f)); }
+
+#ifdef _CXX20
+/* the first (or last) arguments are given now, the others at the call */
+template<bool _Back, class _Seq, class _Fn, class... _Bs> class __bind_part;
+template<bool _Back, size_t... _Is, class _Fn, class... _Bs> class __bind_part<_Back, index_sequence<_Is...>, _Fn, _Bs...> {
+    _Fn _M_f;
+    tuple<_Bs...> _M_b;
+    template<class _Self, class... _Args> static constexpr decltype(auto) _S_call(_Self &&__s, _Args &&...__args)
+    {
+        if constexpr (_Back) return std::__invoke(static_cast<_Self &&>(__s)._M_f, static_cast<_Args &&>(__args)..., std::get<_Is>(static_cast<_Self &&>(__s)._M_b)...);
+        else return std::__invoke(static_cast<_Self &&>(__s)._M_f, std::get<_Is>(static_cast<_Self &&>(__s)._M_b)..., static_cast<_Args &&>(__args)...);
+    }
+    template<class _Fq, class _Bq, class... _Args> static constexpr bool _S_ok()
+    {
+        if constexpr (_Back) return is_invocable_v<_Fq, _Args..., decltype(std::get<_Is>(std::declval<_Bq>()))...>;
+        else return is_invocable_v<_Fq, decltype(std::get<_Is>(std::declval<_Bq>()))..., _Args...>;
+    }
+public:
+    template<class _Up, class... _Vs> constexpr explicit __bind_part(in_place_t, _Up &&__f, _Vs &&...__v) : _M_f(static_cast<_Up &&>(__f)), _M_b(static_cast<_Vs &&>(__v)...) {}
+#define _CXX_BIND_CALL(__q) template<class... _Args, enable_if_t<_S_ok<_Fn __q, tuple<_Bs...> __q, _Args...>(), int> = 0> constexpr decltype(auto) operator()(_Args &&...__args) __q { return _S_call(static_cast<__bind_part __q>(*this), static_cast<_Args &&>(__args)...); }
+    _CXX_BIND_CALL(&)
+    _CXX_BIND_CALL(&&)
+#undef _CXX_BIND_CALL
+#define _CXX_BIND_CALL(__q) template<class... _Args, enable_if_t<_S_ok<const _Fn __q, const tuple<_Bs...> __q, _Args...>(), int> = 0> constexpr decltype(auto) operator()(_Args &&...__args) const __q { return _S_call(static_cast<const __bind_part __q>(*this), static_cast<_Args &&>(__args)...); }
+    _CXX_BIND_CALL(&)
+    _CXX_BIND_CALL(&&)
+#undef _CXX_BIND_CALL
+};
+template<class _Fn, class... _Args> constexpr auto bind_front(_Fn &&__f, _Args &&...__args) { return __bind_part<false, index_sequence_for<_Args...>, decay_t<_Fn>, decay_t<_Args>...>(in_place, static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...); }
+#endif
+#ifdef _CXX23
+template<class _Fn, class... _Args> constexpr auto bind_back(_Fn &&__f, _Args &&...__args) { return __bind_part<true, index_sequence_for<_Args...>, decay_t<_Fn>, decay_t<_Args>...>(in_place, static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...); }
+#endif
+
+/* ------------------------------------------------------------------ bind and its placeholders */
+template<int _Np> struct __place {};
+template<class _Tp> struct is_placeholder : integral_constant<int, 0> {};
+template<int _Np> struct is_placeholder<__place<_Np>> : integral_constant<int, _Np> {};
+template<class _Tp> struct is_placeholder<const _Tp> : is_placeholder<_Tp> {};
+template<class _Tp> struct is_placeholder<volatile _Tp> : is_placeholder<_Tp> {};
+template<class _Tp> struct is_placeholder<const volatile _Tp> : is_placeholder<_Tp> {};
+template<class _Tp> inline constexpr int is_placeholder_v = is_placeholder<_Tp>::value;
+namespace placeholders {
+inline constexpr __place<1> _1{};
+inline constexpr __place<2> _2{};
+inline constexpr __place<3> _3{};
+inline constexpr __place<4> _4{};
+inline constexpr __place<5> _5{};
+inline constexpr __place<6> _6{};
+inline constexpr __place<7> _7{};
+inline constexpr __place<8> _8{};
+inline constexpr __place<9> _9{};
+}
+template<class _Tp> struct is_bind_expression : false_type {};
+template<class _Tp> struct is_bind_expression<const _Tp> : is_bind_expression<_Tp> {};
+template<class _Tp> struct is_bind_expression<volatile _Tp> : is_bind_expression<_Tp> {};
+template<class _Tp> struct is_bind_expression<const volatile _Tp> : is_bind_expression<_Tp> {};
+template<class _Tp> inline constexpr bool is_bind_expression_v = is_bind_expression<_Tp>::value;
+
+/* a bound argument at the call: itself (0), a reference_wrapper's object (1), an argument of the call (2), the result of a bind
+ * in the bind (3); 4: there are not so many arguments */
+template<class _Bp, size_t _Np> inline constexpr int __bound_kind = __is_refwrap<remove_cv_t<_Bp>>::value ? 1 : is_placeholder_v<_Bp> > 0 ? (size_t(is_placeholder_v<_Bp>) <= _Np ? 2 : 4) : is_bind_expression_v<_Bp> ? 3 : 0;
+template<int, class _Bp, class... _Args> struct __bound_arg {};
+template<class _Bp, class... _Args> struct __bound_arg<0, _Bp, _Args...> { using type = _Bp &; static constexpr type __get(_Bp &__b, tuple<_Args &&...> &) noexcept { return __b; } };
+template<class _Bp, class... _Args> struct __bound_arg<1, _Bp, _Args...> { using type = typename _Bp::type &; static constexpr type __get(_Bp &__b, tuple<_Args &&...> &) noexcept { return __b.get(); } };
+template<class _Bp, class... _Args> struct __bound_arg<2, _Bp, _Args...> { using type = tuple_element_t<is_placeholder_v<_Bp> - 1, tuple<_Args &&...>>; static constexpr type __get(_Bp &, tuple<_Args &&...> &__t) noexcept { return static_cast<type>(std::get<is_placeholder_v<_Bp> - 1>(__t)); } };
+template<class _Bp, class... _Args> struct __bound_arg<3, _Bp, _Args...> { using type = invoke_result_t<_Bp &, _Args...>; static constexpr type __get(_Bp &__b, tuple<_Args &&...> &__t) { return std::apply(__b, static_cast<tuple<_Args &&...> &&>(__t)); } };
+template<class _Bp, class... _Args> using __bound_t = __bound_arg<__bound_kind<_Bp, sizeof...(_Args)>, _Bp, _Args...>;
+
+struct __no_type {};
+template<class _Rp, class _Seq, class _Fn, class... _Bs> class __bind;
+template<class _Rp, size_t... _Is, class _Fn, class... _Bs> class __bind<_Rp, index_sequence<_Is...>, _Fn, _Bs...> {
+    _Fn _M_f;
+    tuple<_Bs...> _M_b;
+public:
+    template<class _Up, class... _Vs> _CXX20C explicit __bind(in_place_t, _Up &&__f, _Vs &&...__v) : _M_f(static_cast<_Up &&>(__f)), _M_b(static_cast<_Vs &&>(__v)...) {}
+    template<class... _Args, class _Res = invoke_result_t<_Fn &, typename __bound_t<_Bs, _Args...>::type...>> _CXX20C conditional_t<is_same_v<_Rp, __no_type>, _Res, _Rp> operator()(_Args &&...__args)
+    {
+        tuple<_Args &&...> __t(static_cast<_Args &&>(__args)...);
+        return std::__invoke_to<conditional_t<is_same_v<_Rp, __no_type>, _Res, _Rp>>(_M_f, __bound_t<_Bs, _Args...>::__get(std::get<_Is>(_M_b), __t)...);
+    }
+    template<class... _Args, class _Res = invoke_result_t<const _Fn &, typename __bound_t<const _Bs, _Args...>::type...>> _CXX20C conditional_t<is_same_v<_Rp, __no_type>, _Res, _Rp> operator()(_Args &&...__args) const
+    {
+        tuple<_Args &&...> __t(static_cast<_Args &&>(__args)...);
+        return std::__invoke_to<conditional_t<is_same_v<_Rp, __no_type>, _Res, _Rp>>(_M_f, __bound_t<const _Bs, _Args...>::__get(std::get<_Is>(_M_b), __t)...);
+    }
+};
+template<class _Rp, class _Seq, class _Fn, class... _Bs> struct is_bind_expression<__bind<_Rp, _Seq, _Fn, _Bs...>> : true_type {};
+template<class _Fn, class... _Args> _CXX20C __bind<__no_type, index_sequence_for<_Args...>, decay_t<_Fn>, decay_t<_Args>...> bind(_Fn &&__f, _Args &&...__args) { return __bind<__no_type, index_sequence_for<_Args...>, decay_t<_Fn>, decay_t<_Args>...>(in_place, static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...); }
+template<class _Rp, class _Fn, class... _Args> _CXX20C __bind<_Rp, index_sequence_for<_Args...>, decay_t<_Fn>, decay_t<_Args>...> bind(_Fn &&__f, _Args &&...__args) { return __bind<_Rp, index_sequence_for<_Args...>, decay_t<_Fn>, decay_t<_Args>...>(in_place, static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...); }
+
+/* ------------------------------------------------------------------ function */
+class bad_function_call : public exception {
+public:
+    ~bad_function_call() noexcept override;
+    const char *what() const noexcept override;
+};
+/* room for what is called: small things that can be copied byte by byte lie in it, others elsewhere */
+union __fn_room {
+    void *_M_p;
+    const void *_M_cp;
+    char _M_c[16];
+};
+template<class _Fn> inline constexpr bool __fn_small = sizeof(_Fn) <= sizeof(__fn_room) && alignof(_Fn) <= alignof(__fn_room) && is_trivially_copyable_v<_Fn>;
+enum class __fn_do { __copy, __end, __type, __get };
+template<class _Fn> _Fn *__fn_at(const __fn_room &__r) noexcept
+{
+    if constexpr (__fn_small<_Fn>) return static_cast<_Fn *>(static_cast<void *>(const_cast<__fn_room *>(&__r)));
+    else return static_cast<_Fn *>(__r._M_p);
+}
+template<class _Fn, class... _Args> void __fn_put(__fn_room &__r, _Args &&...__args)
+{
+    if constexpr (__fn_small<_Fn>) ::new (static_cast<void *>(&__r)) _Fn(static_cast<_Args &&>(__args)...);
+    else __r._M_p = new _Fn(static_cast<_Args &&>(__args)...);
+}
+template<class _Fn> void __fn_manage(__fn_do __what, const __fn_room &__from, __fn_room &__to)
+{
+    switch (__what) {
+    case __fn_do::__copy: std::__fn_put<_Fn>(__to, static_cast<const _Fn &>(*std::__fn_at<_Fn>(__from))); break;
+    case __fn_do::__end: if constexpr (!__fn_small<_Fn>) delete std::__fn_at<_Fn>(__from); break;
+    case __fn_do::__get: __to._M_p = const_cast<remove_cv_t<_Fn> *>(std::__fn_at<_Fn>(__from)); break;
+    case __fn_do::__type:
+#ifdef _CXX_RTTI
+        __to._M_cp = &typeid(_Fn);
+#endif
+        break;
+    }
+}
+
+template<class> class function;
+template<class _Tp> inline constexpr bool __is_function_obj = false;
+template<class _Tp> inline constexpr bool __is_function_obj<function<_Tp>> = true;
+/* an empty function, a null pointer: nothing to call */
+template<class _Fn> constexpr bool __fn_nothing(const _Fn &__f) noexcept
+{
+    if constexpr (is_pointer_v<_Fn> || is_member_pointer_v<_Fn>) return __f == nullptr;
+    else if constexpr (__is_function_obj<_Fn>) return !__f;
+    else return false;
+}
+template<class _Rp, class... _Args> class function<_Rp(_Args...)> {
+    __fn_room _M_r;
+    void (*_M_manage)(__fn_do, const __fn_room &, __fn_room &);
+    _Rp (*_M_call)(const __fn_room &, _Args &&...);
+    template<class _Fn> static _Rp _S_call(const __fn_room &__r, _Args &&...__args) { return std::__invoke_to<_Rp>(*std::__fn_at<_Fn>(__r), static_cast<_Args &&>(__args)...); }
+    template<class _Fn> using __takes = enable_if_t<!is_same_v<__remove_cvref_t<_Fn>, function> && is_invocable_r_v<_Rp, decay_t<_Fn> &, _Args...>, int>;
+public:
+    using result_type = _Rp;
+    function() noexcept : _M_r(), _M_manage(nullptr), _M_call(nullptr) {}
+    function(nullptr_t) noexcept : _M_r(), _M_manage(nullptr), _M_call(nullptr) {}
+    function(const function &__f) : _M_r(), _M_manage(nullptr), _M_call(nullptr) { if (__f._M_manage) { __f._M_manage(__fn_do::__copy, __f._M_r, _M_r); _M_manage = __f._M_manage; _M_call = __f._M_call; } }
+    function(function &&__f) noexcept : _M_r(__f._M_r), _M_manage(__f._M_manage), _M_call(__f._M_call) { __f._M_manage = nullptr; __f._M_call = nullptr; }
+    template<class _Fn, __takes<_Fn> = 0> function(_Fn &&__f) : _M_r(), _M_manage(nullptr), _M_call(nullptr)
+    {
+        using _Dn = decay_t<_Fn>;
+        static_assert(is_copy_constructible_v<_Dn>, "std::function needs something that can be copied");
+        if (std::__fn_nothing<_Dn>(__f)) return;
+        std::__fn_put<_Dn>(_M_r, static_cast<_Fn &&>(__f));
+        _M_manage = &std::__fn_manage<_Dn>;
+        _M_call = &_S_call<_Dn>;
+    }
+    ~function() { if (_M_manage) _M_manage(__fn_do::__end, _M_r, _M_r); }
+    function &operator=(const function &__f) { function(__f).swap(*this); return *this; }
+    function &operator=(function &&__f) noexcept { function(static_cast<function &&>(__f)).swap(*this); return *this; }
+    function &operator=(nullptr_t) noexcept { function().swap(*this); return *this; }
+    template<class _Fn, __takes<_Fn> = 0> function &operator=(_Fn &&__f) { function(static_cast<_Fn &&>(__f)).swap(*this); return *this; }
+    template<class _Fn> function &operator=(reference_wrapper<_Fn> __f) noexcept { function(__f).swap(*this); return *this; }
+    void swap(function &__f) noexcept
+    {
+        const __fn_room __r = _M_r; _M_r = __f._M_r; __f._M_r = __r;
+        const auto __m = _M_manage; _M_manage = __f._M_manage; __f._M_manage = __m;
+        const auto __c = _M_call; _M_call = __f._M_call; __f._M_call = __c;
+    }
+    explicit operator bool() const noexcept { return _M_manage != nullptr; }
+    _Rp operator()(_Args... __args) const
+    {
+        if (!_M_call) std::__throw_bad_function_call();
+        return _M_call(_M_r, static_cast<_Args &&>(__args)...);
+    }
+#ifdef _CXX_RTTI
+    const type_info &target_type() const noexcept
+    {
+        if (!_M_manage) return typeid(void);
+        __fn_room __t;
+        _M_manage(__fn_do::__type, _M_r, __t);
+        return *static_cast<const type_info *>(__t._M_cp);
+    }
+    template<class _Fn> _Fn *target() noexcept
+    {
+        if (!_M_manage || target_type() != typeid(_Fn)) return nullptr;
+        __fn_room __t;
+        _M_manage(__fn_do::__get, _M_r, __t);
+        return static_cast<_Fn *>(__t._M_p);
+    }
+    template<class _Fn> const _Fn *target() const noexcept { return const_cast<function *>(this)->template target<_Fn>(); }
+#endif
+};
+template<class _Rp, class... _Args> function(_Rp (*)(_Args...)) -> function<_Rp(_Args...)>;
+template<class _Fn, class _Sig = typename __call_type<decltype(&_Fn::operator())>::type> function(_Fn) -> function<_Sig>;
+template<class _Rp, class... _Args> bool operator==(const function<_Rp(_Args...)> &__f, nullptr_t) noexcept { return !__f; }
+#ifndef _CXX_SPACESHIP
+template<class _Rp, class... _Args> bool operator==(nullptr_t, const function<_Rp(_Args...)> &__f) noexcept { return !__f; }
+template<class _Rp, class... _Args> bool operator!=(const function<_Rp(_Args...)> &__f, nullptr_t) noexcept { return bool(__f); }
+template<class _Rp, class... _Args> bool operator!=(nullptr_t, const function<_Rp(_Args...)> &__f) noexcept { return bool(__f); }
+#endif
+template<class _Rp, class... _Args> void swap(function<_Rp(_Args...)> &__a, function<_Rp(_Args...)> &__b) noexcept { __a.swap(__b); }
+
+#ifdef _CXX23
+/* like function, for things that can only be moved */
+template<class...> class move_only_function;
+#define _CXX_MOVE_ONLY(__c, __q, __call_q) \
+template<class _Rp, class... _Args, bool _Nx> class move_only_function<_Rp(_Args...) __c __q noexcept(_Nx)> { \
+    void *_M_o; \
+    void (*_M_end)(void *) noexcept; \
+    _Rp (*_M_call)(void *, _Args &&...) noexcept(_Nx); \
+    template<class _Fn> static void _S_end(void *__o) noexcept { delete static_cast<_Fn *>(__o); } \
+    template<class _Fn> static _Rp _S_call(void *__o, _Args &&...__args) noexcept(_Nx) { return std::__invoke_to<_Rp>(static_cast<__c _Fn __call_q>(*static_cast<_Fn *>(__o)), static_cast<_Args &&>(__args)...); } \
+    template<class _Fn> static constexpr bool _S_ok = _Nx ? is_nothrow_invocable_r_v<_Rp, __c _Fn __call_q, _Args...> : is_invocable_r_v<_Rp, __c _Fn __call_q, _Args...>; \
+    template<class _Fn, class... _Bs> void _M_put(_Bs &&...__b) { _M_o = new _Fn(static_cast<_Bs &&>(__b)...); _M_end = &_S_end<_Fn>; _M_call = &_S_call<_Fn>; } \
+public: \
+    using result_type = _Rp; \
+    move_only_function() noexcept : _M_o(nullptr) {} \
+    move_only_function(nullptr_t) noexcept : _M_o(nullptr) {} \
+    move_only_function(move_only_function &&__f) noexcept : _M_o(__f._M_o), _M_end(__f._M_end), _M_call(__f._M_call) { __f._M_o = nullptr; } \
+    template<class _Fn, enable_if_t<!is_same_v<__remove_cvref_t<_Fn>, move_only_function> && _S_ok<decay_t<_Fn>>, int> = 0> move_only_function(_Fn &&__f) : _M_o(nullptr) { if (!std::__fn_nothing<decay_t<_Fn>>(__f)) _M_put<decay_t<_Fn>>(static_cast<_Fn &&>(__f)); } \
+    template<class _Fn, class... _Bs> explicit move_only_function(in_place_type_t<_Fn>, _Bs &&...__b) { _M_put<_Fn>(static_cast<_Bs &&>(__b)...); } \
+    ~move_only_function() { if (_M_o) _M_end(_M_o); } \
+    move_only_function &operator=(move_only_function &&__f) noexcept { move_only_function(static_cast<move_only_function &&>(__f)).swap(*this); return *this; } \
+    move_only_function &operator=(nullptr_t) noexcept { move_only_function().swap(*this); return *this; } \
+    template<class _Fn, enable_if_t<!is_same_v<__remove_cvref_t<_Fn>, move_only_function> && _S_ok<decay_t<_Fn>>, int> = 0> move_only_function &operator=(_Fn &&__f) { move_only_function(static_cast<_Fn &&>(__f)).swap(*this); return *this; } \
+    explicit operator bool() const noexcept { return _M_o != nullptr; } \
+    _Rp operator()(_Args... __args) __c __q noexcept(_Nx) { return _M_call(_M_o, static_cast<_Args &&>(__args)...); } \
+    void swap(move_only_function &__f) noexcept { std::swap(_M_o, __f._M_o); std::swap(_M_end, __f._M_end); std::swap(_M_call, __f._M_call); } \
+    friend void swap(move_only_function &__a, move_only_function &__b) noexcept { __a.swap(__b); } \
+    friend bool operator==(const move_only_function &__f, nullptr_t) noexcept { return !__f; } \
+};
+_CXX_MOVE_ONLY(, , &)
+_CXX_MOVE_ONLY(const, , &)
+_CXX_MOVE_ONLY(, &, &)
+_CXX_MOVE_ONLY(const, &, &)
+_CXX_MOVE_ONLY(, &&, &&)
+_CXX_MOVE_ONLY(const, &&, &&)
+#undef _CXX_MOVE_ONLY
+#endif
+
+/* ------------------------------------------------------------------ for std::search(first, last, searcher) */
+template<class _It, class _Pr = equal_to<>> class default_searcher {
+    _It _M_first, _M_last;
+    _Pr _M_p;
+public:
+    _CXX20C default_searcher(_It __first, _It __last, _Pr __p = _Pr()) : _M_first(__first), _M_last(__last), _M_p(__p) {}
+    template<class _It2> _CXX20C pair<_It2, _It2> operator()(_It2 __first, _It2 __last) const
+    {
+        for (;; ++__first) {
+            _It2 __i = __first;
+            for (_It __p = _M_first; ; ++__p, (void)++__i) {
+                if (__p == _M_last) return {__first, __i};
+                if (__i == __last) return {__last, __last};
+                if (!_M_p(*__i, *__p)) break;
+            }
+        }
+    }
+};
+/* these two only promise to be quick; they find the same */
+template<class _It, class _Hash = hash<__iter_val<_It>>, class _Pr = equal_to<>> class boyer_moore_searcher : public default_searcher<_It, _Pr> {
+public:
+    boyer_moore_searcher(_It __first, _It __last, _Hash = _Hash(), _Pr __p = _Pr()) : default_searcher<_It, _Pr>(__first, __last, __p) {}
+};
+template<class _It, class _Hash = hash<__iter_val<_It>>, class _Pr = equal_to<>> class boyer_moore_horspool_searcher : public default_searcher<_It, _Pr> {
+public:
+    boyer_moore_horspool_searcher(_It __first, _It __last, _Hash = _Hash(), _Pr __p = _Pr()) : default_searcher<_It, _Pr>(__first, __last, __p) {}
+};
+
+}
+
+#endif

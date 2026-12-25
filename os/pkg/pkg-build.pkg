@@ -1,0 +1,12 @@
+# pkg/pkg-build.pkg -- a package of DeviOS
+# stage 9: DeviOS's build tool as a ring-3 program (user/build/; build.dv's step
+# `build` makes build/apps/dvmake and its copy build/apps/devios-rebuild).  `dvmake` runs a build
+# file, `devios-rebuild` builds the OS from /usr/src, and the kernel starts `dvmake --selfbuild`
+# for the release tool's self-build (selfbuild=1).  The kernel has no build code since stage 9.
+name     = pkg-build
+kind     = program
+summary  = The build tool: dvmake, devios-rebuild and the self-build (the OS compiles itself)
+section  = Commands
+default  = 1
+depends  = core, devtools
+files    = /usr/bin/dvmake=build/apps/dvmake /usr/bin/devios-rebuild=build/apps/devios-rebuild

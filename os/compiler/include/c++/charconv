@@ -1,0 +1,75 @@
+/* <charconv> -- numbers to text and back, without locale and without memory (DeviOS's C++ library) */
+#ifndef _CXX_CHARCONV
+#define _CXX_CHARCONV
+
+#include <type_traits>
+#include <cxx/errc.h>
+
+namespace std {
+
+enum class chars_format { scientific = 1, fixed = 2, hex = 4, general = 3 };
+constexpr chars_format operator&(chars_format __a, chars_format __b) noexcept { return static_cast<chars_format>(static_cast<int>(__a) & static_cast<int>(__b)); }
+constexpr chars_format operator|(chars_format __a, chars_format __b) noexcept { return static_cast<chars_format>(static_cast<int>(__a) | static_cast<int>(__b)); }
+constexpr chars_format operator^(chars_format __a, chars_format __b) noexcept { return static_cast<chars_format>(static_cast<int>(__a) ^ static_cast<int>(__b)); }
+constexpr chars_format operator~(chars_format __a) noexcept { return static_cast<chars_format>(~static_cast<int>(__a)); }
+constexpr chars_format &operator&=(chars_format &__a, chars_format __b) noexcept { return __a = __a & __b; }
+constexpr chars_format &operator|=(chars_format &__a, chars_format __b) noexcept { return __a = __a | __b; }
+constexpr chars_format &operator^=(chars_format &__a, chars_format __b) noexcept { return __a = __a ^ __b; }
+struct to_chars_result {
+    char *ptr;
+    errc ec;
+#ifdef _CXX20
+    friend bool operator==(const to_chars_result &__a, const to_chars_result &__b) noexcept { return __a.ptr == __b.ptr && __a.ec == __b.ec; }
+#endif
+};
+struct from_chars_result {
+    const char *ptr;
+    errc ec;
+#ifdef _CXX20
+    friend bool operator==(const from_chars_result &__a, const from_chars_result &__b) noexcept { return __a.ptr == __b.ptr && __a.ec == __b.ec; }
+#endif
+};
+
+template<class _Tp> inline constexpr bool __is_text_int = is_integral_v<_Tp> && !is_same_v<_Tp, bool> && !is_same_v<_Tp, wchar_t> && !is_same_v<_Tp, char16_t> && !is_same_v<_Tp, char32_t>
+#ifdef __cpp_char8_t
+    && !is_same_v<_Tp, char8_t>
+#endif
+    && sizeof(_Tp) <= 8;
+/* all of this is in the runtime */
+to_chars_result __put_int(char *, char *, unsigned long, bool, int) noexcept;
+const char *__get_int(const char *, const char *, int, unsigned long &, bool &) noexcept;      /* digits; true: too many for a long */
+template<class _Tp, enable_if_t<__is_text_int<_Tp>, int> = 0> to_chars_result to_chars(char *__f, char *__l, _Tp __v, int __base = 10) noexcept
+{
+    if constexpr (is_signed_v<_Tp>) if (__v < 0) return std::__put_int(__f, __l, -static_cast<unsigned long>(__v), true, __base);
+    return std::__put_int(__f, __l, static_cast<unsigned long>(__v), false, __base);
+}
+to_chars_result to_chars(char *, char *, bool, int = 10) = delete;
+to_chars_result to_chars(char *, char *, float) noexcept;
+to_chars_result to_chars(char *, char *, double) noexcept;
+to_chars_result to_chars(char *, char *, long double) noexcept;
+to_chars_result to_chars(char *, char *, float, chars_format) noexcept;
+to_chars_result to_chars(char *, char *, double, chars_format) noexcept;
+to_chars_result to_chars(char *, char *, long double, chars_format) noexcept;
+to_chars_result to_chars(char *, char *, float, chars_format, int) noexcept;
+to_chars_result to_chars(char *, char *, double, chars_format, int) noexcept;
+to_chars_result to_chars(char *, char *, long double, chars_format, int) noexcept;
+
+template<class _Tp, enable_if_t<__is_text_int<_Tp>, int> = 0> from_chars_result from_chars(const char *__f, const char *__l, _Tp &__v, int __base = 10) noexcept
+{
+    const bool __neg = is_signed_v<_Tp> && __f != __l && *__f == '-';
+    unsigned long __n = 0;
+    bool __over = false;
+    const char *__e = std::__get_int(__f + __neg, __l, __base, __n, __over);
+    if (__e == __f + __neg) return {__f, errc::invalid_argument};
+    const unsigned long __most = is_signed_v<_Tp> ? (1ul << (sizeof(_Tp) * 8 - 1)) - !__neg : static_cast<unsigned long>(static_cast<_Tp>(-1));
+    if (__over || __n > __most) return {__e, errc::result_out_of_range};
+    __v = static_cast<_Tp>(__neg ? -__n : __n);
+    return {__e, errc()};
+}
+from_chars_result from_chars(const char *, const char *, float &, chars_format = chars_format::general) noexcept;
+from_chars_result from_chars(const char *, const char *, double &, chars_format = chars_format::general) noexcept;
+from_chars_result from_chars(const char *, const char *, long double &, chars_format = chars_format::general) noexcept;
+
+}
+
+#endif

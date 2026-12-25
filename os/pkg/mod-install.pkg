@@ -1,0 +1,12 @@
+# pkg/mod-install.pkg -- the installer's kernel half (kernel/addons/update/install_mod.c: /dev/install, the write
+# cache, entering the drive with no restart). The core loads it only on a boot medium that installs; installed on
+# every system because the next medium is made from it.
+name     = mod-install
+kind     = module
+summary  = Kernel support for the installer (used only while DeviOS is being installed)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = install
+files    = /lib/modules/$(KABI_HASH)/install.ko=kernel/mod/install.ko

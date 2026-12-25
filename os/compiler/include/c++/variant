@@ -1,0 +1,304 @@
+/* <variant> -- a value of one of several types (DeviOS's C++ library) */
+#ifndef _CXX_VARIANT
+#define _CXX_VARIANT
+
+#include <cxx/alloc.h>
+#include <cxx/exc.h>
+#include <cxx/func.h>
+#include <cxx/hash.h>
+#include <cxx/monostate.h>
+#include <cxx/triv.h>
+#include <initializer_list>
+#include <utility>
+
+namespace std {
+
+template<class... _Ts> class variant;
+template<> struct hash<monostate> { size_t operator()(monostate) const noexcept { return size_t(-7777); } };
+
+inline constexpr size_t variant_npos = size_t(-1);
+class bad_variant_access : public exception {
+    const char *_M_why = "bad_variant_access";
+public:
+    bad_variant_access() noexcept {}
+    explicit bad_variant_access(const char *__why) noexcept : _M_why(__why) {}       /* for the library */
+    ~bad_variant_access() noexcept override;
+    const char *what() const noexcept override;
+};
+template<class _Tp> struct variant_size;
+template<class... _Ts> struct variant_size<variant<_Ts...>> : integral_constant<size_t, sizeof...(_Ts)> {};
+template<class _Tp> struct variant_size<const _Tp> : variant_size<_Tp> {};
+template<class _Tp> inline constexpr size_t variant_size_v = variant_size<_Tp>::value;
+template<size_t _Ip, class _Tp> struct variant_alternative;
+template<size_t _Ip, class... _Ts> struct variant_alternative<_Ip, variant<_Ts...>> { static_assert(_Ip < sizeof...(_Ts), "the variant has fewer types"); using type = typename __nth_type<_Ip, _Ts...>::type; };
+template<size_t _Ip, class _Tp> struct variant_alternative<_Ip, const _Tp> { using type = add_const_t<typename variant_alternative<_Ip, _Tp>::type>; };
+template<size_t _Ip, class _Tp> using variant_alternative_t = typename variant_alternative<_Ip, _Tp>::type;
+
+/* ------------------------------------------------------------------ the room: the first type or the room for the others */
+template<bool _Triv, class... _Ts> union __var_union { char _M_none; };
+#define _CXX_VAR_UNION(__triv, __end) \
+template<class _Tp, class... _Rest> union __var_union<__triv, _Tp, _Rest...> { \
+    char _M_none; \
+    remove_const_t<_Tp> _M_v; \
+    __var_union<__triv, _Rest...> _M_rest; \
+    constexpr __var_union() noexcept : _M_none() {} \
+    template<class... _Args> constexpr explicit __var_union(in_place_index_t<0>, _Args &&...__args) : _M_v(static_cast<_Args &&>(__args)...) {} \
+    template<size_t _Ip, class... _Args> constexpr explicit __var_union(in_place_index_t<_Ip>, _Args &&...__args) : _M_rest(in_place_index<_Ip - 1>, static_cast<_Args &&>(__args)...) {} \
+    __end \
+};
+_CXX_VAR_UNION(true, )
+_CXX_VAR_UNION(false, _CXX20C ~__var_union() {})
+#undef _CXX_VAR_UNION
+template<size_t _Ip, class _Un> constexpr auto &__var_at(_Un &__u) noexcept
+{
+    if constexpr (_Ip == 0) return __u._M_v;
+    else return std::__var_at<_Ip - 1>(__u._M_rest);
+}
+
+#ifdef _CXX20
+/* while compiling, the room for the others has to be begun before something is made in it */
+template<size_t _Ip, class _Un> constexpr void __var_start(_Un &__u) { if constexpr (_Ip > 0) { std::construct_at(__builtin_addressof(__u._M_rest)); std::__var_start<_Ip - 1>(__u._M_rest); } }
+#endif
+
+/* calls _Op::__call<__i>(__args...) for a number __i only known when the program runs */
+template<class _Rp, class _Op, size_t _Lo, size_t _Np, class... _Args> constexpr _Rp __var_switch(size_t __i, _Args &&...__args)
+{
+    switch (__i - _Lo) {
+    case 0: return _Op::template __call<_Lo>(static_cast<_Args &&>(__args)...);
+#define _CXX_CASE(__k) case __k: if constexpr (_Lo + __k < _Np) return _Op::template __call<_Lo + __k>(static_cast<_Args &&>(__args)...); else break;
+    _CXX_CASE(1)
+    _CXX_CASE(2)
+    _CXX_CASE(3)
+    _CXX_CASE(4)
+    _CXX_CASE(5)
+    _CXX_CASE(6)
+    _CXX_CASE(7)
+#undef _CXX_CASE
+    default: if constexpr (_Lo + 8 < _Np) return std::__var_switch<_Rp, _Op, _Lo + 8, _Np>(__i, static_cast<_Args &&>(__args)...); else break;
+    }
+    __builtin_unreachable();
+}
+/* the same place in another variant, as an lvalue or an rvalue */
+template<size_t _Ip, class _Dp> constexpr auto &__var_from(const _Dp &__d) noexcept { return std::__var_at<_Ip>(__d._M_u); }
+template<size_t _Ip, class _Dp, enable_if_t<!is_reference_v<_Dp> && !is_const_v<_Dp>, int> = 0> constexpr auto &&__var_from(_Dp &&__d) noexcept { return std::move(std::__var_at<_Ip>(__d._M_u)); }
+struct __var_do_end { template<size_t _Ip, class _Dp> static _CXX20C void __call(_Dp &__d) { std::destroy_at(__builtin_addressof(std::__var_at<_Ip>(__d._M_u))); } };
+struct __var_do_make { template<size_t _Ip, class _To, class _From> static _CXX20C void __call(_To &__to, _From &&__o) { __to.template __put<_Ip>(std::__var_from<_Ip>(static_cast<_From &&>(__o))); } };
+struct __var_do_set {
+    template<size_t _Ip, class _To, class _From> static _CXX20C void __call(_To &__to, _From &&__o)
+    {
+        using _Tp = __remove_cvref_t<decltype(std::__var_at<_Ip>(__to._M_u))>;
+        if (__to._M_i == _Ip) std::__var_at<_Ip>(__to._M_u) = std::__var_from<_Ip>(static_cast<_From &&>(__o));
+        else if constexpr (!is_lvalue_reference_v<_From> || is_nothrow_copy_constructible_v<_Tp> || !is_nothrow_move_constructible_v<_Tp>) {
+            __to.__clear();
+            __to.template __put<_Ip>(std::__var_from<_Ip>(static_cast<_From &&>(__o)));
+        } else {
+            _Tp __t(std::__var_from<_Ip>(static_cast<_From &&>(__o)));        /* if this throws, the old value is still there */
+            __to.__clear();
+            __to.template __put<_Ip>(std::move(__t));
+        }
+    }
+};
+struct __var_do_swap { template<size_t _Ip, class _Dp> static _CXX20C void __call(_Dp &__a, _Dp &__b) { std::__swap_adl(std::__var_at<_Ip>(__a._M_u), std::__var_at<_Ip>(__b._M_u)); } };
+
+template<class... _Ts> struct __var_data {
+    static constexpr bool __triv = (is_trivially_destructible_v<_Ts> && ...);
+    using _Num = conditional_t<(sizeof...(_Ts) < 255), unsigned char, unsigned>;
+    __var_union<__triv, _Ts...> _M_u;
+    _Num _M_i;
+    constexpr __var_data() noexcept : _M_u(), _M_i(static_cast<_Num>(-1)) {}
+    template<size_t _Ip, class... _Args> constexpr explicit __var_data(in_place_index_t<_Ip> __w, _Args &&...__args) : _M_u(__w, static_cast<_Args &&>(__args)...), _M_i(_Ip) {}
+    constexpr size_t __index() const noexcept { return _M_i == static_cast<_Num>(-1) ? variant_npos : _M_i; }
+};
+template<bool _Triv, class... _Ts> struct __var_room : __var_data<_Ts...> {
+    using __var_data<_Ts...>::__var_data;
+    _CXX20C void __clear() noexcept { this->_M_i = static_cast<decltype(this->_M_i)>(-1); }
+};
+template<class... _Ts> struct __var_room<false, _Ts...> : __var_data<_Ts...> {
+    using __var_data<_Ts...>::__var_data;
+    _CXX20C void __clear() noexcept
+    {
+        if (this->__index() == variant_npos) return;
+        std::__var_switch<void, __var_do_end, 0, sizeof...(_Ts)>(this->_M_i, static_cast<__var_data<_Ts...> &>(*this));
+        this->_M_i = static_cast<decltype(this->_M_i)>(-1);
+    }
+    _CXX20C ~__var_room() { __clear(); }
+};
+template<class... _Ts> struct __var_base : __var_room<(is_trivially_destructible_v<_Ts> && ...), _Ts...> {
+    using _Room = __var_room<(is_trivially_destructible_v<_Ts> && ...), _Ts...>;
+    using _Room::_Room;
+    template<size_t _Ip, class... _Args> _CXX20C void __put(_Args &&...__args)
+    {
+#ifdef _CXX20
+        if (__builtin_is_constant_evaluated()) std::__var_start<_Ip>(this->_M_u);
+#endif
+        _CXX_CONSTRUCT(__builtin_addressof(std::__var_at<_Ip>(this->_M_u)), static_cast<_Args &&>(__args)...);
+        this->_M_i = _Ip;
+    }
+    template<class _Op> _CXX20C void __make_from(_Op &&__o) { if (__o.__index() != variant_npos) std::__var_switch<void, __var_do_make, 0, sizeof...(_Ts)>(__o._M_i, *this, static_cast<_Op &&>(__o)); }
+    template<class _Op> _CXX20C void __set_from(_Op &&__o)
+    {
+        if (__o.__index() == variant_npos) this->__clear();
+        else std::__var_switch<void, __var_do_set, 0, sizeof...(_Ts)>(__o._M_i, *this, static_cast<_Op &&>(__o));
+    }
+};
+
+/* ------------------------------------------------------------------ which type does a value go to? */
+template<class _Tp> struct __var_arr { _Tp __x[1]; };
+template<size_t _Ip, class _Ti, class _Tp, class = void> struct __var_fun { void __f(); };
+template<size_t _Ip, class _Ti, class _Tp> struct __var_fun<_Ip, _Ti, _Tp, void_t<decltype(__var_arr<_Ti>{{std::declval<_Tp>()}})>> { static integral_constant<size_t, _Ip> __f(_Ti); };
+template<class _Tp, class _Seq, class... _Ts> struct __var_funs;
+template<class _Tp, size_t... _Is, class... _Ts> struct __var_funs<_Tp, index_sequence<_Is...>, _Ts...> : __var_fun<_Is, _Ts, _Tp>... { using __var_fun<_Is, _Ts, _Tp>::__f...; };
+template<class _Tp, class... _Ts> using __var_choice = decltype(__var_funs<_Tp, index_sequence_for<_Ts...>, _Ts...>::__f(std::declval<_Tp>()));
+template<class _Void, class _Tp, class... _Ts> inline constexpr size_t __var_index = variant_npos;
+template<class _Tp, class... _Ts> inline constexpr size_t __var_index<void_t<__var_choice<_Tp, _Ts...>>, _Tp, _Ts...> = __var_choice<_Tp, _Ts...>::value;
+/* the place of a type that is there exactly once, else the number of types */
+template<class _Tp, class... _Ts> constexpr size_t __var_place() noexcept
+{
+    const bool __same[] = {is_same_v<_Tp, _Ts>...};
+    size_t __at = sizeof...(_Ts);
+    for (size_t __i = 0; __i < sizeof...(_Ts); ++__i) if (__same[__i]) { if (__at != sizeof...(_Ts)) return sizeof...(_Ts); __at = __i; }
+    return __at;
+}
+
+template<size_t _Ip, class... _Ts> constexpr variant_alternative_t<_Ip, variant<_Ts...>> &__var_get(variant<_Ts...> &__v) noexcept { return std::__var_at<_Ip>(__v._M_data()._M_u); }
+template<size_t _Ip, class... _Ts> constexpr const variant_alternative_t<_Ip, variant<_Ts...>> &__var_get(const variant<_Ts...> &__v) noexcept { return std::__var_at<_Ip>(__v._M_data()._M_u); }
+template<size_t _Ip, class... _Ts> constexpr variant_alternative_t<_Ip, variant<_Ts...>> &&__var_get(variant<_Ts...> &&__v) noexcept { return static_cast<variant_alternative_t<_Ip, variant<_Ts...>> &&>(std::__var_at<_Ip>(__v._M_data()._M_u)); }
+template<size_t _Ip, class... _Ts> constexpr const variant_alternative_t<_Ip, variant<_Ts...>> &&__var_get(const variant<_Ts...> &&__v) noexcept { return static_cast<const variant_alternative_t<_Ip, variant<_Ts...>> &&>(std::__var_at<_Ip>(__v._M_data()._M_u)); }
+
+template<class... _Ts> class variant : __triv_all<__var_base<_Ts...>, _Ts...> {
+    static_assert(sizeof...(_Ts) > 0, "std::variant needs at least one type");
+    static_assert((!is_reference_v<_Ts> && ...) && (!is_void_v<_Ts> && ...) && (!is_array_v<_Ts> && ...), "std::variant cannot hold references, arrays or void");
+    using _Base = __triv_all<__var_base<_Ts...>, _Ts...>;
+    using _First = typename __nth_type<0, _Ts...>::type;
+    template<size_t _Ip> using _Type = typename __nth_type<_Ip, _Ts...>::type;
+    template<class _Tp> static constexpr size_t _S_for = !is_same_v<__remove_cvref_t<_Tp>, variant> && !__is_in_place<__remove_cvref_t<_Tp>> ? __var_index<void, _Tp, _Ts...> : variant_npos;
+public:
+    template<class _Fp = _First, enable_if_t<is_default_constructible_v<_Fp>, int> = 0> constexpr variant() noexcept(is_nothrow_default_constructible_v<_First>) : _Base(in_place_index<0>) {}
+    variant(const variant &) = default;
+    variant(variant &&) = default;
+    template<class _Tp, size_t _Ip = _S_for<_Tp>, enable_if_t<_Ip != variant_npos, int> = 0, enable_if_t<is_constructible_v<_Type<_Ip>, _Tp>, int> = 0> constexpr variant(_Tp &&__v) noexcept(is_nothrow_constructible_v<_Type<_Ip>, _Tp>) : _Base(in_place_index<_Ip>, static_cast<_Tp &&>(__v)) {}
+    template<class _Tp, class... _Args, size_t _Ip = std::__var_place<_Tp, _Ts...>(), enable_if_t<(_Ip < sizeof...(_Ts)) && is_constructible_v<_Tp, _Args...>, int> = 0> constexpr explicit variant(in_place_type_t<_Tp>, _Args &&...__args) : _Base(in_place_index<_Ip>, static_cast<_Args &&>(__args)...) {}
+    template<class _Tp, class _Up, class... _Args, size_t _Ip = std::__var_place<_Tp, _Ts...>(), enable_if_t<(_Ip < sizeof...(_Ts)) && is_constructible_v<_Tp, initializer_list<_Up> &, _Args...>, int> = 0> constexpr explicit variant(in_place_type_t<_Tp>, initializer_list<_Up> __l, _Args &&...__args) : _Base(in_place_index<_Ip>, __l, static_cast<_Args &&>(__args)...) {}
+    template<size_t _Ip, class... _Args, enable_if_t<(_Ip < sizeof...(_Ts)), int> = 0, enable_if_t<is_constructible_v<_Type<_Ip>, _Args...>, int> = 0> constexpr explicit variant(in_place_index_t<_Ip> __w, _Args &&...__args) : _Base(__w, static_cast<_Args &&>(__args)...) {}
+    template<size_t _Ip, class _Up, class... _Args, enable_if_t<(_Ip < sizeof...(_Ts)), int> = 0, enable_if_t<is_constructible_v<_Type<_Ip>, initializer_list<_Up> &, _Args...>, int> = 0> constexpr explicit variant(in_place_index_t<_Ip> __w, initializer_list<_Up> __l, _Args &&...__args) : _Base(__w, __l, static_cast<_Args &&>(__args)...) {}
+    ~variant() = default;
+    variant &operator=(const variant &) = default;
+    variant &operator=(variant &&) = default;
+    template<class _Tp, size_t _Ip = _S_for<_Tp>, enable_if_t<_Ip != variant_npos, int> = 0, enable_if_t<is_constructible_v<_Type<_Ip>, _Tp> && is_assignable_v<_Type<_Ip> &, _Tp>, int> = 0> _CXX20C variant &operator=(_Tp &&__v) noexcept(is_nothrow_constructible_v<_Type<_Ip>, _Tp> && is_nothrow_assignable_v<_Type<_Ip> &, _Tp>)
+    {
+        if (this->_M_i == _Ip) std::__var_at<_Ip>(this->_M_u) = static_cast<_Tp &&>(__v);
+        else if constexpr (is_nothrow_constructible_v<_Type<_Ip>, _Tp> || !is_nothrow_move_constructible_v<_Type<_Ip>>) emplace<_Ip>(static_cast<_Tp &&>(__v));
+        else emplace<_Ip>(_Type<_Ip>(static_cast<_Tp &&>(__v)));
+        return *this;
+    }
+
+    template<size_t _Ip, class... _Args, enable_if_t<is_constructible_v<_Type<_Ip>, _Args...>, int> = 0> _CXX20C _Type<_Ip> &emplace(_Args &&...__args) { this->__clear(); this->template __put<_Ip>(static_cast<_Args &&>(__args)...); return std::__var_at<_Ip>(this->_M_u); }
+    template<size_t _Ip, class _Up, class... _Args, enable_if_t<is_constructible_v<_Type<_Ip>, initializer_list<_Up> &, _Args...>, int> = 0> _CXX20C _Type<_Ip> &emplace(initializer_list<_Up> __l, _Args &&...__args) { this->__clear(); this->template __put<_Ip>(__l, static_cast<_Args &&>(__args)...); return std::__var_at<_Ip>(this->_M_u); }
+    template<class _Tp, class... _Args, size_t _Ip = std::__var_place<_Tp, _Ts...>(), enable_if_t<(_Ip < sizeof...(_Ts)) && is_constructible_v<_Tp, _Args...>, int> = 0> _CXX20C _Tp &emplace(_Args &&...__args) { return emplace<_Ip>(static_cast<_Args &&>(__args)...); }
+    template<class _Tp, class _Up, class... _Args, size_t _Ip = std::__var_place<_Tp, _Ts...>(), enable_if_t<(_Ip < sizeof...(_Ts)) && is_constructible_v<_Tp, initializer_list<_Up> &, _Args...>, int> = 0> _CXX20C _Tp &emplace(initializer_list<_Up> __l, _Args &&...__args) { return emplace<_Ip>(__l, static_cast<_Args &&>(__args)...); }
+    constexpr size_t index() const noexcept { return this->__index(); }
+    constexpr bool valueless_by_exception() const noexcept { return this->__index() == variant_npos; }
+    _CXX20C void swap(variant &__v) noexcept(((is_nothrow_move_constructible_v<_Ts> && is_nothrow_swappable_v<_Ts>) && ...))
+    {
+        if (index() == __v.index()) { if (index() != variant_npos) std::__var_switch<void, __var_do_swap, 0, sizeof...(_Ts)>(this->_M_i, _M_data(), __v._M_data()); return; }
+        variant __t(static_cast<variant &&>(__v));
+        __v.__clear();
+        __v.__make_from(static_cast<_Base &&>(*this));
+        this->__clear();
+        this->__make_from(static_cast<_Base &&>(__t));
+    }
+    /* for the library */
+    constexpr __var_data<_Ts...> &_M_data() noexcept { return *this; }
+    constexpr const __var_data<_Ts...> &_M_data() const noexcept { return *this; }
+};
+
+/* ------------------------------------------------------------------ what is in it? */
+template<class _Tp, class... _Ts> constexpr bool holds_alternative(const variant<_Ts...> &__v) noexcept { static_assert(__var_place<_Tp, _Ts...>() < sizeof...(_Ts), "the type has to be in the variant exactly once"); return __v.index() == __var_place<_Tp, _Ts...>(); }
+template<size_t _Ip, class... _Ts> constexpr variant_alternative_t<_Ip, variant<_Ts...>> &get(variant<_Ts...> &__v) { if (__v.index() != _Ip) std::__throw_bad_variant_access(__v.valueless_by_exception()); return std::__var_get<_Ip>(__v); }
+template<size_t _Ip, class... _Ts> constexpr const variant_alternative_t<_Ip, variant<_Ts...>> &get(const variant<_Ts...> &__v) { if (__v.index() != _Ip) std::__throw_bad_variant_access(__v.valueless_by_exception()); return std::__var_get<_Ip>(__v); }
+template<size_t _Ip, class... _Ts> constexpr variant_alternative_t<_Ip, variant<_Ts...>> &&get(variant<_Ts...> &&__v) { if (__v.index() != _Ip) std::__throw_bad_variant_access(__v.valueless_by_exception()); return std::__var_get<_Ip>(std::move(__v)); }
+template<size_t _Ip, class... _Ts> constexpr const variant_alternative_t<_Ip, variant<_Ts...>> &&get(const variant<_Ts...> &&__v) { if (__v.index() != _Ip) std::__throw_bad_variant_access(__v.valueless_by_exception()); return std::__var_get<_Ip>(std::move(__v)); }
+#define _CXX_VAR_ONCE static_assert(__var_place<_Tp, _Ts...>() < sizeof...(_Ts), "the type has to be in the variant exactly once")
+template<class _Tp, class... _Ts> constexpr _Tp &get(variant<_Ts...> &__v) { _CXX_VAR_ONCE; return std::get<__var_place<_Tp, _Ts...>()>(__v); }
+template<class _Tp, class... _Ts> constexpr const _Tp &get(const variant<_Ts...> &__v) { _CXX_VAR_ONCE; return std::get<__var_place<_Tp, _Ts...>()>(__v); }
+template<class _Tp, class... _Ts> constexpr _Tp &&get(variant<_Ts...> &&__v) { _CXX_VAR_ONCE; return std::get<__var_place<_Tp, _Ts...>()>(std::move(__v)); }
+template<class _Tp, class... _Ts> constexpr const _Tp &&get(const variant<_Ts...> &&__v) { _CXX_VAR_ONCE; return std::get<__var_place<_Tp, _Ts...>()>(std::move(__v)); }
+#undef _CXX_VAR_ONCE
+template<size_t _Ip, class... _Ts> constexpr variant_alternative_t<_Ip, variant<_Ts...>> *get_if(variant<_Ts...> *__v) noexcept { return __v && __v->index() == _Ip ? __builtin_addressof(std::__var_get<_Ip>(*__v)) : nullptr; }
+template<size_t _Ip, class... _Ts> constexpr const variant_alternative_t<_Ip, variant<_Ts...>> *get_if(const variant<_Ts...> *__v) noexcept { return __v && __v->index() == _Ip ? __builtin_addressof(std::__var_get<_Ip>(*__v)) : nullptr; }
+template<class _Tp, class... _Ts> constexpr _Tp *get_if(variant<_Ts...> *__v) noexcept { return std::get_if<__var_place<_Tp, _Ts...>()>(__v); }
+template<class _Tp, class... _Ts> constexpr const _Tp *get_if(const variant<_Ts...> *__v) noexcept { return std::get_if<__var_place<_Tp, _Ts...>()>(__v); }
+
+/* ------------------------------------------------------------------ visit: one variant after the other gives its value */
+template<class... _Ts> constexpr variant<_Ts...> &__as_variant(variant<_Ts...> &__v) noexcept { return __v; }        /* also of a class derived from one */
+template<class... _Ts> constexpr const variant<_Ts...> &__as_variant(const variant<_Ts...> &__v) noexcept { return __v; }
+template<class... _Ts> constexpr variant<_Ts...> &&__as_variant(variant<_Ts...> &&__v) noexcept { return static_cast<variant<_Ts...> &&>(__v); }
+template<class... _Ts> constexpr const variant<_Ts...> &&__as_variant(const variant<_Ts...> &&__v) noexcept { return static_cast<const variant<_Ts...> &&>(__v); }
+/* the numbers of all the variants together are one number; from it, the number of variant __k */
+template<class... _Vars> constexpr size_t __visit_nr(size_t __nr, size_t __k) noexcept
+{
+    const size_t __n[] = {variant_size_v<_Vars>...};
+    for (size_t __i = 0; __i < __k; ++__i) __nr /= __n[__i];
+    return __nr % __n[__k];
+}
+template<class _Rp, bool _Same, class _Seq> struct __visit_op;
+template<class _Rp, bool _Same, size_t... _Is> struct __visit_op<_Rp, _Same, index_sequence<_Is...>> {
+    template<size_t _Nr, class _Fn, class... _Vars> static constexpr _Rp __call(_Fn &&__f, _Vars &&...__vs)
+    {
+        static_assert(!_Same || is_same_v<_Rp, decltype(std::__invoke(static_cast<_Fn &&>(__f), std::__var_get<std::__visit_nr<__remove_cvref_t<_Vars>...>(_Nr, _Is)>(static_cast<_Vars &&>(__vs))...))>, "std::visit: the function has to give the same type for all types of the variant");
+        return std::__invoke_to<_Rp>(static_cast<_Fn &&>(__f), std::__var_get<std::__visit_nr<__remove_cvref_t<_Vars>...>(_Nr, _Is)>(static_cast<_Vars &&>(__vs))...);
+    }
+};
+template<class _Rp, bool _Same, class _Fn, class... _Vars> constexpr _Rp __visit(_Fn &&__f, _Vars &&...__vs)
+{
+    if ((__vs.valueless_by_exception() || ...)) std::__throw_bad_variant_access(true);
+    size_t __nr = 0, __by = 1;
+    (static_cast<void>((__nr += __vs.index() * __by, __by *= variant_size_v<__remove_cvref_t<_Vars>>)), ...);
+    return std::__var_switch<_Rp, __visit_op<_Rp, _Same, index_sequence_for<_Vars...>>, 0, (variant_size_v<__remove_cvref_t<_Vars>> * ... * 1)>(__nr, static_cast<_Fn &&>(__f), static_cast<_Vars &&>(__vs)...);
+}
+template<class _Fn, class... _Vars> constexpr auto visit(_Fn &&__f, _Vars &&...__vs) -> invoke_result_t<_Fn, decltype(std::__var_get<0>(std::__as_variant(static_cast<_Vars &&>(__vs))))...>
+{
+    using _Rp = invoke_result_t<_Fn, decltype(std::__var_get<0>(std::__as_variant(static_cast<_Vars &&>(__vs))))...>;
+    if constexpr (sizeof...(_Vars) == 0) return static_cast<_Fn &&>(__f)();
+    else return std::__visit<_Rp, true>(static_cast<_Fn &&>(__f), std::__as_variant(static_cast<_Vars &&>(__vs))...);
+}
+#ifdef _CXX20
+template<class _Rp, class _Fn, class... _Vars> constexpr _Rp visit(_Fn &&__f, _Vars &&...__vs)
+{
+    if constexpr (sizeof...(_Vars) == 0) return std::__invoke_to<_Rp>(static_cast<_Fn &&>(__f));
+    else return std::__visit<_Rp, false>(static_cast<_Fn &&>(__f), std::__as_variant(static_cast<_Vars &&>(__vs))...);
+}
+#endif
+
+/* ------------------------------------------------------------------ comparisons: no value is the smallest, then the number of the type counts */
+template<class _Rp, class _Op> struct __var_do_cmp { template<size_t _Ip, class _Dp> static constexpr _Rp __call(const _Dp &__a, const _Dp &__b) { return _Op()(std::__var_at<_Ip>(__a._M_u), std::__var_at<_Ip>(__b._M_u)); } };
+#define _CXX_VAR_CMP(__op, __name) \
+template<class... _Ts> constexpr bool operator __op(const variant<_Ts...> &__a, const variant<_Ts...> &__b) \
+{ \
+    if (__a.index() != __b.index() || __a.valueless_by_exception()) return __a.index() + 1 __op __b.index() + 1; \
+    return std::__var_switch<bool, __var_do_cmp<bool, __name<>>, 0, sizeof...(_Ts)>(__a.index(), __a._M_data(), __b._M_data()); \
+}
+_CXX_VAR_CMP(==, equal_to)
+_CXX_VAR_CMP(!=, not_equal_to)
+_CXX_VAR_CMP(<, less)
+_CXX_VAR_CMP(>, greater)
+_CXX_VAR_CMP(<=, less_equal)
+_CXX_VAR_CMP(>=, greater_equal)
+#undef _CXX_VAR_CMP
+#ifdef _CXX_SPACESHIP
+template<class... _Ts, enable_if_t<(__has_3way<_Ts, _Ts>::value && ...), int> = 0> constexpr common_comparison_category_t<compare_three_way_result_t<_Ts>...> operator<=>(const variant<_Ts...> &__a, const variant<_Ts...> &__b)
+{
+    using _Rp = common_comparison_category_t<compare_three_way_result_t<_Ts>...>;
+    if (__a.index() != __b.index() || __a.valueless_by_exception()) return __a.index() + 1 <=> __b.index() + 1;
+    return std::__var_switch<_Rp, __var_do_cmp<_Rp, compare_three_way>, 0, sizeof...(_Ts)>(__a.index(), __a._M_data(), __b._M_data());
+}
+#endif
+template<class... _Ts, enable_if_t<((is_move_constructible_v<_Ts> && is_swappable_v<_Ts>) && ...), int> = 0> _CXX20C void swap(variant<_Ts...> &__a, variant<_Ts...> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+struct __var_do_hash { template<size_t _Ip, class _Dp> static size_t __call(const _Dp &__d) { return hash<__remove_cvref_t<decltype(std::__var_at<_Ip>(__d._M_u))>>()(std::__var_at<_Ip>(__d._M_u)); } };
+template<class... _Ts> struct hash<variant<_Ts...>> {
+    size_t operator()(const variant<_Ts...> &__v) const { return __v.valueless_by_exception() ? 0 : std::__var_switch<size_t, __var_do_hash, 0, sizeof...(_Ts)>(__v.index(), __v._M_data()) + __v.index(); }
+};
+
+}
+
+#endif

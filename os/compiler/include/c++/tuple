@@ -1,0 +1,276 @@
+/* <tuple> -- a fixed number of values of any types (DeviOS's C++ library)
+ * One base class per element, so that get<I> needs no recursion. */
+#ifndef _CXX_TUPLE
+#define _CXX_TUPLE
+
+#include <utility>
+
+namespace std {
+
+struct allocator_arg_t { explicit allocator_arg_t() = default; };
+inline constexpr allocator_arg_t allocator_arg{};
+
+template<size_t _Ip, class _Tp> struct __tuple_leaf {
+    _Tp __v;
+    constexpr __tuple_leaf() : __v() {}
+    __tuple_leaf(const __tuple_leaf &) = default;
+    __tuple_leaf(__tuple_leaf &&) = default;
+    template<class _Up> constexpr __tuple_leaf(in_place_t, _Up &&__u) : __v(static_cast<_Up &&>(__u)) {}
+};
+template<class, class...> struct __tuple_base;
+template<size_t... _Is, class... _Ts> struct __tuple_base<index_sequence<_Is...>, _Ts...> : __tuple_leaf<_Is, _Ts>... {
+    constexpr __tuple_base() = default;
+    __tuple_base(const __tuple_base &) = default;
+    __tuple_base(__tuple_base &&) = default;
+    template<class... _Us> constexpr explicit __tuple_base(in_place_t, _Us &&...__us) : __tuple_leaf<_Is, _Ts>(in_place, static_cast<_Us &&>(__us))... {}
+};
+/* the leaf with number _Ip: the compiler finds the type */
+template<size_t _Ip, class _Tp> constexpr _Tp &__tuple_at(__tuple_leaf<_Ip, _Tp> &__l) noexcept { return __l.__v; }
+template<size_t _Ip, class _Tp> constexpr const _Tp &__tuple_at(const __tuple_leaf<_Ip, _Tp> &__l) noexcept { return __l.__v; }
+
+template<class... _Ts> struct tuple_size<tuple<_Ts...>> : integral_constant<size_t, sizeof...(_Ts)> {};
+template<size_t _Ip, class... _Ts> struct tuple_element<_Ip, tuple<_Ts...>> {
+    static_assert(_Ip < sizeof...(_Ts), "the tuple has fewer elements");
+    using type = typename __nth_type<_Ip, _Ts...>::type;
+};
+
+template<class> inline constexpr bool __is_tuple_v = false;
+template<class... _Ts> inline constexpr bool __is_tuple_v<tuple<_Ts...>> = true;
+
+/* can a tuple<_Ts...> be made of values of these types? */
+template<bool, class, class> struct __tuple_ok { static constexpr bool __make = false; static constexpr bool __implicit = false; static constexpr bool __set = false; };
+template<class... _Ts, class... _Us> struct __tuple_ok<true, tuple<_Ts...>, tuple<_Us...>> {
+    static constexpr bool __make = (is_constructible_v<_Ts, _Us> && ...);
+    static constexpr bool __implicit = (is_convertible_v<_Us, _Ts> && ...);
+    static constexpr bool __set = (is_assignable_v<_Ts &, _Us> && ...);
+};
+template<class _Tup, class... _Us> using __tuple_from = __tuple_ok<tuple_size<_Tup>::value == sizeof...(_Us), _Tup, tuple<_Us...>>;
+/* tuple<T>(x) where x is itself a tuple<T>, or converts to one: not the converting constructor's business */
+template<class _Tup, class... _Us> struct __tuple_self : false_type {};
+template<class _Tup, class _Up> struct __tuple_self<_Tup, _Up> : is_same<__remove_cvref_t<_Up>, _Tup> {};
+template<class _Tup, class _Up, class... _Us> struct __tuple_self<_Tup, _Up, _Us...> : is_same<__remove_cvref_t<_Up>, allocator_arg_t> {};
+template<class _Tp, class _Up, class _Src> inline constexpr bool __tuple_one_ok = !is_constructible_v<_Tp, _Src> && !is_convertible_v<_Src, _Tp> && !is_same_v<_Tp, _Up>;
+template<class _Tup, class _Src> struct __tuple_unwrap_ok : true_type {};
+template<class _Tp, class _Up> struct __tuple_unwrap_ok<tuple<_Tp>, tuple<_Up> &> : bool_constant<__tuple_one_ok<_Tp, _Up, tuple<_Up> &>> {};
+template<class _Tp, class _Up> struct __tuple_unwrap_ok<tuple<_Tp>, const tuple<_Up> &> : bool_constant<__tuple_one_ok<_Tp, _Up, const tuple<_Up> &>> {};
+template<class _Tp, class _Up> struct __tuple_unwrap_ok<tuple<_Tp>, tuple<_Up>> : bool_constant<__tuple_one_ok<_Tp, _Up, tuple<_Up>>> {};
+
+#ifdef _CXX23
+template<class _Tup, class _Src> inline constexpr bool __tuple_takes = false;       /* is _Src meant as the one value? */
+template<class _Tp, class _Src> inline constexpr bool __tuple_takes<tuple<_Tp>, _Src> = is_constructible_v<_Tp, _Src> || is_convertible_v<_Src, _Tp>;
+#endif
+
+template<class... _Ts> class tuple : public __tuple_base<index_sequence_for<_Ts...>, _Ts...> {
+    using _Base = __tuple_base<index_sequence_for<_Ts...>, _Ts...>;
+    using _Idx = index_sequence_for<_Ts...>;
+    template<class _Src, size_t... _Is> constexpr tuple(__same_type<_Src>, __same_type_t<_Src> __s, index_sequence<_Is...>)
+        : _Base(in_place, static_cast<conditional_t<is_lvalue_reference_v<_Src>, decltype(std::__tuple_at<_Is>(__s)), tuple_element_t<_Is, __remove_cvref_t<_Src>> &&>>(std::__tuple_at<_Is>(__s))...) {}
+    template<class _Src, size_t... _Is> constexpr void _M_set(_Src &&__s, index_sequence<_Is...>)
+    { ((void)(std::__tuple_at<_Is>(*this) = static_cast<conditional_t<is_lvalue_reference_v<_Src>, decltype(std::__tuple_at<_Is>(__s)), tuple_element_t<_Is, __remove_cvref_t<_Src>> &&>>(std::__tuple_at<_Is>(__s))), ...); }
+    template<size_t... _Is> constexpr void _M_swap(tuple &__t, index_sequence<_Is...>) { (std::__swap_adl(std::__tuple_at<_Is>(*this), std::__tuple_at<_Is>(__t)), ...); }
+public:
+    template<class _Dummy = void, enable_if_t<is_void_v<_Dummy> && (is_default_constructible_v<_Ts> && ...), int> = 0>
+    constexpr tuple() : _Base() {}
+    tuple(const tuple &) = default;
+    tuple(tuple &&) = default;
+    template<class _Dummy = void, enable_if_t<is_void_v<_Dummy> && sizeof...(_Ts) >= 1 && (is_copy_constructible_v<_Ts> && ...), int> = 0>
+    explicit(!(is_convertible_v<const _Ts &, _Ts> && ...)) constexpr tuple(const _Ts &...__a) : _Base(in_place, __a...) {}
+    template<class... _Us, enable_if_t<sizeof...(_Us) == sizeof...(_Ts) && sizeof...(_Us) >= 1 && !__tuple_self<tuple, _Us...>::value && __tuple_from<tuple, _Us...>::__make, int> = 0>
+    explicit(!__tuple_from<tuple, _Us...>::__implicit) constexpr tuple(_Us &&...__u) : _Base(in_place, static_cast<_Us &&>(__u)...) {}
+    template<class... _Us, enable_if_t<sizeof...(_Us) == sizeof...(_Ts) && __tuple_from<tuple, const _Us &...>::__make && __tuple_unwrap_ok<tuple, const tuple<_Us...> &>::value, int> = 0>
+    explicit(!__tuple_from<tuple, const _Us &...>::__implicit) constexpr tuple(const tuple<_Us...> &__t) : tuple(__same_type<const tuple<_Us...> &>(), __t, _Idx()) {}
+    template<class... _Us, enable_if_t<sizeof...(_Us) == sizeof...(_Ts) && __tuple_from<tuple, _Us...>::__make && __tuple_unwrap_ok<tuple, tuple<_Us...>>::value, int> = 0>
+    explicit(!__tuple_from<tuple, _Us...>::__implicit) constexpr tuple(tuple<_Us...> &&__t) : tuple(__same_type<tuple<_Us...> &&>(), static_cast<tuple<_Us...> &&>(__t), _Idx()) {}
+    template<class _U1, class _U2, enable_if_t<__tuple_from<tuple, const _U1 &, const _U2 &>::__make, int> = 0>
+    explicit(!__tuple_from<tuple, const _U1 &, const _U2 &>::__implicit) constexpr tuple(const pair<_U1, _U2> &__p) : _Base(in_place, __p.first, __p.second) {}
+    template<class _U1, class _U2, enable_if_t<__tuple_from<tuple, _U1, _U2>::__make, int> = 0>
+    explicit(!__tuple_from<tuple, _U1, _U2>::__implicit) constexpr tuple(pair<_U1, _U2> &&__p) : _Base(in_place, static_cast<_U1 &&>(__p.first), static_cast<_U2 &&>(__p.second)) {}
+    template<class _Alloc, class... _Args> constexpr tuple(allocator_arg_t, const _Alloc &, _Args &&...__args) : tuple(static_cast<_Args &&>(__args)...) {}
+
+    constexpr tuple &operator=(conditional_t<(is_copy_assignable_v<_Ts> && ...), const tuple &, const __nothing_like_it &> __t) { _M_set(__t, _Idx()); return *this; }
+    constexpr tuple &operator=(conditional_t<(is_move_assignable_v<_Ts> && ...), tuple &&, __nothing_like_it &&> __t) noexcept((is_nothrow_move_assignable_v<_Ts> && ...))
+    { _M_set(static_cast<tuple &&>(__t), _Idx()); return *this; }
+    template<class... _Us, enable_if_t<sizeof...(_Us) == sizeof...(_Ts) && __tuple_from<tuple, const _Us &...>::__set, int> = 0>
+    constexpr tuple &operator=(const tuple<_Us...> &__t) { _M_set(__t, _Idx()); return *this; }
+    template<class... _Us, enable_if_t<sizeof...(_Us) == sizeof...(_Ts) && __tuple_from<tuple, _Us...>::__set, int> = 0>
+    constexpr tuple &operator=(tuple<_Us...> &&__t) { _M_set(static_cast<tuple<_Us...> &&>(__t), _Idx()); return *this; }
+    template<class _U1, class _U2, enable_if_t<__tuple_from<tuple, const _U1 &, const _U2 &>::__set, int> = 0>
+    constexpr tuple &operator=(const pair<_U1, _U2> &__p) { std::__tuple_at<0>(*this) = __p.first; std::__tuple_at<1>(*this) = __p.second; return *this; }
+    template<class _U1, class _U2, enable_if_t<__tuple_from<tuple, _U1, _U2>::__set, int> = 0>
+    constexpr tuple &operator=(pair<_U1, _U2> &&__p) { std::__tuple_at<0>(*this) = static_cast<_U1 &&>(__p.first); std::__tuple_at<1>(*this) = static_cast<_U2 &&>(__p.second); return *this; }
+
+#ifdef _CXX23
+    /* C++23: from everything that is like a tuple, and assignment through tuples of references that are constants themselves */
+private:
+    template<class _Src, class _Seq> struct __like;
+    template<class _Src, size_t... _Is> struct __like<_Src, index_sequence<_Is...>> : __tuple_from<tuple, decltype(get<_Is>(std::declval<_Src>()))...> {
+        static constexpr bool __set_const = (is_assignable_v<const _Ts &, decltype(get<_Is>(std::declval<_Src>()))> && ...);
+    };
+    template<class _Src> using __from = __like<_Src, _Idx>;
+    template<class _Src, size_t... _Is> constexpr tuple(in_place_t, _Src &&__s, index_sequence<_Is...>) : _Base(in_place, get<_Is>(static_cast<_Src &&>(__s))...) {}
+    template<class _Src, size_t... _Is> constexpr void _M_let(_Src &&__s, index_sequence<_Is...>) const { ((void)(std::__tuple_at<_Is>(*this) = get<_Is>(static_cast<_Src &&>(__s))), ...); }
+    template<class _Src, size_t... _Is> constexpr void _M_let(_Src &&__s, index_sequence<_Is...>) { ((void)(std::__tuple_at<_Is>(*this) = get<_Is>(static_cast<_Src &&>(__s))), ...); }
+    template<size_t... _Is> constexpr void _M_swap(const tuple &__t, index_sequence<_Is...>) const { (std::__swap_adl(std::__tuple_at<_Is>(*this), std::__tuple_at<_Is>(__t)), ...); }
+public:
+    template<class... _Us> requires (sizeof...(_Us) == sizeof...(_Ts)) && (__tuple_from<tuple, _Us &...>::__make && __tuple_unwrap_ok<tuple, tuple<_Us...> &>::value)
+    explicit(!__tuple_from<tuple, _Us &...>::__implicit) constexpr tuple(tuple<_Us...> &__t) : tuple(in_place, __t, _Idx()) {}
+    template<class... _Us> requires (sizeof...(_Us) == sizeof...(_Ts)) && (__tuple_from<tuple, const _Us...>::__make && __tuple_unwrap_ok<tuple, const tuple<_Us...> &>::value)
+    explicit(!__tuple_from<tuple, const _Us...>::__implicit) constexpr tuple(const tuple<_Us...> &&__t) : tuple(in_place, static_cast<const tuple<_Us...> &&>(__t), _Idx()) {}
+    template<class _Src> requires __tuple_like<_Src, sizeof...(_Ts)> && (!__is_tuple_v<remove_cvref_t<_Src>>) && (__from<_Src>::__make && !__tuple_takes<tuple, _Src>)
+    explicit(!__from<_Src>::__implicit) constexpr tuple(_Src &&__s) : tuple(in_place, static_cast<_Src &&>(__s), _Idx()) {}
+    constexpr const tuple &operator=(const tuple &__t) const requires (is_copy_assignable_v<const _Ts> && ...) { _M_let(__t, _Idx()); return *this; }
+    constexpr const tuple &operator=(tuple &&__t) const requires (is_assignable_v<const _Ts &, _Ts> && ...) { _M_let(static_cast<tuple &&>(__t), _Idx()); return *this; }
+    template<class... _Us> requires (sizeof...(_Us) == sizeof...(_Ts)) && (!is_same_v<tuple<_Us...>, tuple>) && __from<const tuple<_Us...> &>::__set_const constexpr const tuple &operator=(const tuple<_Us...> &__t) const { _M_let(__t, _Idx()); return *this; }
+    template<class... _Us> requires (sizeof...(_Us) == sizeof...(_Ts)) && (!is_same_v<tuple<_Us...>, tuple>) && __from<tuple<_Us...>>::__set_const constexpr const tuple &operator=(tuple<_Us...> &&__t) const { _M_let(static_cast<tuple<_Us...> &&>(__t), _Idx()); return *this; }
+    template<class _Src> requires __tuple_like<_Src, sizeof...(_Ts)> && (!__is_tuple_v<remove_cvref_t<_Src>>) && __from<_Src>::__set_const constexpr const tuple &operator=(_Src &&__s) const { _M_let(static_cast<_Src &&>(__s), _Idx()); return *this; }
+    template<class _Src> requires __tuple_like<_Src, sizeof...(_Ts)> && (!__is_tuple_v<remove_cvref_t<_Src>>) && __from<_Src>::__set constexpr tuple &operator=(_Src &&__s) { _M_let(static_cast<_Src &&>(__s), _Idx()); return *this; }
+    constexpr void swap(const tuple &__t) const requires (is_swappable_v<const _Ts> && ...) { _M_swap(__t, _Idx()); }
+#endif
+    constexpr void swap(tuple &__t) noexcept((is_nothrow_swappable_v<_Ts> && ...)) { _M_swap(__t, _Idx()); }
+};
+template<> class tuple<> {
+public:
+    constexpr tuple() noexcept = default;
+    template<class _Alloc> constexpr tuple(allocator_arg_t, const _Alloc &) noexcept {}
+    constexpr void swap(tuple &) noexcept {}
+};
+template<class... _Ts> tuple(_Ts...) -> tuple<_Ts...>;
+template<class _T1, class _T2> tuple(pair<_T1, _T2>) -> tuple<_T1, _T2>;
+
+/* ------------------------------------------------------------------ get */
+template<size_t _Ip, class... _Ts> constexpr tuple_element_t<_Ip, tuple<_Ts...>> &get(tuple<_Ts...> &__t) noexcept { return std::__tuple_at<_Ip>(__t); }
+template<size_t _Ip, class... _Ts> constexpr const tuple_element_t<_Ip, tuple<_Ts...>> &get(const tuple<_Ts...> &__t) noexcept { return std::__tuple_at<_Ip>(__t); }
+template<size_t _Ip, class... _Ts> constexpr tuple_element_t<_Ip, tuple<_Ts...>> &&get(tuple<_Ts...> &&__t) noexcept { return static_cast<tuple_element_t<_Ip, tuple<_Ts...>> &&>(std::__tuple_at<_Ip>(__t)); }
+template<size_t _Ip, class... _Ts> constexpr const tuple_element_t<_Ip, tuple<_Ts...>> &&get(const tuple<_Ts...> &&__t) noexcept { return static_cast<const tuple_element_t<_Ip, tuple<_Ts...>> &&>(std::__tuple_at<_Ip>(__t)); }
+
+template<class _Tp, class... _Ts> constexpr size_t __type_place() noexcept      /* where _Tp is in _Ts; once and only once */
+{
+    constexpr bool __same[] = { is_same_v<_Tp, _Ts>... };
+    size_t __at = sizeof...(_Ts), __times = 0;
+    for (size_t __i = 0; __i < sizeof...(_Ts); ++__i) if (__same[__i]) { __at = __i; ++__times; }
+    return __times == 1 ? __at : sizeof...(_Ts);
+}
+template<class _Tp, class... _Ts> constexpr _Tp &get(tuple<_Ts...> &__t) noexcept { return std::__tuple_at<std::__type_place<_Tp, _Ts...>()>(__t); }
+template<class _Tp, class... _Ts> constexpr const _Tp &get(const tuple<_Ts...> &__t) noexcept { return std::__tuple_at<std::__type_place<_Tp, _Ts...>()>(__t); }
+template<class _Tp, class... _Ts> constexpr _Tp &&get(tuple<_Ts...> &&__t) noexcept { return static_cast<_Tp &&>(std::__tuple_at<std::__type_place<_Tp, _Ts...>()>(__t)); }
+template<class _Tp, class... _Ts> constexpr const _Tp &&get(const tuple<_Ts...> &&__t) noexcept { return static_cast<const _Tp &&>(std::__tuple_at<std::__type_place<_Tp, _Ts...>()>(__t)); }
+
+/* ------------------------------------------------------------------ make, tie, compare */
+template<class... _Ts> constexpr tuple<__unwrap_decay_t<_Ts>...> make_tuple(_Ts &&...__t) { return tuple<__unwrap_decay_t<_Ts>...>(static_cast<_Ts &&>(__t)...); }
+template<class... _Ts> constexpr tuple<_Ts &...> tie(_Ts &...__t) noexcept { return tuple<_Ts &...>(__t...); }
+template<class... _Ts> constexpr tuple<_Ts &&...> forward_as_tuple(_Ts &&...__t) noexcept { return tuple<_Ts &&...>(static_cast<_Ts &&>(__t)...); }
+struct __ignore { template<class _Tp> constexpr const __ignore &operator=(const _Tp &) const noexcept { return *this; } };
+inline constexpr __ignore ignore{};
+template<class... _Ts, enable_if_t<(is_swappable_v<_Ts> && ...), int> = 0>
+constexpr void swap(tuple<_Ts...> &__a, tuple<_Ts...> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+
+#ifdef _CXX23
+template<class... _Ts> requires (is_swappable_v<const _Ts> && ...) constexpr void swap(const tuple<_Ts...> &__a, const tuple<_Ts...> &__b) { __a.swap(__b); }
+template<class _T1, class _T2> inline constexpr bool __tuple_like_v<pair<_T1, _T2>> = true;
+template<class... _Ts, class... _Us> requires (sizeof...(_Ts) == sizeof...(_Us)) && requires { typename tuple<common_type_t<_Ts, _Us>...>; }
+struct common_type<tuple<_Ts...>, tuple<_Us...>> { using type = tuple<common_type_t<_Ts, _Us>...>; };
+template<class... _Ts, class... _Us, template<class> class _Qt, template<class> class _Qu> requires (sizeof...(_Ts) == sizeof...(_Us)) && requires { typename tuple<common_reference_t<_Qt<_Ts>, _Qu<_Us>>...>; }
+struct basic_common_reference<tuple<_Ts...>, tuple<_Us...>, _Qt, _Qu> { using type = tuple<common_reference_t<_Qt<_Ts>, _Qu<_Us>>...>; };
+#endif
+
+template<class _Ta, class _Tb, size_t... _Is> constexpr bool __tuple_eq(const _Ta &__a, const _Tb &__b, index_sequence<_Is...>)
+{ return ((std::get<_Is>(__a) == std::get<_Is>(__b)) && ...); }
+template<class... _Ts, class... _Us> constexpr bool operator==(const tuple<_Ts...> &__a, const tuple<_Us...> &__b)
+{
+    static_assert(sizeof...(_Ts) == sizeof...(_Us), "only tuples of the same size can be compared");
+    return std::__tuple_eq(__a, __b, index_sequence_for<_Ts...>());
+}
+#ifdef _CXX_SPACESHIP
+template<class _Res, size_t _Ip, class _Ta, class _Tb> constexpr _Res __tuple_3way(const _Ta &__a, const _Tb &__b)
+{
+    if constexpr (_Ip == tuple_size_v<_Ta>) return strong_ordering::equal;
+    else {
+        if (auto __c = std::__synth3way(std::get<_Ip>(__a), std::get<_Ip>(__b)); __c != 0) return __c;
+        return std::__tuple_3way<_Res, _Ip + 1>(__a, __b);
+    }
+}
+template<class... _Ts, class... _Us> constexpr common_comparison_category_t<__synth3_t<_Ts, _Us>...> operator<=>(const tuple<_Ts...> &__a, const tuple<_Us...> &__b)
+{ return std::__tuple_3way<common_comparison_category_t<__synth3_t<_Ts, _Us>...>, 0>(__a, __b); }
+#else
+template<size_t _Ip, class _Ta, class _Tb> constexpr bool __tuple_less(const _Ta &__a, const _Tb &__b)
+{
+    if constexpr (_Ip == tuple_size_v<_Ta>) return false;
+    else {
+        if (std::get<_Ip>(__a) < std::get<_Ip>(__b)) return true;
+        if (std::get<_Ip>(__b) < std::get<_Ip>(__a)) return false;
+        return std::__tuple_less<_Ip + 1>(__a, __b);
+    }
+}
+template<class... _Ts, class... _Us> constexpr bool operator<(const tuple<_Ts...> &__a, const tuple<_Us...> &__b)
+{
+    static_assert(sizeof...(_Ts) == sizeof...(_Us), "only tuples of the same size can be compared");
+    return std::__tuple_less<0>(__a, __b);
+}
+template<class... _Ts, class... _Us> constexpr bool operator!=(const tuple<_Ts...> &__a, const tuple<_Us...> &__b) { return !(__a == __b); }
+template<class... _Ts, class... _Us> constexpr bool operator>(const tuple<_Ts...> &__a, const tuple<_Us...> &__b) { return __b < __a; }
+template<class... _Ts, class... _Us> constexpr bool operator<=(const tuple<_Ts...> &__a, const tuple<_Us...> &__b) { return !(__b < __a); }
+template<class... _Ts, class... _Us> constexpr bool operator>=(const tuple<_Ts...> &__a, const tuple<_Us...> &__b) { return !(__a < __b); }
+#endif
+
+#ifdef _CXX23
+/* with an array or a pair on the other side */
+template<class... _Ts, class _Tl, size_t... _Is> constexpr bool __tuple_like_eq(const tuple<_Ts...> &__a, const _Tl &__b, index_sequence<_Is...>) { return ((std::__tuple_at<_Is>(__a) == get<_Is>(__b)) && ...); }
+template<class _Res, size_t _Ip, class... _Ts, class _Tl> constexpr _Res __tuple_like_3way(const tuple<_Ts...> &__a, const _Tl &__b)
+{
+    if constexpr (_Ip == sizeof...(_Ts)) return strong_ordering::equal;
+    else {
+        if (auto __c = std::__synth3way(std::__tuple_at<_Ip>(__a), get<_Ip>(__b)); __c != 0) return __c;
+        return std::__tuple_like_3way<_Res, _Ip + 1>(__a, __b);
+    }
+}
+template<class... _Ts, class _Tl, size_t... _Is> common_comparison_category_t<__synth3_t<_Ts, tuple_element_t<_Is, _Tl>>...> __tuple_like_order(const tuple<_Ts...> &, const _Tl &, index_sequence<_Is...>);
+template<class... _Ts, class _Tl> requires __tuple_like<_Tl, sizeof...(_Ts)> && (!__is_tuple_v<_Tl>) constexpr bool operator==(const tuple<_Ts...> &__a, const _Tl &__b) { return std::__tuple_like_eq(__a, __b, index_sequence_for<_Ts...>()); }
+template<class... _Ts, class _Tl> requires __tuple_like<_Tl, sizeof...(_Ts)> && (!__is_tuple_v<_Tl>) constexpr auto operator<=>(const tuple<_Ts...> &__a, const _Tl &__b) -> decltype(std::__tuple_like_order(__a, __b, index_sequence_for<_Ts...>()))
+{ return std::__tuple_like_3way<decltype(std::__tuple_like_order(__a, __b, index_sequence_for<_Ts...>())), 0>(__a, __b); }
+#endif
+
+/* ------------------------------------------------------------------ apply, cat */
+template<class _Fn, class _Tup, size_t... _Is> constexpr decltype(auto) __apply(_Fn &&__f, _Tup &&__t, index_sequence<_Is...>)
+{ return std::__invoke(static_cast<_Fn &&>(__f), std::get<_Is>(static_cast<_Tup &&>(__t))...); }
+template<class _Fn, class _Tup> constexpr decltype(auto) apply(_Fn &&__f, _Tup &&__t)
+{ return std::__apply(static_cast<_Fn &&>(__f), static_cast<_Tup &&>(__t), make_index_sequence<tuple_size_v<remove_reference_t<_Tup>>>()); }
+template<class _Tp, class _Tup, size_t... _Is> constexpr _Tp __make_from(_Tup &&__t, index_sequence<_Is...>) { return _Tp(std::get<_Is>(static_cast<_Tup &&>(__t))...); }
+template<class _Tp, class _Tup> constexpr _Tp make_from_tuple(_Tup &&__t)
+{ return std::__make_from<_Tp>(static_cast<_Tup &&>(__t), make_index_sequence<tuple_size_v<remove_reference_t<_Tup>>>()); }
+
+/* two at a time: the elements of both as references, and the last step makes the result */
+template<class _Tup, class _Seq = make_index_sequence<tuple_size_v<remove_reference_t<_Tup>>>> struct __tuple_refs;
+template<class _Tup, size_t... _Is> struct __tuple_refs<_Tup, index_sequence<_Is...>> {
+    using type = tuple<decltype(std::get<_Is>(std::declval<_Tup>()))...>;
+    using __values = tuple<tuple_element_t<_Is, __remove_cvref_t<_Tup>>...>;
+    static constexpr type __of(_Tup &&__t) { return type(std::get<_Is>(static_cast<_Tup &&>(__t))...); }
+};
+template<class, class> struct __tuple_plus;
+template<class... _Ts, class... _Us> struct __tuple_plus<tuple<_Ts...>, tuple<_Us...>> { using type = tuple<_Ts..., _Us...>; };
+template<class...> struct __tuple_sum { using type = tuple<>; };
+template<class _Tup> struct __tuple_sum<_Tup> { using type = _Tup; };
+template<class _Ta, class _Tb, class... _Rest> struct __tuple_sum<_Ta, _Tb, _Rest...> : __tuple_sum<typename __tuple_plus<_Ta, _Tb>::type, _Rest...> {};
+template<class _Ra, class _Rb, size_t... _Is, size_t... _Js>
+constexpr typename __tuple_plus<_Ra, _Rb>::type __tuple_join(_Ra &&__a, _Rb &&__b, index_sequence<_Is...>, index_sequence<_Js...>)
+{ return typename __tuple_plus<_Ra, _Rb>::type(std::get<_Is>(static_cast<_Ra &&>(__a))..., std::get<_Js>(static_cast<_Rb &&>(__b))...); }
+template<class _Res, class _Refs> constexpr _Res __tuple_cat(_Refs &&__r) { return std::__make_from<_Res>(static_cast<_Refs &&>(__r), make_index_sequence<tuple_size_v<_Refs>>()); }
+template<class _Res, class _Refs, class _Tup, class... _Rest> constexpr _Res __tuple_cat(_Refs &&__r, _Tup &&__t, _Rest &&...__rest)
+{
+    using _More = __tuple_refs<_Tup>;
+    return std::__tuple_cat<_Res>(std::__tuple_join(static_cast<_Refs &&>(__r), _More::__of(static_cast<_Tup &&>(__t)), make_index_sequence<tuple_size_v<_Refs>>(), make_index_sequence<tuple_size_v<typename _More::type>>()),
+        static_cast<_Rest &&>(__rest)...);
+}
+template<class... _Tups> constexpr typename __tuple_sum<typename __tuple_refs<_Tups>::__values...>::type tuple_cat(_Tups &&...__t)
+{ return std::__tuple_cat<typename __tuple_sum<typename __tuple_refs<_Tups>::__values...>::type>(tuple<>(), static_cast<_Tups &&>(__t)...); }
+
+/* pair's piecewise constructor */
+template<class _T1, class _T2> template<class _Ta, class _Tb, size_t... _Is, size_t... _Js>
+constexpr pair<_T1, _T2>::pair(_Ta &__a, _Tb &__b, index_sequence<_Is...>, index_sequence<_Js...>)
+    : first(static_cast<tuple_element_t<_Is, _Ta> &&>(std::get<_Is>(__a))...), second(static_cast<tuple_element_t<_Js, _Tb> &&>(std::get<_Js>(__b))...) {}
+
+template<class, class> struct uses_allocator;
+template<class... _Ts, class _Alloc> struct uses_allocator<tuple<_Ts...>, _Alloc> : true_type {};
+
+}
+
+#endif

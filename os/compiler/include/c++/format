@@ -1,0 +1,364 @@
+/* <format> -- text with places for values: format("{:>8.2f} {}", x, name) (C++20; DeviOS's C++ library)
+ *
+ * For char only.  A format string is looked at when it is used, not by the compiler: a wrong one is a format_error. */
+#ifndef _CXX_FORMAT
+#define _CXX_FORMAT
+
+#include <cxx/config.h>
+
+#ifdef _CXX20
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <cxx/iter.h>
+#include <cxx/monostate.h>
+
+namespace std {
+
+class format_error : public runtime_error {
+public:
+    explicit format_error(const string &__s) : runtime_error(__s) {}
+    explicit format_error(const char *__s) : runtime_error(__s) {}
+    ~format_error() noexcept override;
+};
+
+/* ------------------------------------------------------------------ reading a format string */
+class format_parse_context {
+    const char *_M_b, *_M_e;
+    int _M_next = 0;                                        /* the next value for {}; -1: they have numbers */
+    size_t _M_n;                                            /* how many there are */
+public:
+    using char_type = char;
+    using const_iterator = const char *;
+    using iterator = const char *;
+    constexpr explicit format_parse_context(string_view __f, size_t __n = ~size_t(0)) noexcept : _M_b(__f.data()), _M_e(__f.data() + __f.size()), _M_n(__n) {}
+    format_parse_context(const format_parse_context &) = delete;
+    format_parse_context &operator=(const format_parse_context &) = delete;
+    constexpr const char *begin() const noexcept { return _M_b; }
+    constexpr const char *end() const noexcept { return _M_e; }
+    constexpr void advance_to(const char *__p) { _M_b = __p; }
+    constexpr size_t next_arg_id()
+    {
+        if (_M_next < 0) std::__throw_format_error("{} after {0}: either all values have a number, or none");
+        if (static_cast<size_t>(_M_next) >= _M_n) std::__throw_format_error("there are fewer values than {}");
+        return static_cast<size_t>(_M_next++);
+    }
+    constexpr void check_arg_id(size_t __i)
+    {
+        if (_M_next > 0) std::__throw_format_error("{0} after {}: either all values have a number, or none");
+        if (__i >= _M_n) std::__throw_format_error("there is no value with this number");
+        _M_next = -1;
+    }
+};
+template<class _Ch> struct __format_chars;                  /* no other characters than char */
+template<> struct __format_chars<char> { using __parse = format_parse_context; };
+template<class _Ch> using basic_format_parse_context = typename __format_chars<_Ch>::__parse;
+
+/* what stands behind the colon: [[fill]align][sign][#][0][width][.precision][L][type] */
+enum __fmt_for { __ff_int, __ff_char, __ff_bool, __ff_real, __ff_str, __ff_ptr, __ff_time, __ff_range };
+struct __fmt_spec {
+    char __fill[4] = {' ', 0, 0, 0};                        /* one character, UTF-8 */
+    char __fill_n = 1, __align = 0, __sign = 0, __type = 0;
+    bool __alt = false, __zero = false, __loc = false;
+    int __width = 0, __prec = -1;
+    int __width_arg = -1, __prec_arg = -1;                  /* it is the value with this number */
+};
+constexpr int __fmt_number(const char *&__p, const char *__e)
+{
+    long __n = 0;
+    for (; __p != __e && *__p >= '0' && *__p <= '9'; ++__p) if ((__n = __n * 10 + (*__p - '0')) > 2147483647) std::__throw_format_error("a number is too big");
+    return static_cast<int>(__n);
+}
+/* {} or {3} in a width or a precision; __p stands behind the { */
+constexpr int __fmt_nested(const char *&__p, format_parse_context &__c)
+{
+    int __id = 0;
+    if (__p != __c.end() && *__p >= '0' && *__p <= '9') { __id = std::__fmt_number(__p, __c.end()); __c.check_arg_id(static_cast<size_t>(__id)); }
+    else __id = static_cast<int>(__c.next_arg_id());
+    if (__p == __c.end() || *__p != '}') std::__throw_format_error("a { in a width or a precision has no }");
+    ++__p;
+    return __id;
+}
+constexpr bool __fmt_any(char __c, const char *__of) { for (; *__of; ++__of) if (*__of == __c) return true; return false; }
+/* returns where it stops: at the }, or for times and ranges at what is theirs */
+constexpr const char *__fmt_parse(__fmt_spec &__s, format_parse_context &__c, __fmt_for __k)
+{
+    const char *__p = __c.begin(), *const __e = __c.end();
+    __s = __fmt_spec();
+    if (__p == __e || *__p == '}') return __p;
+    /* one character, then < > or ^ */
+    const unsigned char __b = static_cast<unsigned char>(*__p);
+    const int __n = __b < 0x80 ? 1 : __b < 0xe0 ? 2 : __b < 0xf0 ? 3 : 4;
+    if (__k == __ff_range && *__p == ':') return __p;       /* what follows is for the elements */
+    if (__e - __p > __n && std::__fmt_any(__p[__n], "<>^")) {
+        if (*__p == '{') std::__throw_format_error("{ cannot fill");
+        for (int __i = 0; __i < __n; __i++) __s.__fill[__i] = __p[__i];
+        __s.__fill_n = static_cast<char>(__n);
+        __s.__align = __p[__n];
+        __p += __n + 1;
+    } else if (std::__fmt_any(*__p, "<>^")) __s.__align = *__p++;
+    if (__k != __ff_time && __k != __ff_range) {
+        if (__p != __e && std::__fmt_any(*__p, "+- ")) __s.__sign = *__p++;
+        if (__p != __e && *__p == '#') { __s.__alt = true; ++__p; }
+        if (__p != __e && *__p == '0') { __s.__zero = true; ++__p; }
+    }
+    if (__p != __e && *__p >= '1' && *__p <= '9') __s.__width = std::__fmt_number(__p, __e);
+    else if (__p != __e && *__p == '{') { ++__p; __s.__width_arg = std::__fmt_nested(__p, __c); }
+    if (__k == __ff_range) return __p;
+    if (__p != __e && *__p == '.') {
+        ++__p;
+        if (__p != __e && *__p >= '0' && *__p <= '9') __s.__prec = std::__fmt_number(__p, __e);
+        else if (__p != __e && *__p == '{') { ++__p; __s.__prec_arg = std::__fmt_nested(__p, __c); __s.__prec = 0; }
+        else std::__throw_format_error("a . has no precision");
+        if (__k != __ff_real && __k != __ff_str && __k != __ff_time) std::__throw_format_error("only texts and real numbers have a precision");
+    }
+    if (__p != __e && *__p == 'L') { __s.__loc = true; ++__p; if (__k == __ff_str || __k == __ff_ptr) std::__throw_format_error("only numbers know the option L"); }
+    if (__k == __ff_time) return __p;
+    if (__p != __e && *__p != '}') __s.__type = *__p++;
+    if (__p != __e && *__p != '}') std::__throw_format_error("something is wrong behind a colon");
+    const char __t = __s.__type;
+    const char *const __ok = __k == __ff_int ? "bBcdoxX" : __k == __ff_char ? "bBcdoxX?" : __k == __ff_bool ? "bBdoxXs" : __k == __ff_real ? "aAeEfFgG" : __k == __ff_str ? "s?" : "pP";
+    if (__t && !std::__fmt_any(__t, __ok)) std::__throw_format_error("this letter does not fit to the value");
+    const bool __number = __k == __ff_int || __k == __ff_real || ((__k == __ff_char || __k == __ff_bool) && __t && !std::__fmt_any(__t, "cs?"));
+    if (!__number && (__s.__sign || __s.__alt || (__s.__zero && __k != __ff_ptr))) std::__throw_format_error("a sign, # and 0 are for numbers");
+    return __p;
+}
+
+/* ------------------------------------------------------------------ the values */
+template<class _Tp, class _Ch = char> struct formatter {     /* every type that can be printed has one of its own */
+    formatter() = delete;
+    formatter(const formatter &) = delete;
+    formatter &operator=(const formatter &) = delete;
+};
+class format_context;
+class locale;
+class __format_arg {
+public:
+    enum __kind : unsigned char { __none, __bool, __char, __int, __uint, __long, __ulong, __float, __double, __ldouble, __cstr, __text, __ptr, __handle };
+    class handle {
+        friend class __format_arg;
+        const void *_M_o;
+        void (*_M_f)(format_parse_context &, format_context &, const void *);
+    public:
+        void format(format_parse_context &__p, format_context &__c) const { _M_f(__p, __c, _M_o); }
+    };
+    union {
+        bool __b;
+        char __c;
+        int __i;
+        unsigned __u;
+        long long __l;
+        unsigned long long __ul;
+        float __f;
+        double __d;
+        long double __ld;
+        const char *__s;
+        const void *__p;
+        struct { const char *__s; size_t __n; } __t;
+        handle __h;
+    };
+    __kind __k;
+    constexpr __format_arg() noexcept : __b(false), __k(__none) {}
+    explicit operator bool() const noexcept { return __k != __none; }
+    /* one from any value; what is no number and no text goes to its formatter */
+    template<class _Tp> static __format_arg __of(_Tp &__v) noexcept;
+    template<class _Vis> decltype(auto) visit(_Vis &&__f) const
+    {
+        switch (__k) {
+        case __bool: return static_cast<_Vis &&>(__f)(__b);
+        case __char: return static_cast<_Vis &&>(__f)(__c);
+        case __int: return static_cast<_Vis &&>(__f)(__i);
+        case __uint: return static_cast<_Vis &&>(__f)(__u);
+        case __long: return static_cast<_Vis &&>(__f)(__l);
+        case __ulong: return static_cast<_Vis &&>(__f)(__ul);
+        case __float: return static_cast<_Vis &&>(__f)(this->__f);
+        case __double: return static_cast<_Vis &&>(__f)(__d);
+        case __ldouble: return static_cast<_Vis &&>(__f)(__ld);
+        case __cstr: return static_cast<_Vis &&>(__f)(__s);
+        case __text: return static_cast<_Vis &&>(__f)(string_view(__t.__s, __t.__n));
+        case __ptr: return static_cast<_Vis &&>(__f)(__p);
+        case __handle: return static_cast<_Vis &&>(__f)(__h);
+        case __none: break;
+        }
+        return static_cast<_Vis &&>(__f)(monostate());
+    }
+};
+class format_args {
+    const __format_arg *_M_a = nullptr;
+    size_t _M_n = 0;
+public:
+    format_args() noexcept = default;
+    format_args(const __format_arg *__a, size_t __n) noexcept : _M_a(__a), _M_n(__n) {}
+    __format_arg get(size_t __i) const noexcept { return __i < _M_n ? _M_a[__i] : __format_arg(); }
+    size_t __size() const noexcept { return _M_n; }
+};
+/* where the text goes, and the values */
+class format_context {
+    string *_M_o;
+    format_args _M_a;
+    const std::locale *_M_l;
+public:
+    using iterator = back_insert_iterator<string>;
+    using char_type = char;
+    template<class _Tp> using formatter_type = formatter<_Tp, char>;
+    format_context(string &__o, const format_args &__a, const std::locale *__l) noexcept : _M_o(&__o), _M_a(__a), _M_l(__l) {}
+    format_context(const format_context &) = delete;
+    format_context &operator=(const format_context &) = delete;
+    __format_arg arg(size_t __i) const noexcept { return _M_a.get(__i); }
+    std::locale locale() const;                             /* this one is in the runtime */
+    iterator out() noexcept { return iterator(*_M_o); }
+    void advance_to(iterator) noexcept {}
+    string &__text() noexcept { return *_M_o; }
+    const std::locale *__loc() const noexcept { return _M_l; }
+    const format_args &__args() const noexcept { return _M_a; }
+};
+template<class _Ctx> struct __format_types;
+template<> struct __format_types<format_context> { using __arg = __format_arg; using __args = format_args; };
+template<class _Ctx> using basic_format_arg = typename __format_types<_Ctx>::__arg;
+template<class _Ctx> using basic_format_args = typename __format_types<_Ctx>::__args;
+template<class _Vis> decltype(auto) visit_format_arg(_Vis &&__f, __format_arg __a) { return __a.visit(static_cast<_Vis &&>(__f)); }
+
+/* the runtime does the work for all values that are no handles */
+void __fmt_put(format_context &, const __fmt_spec &, const __format_arg &);
+void __fmt_pad(string &, const __fmt_spec &, string_view, int, char);           /* a text of this width, and how it stands without a wish */
+int __fmt_width(string_view) noexcept;                      /* how many places a text takes on the screen */
+void __fmt_resolve(__fmt_spec &, const format_context &);   /* puts the values for {} into width and precision */
+void __fmt_all(string &, string_view, const format_args &, const locale *);
+
+/* ------------------------------------------------------------------ formatters for what the language has; own ones may inherit from them */
+template<__fmt_for _Kd> struct __fmt_basic {
+    __fmt_spec _M_s;
+    constexpr const char *parse(format_parse_context &__c) { return std::__fmt_parse(_M_s, __c, _Kd); }
+    constexpr void set_debug_format() noexcept requires (_Kd == __ff_str || _Kd == __ff_char) { _M_s.__type = '?'; }
+};
+#define _CXX_FORMATTER(__type, __kd, __param) \
+    template<> struct formatter<__type, char> : __fmt_basic<__kd> { \
+        format_context::iterator format(__param __v, format_context &__c) const { std::__fmt_put(__c, this->_M_s, __format_arg::__of(__v)); return __c.out(); } \
+    };
+_CXX_FORMATTER(bool, __ff_bool, bool)
+_CXX_FORMATTER(char, __ff_char, char)
+_CXX_FORMATTER(signed char, __ff_int, signed char)
+_CXX_FORMATTER(unsigned char, __ff_int, unsigned char)
+_CXX_FORMATTER(short, __ff_int, short)
+_CXX_FORMATTER(unsigned short, __ff_int, unsigned short)
+_CXX_FORMATTER(int, __ff_int, int)
+_CXX_FORMATTER(unsigned, __ff_int, unsigned)
+_CXX_FORMATTER(long, __ff_int, long)
+_CXX_FORMATTER(unsigned long, __ff_int, unsigned long)
+_CXX_FORMATTER(long long, __ff_int, long long)
+_CXX_FORMATTER(unsigned long long, __ff_int, unsigned long long)
+_CXX_FORMATTER(float, __ff_real, float)
+_CXX_FORMATTER(double, __ff_real, double)
+_CXX_FORMATTER(long double, __ff_real, long double)
+_CXX_FORMATTER(const char *, __ff_str, const char *)
+_CXX_FORMATTER(char *, __ff_str, const char *)
+_CXX_FORMATTER(const void *, __ff_ptr, const void *)
+_CXX_FORMATTER(void *, __ff_ptr, const void *)
+_CXX_FORMATTER(nullptr_t, __ff_ptr, const void *)
+#undef _CXX_FORMATTER
+template<size_t _Nm> struct formatter<char[_Nm], char> : __fmt_basic<__ff_str> { format_context::iterator format(const char *__v, format_context &__c) const { std::__fmt_put(__c, this->_M_s, __format_arg::__of(__v)); return __c.out(); } };
+struct __fmt_string : __fmt_basic<__ff_str> { format_context::iterator format(string_view __v, format_context &__c) const { std::__fmt_put(__c, this->_M_s, __format_arg::__of(__v)); return __c.out(); } };
+template<class _Tr, class _Al> struct formatter<basic_string<char, _Tr, _Al>, char> : __fmt_string {};
+template<class _Tr> struct formatter<basic_string_view<char, _Tr>, char> : __fmt_string {};
+
+template<class _Tp> inline constexpr bool __is_text = false;
+template<class _Tr, class _Al> inline constexpr bool __is_text<basic_string<char, _Tr, _Al>> = true;
+template<class _Tr> inline constexpr bool __is_text<basic_string_view<char, _Tr>> = true;
+template<class _Tp> inline constexpr bool __has_formatter = is_default_constructible_v<formatter<remove_cv_t<_Tp>, char>>;
+template<class _Tp> void __fmt_call(format_parse_context &__p, format_context &__c, const void *__o)
+{
+    formatter<remove_cv_t<_Tp>, char> __f;
+    __p.advance_to(__f.parse(__p));
+    __c.advance_to(__f.format(*static_cast<_Tp *>(const_cast<void *>(__o)), __c));
+}
+template<class _Tp> __format_arg __format_arg::__of(_Tp &__v) noexcept
+{
+    using _Td = remove_cv_t<_Tp>;
+    __format_arg __a;
+    if constexpr (is_same_v<_Td, bool>) { __a.__k = __bool; __a.__b = __v; }
+    else if constexpr (is_same_v<_Td, char>) { __a.__k = __char; __a.__c = __v; }
+    else if constexpr (is_same_v<_Td, float>) { __a.__k = __float; __a.__f = __v; }
+    else if constexpr (is_same_v<_Td, double>) { __a.__k = __double; __a.__d = __v; }
+    else if constexpr (is_same_v<_Td, long double>) { __a.__k = __ldouble; __a.__ld = __v; }
+    else if constexpr (is_same_v<_Td, signed char> || is_same_v<_Td, short> || is_same_v<_Td, int>) { __a.__k = __int; __a.__i = __v; }
+    else if constexpr (is_same_v<_Td, unsigned char> || is_same_v<_Td, unsigned short> || is_same_v<_Td, unsigned>) { __a.__k = __uint; __a.__u = __v; }
+    else if constexpr (is_same_v<_Td, long> || is_same_v<_Td, long long>) { __a.__k = __long; __a.__l = __v; }
+    else if constexpr (is_same_v<_Td, unsigned long> || is_same_v<_Td, unsigned long long>) { __a.__k = __ulong; __a.__ul = __v; }
+    else if constexpr (is_same_v<decay_t<_Td>, char *> || is_same_v<decay_t<_Td>, const char *>) { __a.__k = __cstr; __a.__s = __v; }
+    else if constexpr (is_same_v<_Td, nullptr_t> || is_same_v<_Td, void *> || is_same_v<_Td, const void *>) { __a.__k = __ptr; __a.__p = __v; }
+    else if constexpr (__is_text<_Td>) { __a.__k = __text; __a.__t.__s = __v.data(); __a.__t.__n = __v.size(); }
+    else {
+        static_assert(__has_formatter<_Tp>, "std::format cannot print this type: it needs a std::formatter<Type> of its own");
+        __a.__k = __handle;
+        __a.__h._M_o = const_cast<const void *>(static_cast<const volatile void *>(__builtin_addressof(__v)));
+        __a.__h._M_f = &std::__fmt_call<_Tp>;
+    }
+    return __a;
+}
+
+/* ------------------------------------------------------------------ the functions */
+template<size_t _Nm> struct __format_store {
+    __format_arg _M_a[_Nm ? _Nm : 1];
+    operator format_args() const noexcept { return format_args(_M_a, _Nm); }
+};
+template<class _Ctx = format_context, class... _Args> __format_store<sizeof...(_Args)> make_format_args(_Args &...__args) noexcept { return {{__format_arg::__of(__args)...}}; }
+
+#ifdef __cpp_consteval
+#define _CXX_CONSTEVAL consteval
+#else
+#define _CXX_CONSTEVAL constexpr
+#endif
+template<class _Ch, class... _Args> class basic_format_string {
+    static_assert(is_same_v<_Ch, char>, "DeviOS's std::format is for char only");
+    string_view _M_s;
+public:
+    template<class _Tp, enable_if_t<is_convertible_v<const _Tp &, string_view>, int> = 0> _CXX_CONSTEVAL basic_format_string(const _Tp &__s) : _M_s(__s) {}
+    constexpr string_view get() const noexcept { return _M_s; }
+};
+#undef _CXX_CONSTEVAL
+template<class... _Args> using format_string = basic_format_string<char, type_identity_t<_Args>...>;
+
+inline string vformat(string_view __f, format_args __a) { string __s; std::__fmt_all(__s, __f, __a, nullptr); return __s; }
+inline string vformat(const locale &__l, string_view __f, format_args __a) { string __s; std::__fmt_all(__s, __f, __a, &__l); return __s; }
+template<class... _Args> string format(format_string<_Args...> __f, _Args &&...__args) { return std::vformat(__f.get(), std::make_format_args(__args...)); }
+template<class... _Args> string format(const locale &__l, format_string<_Args...> __f, _Args &&...__args) { return std::vformat(__l, __f.get(), std::make_format_args(__args...)); }
+
+/* the string of a back_inserter, which can take the text at once */
+struct __fmt_behind : back_insert_iterator<string> { explicit __fmt_behind(const back_insert_iterator<string> &__i) : back_insert_iterator<string>(__i) {} string &__get() const { return *this->container; } };
+template<class _Out> _Out __fmt_copy(_Out __o, const char *__p, size_t __n) { for (; __n; --__n, ++__p) { *__o = *__p; ++__o; } return __o; }
+template<class _Out> _Out __fmt_to(_Out __o, const locale *__l, string_view __f, const format_args &__a)
+{
+    if constexpr (is_same_v<_Out, back_insert_iterator<string>>) { std::__fmt_all(__fmt_behind(__o).__get(), __f, __a, __l); return __o; }
+    else { string __s; std::__fmt_all(__s, __f, __a, __l); return std::__fmt_copy(static_cast<_Out &&>(__o), __s.data(), __s.size()); }
+}
+template<class _Out> _Out vformat_to(_Out __o, string_view __f, format_args __a) { return std::__fmt_to(static_cast<_Out &&>(__o), nullptr, __f, __a); }
+template<class _Out> _Out vformat_to(_Out __o, const locale &__l, string_view __f, format_args __a) { return std::__fmt_to(static_cast<_Out &&>(__o), &__l, __f, __a); }
+template<class _Out, class... _Args> _Out format_to(_Out __o, format_string<_Args...> __f, _Args &&...__args) { return std::vformat_to(static_cast<_Out &&>(__o), __f.get(), std::make_format_args(__args...)); }
+template<class _Out, class... _Args> _Out format_to(_Out __o, const locale &__l, format_string<_Args...> __f, _Args &&...__args) { return std::vformat_to(static_cast<_Out &&>(__o), __l, __f.get(), std::make_format_args(__args...)); }
+template<class _Out> struct format_to_n_result { _Out out; iter_difference_t<_Out> size; };
+template<class _Out, class... _Args> format_to_n_result<_Out> format_to_n(_Out __o, iter_difference_t<_Out> __n, format_string<_Args...> __f, _Args &&...__args)
+{
+    const string __s = std::vformat(__f.get(), std::make_format_args(__args...));
+    const size_t __k = __n <= 0 ? 0 : static_cast<size_t>(__n) < __s.size() ? static_cast<size_t>(__n) : __s.size();
+    return {std::__fmt_copy(static_cast<_Out &&>(__o), __s.data(), __k), static_cast<iter_difference_t<_Out>>(__s.size())};
+}
+template<class _Out, class... _Args> format_to_n_result<_Out> format_to_n(_Out __o, iter_difference_t<_Out> __n, const locale &__l, format_string<_Args...> __f, _Args &&...__args)
+{
+    const string __s = std::vformat(__l, __f.get(), std::make_format_args(__args...));
+    const size_t __k = __n <= 0 ? 0 : static_cast<size_t>(__n) < __s.size() ? static_cast<size_t>(__n) : __s.size();
+    return {std::__fmt_copy(static_cast<_Out &&>(__o), __s.data(), __k), static_cast<iter_difference_t<_Out>>(__s.size())};
+}
+template<class... _Args> size_t formatted_size(format_string<_Args...> __f, _Args &&...__args) { return std::vformat(__f.get(), std::make_format_args(__args...)).size(); }
+template<class... _Args> size_t formatted_size(const locale &__l, format_string<_Args...> __f, _Args &&...__args) { return std::vformat(__l, __f.get(), std::make_format_args(__args...)).size(); }
+
+}
+
+#ifdef _CXX23
+#include <cxx/fmtrange.h>
+#endif
+#endif
+
+#endif
+#if defined _CXX_CALENDAR_H && defined _CXX_FORMAT
+#include <cxx/fmtchrono.h>
+#endif

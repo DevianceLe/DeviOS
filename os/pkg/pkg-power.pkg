@@ -1,0 +1,14 @@
+# pkg/pkg-power.pkg -- power management's policy, the ring-3 daemon dv-power
+# (build.dv's step `power` makes build/apps/dv-power): the power plans, each CPU's P-state from its
+# load, the fan modes, per-plan brightness and the idle dim; also the `powerplan` command.  The
+# kernel starts it when the desktop is up and again when it ends; without it the kernel keeps the
+# firmware's defaults and its thermal failsafe.
+name     = pkg-power
+kind     = program
+summary  = Power plans, CPU speed, fan modes and the screen's idle dim (the dv-power daemon)
+section  = System
+required = 0
+default  = 1
+depends  = core
+files    = /usr/bin/dv-power=build/apps/dv-power \
+           /usr/bin/powerplan=build/apps/powerplan

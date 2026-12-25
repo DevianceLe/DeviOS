@@ -1,0 +1,11 @@
+# pkg/net-tools.pkg -- a package of DeviOS
+# the network commands, moved out of the kernel (kernel/net_cmd.c) to
+# /usr/bin/dvnet (user/net); /usr/bin/<command> is a "#!/usr/bin/dvnet" stub
+name     = net-tools
+kind     = program
+summary  = Network commands: ip, ifconfig, ping, host, nslookup, ntpdate, ss, netstat
+section  = Commands
+required = 0
+default  = 1
+depends  = core
+files    = /usr/bin/dvnet=build/apps/dvnet $(foreach c,$(NET_CMDS),/usr/bin/$(c)=build/net/bin/$(c))

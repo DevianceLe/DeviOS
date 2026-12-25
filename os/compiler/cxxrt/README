@@ -1,0 +1,36 @@
+DeviOS's C++ library and runtime
+================================
+
+Our own work, written from the C++ standard's rules and the public Itanium C++ ABI; g++ on the PC is only the measure for
+behaviour.  C++17 is the base; what C++20 and C++23 add stands under _CXX20, _CXX23, _CXX_CONCEPTS, _CXX_SPACESHIP (cxx/config.h).
+
+  compiler/include/c++/       the headers; <version> lists what is there
+  compiler/include/c++/cxx/   the parts the headers share: config.h first, then traits.h, move.h, pair.h, algobase.h, iter.h,
+                              alloc.h, tree.h (map, set), hashtable.h (unordered ones), sharedptr.h, rangealgo.h (ranges)
+  compiler/include/unwind.h   the unwinder's interface
+  compiler/cxxrt/             the runtime: everything that is not a template.  Each file says in its first line what it does
+  compiler/cxxrt/build.sh     makes the library (on DeviOS: /usr/lib/libstdc++.a)
+
+Rules for a change
+- Lean headers: what does not depend on a template argument goes into the runtime.  A page with <string>, <vector> and
+  <iostream> is about 4200 lines after the preprocessor in C++20 (3900 in C++17); keep it there.
+- No throw in a header: call std::__throw_...() (cxx/config.h, stdexcept.cpp).  try and catch only by _CXX_TRY, _CXX_CATCH_ALL,
+  _CXX_RETHROW, so that -fno-exceptions works.  No extern template.
+- Few tricks: our own compiler has to understand it.  The builtin functions and type traits in use are few and always the same
+  ones; look for one that is there before a new one comes in.
+- Names of the library start with an underscore; members _M_x, static ones _S_x, types _Tp, locals __x.  Calls of the library's
+  own functions are written std::f(...).
+- Message texts are ours.  A test prints codes, never what() of the library's own exceptions.
+- Layout and order as g++ has them where a program can see it: sizes of containers, order in unordered ones, random numbers.
+
+Not there
+- Headers: memory_resource, valarray, scoped_allocator, execution, expected, syncstream, spanstream, generator, mdspan,
+  flat_map, flat_set, stacktrace, coroutine.
+- Parallel algorithms, the special mathematical functions, atomic<shared_ptr>, out_ptr; an allocator given to promise or
+  packaged_task is not used.
+- Streams are for char and wchar_t with the usual traits and allocator (others: undefined names in the link).  Locales: "C" and UTF-8
+  ones ("C.UTF-8", "en_US.UTF-8", ""); no facets for money, dates and num_get/num_put.
+- chrono: no time zones, no parsing, no utc/tai/gps clocks.  format: char only, the format string is checked when the program runs;
+  no __int128.  charconv is not constexpr.  regex: only the standard traits.
+- ranges: no lazy_split, cartesian_product, zip_transform, adjacent_transform; no from_range constructors of containers.
+- All memory orders count as the strongest one, but for stores.

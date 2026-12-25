@@ -1,0 +1,76 @@
+/* <queue> -- queue and priority_queue, on top of another container (DeviOS's C++ library) */
+#ifndef _CXX_QUEUE
+#define _CXX_QUEUE
+
+#include <deque>
+#include <vector>
+#include <cxx/adaptor.h>
+#include <cxx/func.h>
+#include <cxx/heap.h>
+
+namespace std {
+
+template<class _Tp, class _Seq = deque<_Tp>> class queue {
+    _CXX_ADAPTOR_TYPES(_Seq)
+    queue() = default;
+    explicit queue(const _Seq &__s) : c(__s) {}
+    explicit queue(_Seq &&__s) : c(static_cast<_Seq &&>(__s)) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> explicit queue(const _Al &__a) : c(__a) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> queue(const _Seq &__s, const _Al &__a) : c(__s, __a) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> queue(_Seq &&__s, const _Al &__a) : c(static_cast<_Seq &&>(__s), __a) {}
+#ifdef _CXX23
+    template<class _It, __need_input<_It> = 0> queue(_It __first, _It __last) : c(__first, __last) {}
+#endif
+    [[nodiscard]] bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+    reference front() { return c.front(); }
+    const_reference front() const { return c.front(); }
+    reference back() { return c.back(); }
+    const_reference back() const { return c.back(); }
+    void push(const value_type &__v) { c.push_back(__v); }
+    void push(value_type &&__v) { c.push_back(static_cast<value_type &&>(__v)); }
+    template<class... _Args> decltype(auto) emplace(_Args &&...__args) { return c.emplace_back(static_cast<_Args &&>(__args)...); }
+    void pop() { c.pop_front(); }
+    void swap(queue &__q) noexcept(is_nothrow_swappable_v<_Seq>) { std::__swap_adl(c, __q.c); }
+    _CXX_ADAPTOR_OPS(queue, _Tp, _Seq)
+};
+template<class _Seq, enable_if_t<!__is_alloc_v<_Seq>, int> = 0> queue(_Seq) -> queue<typename _Seq::value_type, _Seq>;
+template<class _Seq, class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> queue(_Seq, _Al) -> queue<typename _Seq::value_type, _Seq>;
+template<class _Tp, class _Seq> void swap(queue<_Tp, _Seq> &__a, queue<_Tp, _Seq> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+
+/* the biggest first */
+template<class _Tp, class _Seq = vector<_Tp>, class _Cmp = less<typename _Seq::value_type>> class priority_queue {
+    _CXX_ADAPTOR_TYPES(_Seq)
+    using value_compare = _Cmp;
+protected:
+    _Cmp comp;
+    void _M_make() { std::__make_heap(std::__base(c.begin()), std::__base(c.end()), comp); }
+public:
+    priority_queue() : c(), comp() {}
+    explicit priority_queue(const _Cmp &__p) : c(), comp(__p) {}
+    priority_queue(const _Cmp &__p, const _Seq &__s) : c(__s), comp(__p) { _M_make(); }
+    priority_queue(const _Cmp &__p, _Seq &&__s) : c(static_cast<_Seq &&>(__s)), comp(__p) { _M_make(); }
+    template<class _It, __need_input<_It> = 0> priority_queue(_It __first, _It __last, const _Cmp &__p = _Cmp()) : c(__first, __last), comp(__p) { _M_make(); }
+    template<class _It, __need_input<_It> = 0> priority_queue(_It __first, _It __last, const _Cmp &__p, const _Seq &__s) : c(__s), comp(__p) { c.insert(c.end(), __first, __last); _M_make(); }
+    template<class _It, __need_input<_It> = 0> priority_queue(_It __first, _It __last, const _Cmp &__p, _Seq &&__s) : c(static_cast<_Seq &&>(__s)), comp(__p) { c.insert(c.end(), __first, __last); _M_make(); }
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> explicit priority_queue(const _Al &__a) : c(__a), comp() {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> priority_queue(const _Cmp &__p, const _Al &__a) : c(__a), comp(__p) {}
+    template<class _Al, enable_if_t<uses_allocator_v<_Seq, _Al>, int> = 0> priority_queue(const _Cmp &__p, const _Seq &__s, const _Al &__a) : c(__s, __a), comp(__p) { _M_make(); }
+    [[nodiscard]] bool empty() const { return c.empty(); }
+    size_type size() const { return c.size(); }
+    const_reference top() const { return c.front(); }
+    void push(const value_type &__v) { c.push_back(__v); std::__push_heap(std::__base(c.begin()), std::__base(c.end()), comp); }
+    void push(value_type &&__v) { c.push_back(static_cast<value_type &&>(__v)); std::__push_heap(std::__base(c.begin()), std::__base(c.end()), comp); }
+    template<class... _Args> void emplace(_Args &&...__args) { c.emplace_back(static_cast<_Args &&>(__args)...); std::__push_heap(std::__base(c.begin()), std::__base(c.end()), comp); }
+    void pop() { std::__pop_heap(std::__base(c.begin()), std::__base(c.end()), comp); c.pop_back(); }
+    void swap(priority_queue &__q) noexcept(is_nothrow_swappable_v<_Seq> && is_nothrow_swappable_v<_Cmp>) { std::__swap_adl(c, __q.c); std::__swap_adl(comp, __q.comp); }
+};
+template<class _Cmp, class _Seq, enable_if_t<!__is_alloc_v<_Cmp> && !__is_alloc_v<_Seq>, int> = 0> priority_queue(_Cmp, _Seq) -> priority_queue<typename _Seq::value_type, _Seq, _Cmp>;
+template<class _It, class _Cmp = less<__iter_val<_It>>, class _Seq = vector<__iter_val<_It>>, __need_input<_It> = 0, enable_if_t<!__is_alloc_v<_Cmp> && !__is_alloc_v<_Seq>, int> = 0> priority_queue(_It, _It, _Cmp = _Cmp(), _Seq = _Seq()) -> priority_queue<__iter_val<_It>, _Seq, _Cmp>;
+template<class _Tp, class _Seq, class _Cmp> void swap(priority_queue<_Tp, _Seq, _Cmp> &__a, priority_queue<_Tp, _Seq, _Cmp> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Tp, class _Seq, class _Al> struct uses_allocator<queue<_Tp, _Seq>, _Al> : uses_allocator<_Seq, _Al> {};
+template<class _Tp, class _Seq, class _Cmp, class _Al> struct uses_allocator<priority_queue<_Tp, _Seq, _Cmp>, _Al> : uses_allocator<_Seq, _Al> {};
+
+}
+
+#endif

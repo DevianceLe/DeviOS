@@ -1,0 +1,8 @@
+# pkg/base.pkg -- a package of DeviOS
+name     = base
+kind     = meta
+summary  = The base system: boots to the desktop with a terminal
+section  = System
+required = 1
+default  = 1
+depends  = core data-etc data-fonts app-terminal app-software pkg-shell pkg-compositor

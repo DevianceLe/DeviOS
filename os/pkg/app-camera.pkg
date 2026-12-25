@@ -1,0 +1,11 @@
+# pkg/app-camera.pkg -- a package of DeviOS: the Camera as a ring-3 program
+name     = app-camera
+kind     = app
+summary  = Camera: live picture from the webcam; take photos
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = camera
+files    = /usr/share/applications/camera.desktop=data/usr/share/applications/camera.desktop \
+           /usr/bin/dv-camera=build/apps/dv-camera

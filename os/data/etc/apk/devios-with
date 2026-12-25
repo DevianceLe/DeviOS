@@ -1,0 +1,4 @@
+# /etc/apk/devios-with -- Alpine packages DeviOS adds along with others.
+# "WHEN ALSO": when WHEN is installed, ALSO is installed too.
+# DeviOS's own font (devios-ui.dvf) is not one fontconfig reads, so Alpine's GUI apps get Adwaita Sans and Mono.
+fontconfig adwaita-fonts

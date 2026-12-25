@@ -1,0 +1,93 @@
+# pkg/names.txt: EVERY package name, in one place (the rename script and the
+# updater's move from old names to new ones read this file).
+#
+#   <name> <kind>          a package; pkg/<name>.pkg describes it
+#   renamed <old> <new>    a package that had another name (none yet)
+#
+# dvmake's `packages` step refuses a .pkg whose name or kind is not listed here,
+# and a listed name without its .pkg.  The C code names no package: it finds the
+# core by its kind.  Kinds (core, core-patch, module, app, program, lib, data,
+# meta) are contract words, not package names: a rename leaves them alone.
+alpine-base      lib
+app-about        app
+app-browser      app
+app-camera       app
+app-chatbubble   app
+app-devibuilder  app
+app-discord      app
+app-discord-web  app
+app-editor       app
+app-files        app
+app-firefox      app
+app-gallery      app
+app-prismlauncher app
+app-settings     app
+app-software     app
+app-telegram     app
+app-terminal     app
+app-viewer       app
+app-vm           app
+base             meta
+base-shell       program
+core             core
+core-patch       core-patch
+data-apk-keys    data
+data-ca          data
+data-etc         data
+data-fonts       data
+data-sounds      data
+data-wallpapers  data
+data-www         data
+devtools         program
+firmware-amdgpu  data
+hw-tools         program
+java-21          lib
+java-25          lib
+java-common      lib
+src              data
+sys-linux        module
+mod-amdgpu       module
+mod-net          module
+mod-update       module
+mod-desktop      module
+mod-livepatch    module
+mod-install      module
+mod-hwfacts      module
+mod-sound        module
+mod-swap         module
+mod-acpi         module
+mod-e1000        module
+mod-i219         module
+mod-aqc113       module
+mod-rtl81xx      module
+mod-snd-hda      module
+mod-sensors      module
+mod-selfbuild    module
+mod-usbcore      module
+mod-r8152        module
+mod-usb-hid      module
+mod-usb-storage  module
+mod-uvcvideo     module
+mod-kvm          module
+mod-vfat         module
+mod-nvme         module
+mod-ath10k       module
+sys-updater      meta
+musl-dev         lib
+net-tools        program
+zlib-dev         lib
+python3          program
+python3-tests    data
+pkg-shell        program
+pkg-install      program
+pkg-build        program
+pkg-power        program
+pkg-netd         program
+pkg-recovery     program
+pkg-compositor   program
+pkg-sound        program
+pkg-session      program
+pkg-sys          program
+git              program
+gl-test          app
+appkit           program

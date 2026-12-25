@@ -1,0 +1,9 @@
+# pkg/core.pkg -- a package of DeviOS
+name     = core
+kind     = core
+summary  = The core: the kernel, the boot code and the ring-3 boot check
+section  = System
+required = 1
+default  = 1
+files    = /boot/kernel.bin=kernel/kernel.bin /boot/mbr.bin=boot.bin /boot/stage2-disk.bin=anim-disk.bin \
+           /usr/bin/devios-bootcheck=build/apps/bootcheck

@@ -1,0 +1,11 @@
+# pkg/app-about.pkg -- a package of DeviOS
+name     = app-about
+kind     = app
+summary  = About DeviOS: the build, the processors, the memory and the screen
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = about
+files    = /usr/share/applications/about.desktop=data/usr/share/applications/about.desktop \
+           /usr/bin/dv-about=build/apps/dv-about

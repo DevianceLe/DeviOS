@@ -1,0 +1,51 @@
+/* <stdexcept> -- the usual exceptions with a text (DeviOS's C++ library) */
+#ifndef _CXX_STDEXCEPT
+#define _CXX_STDEXCEPT
+
+#include <exception>
+#include <string>
+
+namespace std {
+
+/* a text that copies share, so that copying an exception cannot fail */
+class __shared_text {
+    const char *_M_p;
+public:
+    explicit __shared_text(const char *);
+    __shared_text(const __shared_text &) noexcept;
+    __shared_text &operator=(const __shared_text &) noexcept;
+    ~__shared_text();
+    const char *__c_str() const noexcept { return _M_p; }
+};
+
+class logic_error : public exception {
+    __shared_text _M_text;
+public:
+    explicit logic_error(const string &__s) : _M_text(__s.c_str()) {}
+    explicit logic_error(const char *__s) : _M_text(__s) {}
+    logic_error(const logic_error &) noexcept = default;
+    logic_error &operator=(const logic_error &) noexcept = default;
+    ~logic_error() noexcept override;
+    const char *what() const noexcept override;
+};
+class runtime_error : public exception {
+    __shared_text _M_text;
+public:
+    explicit runtime_error(const string &__s) : _M_text(__s.c_str()) {}
+    explicit runtime_error(const char *__s) : _M_text(__s) {}
+    runtime_error(const runtime_error &) noexcept = default;
+    runtime_error &operator=(const runtime_error &) noexcept = default;
+    ~runtime_error() noexcept override;
+    const char *what() const noexcept override;
+};
+class domain_error : public logic_error { public: using logic_error::logic_error; ~domain_error() noexcept override; };
+class invalid_argument : public logic_error { public: using logic_error::logic_error; ~invalid_argument() noexcept override; };
+class length_error : public logic_error { public: using logic_error::logic_error; ~length_error() noexcept override; };
+class out_of_range : public logic_error { public: using logic_error::logic_error; ~out_of_range() noexcept override; };
+class range_error : public runtime_error { public: using runtime_error::runtime_error; ~range_error() noexcept override; };
+class overflow_error : public runtime_error { public: using runtime_error::runtime_error; ~overflow_error() noexcept override; };
+class underflow_error : public runtime_error { public: using runtime_error::runtime_error; ~underflow_error() noexcept override; };
+
+}
+
+#endif

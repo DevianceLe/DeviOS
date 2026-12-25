@@ -1,0 +1,11 @@
+# pkg/app-settings.pkg -- a package of DeviOS
+name     = app-settings
+kind     = app
+summary  = Settings: the control panel of the whole system
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = settings
+files    = /usr/share/applications/settings.desktop=data/usr/share/applications/settings.desktop \
+           /usr/bin/dv-settings=build/apps/dv-settings

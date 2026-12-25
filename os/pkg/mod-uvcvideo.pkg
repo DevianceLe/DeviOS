@@ -1,0 +1,10 @@
+# pkg/mod-uvcvideo.pkg -- the webcam driver module (usb_uvc.c, uvc_parse.c, uvc_v4l2.c): /dev/video for dv-camera and other programs.
+name     = mod-uvcvideo
+kind     = module
+summary  = USB webcams, /dev/video (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core mod-usbcore
+module   = uvcvideo
+files    = /lib/modules/$(KABI_HASH)/uvcvideo.ko=kernel/mod/uvcvideo.ko

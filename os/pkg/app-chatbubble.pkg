@@ -1,0 +1,18 @@
+# pkg/app-chatbubble.pkg -- a package of DeviOS
+# The chat bubble app: a ring-3 program (build.dv's step `chat` makes
+# build/apps/dv-chat) with its desktop entry and icon.  Not a default package:
+# the owner opts in (the bubble then appears next to Start via RQ_WIDGET).
+name     = app-chatbubble
+kind     = app
+summary  = The chat bubble next to Start: talk to the language model on your own PC
+section  = Apps
+required = 0
+default  = 0
+depends  = core
+app      = chatbubble
+exec     = /usr/bin/dv-chat
+files    = /usr/bin/dv-chat=build/apps/dv-chat \
+           /usr/share/settings/chat.page=data/usr/share/settings/chat.page \
+           /usr/share/applications/chatbubble.desktop=data/usr/share/applications/chatbubble.desktop \
+           /usr/share/icons/hicolor/48x48/apps/chatbubble.png=data/usr/share/icons/hicolor/48x48/apps/chatbubble.png \
+           /usr/share/icons/hicolor/128x128/apps/chatbubble.png=data/usr/share/icons/hicolor/128x128/apps/chatbubble.png

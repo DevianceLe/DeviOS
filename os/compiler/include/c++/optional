@@ -1,0 +1,180 @@
+/* <optional> -- a value or nothing (DeviOS's C++ library) */
+#ifndef _CXX_OPTIONAL
+#define _CXX_OPTIONAL
+
+#include <cxx/alloc.h>
+#include <cxx/exc.h>
+#include <cxx/func.h>
+#include <cxx/hash.h>
+#include <cxx/triv.h>
+#include <initializer_list>
+#include <utility>
+
+namespace std {
+
+struct nullopt_t { enum class __only { __here }; explicit constexpr nullopt_t(__only) noexcept {} };
+inline constexpr nullopt_t nullopt{nullopt_t::__only::__here};
+class bad_optional_access : public exception {
+public:
+    ~bad_optional_access() noexcept override;
+    const char *what() const noexcept override;
+};
+
+/* the room, and an end that does nothing if the value's end does nothing */
+template<class _Tp, bool = is_trivially_destructible_v<_Tp>> struct __opt_room {
+    union { char _M_none; remove_const_t<_Tp> _M_v; };
+    bool _M_has;
+    constexpr __opt_room() noexcept : _M_none(), _M_has(false) {}
+    template<class... _Args> constexpr explicit __opt_room(in_place_t, _Args &&...__args) : _M_v(static_cast<_Args &&>(__args)...), _M_has(true) {}
+    _CXX20C void __clear() noexcept { _M_has = false; }
+};
+template<class _Tp> struct __opt_room<_Tp, false> {
+    union { char _M_none; remove_const_t<_Tp> _M_v; };
+    bool _M_has;
+    constexpr __opt_room() noexcept : _M_none(), _M_has(false) {}
+    template<class... _Args> constexpr explicit __opt_room(in_place_t, _Args &&...__args) : _M_v(static_cast<_Args &&>(__args)...), _M_has(true) {}
+    _CXX20C ~__opt_room() { if (_M_has) _M_v.~_Tp(); }
+    _CXX20C void __clear() noexcept { if (_M_has) { _M_has = false; _M_v.~_Tp(); } }
+};
+template<class _Tp> struct __opt_base : __opt_room<_Tp> {
+    using __opt_room<_Tp>::__opt_room;
+    template<class... _Args> _CXX20C void __put(_Args &&...__args) { _CXX_CONSTRUCT(__builtin_addressof(this->_M_v), static_cast<_Args &&>(__args)...); this->_M_has = true; }
+    template<class _Op> _CXX20C void __make_from(_Op &&__o) { if (__o._M_has) __put(static_cast<_Op &&>(__o)._M_v); }
+    template<class _Op> _CXX20C void __set_from(_Op &&__o)
+    {
+        if (this->_M_has && __o._M_has) this->_M_v = static_cast<_Op &&>(__o)._M_v;
+        else if (__o._M_has) __put(static_cast<_Op &&>(__o)._M_v);
+        else this->__clear();
+    }
+};
+
+template<class _Tp> class optional;
+template<class _Tp> inline constexpr bool __is_optional_v = false;
+template<class _Tp> inline constexpr bool __is_optional_v<optional<_Tp>> = true;
+/* can a _Tp be made of an optional<_Up> itself?  Then the value in it is not meant. */
+template<class _Tp, class _Up> inline constexpr bool __opt_takes_all = is_constructible_v<_Tp, optional<_Up> &> || is_constructible_v<_Tp, const optional<_Up> &> || is_constructible_v<_Tp, optional<_Up>> || is_constructible_v<_Tp, const optional<_Up>> || is_convertible_v<optional<_Up> &, _Tp> || is_convertible_v<const optional<_Up> &, _Tp> || is_convertible_v<optional<_Up>, _Tp> || is_convertible_v<const optional<_Up>, _Tp>;
+template<class _Tp, class _Up> inline constexpr bool __opt_gets_all = __opt_takes_all<_Tp, _Up> || is_assignable_v<_Tp &, optional<_Up> &> || is_assignable_v<_Tp &, const optional<_Up> &> || is_assignable_v<_Tp &, optional<_Up>> || is_assignable_v<_Tp &, const optional<_Up>>;
+
+template<class _Tp> class optional : __triv_all<__opt_base<_Tp>, _Tp> {
+    static_assert(!is_reference_v<_Tp> && !is_same_v<remove_cv_t<_Tp>, nullopt_t> && !is_same_v<remove_cv_t<_Tp>, in_place_t> && is_destructible_v<_Tp>, "std::optional cannot hold a reference");
+    using _Base = __triv_all<__opt_base<_Tp>, _Tp>;
+    template<class> friend class optional;
+    template<class _Up> static constexpr bool __value_ok = is_constructible_v<_Tp, _Up> && !is_same_v<__remove_cvref_t<_Up>, in_place_t> && !is_same_v<__remove_cvref_t<_Up>, optional> && !(is_same_v<remove_cv_t<_Tp>, bool> && __is_optional_v<__remove_cvref_t<_Up>>);
+    template<class _Up, class _Uq> static constexpr bool __other_ok = is_constructible_v<_Tp, _Uq> && (is_same_v<remove_cv_t<_Tp>, bool> || !__opt_takes_all<_Tp, _Up>) && !is_same_v<_Tp, _Up>;
+public:
+    using value_type = _Tp;
+    constexpr optional() noexcept {}
+    constexpr optional(nullopt_t) noexcept {}
+    optional(const optional &) = default;
+    optional(optional &&) = default;
+    template<class... _Args, enable_if_t<is_constructible_v<_Tp, _Args...>, int> = 0> constexpr explicit optional(in_place_t, _Args &&...__args) : _Base(in_place, static_cast<_Args &&>(__args)...) {}
+    template<class _Up, class... _Args, enable_if_t<is_constructible_v<_Tp, initializer_list<_Up> &, _Args...>, int> = 0> constexpr explicit optional(in_place_t, initializer_list<_Up> __l, _Args &&...__args) : _Base(in_place, __l, static_cast<_Args &&>(__args)...) {}
+    template<class _Up = remove_cv_t<_Tp>, enable_if_t<__value_ok<_Up> && is_convertible_v<_Up, _Tp>, int> = 0> constexpr optional(_Up &&__v) : _Base(in_place, static_cast<_Up &&>(__v)) {}
+    template<class _Up = remove_cv_t<_Tp>, enable_if_t<__value_ok<_Up> && !is_convertible_v<_Up, _Tp>, int> = 0> constexpr explicit optional(_Up &&__v) : _Base(in_place, static_cast<_Up &&>(__v)) {}
+    template<class _Up, enable_if_t<__other_ok<_Up, const _Up &> && is_convertible_v<const _Up &, _Tp>, int> = 0> _CXX20C optional(const optional<_Up> &__o) { if (__o) this->__put(*__o); }
+    template<class _Up, enable_if_t<__other_ok<_Up, const _Up &> && !is_convertible_v<const _Up &, _Tp>, int> = 0> _CXX20C explicit optional(const optional<_Up> &__o) { if (__o) this->__put(*__o); }
+    template<class _Up, enable_if_t<__other_ok<_Up, _Up> && is_convertible_v<_Up, _Tp>, int> = 0> _CXX20C optional(optional<_Up> &&__o) { if (__o) this->__put(*static_cast<optional<_Up> &&>(__o)); }
+    template<class _Up, enable_if_t<__other_ok<_Up, _Up> && !is_convertible_v<_Up, _Tp>, int> = 0> _CXX20C explicit optional(optional<_Up> &&__o) { if (__o) this->__put(*static_cast<optional<_Up> &&>(__o)); }
+    ~optional() = default;
+    optional &operator=(const optional &) = default;
+    optional &operator=(optional &&) = default;
+    _CXX20C optional &operator=(nullopt_t) noexcept { this->__clear(); return *this; }
+    template<class _Up = remove_cv_t<_Tp>, enable_if_t<!is_same_v<__remove_cvref_t<_Up>, optional> && !(is_scalar_v<_Tp> && is_same_v<_Tp, decay_t<_Up>>) && is_constructible_v<_Tp, _Up> && is_assignable_v<_Tp &, _Up>, int> = 0> _CXX20C optional &operator=(_Up &&__v)
+    {
+        if (this->_M_has) this->_M_v = static_cast<_Up &&>(__v);
+        else this->__put(static_cast<_Up &&>(__v));
+        return *this;
+    }
+    template<class _Up, enable_if_t<!is_same_v<_Tp, _Up> && is_constructible_v<_Tp, const _Up &> && is_assignable_v<_Tp &, const _Up &> && !__opt_gets_all<_Tp, _Up>, int> = 0> _CXX20C optional &operator=(const optional<_Up> &__o) { if (__o) *this = *__o; else this->__clear(); return *this; }
+    template<class _Up, enable_if_t<!is_same_v<_Tp, _Up> && is_constructible_v<_Tp, _Up> && is_assignable_v<_Tp &, _Up> && !__opt_gets_all<_Tp, _Up>, int> = 0> _CXX20C optional &operator=(optional<_Up> &&__o) { if (__o) *this = *static_cast<optional<_Up> &&>(__o); else this->__clear(); return *this; }
+
+    template<class... _Args> _CXX20C _Tp &emplace(_Args &&...__args) { this->__clear(); this->__put(static_cast<_Args &&>(__args)...); return this->_M_v; }
+    template<class _Up, class... _Args, enable_if_t<is_constructible_v<_Tp, initializer_list<_Up> &, _Args...>, int> = 0> _CXX20C _Tp &emplace(initializer_list<_Up> __l, _Args &&...__args) { this->__clear(); this->__put(__l, static_cast<_Args &&>(__args)...); return this->_M_v; }
+    _CXX20C void swap(optional &__o) noexcept(is_nothrow_move_constructible_v<_Tp> && is_nothrow_swappable_v<_Tp>)
+    {
+        if (this->_M_has && __o._M_has) std::__swap_adl(this->_M_v, __o._M_v);
+        else if (this->_M_has) { __o.__put(static_cast<remove_const_t<_Tp> &&>(this->_M_v)); this->__clear(); }
+        else if (__o._M_has) { this->__put(static_cast<remove_const_t<_Tp> &&>(__o._M_v)); __o.__clear(); }
+    }
+    _CXX20C void reset() noexcept { this->__clear(); }
+
+    constexpr bool has_value() const noexcept { return this->_M_has; }
+    constexpr explicit operator bool() const noexcept { return this->_M_has; }
+    constexpr const _Tp *operator->() const noexcept { return __builtin_addressof(this->_M_v); }
+    constexpr _Tp *operator->() noexcept { return __builtin_addressof(this->_M_v); }
+    constexpr const _Tp &operator*() const &noexcept { return this->_M_v; }
+    constexpr _Tp &operator*() &noexcept { return this->_M_v; }
+    constexpr const _Tp &&operator*() const &&noexcept { return static_cast<const _Tp &&>(this->_M_v); }
+    constexpr _Tp &&operator*() &&noexcept { return static_cast<_Tp &&>(this->_M_v); }
+    constexpr const _Tp &value() const & { if (!this->_M_has) std::__throw_bad_optional_access(); return this->_M_v; }
+    constexpr _Tp &value() & { if (!this->_M_has) std::__throw_bad_optional_access(); return this->_M_v; }
+    constexpr const _Tp &&value() const && { if (!this->_M_has) std::__throw_bad_optional_access(); return static_cast<const _Tp &&>(this->_M_v); }
+    constexpr _Tp &&value() && { if (!this->_M_has) std::__throw_bad_optional_access(); return static_cast<_Tp &&>(this->_M_v); }
+    template<class _Up = remove_cv_t<_Tp>> constexpr _Tp value_or(_Up &&__v) const & { return this->_M_has ? this->_M_v : static_cast<_Tp>(static_cast<_Up &&>(__v)); }
+    template<class _Up = remove_cv_t<_Tp>> constexpr _Tp value_or(_Up &&__v) && { return this->_M_has ? static_cast<_Tp &&>(this->_M_v) : static_cast<_Tp>(static_cast<_Up &&>(__v)); }
+#ifdef _CXX23
+private:
+    template<class _Self, class _Fn> static constexpr auto _S_transform(_Self &&__s, _Fn &&__f)
+    {
+        using _Up = remove_cv_t<invoke_result_t<_Fn, decltype(*static_cast<_Self &&>(__s))>>;
+        return __s._M_has ? optional<_Up>(in_place, std::__invoke(static_cast<_Fn &&>(__f), *static_cast<_Self &&>(__s))) : optional<_Up>();
+    }
+    template<class _Self, class _Fn> static constexpr auto _S_then(_Self &&__s, _Fn &&__f)
+    {
+        using _Up = __remove_cvref_t<invoke_result_t<_Fn, decltype(*static_cast<_Self &&>(__s))>>;
+        static_assert(__is_optional_v<_Up>, "and_then needs a function that gives an optional");
+        return __s._M_has ? std::__invoke(static_cast<_Fn &&>(__f), *static_cast<_Self &&>(__s)) : _Up();
+    }
+public:
+    template<class _Fn> constexpr auto and_then(_Fn &&__f) & { return _S_then(*this, static_cast<_Fn &&>(__f)); }
+    template<class _Fn> constexpr auto and_then(_Fn &&__f) const & { return _S_then(*this, static_cast<_Fn &&>(__f)); }
+    template<class _Fn> constexpr auto and_then(_Fn &&__f) && { return _S_then(static_cast<optional &&>(*this), static_cast<_Fn &&>(__f)); }
+    template<class _Fn> constexpr auto transform(_Fn &&__f) & { return _S_transform(*this, static_cast<_Fn &&>(__f)); }
+    template<class _Fn> constexpr auto transform(_Fn &&__f) const & { return _S_transform(*this, static_cast<_Fn &&>(__f)); }
+    template<class _Fn> constexpr auto transform(_Fn &&__f) && { return _S_transform(static_cast<optional &&>(*this), static_cast<_Fn &&>(__f)); }
+    template<class _Fn> constexpr optional or_else(_Fn &&__f) const & { return this->_M_has ? *this : static_cast<_Fn &&>(__f)(); }
+    template<class _Fn> constexpr optional or_else(_Fn &&__f) && { return this->_M_has ? static_cast<optional &&>(*this) : static_cast<_Fn &&>(__f)(); }
+#endif
+};
+template<class _Tp> optional(_Tp) -> optional<_Tp>;
+
+/* nothing is smaller than every value; __left, __right: the answer when the optional on that side is empty */
+#define _CXX_OPT_CMP(__op, __left, __right) \
+template<class _Tp, class _Up> constexpr auto operator __op(const optional<_Tp> &__a, const optional<_Up> &__b) -> decltype(bool(*__a __op *__b)) { return __a && __b ? bool(*__a __op *__b) : bool(__a) __op bool(__b); } \
+template<class _Tp, class _Up, enable_if_t<!__is_optional_v<_Up> && !is_same_v<_Up, nullopt_t>, int> = 0> constexpr auto operator __op(const optional<_Tp> &__a, const _Up &__b) -> decltype(bool(*__a __op __b)) { return __a ? bool(*__a __op __b) : __left; } \
+template<class _Tp, class _Up, enable_if_t<!__is_optional_v<_Tp> && !is_same_v<_Tp, nullopt_t>, int> = 0> constexpr auto operator __op(const _Tp &__a, const optional<_Up> &__b) -> decltype(bool(__a __op *__b)) { return __b ? bool(__a __op *__b) : __right; }
+_CXX_OPT_CMP(==, false, false)
+_CXX_OPT_CMP(!=, true, true)
+_CXX_OPT_CMP(<, true, false)
+_CXX_OPT_CMP(>, false, true)
+_CXX_OPT_CMP(<=, true, false)
+_CXX_OPT_CMP(>=, false, true)
+#undef _CXX_OPT_CMP
+template<class _Tp> constexpr bool operator==(const optional<_Tp> &__a, nullopt_t) noexcept { return !__a; }
+#ifdef _CXX_SPACESHIP
+template<class _Tp> constexpr strong_ordering operator<=>(const optional<_Tp> &__a, nullopt_t) noexcept { return bool(__a) <=> false; }
+template<class _Tp, class _Up, enable_if_t<__has_3way<_Tp, _Up>::value, int> = 0> constexpr compare_three_way_result_t<_Tp, _Up> operator<=>(const optional<_Tp> &__a, const optional<_Up> &__b) { if (__a && __b) return *__a <=> *__b; return bool(__a) <=> bool(__b); }
+template<class _Tp, class _Up, enable_if_t<!__is_optional_v<_Up> && !is_same_v<_Up, nullopt_t> && __has_3way<_Tp, _Up>::value, int> = 0> constexpr compare_three_way_result_t<_Tp, _Up> operator<=>(const optional<_Tp> &__a, const _Up &__b) { if (__a) return *__a <=> __b; return strong_ordering::less; }
+#else
+template<class _Tp> constexpr bool operator==(nullopt_t, const optional<_Tp> &__a) noexcept { return !__a; }
+template<class _Tp> constexpr bool operator!=(const optional<_Tp> &__a, nullopt_t) noexcept { return bool(__a); }
+template<class _Tp> constexpr bool operator!=(nullopt_t, const optional<_Tp> &__a) noexcept { return bool(__a); }
+template<class _Tp> constexpr bool operator<(const optional<_Tp> &, nullopt_t) noexcept { return false; }
+template<class _Tp> constexpr bool operator<(nullopt_t, const optional<_Tp> &__a) noexcept { return bool(__a); }
+template<class _Tp> constexpr bool operator>(const optional<_Tp> &__a, nullopt_t) noexcept { return bool(__a); }
+template<class _Tp> constexpr bool operator>(nullopt_t, const optional<_Tp> &) noexcept { return false; }
+template<class _Tp> constexpr bool operator<=(const optional<_Tp> &__a, nullopt_t) noexcept { return !__a; }
+template<class _Tp> constexpr bool operator<=(nullopt_t, const optional<_Tp> &) noexcept { return true; }
+template<class _Tp> constexpr bool operator>=(const optional<_Tp> &, nullopt_t) noexcept { return true; }
+template<class _Tp> constexpr bool operator>=(nullopt_t, const optional<_Tp> &__a) noexcept { return !__a; }
+#endif
+
+template<class _Tp, enable_if_t<is_move_constructible_v<_Tp> && is_swappable_v<_Tp>, int> = 0> _CXX20C void swap(optional<_Tp> &__a, optional<_Tp> &__b) noexcept(noexcept(__a.swap(__b))) { __a.swap(__b); }
+template<class _Tp, enable_if_t<is_constructible_v<decay_t<_Tp>, _Tp>, int> = 0> constexpr optional<decay_t<_Tp>> make_optional(_Tp &&__v) { return optional<decay_t<_Tp>>(in_place, static_cast<_Tp &&>(__v)); }
+template<class _Tp, class... _Args, enable_if_t<is_constructible_v<_Tp, _Args...>, int> = 0> constexpr optional<_Tp> make_optional(_Args &&...__args) { return optional<_Tp>(in_place, static_cast<_Args &&>(__args)...); }
+template<class _Tp, class _Up, class... _Args, enable_if_t<is_constructible_v<_Tp, initializer_list<_Up> &, _Args...>, int> = 0> constexpr optional<_Tp> make_optional(initializer_list<_Up> __l, _Args &&...__args) { return optional<_Tp>(in_place, __l, static_cast<_Args &&>(__args)...); }
+template<class _Tp> struct hash<optional<_Tp>> { size_t operator()(const optional<_Tp> &__o) const { return __o ? hash<remove_const_t<_Tp>>()(*__o) : size_t(-3333); } };
+
+}
+
+#endif

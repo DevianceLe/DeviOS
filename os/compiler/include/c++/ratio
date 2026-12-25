@@ -1,0 +1,66 @@
+/* <ratio> -- fractions the compiler calculates with (DeviOS's C++ library) */
+#ifndef _CXX_RATIO
+#define _CXX_RATIO
+
+#include <cstdint>
+#include <type_traits>
+
+namespace std {
+
+constexpr long __ratio_gcd(long __a, long __b) noexcept { if (__a < 0) __a = -__a; if (__b < 0) __b = -__b; while (__b) { const long __r = __a % __b; __a = __b; __b = __r; } return __a; }
+template<long _Nm, long _Dn = 1> struct ratio {
+    static_assert(_Dn != 0, "a ratio with the denominator 0");
+    static constexpr long num = (_Dn < 0 ? -_Nm : _Nm) / __ratio_gcd(_Nm, _Dn);
+    static constexpr long den = (_Dn < 0 ? -_Dn : _Dn) / __ratio_gcd(_Nm, _Dn);
+    using type = ratio<num, den>;
+};
+template<class _Tp> inline constexpr bool __is_ratio = false;
+template<long _Nm, long _Dn> inline constexpr bool __is_ratio<ratio<_Nm, _Dn>> = true;
+long __ratio_too_big();                   /* not constexpr: a number that does not fit into a long stops the compiler here */
+constexpr long __ratio_mul(long __a, long __b) { long __r = 0; return __builtin_mul_overflow(__a, __b, &__r) ? __ratio_too_big() : __r; }
+constexpr long __ratio_add(long __a, long __b) { long __r = 0; return __builtin_add_overflow(__a, __b, &__r) ? __ratio_too_big() : __r; }
+template<class _Ra, class _Rb> struct __ratio_times {
+    static constexpr long __g1 = __ratio_gcd(_Ra::num, _Rb::den), __g2 = __ratio_gcd(_Rb::num, _Ra::den);
+    using type = typename ratio<__ratio_mul(_Ra::num / __g1, _Rb::num / __g2), __ratio_mul(_Ra::den / __g2, _Rb::den / __g1)>::type;
+};
+template<class _Ra, class _Rb> struct __ratio_plus {
+    static constexpr long __g = __ratio_gcd(_Ra::den, _Rb::den);
+    using type = typename ratio<__ratio_add(__ratio_mul(_Ra::num, _Rb::den / __g), __ratio_mul(_Rb::num, _Ra::den / __g)), __ratio_mul(_Ra::den, _Rb::den / __g)>::type;
+};
+template<class _Ra, class _Rb> using ratio_multiply = typename __ratio_times<_Ra, _Rb>::type;
+template<class _Ra, class _Rb> using ratio_divide = typename __ratio_times<_Ra, ratio<_Rb::den, _Rb::num>>::type;
+template<class _Ra, class _Rb> using ratio_add = typename __ratio_plus<_Ra, _Rb>::type;
+template<class _Ra, class _Rb> using ratio_subtract = typename __ratio_plus<_Ra, ratio<-_Rb::num, _Rb::den>>::type;
+template<class _Ra, class _Rb> struct ratio_equal : bool_constant<_Ra::num == _Rb::num && _Ra::den == _Rb::den> {};
+template<class _Ra, class _Rb> struct ratio_not_equal : bool_constant<!ratio_equal<_Ra, _Rb>::value> {};
+template<class _Ra, class _Rb> struct ratio_less : bool_constant<(static_cast<__int128>(_Ra::num) * _Rb::den < static_cast<__int128>(_Rb::num) * _Ra::den)> {};
+template<class _Ra, class _Rb> struct ratio_less_equal : bool_constant<!ratio_less<_Rb, _Ra>::value> {};
+template<class _Ra, class _Rb> struct ratio_greater : bool_constant<ratio_less<_Rb, _Ra>::value> {};
+template<class _Ra, class _Rb> struct ratio_greater_equal : bool_constant<!ratio_less<_Ra, _Rb>::value> {};
+template<class _Ra, class _Rb> inline constexpr bool ratio_equal_v = ratio_equal<_Ra, _Rb>::value;
+template<class _Ra, class _Rb> inline constexpr bool ratio_not_equal_v = ratio_not_equal<_Ra, _Rb>::value;
+template<class _Ra, class _Rb> inline constexpr bool ratio_less_v = ratio_less<_Ra, _Rb>::value;
+template<class _Ra, class _Rb> inline constexpr bool ratio_less_equal_v = ratio_less_equal<_Ra, _Rb>::value;
+template<class _Ra, class _Rb> inline constexpr bool ratio_greater_v = ratio_greater<_Ra, _Rb>::value;
+template<class _Ra, class _Rb> inline constexpr bool ratio_greater_equal_v = ratio_greater_equal<_Ra, _Rb>::value;
+
+typedef ratio<1, 1000000000000000000> atto;
+typedef ratio<1, 1000000000000000> femto;
+typedef ratio<1, 1000000000000> pico;
+typedef ratio<1, 1000000000> nano;
+typedef ratio<1, 1000000> micro;
+typedef ratio<1, 1000> milli;
+typedef ratio<1, 100> centi;
+typedef ratio<1, 10> deci;
+typedef ratio<10, 1> deca;
+typedef ratio<100, 1> hecto;
+typedef ratio<1000, 1> kilo;
+typedef ratio<1000000, 1> mega;
+typedef ratio<1000000000, 1> giga;
+typedef ratio<1000000000000, 1> tera;
+typedef ratio<1000000000000000, 1> peta;
+typedef ratio<1000000000000000000, 1> exa;
+
+}
+
+#endif

@@ -1,0 +1,102 @@
+/* <ostream> -- writing to a stream (DeviOS's C++ library).
+ * The members are in the runtime, for char and wchar_t with the usual char_traits. */
+#ifndef _CXX_OSTREAM
+#define _CXX_OSTREAM
+
+#include <streambuf>
+
+namespace std {
+
+template<class _Ch, class _Tr> class basic_ostream : virtual public basic_ios<_Ch, _Tr> {
+public:
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using int_type = typename _Tr::int_type;
+    using pos_type = typename _Tr::pos_type;
+    using off_type = typename _Tr::off_type;
+    explicit basic_ostream(basic_streambuf<_Ch, _Tr> *__b) { this->init(__b); }
+    ~basic_ostream() override;
+    class sentry {
+        basic_ostream &_M_o;
+        bool _M_ok;
+    public:
+        explicit sentry(basic_ostream &);
+        ~sentry();
+        sentry(const sentry &) = delete;
+        sentry &operator=(const sentry &) = delete;
+        explicit operator bool() const { return _M_ok; }
+    };
+    basic_ostream &operator<<(basic_ostream &(*__f)(basic_ostream &)) { return __f(*this); }
+    basic_ostream &operator<<(basic_ios<_Ch, _Tr> &(*__f)(basic_ios<_Ch, _Tr> &)) { __f(*this); return *this; }
+    basic_ostream &operator<<(ios_base &(*__f)(ios_base &)) { __f(*this); return *this; }
+    basic_ostream &operator<<(bool);
+    basic_ostream &operator<<(short);
+    basic_ostream &operator<<(unsigned short);
+    basic_ostream &operator<<(int);
+    basic_ostream &operator<<(unsigned);
+    basic_ostream &operator<<(long);
+    basic_ostream &operator<<(unsigned long);
+    basic_ostream &operator<<(long long);
+    basic_ostream &operator<<(unsigned long long);
+    basic_ostream &operator<<(float);
+    basic_ostream &operator<<(double);
+    basic_ostream &operator<<(long double);
+    basic_ostream &operator<<(const void *);
+    basic_ostream &operator<<(nullptr_t);
+#ifdef _CXX23
+    basic_ostream &operator<<(const volatile void *__p) { return *this << const_cast<const void *>(__p); }
+#endif
+    basic_ostream &operator<<(basic_streambuf<_Ch, _Tr> *);
+    basic_ostream &put(_Ch);
+    basic_ostream &write(const _Ch *, streamsize);
+    basic_ostream &flush();
+    pos_type tellp();
+    basic_ostream &seekp(pos_type);
+    basic_ostream &seekp(off_type, ios_base::seekdir);
+    basic_ostream &__text(const _Ch *, streamsize);                 /* with width and fill */
+    basic_ostream &__text8(const char *, streamsize);
+    basic_ostream &__with_unit(long, const char *);                 /* "5ms": the number and its unit have the width together */
+    basic_ostream &__with_unit(long double, const char *);
+protected:
+    basic_ostream() {}                                              /* for a class that calls init() itself */
+    basic_ostream(basic_ostream &&__o) { basic_ios<_Ch, _Tr>::move(__o); }
+    basic_ostream &operator=(basic_ostream &&__o) { swap(__o); return *this; }
+    void swap(basic_ostream &__o) { basic_ios<_Ch, _Tr>::swap(__o); }
+};
+
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, _Ch __c) { return __os.__text(&__c, 1); }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, char __c) { return __os.__text8(&__c, 1); }
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &__os, char __c) { return __os.__text(&__c, 1); }
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &__os, signed char __c) { return __os << static_cast<char>(__c); }
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &__os, unsigned char __c) { return __os << static_cast<char>(__c); }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const _Ch *__s) { if (!__s) { __os.setstate(ios_base::badbit); return __os; } return __os.__text(__s, static_cast<streamsize>(_Tr::length(__s))); }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const char *__s) { if (!__s) { __os.setstate(ios_base::badbit); return __os; } return __os.__text8(__s, static_cast<streamsize>(char_traits<char>::length(__s))); }
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &__os, const char *__s) { if (!__s) { __os.setstate(ios_base::badbit); return __os; } return __os.__text(__s, static_cast<streamsize>(_Tr::length(__s))); }
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &__os, const signed char *__s) { return __os << reinterpret_cast<const char *>(__s); }
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &__os, const unsigned char *__s) { return __os << reinterpret_cast<const char *>(__s); }
+#ifdef _CXX20
+/* characters of another kind would come out as numbers */
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, wchar_t) = delete;
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, char16_t) = delete;
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, char32_t) = delete;
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, const wchar_t *) = delete;
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, const char16_t *) = delete;
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, const char32_t *) = delete;
+#ifdef __cpp_char8_t
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, char8_t) = delete;
+template<class _Tr> basic_ostream<char, _Tr> &operator<<(basic_ostream<char, _Tr> &, const char8_t *) = delete;
+#endif
+#endif
+template<class _Ch, class _Tr, class _Al> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, const basic_string<_Ch, _Tr, _Al> &__s) { return __os.__text(__s.data(), static_cast<streamsize>(__s.size())); }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__os, basic_string_view<_Ch, _Tr> __s) { return __os.__text(__s.data(), static_cast<streamsize>(__s.size())); }
+
+/* a stream that is only a temporary: ofstream("x") << 1 */
+template<class _Os, class _Tp, enable_if_t<!is_lvalue_reference_v<_Os> && is_base_of_v<ios_base, _Os>, int> = 0> auto operator<<(_Os &&__os, const _Tp &__v) -> decltype(__os << __v, static_cast<_Os &&>(__os)) { __os << __v; return static_cast<_Os &&>(__os); }
+
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &endl(basic_ostream<_Ch, _Tr> &__os) { return __os.put(__os.widen('\n')).flush(); }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &ends(basic_ostream<_Ch, _Tr> &__os) { return __os.put(_Ch()); }
+template<class _Ch, class _Tr> basic_ostream<_Ch, _Tr> &flush(basic_ostream<_Ch, _Tr> &__os) { return __os.flush(); }
+
+}
+
+#endif

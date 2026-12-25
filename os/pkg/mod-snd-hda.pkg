@@ -1,0 +1,9 @@
+name     = mod-snd-hda
+kind     = module
+summary  = Intel High Definition Audio sound driver (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = snd-hda
+files    = /lib/modules/$(KABI_HASH)/snd-hda.ko=kernel/mod/snd-hda.ko

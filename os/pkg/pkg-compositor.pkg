@@ -1,0 +1,15 @@
+# pkg/pkg-compositor.pkg -- a package of DeviOS
+# dv-compositor, the window manager, compositor and Wayland server as a ring-3 program
+# (user/comp/; build.dv's step `compositor` makes build/apps/dv-compositor).  The kernel starts it
+# at boot (session app "dvcomp") and starts it again when it ends; while it is not running the
+# kernel's rescue display has the screen.  Its own package so an update of the shell never drops
+# the Wayland clients (and the other way round); base depends on it.
+name     = pkg-compositor
+kind     = program
+summary  = The compositor: windows, the Wayland server, the desktop's frames on the screen
+section  = System
+required = 1
+default  = 1
+depends  = core
+files    = /usr/bin/dv-compositor=build/apps/dv-compositor \
+           /usr/share/applications/dvcomp.desktop=data/usr/share/applications/dvcomp.desktop

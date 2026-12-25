@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mixer
+Comment=The volume of every program, the speaker, the headphones and the microphone
+Exec=/usr/bin/dv-mixer
+Icon=dvmixer
+Categories=Settings;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

@@ -1,0 +1,10 @@
+# pkg/mod-vfat.pkg -- the FAT file system module (vfat.c, read-only): FAT sticks and SD cards; vfs.c loads it when a removable disk shows up.
+name     = mod-vfat
+kind     = module
+summary  = FAT12/16/32 file system, read-only (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = vfat
+files    = /lib/modules/$(KABI_HASH)/vfat.ko=kernel/mod/vfat.ko

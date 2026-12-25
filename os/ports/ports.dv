@@ -1,0 +1,38 @@
+# ports/ports.dv -- DeviOS: software from upstream source, built by the OS
+# itself with its own cc, as, ld and ar, from the untouched release tarballs.
+# Included at the end of build.dv; it can also run alone (on the PC: hostmake -f
+# ports/ports.dv PORT_CC=... PORT_LD=... PORT_AR=... PORT_DVTAR=... PORTS_DL=...).
+#
+# The tarballs: PORTS_DL (default ports/dl in the source tree;  Each port is built only
+# when its tarball is there, and dvtar checks its SHA-256 before unpacking.
+#
+# Work tree: build/ports/ (unpacked sources, objects), staged install: build/ports/root/
+# (usr/include, usr/lib, usr/bin ...), every file of it an output at its disk path.
+
+PORTS_DL ?= ports/dl
+PORT_CC ?= $(TCC)
+PORT_LD ?= $(TLD)
+PORT_AR ?= $(if $(AR_SRCS),$(if $(filter 1,$(SELFHOST)),$(ROOT)/compiler/ar.bin,$(ROOT)/build/gen1/ar),ar)
+PORT_DVTAR ?= $(ROOT)/ports/tools/dvtar.bin
+# the compiler's flags for programs: -mlong-double-64 (long double is double: no x87)
+PORT_OPT ?= -O0
+PORT_CFLAGS ?= $(PORT_OPT) -mlong-double-64
+# where the staged files go on the OS disk (outputs): build/ports/root/X -> /X
+PORT_ROOT = build/ports/root
+
+# the toolchain runtime for the small build-time helpers (compiler/rt.h)
+PORT_PCFLAGS ?= $(PCFLAGS) $(PROG_CFLAGS)
+PORT_LINK ?= $(PROG_LINK)
+
+# programs built against the staged musl (paths from a port's own directory, two levels
+# down: build/ports/<name>)
+PORT_SYSINC = -nostdinc -isystem $(ROOT)/$(PORT_ROOT)/usr/include
+PORT_CRT1 = $(ROOT)/$(PORT_ROOT)/usr/lib/crt1.o $(ROOT)/$(PORT_ROOT)/usr/lib/crti.o
+PORT_LIBC = $(ROOT)/$(PORT_ROOT)/usr/lib/libc.a
+PORT_CRTN = $(ROOT)/$(PORT_ROOT)/usr/lib/crtn.o
+
+include ports/musl/musl.dv
+include ports/zlib/zlib.dv
+include ports/python/python.dv
+include ports/git/git.dv
+include ports/bash/port.dv

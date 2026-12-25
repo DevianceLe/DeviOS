@@ -1,0 +1,13 @@
+# pkg/mod-aqc113.pkg -- the Aquantia/Marvell AQC113 driver module (kernel/addons/net/aqc113.c), 10-gigabit network cards (the
+# second test PC). Its hardware side (kernel/addons/net/aqc113_hw.c) is taken from Linux 7.3's atlantic driver: GPL-2.0,
+# Copyright (C) 2014-2019 aQuantia Corporation, 2019-2020 Marvell International Ltd.; so the module is GPL-2.0.  Not required and
+# not default: an update does not put it on a computer without one; an installation names it.
+name     = mod-aqc113
+kind     = module
+summary  = Aquantia/Marvell AQC113 10-gigabit Ethernet driver (module; GPL-2.0, parts from Linux 7.3 atlantic, (c) aQuantia Corporation, Marvell International Ltd.)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core
+module   = aqc113
+files    = /lib/modules/$(KABI_HASH)/aqc113.ko=kernel/mod/aqc113.ko

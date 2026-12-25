@@ -1,0 +1,12 @@
+/* <csignal> -- signals (DeviOS's C++ library) */
+#ifndef _CXX_CSIGNAL
+#define _CXX_CSIGNAL
+
+#include <signal.h>
+#include <cxx/config.h>
+
+namespace std {
+using ::sig_atomic_t; using ::signal; using ::raise;
+}
+
+#endif

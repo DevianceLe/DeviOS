@@ -1,0 +1,13 @@
+/* <cinttypes> -- how to print and read integers of exact sizes (DeviOS's C++ library) */
+#ifndef _CXX_CINTTYPES
+#define _CXX_CINTTYPES
+
+#include <cstdint>
+#include <inttypes.h>
+
+namespace std {
+using ::imaxdiv_t; using ::imaxabs; using ::imaxdiv; using ::strtoimax; using ::strtoumax; using ::wcstoimax;
+using ::wcstoumax;
+}
+
+#endif

@@ -1,0 +1,14 @@
+# pkg/feed-only.txt -- default packages whose files stay off the install media and the
+# test laptop's network-boot image (the test laptop's cable link runs at 10 Mb/s).  Packages with
+# default 0 stay off the media too, without being listed here.  Either way a package the medium
+# leaves out stays out of an installed drive: the medium's package database names only the
+# packages it carries and marks the default ones it left out as removed, and
+# the updater treats a database entry with none of its files on the disk the same (lib/pkg/pkg.c),
+# so the first update fetches nothing; `pkg install` or Software brings them.  The release tool
+# reads this file.
+#
+# one package name per line
+src
+python3
+git
+base-shell

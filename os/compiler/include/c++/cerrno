@@ -1,0 +1,8 @@
+/* <cerrno> -- errno (DeviOS's C++ library) */
+#ifndef _CXX_CERRNO
+#define _CXX_CERRNO
+
+#include <errno.h>
+#include <cxx/config.h>
+
+#endif

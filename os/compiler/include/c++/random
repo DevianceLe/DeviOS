@@ -1,0 +1,384 @@
+/* <random> -- random numbers: engines that give the numbers the standard fixes, and distributions (DeviOS's C++ library) */
+#ifndef _CXX_RANDOM
+#define _CXX_RANDOM
+
+#include <cmath>
+#include <cstdint>
+#include <iosfwd>
+#include <limits>
+#include <string>
+#include <vector>
+#include <cxx/randint.h>
+
+namespace std {
+
+/* ------------------------------------------------------------------ 0 <= x < 1, at least _Bits bits of it random */
+/* how many numbers of a generator with __r different ones make 2 to the power of __d; 0: that does not fit into 64 bits */
+constexpr int __canon_calls(unsigned long __r, int __d)
+{
+    unsigned long __n = 1;
+    int __k = 0;
+    while (__d == 64 || __n >> __d == 0) { if (__n > ~0UL / __r) return 0; __n *= __r; ++__k; }
+    return __k;
+}
+constexpr unsigned long __canon_power(unsigned long __r, int __k) { unsigned long __n = 1; while (__k-- > 0) __n *= __r; return __n; }
+template<class _Rl> constexpr _Rl __canon_two(int __n) { _Rl __v = 1; while (__n-- > 0) __v *= 2; return __v; }
+template<class _Rl, size_t _Bits, class _Gn> _Rl generate_canonical(_Gn &__g)
+{
+    constexpr int __d = numeric_limits<_Rl>::digits < _Bits ? numeric_limits<_Rl>::digits : static_cast<int>(_Bits);
+    constexpr unsigned long __low = _Gn::min(), __top = static_cast<unsigned long>(_Gn::max()) - __low;
+    if constexpr ((__top & (__top + 1)) == 0) {             /* its numbers have so many random bits */
+        /* the sum has 32 or 64 bits; what is above falls away (g++ does the same, so the numbers are the same) */
+        constexpr int __w = __builtin_popcountl(__top), __k = __d > __w ? (__d + __w - 1) / __w : 1, __a = __d > 32 ? 64 : 32;
+        constexpr _Rl __by = std::__canon_two<_Rl>(__w * __k < __a ? __w * __k : __a);
+        for (;;) {
+            unsigned long __s = static_cast<unsigned long>(__g()) - __low;
+            for (int __i = 1; __i < __k; ++__i) __s += (static_cast<unsigned long>(__g()) - __low) << __w * __i;
+            const _Rl __v = static_cast<_Rl>(__s & ~0UL >> (64 - __a)) / __by;
+            if (__v < 1) return __v;                        /* it may have been rounded up */
+        }
+    } else {
+        constexpr int __k = std::__canon_calls(__top + 1, __d);
+        constexpr _Rl __by = std::__canon_two<_Rl>(__d);
+        if constexpr (__k == 0) {
+            for (;;) {
+                const unsigned long __s = std::__rand_upto(__g, 0xffffffffUL) << 32 | std::__rand_upto(__g, 0xffffffffUL);
+                const _Rl __v = static_cast<_Rl>(__s) / std::__canon_two<_Rl>(64);
+                if (__v < 1) return __v;
+            }
+        } else {
+            constexpr unsigned long __x = std::__canon_power(__top + 1, __k) >> __d;    /* so many sums stand for each result */
+            for (;;) {
+                unsigned long __s = 0, __m = 1;
+                for (int __i = 0; __i < __k; ++__i) { __s += (static_cast<unsigned long>(__g()) - __low) * __m; __m *= __top + 1; }
+                __s /= __x;
+                if (__s >> __d == 0) return static_cast<_Rl>(__s) / __by;
+            }
+        }
+    }
+}
+template<class _Rl, class _Gn> _Rl __canon(_Gn &__g) { return std::generate_canonical<_Rl, static_cast<size_t>(-1)>(__g); }
+
+/* ------------------------------------------------------------------ << and >> of engines and distributions.
+ * Each has __each(f), which calls f with every number it consists of; f writes it or reads it. */
+template<class _Os, class _Ch> struct __rand_put {
+    _Os &__o; bool __first;
+    template<class _Tp> void operator()(_Tp &__v)
+    {
+        if (!__first) __o.put(_Ch(' '));
+        __first = false;
+        if constexpr (is_floating_point_v<_Tp>) { const auto __p = __o.precision(numeric_limits<_Tp>::max_digits10); __o << __v; __o.precision(__p); }
+        else __o << __v;
+    }
+};
+template<class _Is> struct __rand_take { _Is &__i; template<class _Tp> void operator()(_Tp &__v) { __i >> __v; } };
+template<class _Ch, class _Tr, class _Tp, class = typename _Tp::__is_random> basic_ostream<_Ch, _Tr> &operator<<(basic_ostream<_Ch, _Tr> &__o, const _Tp &__v)
+{
+    using _Os = basic_ostream<_Ch, _Tr>;
+    const auto __f = __o.flags(_Os::dec | _Os::left | _Os::scientific);
+    const _Ch __c = __o.fill(_Ch(' '));
+    __rand_put<_Os, _Ch> __put{__o, true};
+    const_cast<_Tp &>(__v).__each(__put);
+    __o.flags(__f);
+    __o.fill(__c);
+    return __o;
+}
+template<class _Ch, class _Tr, class _Tp, class = typename _Tp::__is_random> basic_istream<_Ch, _Tr> &operator>>(basic_istream<_Ch, _Tr> &__i, _Tp &__v)
+{
+    using _Is = basic_istream<_Ch, _Tr>;
+    const auto __f = __i.flags(_Is::dec | _Is::skipws);
+    _Tp __t(__v);
+    __rand_take<_Is> __take{__i};
+    __t.__each(__take);
+    if (!__i.fail()) __v = __t;
+    __i.flags(__f);
+    return __i;
+}
+
+/* ------------------------------------------------------------------ engines */
+class seed_seq {
+    vector<uint_least32_t> _M_v;
+public:
+    using result_type = uint_least32_t;
+    seed_seq() noexcept {}
+    template<class _Tp, class = enable_if_t<is_integral_v<_Tp>>> seed_seq(initializer_list<_Tp> __l) { for (const _Tp &__x : __l) _M_v.push_back(static_cast<uint_least32_t>(__x)); }
+    template<class _It> seed_seq(_It __f, _It __e) { for (; __f != __e; ++__f) _M_v.push_back(static_cast<uint_least32_t>(*__f)); }
+    seed_seq(const seed_seq &) = delete;
+    void operator=(const seed_seq &) = delete;
+    void __fill(uint_least32_t *, size_t) const;            /* in the runtime */
+    template<class _It> void generate(_It __f, _It __e)
+    {
+        vector<uint_least32_t> __t(static_cast<size_t>(__e - __f));
+        __fill(__t.data(), __t.size());
+        for (uint_least32_t __x : __t) { *__f = __x; ++__f; }
+    }
+    size_t size() const noexcept { return _M_v.size(); }
+    template<class _It> void param(_It __o) const { for (uint_least32_t __x : _M_v) { *__o = __x; ++__o; } }
+};
+/* is _Sq something with generate(), and not a number or an engine? */
+template<class _Sq, class _En, class _Rs> using __need_seq = enable_if_t<!is_convertible_v<_Sq, _Rs> && !is_same_v<remove_cv_t<_Sq>, _En>, int>;
+/* the _Np-th number of _Bits bits out of a field of 32-bit pieces */
+template<class _Ui, size_t _Bits> constexpr _Ui __rand_join(const uint_least32_t *__a) { if constexpr (_Bits > 32) return static_cast<_Ui>(__a[0] | static_cast<unsigned long>(__a[1]) << 32); else return static_cast<_Ui>(__a[0]); }
+
+#define _CXX_ENGINE(__name) \
+    using __is_random = void; \
+    template<class _Sq, __need_seq<_Sq, __name, result_type> = 0> explicit __name(_Sq &__q) { seed(__q); } \
+    void discard(unsigned long long __n) { for (; __n; --__n) (*this)(); } \
+    friend bool operator!=(const __name &__a, const __name &__b) { return !(__a == __b); }
+
+unsigned long __rand_mulmod(unsigned long, unsigned long, unsigned long, unsigned long) noexcept;       /* (a * x + c) % m with 128 bits in between; in the runtime */
+
+template<class _Ui, _Ui _Ap, _Ui _Cp, _Ui _Mp> class linear_congruential_engine {
+    static_assert(is_unsigned_v<_Ui> && (_Mp == 0 || (_Ap < _Mp && _Cp < _Mp)), "std::linear_congruential_engine: the factor and the increment have to be smaller than the modulus");
+    _Ui _M_x;
+public:
+    using result_type = _Ui;
+    static constexpr _Ui multiplier = _Ap, increment = _Cp, modulus = _Mp, default_seed = 1;
+    static constexpr _Ui min() { return _Cp == 0 ? 1 : 0; }
+    static constexpr _Ui max() { return static_cast<_Ui>(_Mp - 1); }
+    linear_congruential_engine() { seed(); }
+    explicit linear_congruential_engine(_Ui __s) { seed(__s); }
+    _CXX_ENGINE(linear_congruential_engine)
+    void seed(_Ui __s = default_seed)
+    {
+        if constexpr (_Mp != 0) __s %= _Mp;
+        _M_x = _Cp == 0 && __s == 0 ? _Ui(1) : __s;
+    }
+    template<class _Sq, __need_seq<_Sq, linear_congruential_engine, _Ui> = 0> void seed(_Sq &__q)
+    {
+        constexpr size_t __bits = _Mp == 0 || static_cast<unsigned long>(_Mp - 1) >> 32 ? 8 * sizeof(_Ui) : 32;
+        uint_least32_t __a[5] = {};
+        __q.generate(__a, __a + (__bits > 32 ? 5 : 4));
+        seed(std::__rand_join<_Ui, __bits>(__a + 3));
+    }
+    _Ui operator()()
+    {
+        if constexpr (_Mp == 0) _M_x = static_cast<_Ui>(static_cast<unsigned long>(_Ap) * _M_x + _Cp);
+        else if constexpr (static_cast<unsigned long>(_Mp - 1) >> 32 == 0) _M_x = static_cast<_Ui>((static_cast<unsigned long>(_Ap) * _M_x + _Cp) % _Mp);
+        else _M_x = std::__rand_mulmod(_Ap, _M_x, _Cp, _Mp);
+        return _M_x;
+    }
+    friend bool operator==(const linear_congruential_engine &__a, const linear_congruential_engine &__b) { return __a._M_x == __b._M_x; }
+    template<class _Fn> void __each(_Fn &__f) { __f(_M_x); }
+};
+
+template<class _Ui, size_t _Wp, size_t _Np, size_t _Mp, size_t _Rp, _Ui _Ap, size_t _Up, _Ui _Dp, size_t _Sp, _Ui _Bp, size_t _Tp, _Ui _Cp, size_t _Lp, _Ui _Fp> class mersenne_twister_engine {
+    static_assert(is_unsigned_v<_Ui> && _Mp > 0 && _Mp <= _Np && _Rp <= _Wp && _Wp <= 8 * sizeof(_Ui), "std::mersenne_twister_engine: wrong parameters");
+    static constexpr _Ui _S_all = static_cast<_Ui>(~_Ui(0)) >> (8 * sizeof(_Ui) - _Wp), _S_low = _Rp ? static_cast<_Ui>(_S_all >> (_Wp - _Rp)) : _Ui(0), _S_high = _S_all & ~_S_low;
+    _Ui _M_x[_Np];
+    size_t _M_i;                                            /* the next one; _Np: all used */
+    static _Ui _S_mix(_Ui __hi, _Ui __lo) { const _Ui __y = (__hi & _S_high) | (__lo & _S_low); return (__y >> 1) ^ (__y & 1 ? _Ap : _Ui(0)); }
+    void _M_more()
+    {
+        size_t __k = 0;
+        for (; __k < _Np - _Mp; ++__k) _M_x[__k] = _M_x[__k + _Mp] ^ _S_mix(_M_x[__k], _M_x[__k + 1]);
+        for (; __k < _Np - 1; ++__k) _M_x[__k] = _M_x[__k + _Mp - _Np] ^ _S_mix(_M_x[__k], _M_x[__k + 1]);
+        _M_x[_Np - 1] = _M_x[_Mp - 1] ^ _S_mix(_M_x[_Np - 1], _M_x[0]);
+        _M_i = 0;
+    }
+public:
+    using result_type = _Ui;
+    static constexpr size_t word_size = _Wp, state_size = _Np, shift_size = _Mp, mask_bits = _Rp, tempering_u = _Up, tempering_s = _Sp, tempering_t = _Tp, tempering_l = _Lp;
+    static constexpr _Ui xor_mask = _Ap, tempering_d = _Dp, tempering_b = _Bp, tempering_c = _Cp, initialization_multiplier = _Fp, default_seed = 5489u;
+    static constexpr _Ui min() { return 0; }
+    static constexpr _Ui max() { return _S_all; }
+    mersenne_twister_engine() { seed(); }
+    explicit mersenne_twister_engine(_Ui __s) { seed(__s); }
+    _CXX_ENGINE(mersenne_twister_engine)
+    void seed(_Ui __s = default_seed)
+    {
+        _M_x[0] = __s & _S_all;
+        for (size_t __i = 1; __i < _Np; ++__i) _M_x[__i] = (_Fp * (_M_x[__i - 1] ^ (_M_x[__i - 1] >> (_Wp - 2))) + static_cast<_Ui>(__i)) & _S_all;
+        _M_i = _Np;
+    }
+    template<class _Sq, __need_seq<_Sq, mersenne_twister_engine, _Ui> = 0> void seed(_Sq &__q)
+    {
+        constexpr size_t __k = (_Wp + 31) / 32;
+        uint_least32_t __a[_Np * __k];
+        __q.generate(__a, __a + _Np * __k);
+        bool __zero = true;
+        for (size_t __i = 0; __i < _Np; ++__i) {
+            _M_x[__i] = std::__rand_join<_Ui, _Wp>(__a + __i * __k) & _S_all;
+            if (__i ? _M_x[__i] != 0 : (_M_x[0] & _S_high) != 0) __zero = false;
+        }
+        if (__zero) _M_x[0] = _Ui(1) << (_Wp - 1);
+        _M_i = _Np;
+    }
+    _Ui operator()()
+    {
+        if (_M_i >= _Np) _M_more();
+        _Ui __z = _M_x[_M_i++];
+        __z ^= (__z >> _Up) & _Dp;
+        __z ^= (__z << _Sp) & _Bp;
+        __z ^= (__z << _Tp) & _Cp;
+        return __z ^ (__z >> _Lp);
+    }
+    friend bool operator==(const mersenne_twister_engine &__a, const mersenne_twister_engine &__b) { for (size_t __i = 0; __i < _Np; ++__i) if (__a._M_x[__i] != __b._M_x[__i]) return false; return __a._M_i == __b._M_i; }
+    template<class _Fn> void __each(_Fn &__f) { for (_Ui &__x : _M_x) __f(__x); __f(_M_i); }
+};
+
+template<class _Ui, size_t _Wp, size_t _Sp, size_t _Rp> class subtract_with_carry_engine {
+    static_assert(is_unsigned_v<_Ui> && _Sp > 0 && _Sp < _Rp && _Wp > 0 && _Wp <= 8 * sizeof(_Ui), "std::subtract_with_carry_engine: wrong parameters");
+    static constexpr _Ui _S_all = static_cast<_Ui>(~_Ui(0)) >> (8 * sizeof(_Ui) - _Wp);
+    _Ui _M_x[_Rp];
+    _Ui _M_c;
+    size_t _M_i;
+public:
+    using result_type = _Ui;
+    static constexpr size_t word_size = _Wp, short_lag = _Sp, long_lag = _Rp;
+    static constexpr uint_least32_t default_seed = 19780503u;
+    static constexpr _Ui min() { return 0; }
+    static constexpr _Ui max() { return _S_all; }
+    subtract_with_carry_engine() : subtract_with_carry_engine(0u) {}
+    explicit subtract_with_carry_engine(_Ui __s) { seed(__s); }
+    _CXX_ENGINE(subtract_with_carry_engine)
+    void seed(_Ui __s = 0u)
+    {
+        linear_congruential_engine<uint_least32_t, 40014u, 0u, 2147483563u> __e(__s == 0u ? default_seed : static_cast<uint_least32_t>(__s));
+        for (_Ui &__x : _M_x) { uint_least32_t __a[2] = {}; for (size_t __j = 0; __j < (_Wp + 31) / 32; ++__j) __a[__j] = __e(); __x = std::__rand_join<_Ui, _Wp>(__a) & _S_all; }
+        _M_c = _M_x[_Rp - 1] == 0;
+        _M_i = 0;
+    }
+    template<class _Sq, __need_seq<_Sq, subtract_with_carry_engine, _Ui> = 0> void seed(_Sq &__q)
+    {
+        constexpr size_t __k = (_Wp + 31) / 32;
+        uint_least32_t __a[_Rp * __k];
+        __q.generate(__a, __a + _Rp * __k);
+        for (size_t __i = 0; __i < _Rp; ++__i) _M_x[__i] = std::__rand_join<_Ui, _Wp>(__a + __i * __k) & _S_all;
+        _M_c = _M_x[_Rp - 1] == 0;
+        _M_i = 0;
+    }
+    _Ui operator()()
+    {
+        const _Ui __s = _M_x[_M_i >= _Sp ? _M_i - _Sp : _M_i + _Rp - _Sp], __r = _M_x[_M_i];
+        const _Ui __y = static_cast<_Ui>(__s - __r - _M_c) & _S_all;
+        _M_c = __s < __r || (__s == __r && _M_c);
+        _M_x[_M_i] = __y;
+        if (++_M_i == _Rp) _M_i = 0;
+        return __y;
+    }
+    friend bool operator==(const subtract_with_carry_engine &__a, const subtract_with_carry_engine &__b) { for (size_t __i = 0; __i < _Rp; ++__i) if (__a._M_x[__i] != __b._M_x[__i]) return false; return __a._M_c == __b._M_c && __a._M_i == __b._M_i; }
+    template<class _Fn> void __each(_Fn &__f) { for (_Ui &__x : _M_x) __f(__x); __f(_M_c); __f(_M_i); }
+};
+
+/* engines that are made of other engines */
+#define _CXX_ENGINE_ON(__name) \
+    __name() : _M_e() { __start(); } \
+    explicit __name(const _En &__e) : _M_e(__e) { __start(); } \
+    explicit __name(_En &&__e) : _M_e(static_cast<_En &&>(__e)) { __start(); } \
+    explicit __name(result_type __s) : _M_e(static_cast<typename _En::result_type>(__s)) { __start(); } \
+    _CXX_ENGINE(__name) \
+    void seed() { _M_e.seed(); __start(); } \
+    void seed(result_type __s) { _M_e.seed(static_cast<typename _En::result_type>(__s)); __start(); } \
+    template<class _Sq, __need_seq<_Sq, __name, result_type> = 0> void seed(_Sq &__q) { _M_e.seed(__q); __start(); } \
+    const _En &base() const noexcept { return _M_e; }
+
+template<class _En, size_t _Pp, size_t _Rp> class discard_block_engine {
+    static_assert(_Rp > 0 && _Rp <= _Pp, "std::discard_block_engine: more numbers used than there are in a block");
+    _En _M_e;
+    size_t _M_n;
+    void __start() { _M_n = 0; }
+public:
+    using result_type = typename _En::result_type;
+    static constexpr size_t block_size = _Pp, used_block = _Rp;
+    static constexpr result_type min() { return _En::min(); }
+    static constexpr result_type max() { return _En::max(); }
+    _CXX_ENGINE_ON(discard_block_engine)
+    result_type operator()() { if (_M_n >= _Rp) { _M_e.discard(_Pp - _Rp); _M_n = 0; } ++_M_n; return _M_e(); }
+    friend bool operator==(const discard_block_engine &__a, const discard_block_engine &__b) { return __a._M_e == __b._M_e && __a._M_n == __b._M_n; }
+    template<class _Fn> void __each(_Fn &__f) { _M_e.__each(__f); __f(_M_n); }
+};
+
+template<class _En, size_t _Wp, class _Ui> class independent_bits_engine {
+    static_assert(is_unsigned_v<_Ui> && _Wp > 0 && _Wp <= 8 * sizeof(_Ui), "std::independent_bits_engine: wrong parameters");
+    _En _M_e;
+    void __start() {}
+public:
+    using result_type = _Ui;
+    static constexpr _Ui min() { return 0; }
+    static constexpr _Ui max() { return static_cast<_Ui>(~_Ui(0)) >> (8 * sizeof(_Ui) - _Wp); }
+    _CXX_ENGINE_ON(independent_bits_engine)
+    _Ui operator()()
+    {
+        constexpr unsigned long __top = static_cast<unsigned long>(_En::max()) - _En::min();
+        constexpr size_t __m = __top == ~0UL ? 64 : 63 - __builtin_clzl(__top + 1);         /* whole bits in each number */
+        size_t __n = _Wp / __m + (_Wp % __m != 0), __w0 = _Wp / __n;
+        unsigned long __y0 = 0, __y1 = 0;
+        if constexpr (__top != ~0UL) {
+            const unsigned long __r = __top + 1;
+            __y0 = (__r >> __w0) << __w0;
+            if (__r - __y0 > __y0 / __n) { ++__n; __w0 = _Wp / __n; __y0 = (__r >> __w0) << __w0; }
+            __y1 = __w0 + 1 < 64 ? (__r >> (__w0 + 1)) << (__w0 + 1) : 0;
+        }
+        const size_t __n0 = __n - _Wp % __n;
+        unsigned long __s = 0;
+        for (size_t __k = 0; __k < __n; ++__k) {
+            const size_t __w = __k < __n0 ? __w0 : __w0 + 1;
+            const unsigned long __y = __k < __n0 ? __y0 : __y1;
+            unsigned long __u;
+            do __u = static_cast<unsigned long>(_M_e()) - _En::min(); while (__y && __u >= __y);
+            __s = __w < 64 ? (__s << __w) + (__u & ((1UL << __w) - 1)) : __u;
+        }
+        return static_cast<_Ui>(__s);
+    }
+    friend bool operator==(const independent_bits_engine &__a, const independent_bits_engine &__b) { return __a._M_e == __b._M_e; }
+    template<class _Fn> void __each(_Fn &__f) { _M_e.__each(__f); }
+};
+
+template<class _En, size_t _Kp> class shuffle_order_engine {
+    static_assert(_Kp > 0, "std::shuffle_order_engine: a table without places");
+    _En _M_e;
+    typename _En::result_type _M_v[_Kp], _M_y;
+    void __start() { for (auto &__x : _M_v) __x = _M_e(); _M_y = _M_e(); }
+public:
+    using result_type = typename _En::result_type;
+    static constexpr size_t table_size = _Kp;
+    static constexpr result_type min() { return _En::min(); }
+    static constexpr result_type max() { return _En::max(); }
+    _CXX_ENGINE_ON(shuffle_order_engine)
+    result_type operator()()
+    {
+        constexpr unsigned long __top = static_cast<unsigned long>(_En::max()) - _En::min();
+        const unsigned long __y = static_cast<unsigned long>(_M_y) - _En::min();
+        size_t __j;
+        if constexpr (__top < ~0UL / _Kp - 1) __j = _Kp * __y / (__top + 1);
+        else { __j = static_cast<size_t>(static_cast<double>(__y) / (static_cast<double>(__top) + 1) * _Kp); if (__j >= _Kp) __j = _Kp - 1; }
+        _M_y = _M_v[__j];
+        _M_v[__j] = _M_e();
+        return _M_y;
+    }
+    friend bool operator==(const shuffle_order_engine &__a, const shuffle_order_engine &__b) { for (size_t __i = 0; __i < _Kp; ++__i) if (__a._M_v[__i] != __b._M_v[__i]) return false; return __a._M_e == __b._M_e && __a._M_y == __b._M_y; }
+    template<class _Fn> void __each(_Fn &__f) { _M_e.__each(__f); for (auto &__x : _M_v) __f(__x); __f(_M_y); }
+};
+#undef _CXX_ENGINE
+#undef _CXX_ENGINE_ON
+
+typedef linear_congruential_engine<uint_fast32_t, 16807, 0, 2147483647> minstd_rand0;
+typedef linear_congruential_engine<uint_fast32_t, 48271, 0, 2147483647> minstd_rand;
+typedef mersenne_twister_engine<uint_fast32_t, 32, 624, 397, 31, 0x9908b0df, 11, 0xffffffff, 7, 0x9d2c5680, 15, 0xefc60000, 18, 1812433253> mt19937;
+typedef mersenne_twister_engine<uint_fast64_t, 64, 312, 156, 31, 0xb5026f5aa96619e9, 29, 0x5555555555555555, 17, 0x71d67fffeda60000, 37, 0xfff7eee000000000, 43, 6364136223846793005> mt19937_64;
+typedef subtract_with_carry_engine<uint_fast32_t, 24, 10, 24> ranlux24_base;
+typedef subtract_with_carry_engine<uint_fast64_t, 48, 5, 12> ranlux48_base;
+typedef discard_block_engine<ranlux24_base, 223, 23> ranlux24;
+typedef discard_block_engine<ranlux48_base, 389, 11> ranlux48;
+typedef shuffle_order_engine<minstd_rand0, 256> knuth_b;
+typedef minstd_rand0 default_random_engine;
+
+class random_device {
+public:
+    using result_type = unsigned;
+    random_device() {}
+    explicit random_device(const string &) {}
+    random_device(const random_device &) = delete;
+    void operator=(const random_device &) = delete;
+    static constexpr unsigned min() { return 0; }
+    static constexpr unsigned max() { return ~0u; }
+    unsigned operator()();                                  /* from the system; in the runtime */
+    double entropy() const noexcept { return 32; }
+};
+
+}
+
+#include <cxx/dist.h>
+
+#endif

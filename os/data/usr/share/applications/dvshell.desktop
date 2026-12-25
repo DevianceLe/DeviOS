@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DeviOS Shell
+Comment=The desktop shell (taskbar, Start menu, desktop) as a program; started at boot with shell=userspace
+Exec=/usr/bin/dv-shell %U
+NoDisplay=true
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none

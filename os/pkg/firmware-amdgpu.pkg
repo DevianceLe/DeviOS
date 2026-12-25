@@ -1,0 +1,7 @@
+# pkg/firmware-amdgpu.pkg -- a package of DeviOS
+name     = firmware-amdgpu
+kind     = data
+summary  = Firmware for AMD Radeon graphics (Raven)
+section  = Drivers
+default  = 1
+files    = /firmware/amdgpu/=data/firmware/amdgpu/

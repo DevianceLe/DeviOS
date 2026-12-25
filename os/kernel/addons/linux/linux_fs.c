@@ -1,0 +1,1036 @@
+/* linux_fs.c -- the Linux file system calls (open, read, write,
+ * stat, directories, pipes, dup, fcntl, ioctl on terminals, poll/select)
+ * on top of proc.h's descriptors.  Runs on CPU 0 in a thread's K task;
+ * program memory is reached through bounce buffers (vm.c's ucopy). */
+#include "uproc.h"
+#include "linux_int.h"
+#include "proc.h"
+#include "r3apps.h"
+#include "vfs.h"
+#include "debug.h"
+#include "clock.h"
+#include "kobj.h"
+#include "ux_int.h"
+#include "net.h"           /* the DNS servers for /etc/resolv.conf */
+
+#define NEED NEED_CPU0
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR        0x200
+#define AT_EMPTY_PATH       0x1000
+#define L_O_CLOEXEC         02000000
+#define L_O_PATH            010000000
+#define IOBUF               65536
+#define FD_CLOEXEC          1
+
+int proc_fd_path(int fd, char *buf, size_t cap);
+
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+
+static struct mm *MM(struct uthread *t) { return t->up->mm; }
+
+/* a path from the program, made absolute against dirfd; 1 = empty (allowed) */
+static int at_path(struct uthread *t, long dirfd, uint64_t u, char *out, int empty_ok)
+{
+    char *rel = kmalloc(VFS_PATH_MAX);
+    if (!rel) return -ENOMEM;
+    int n = ustr_in(MM(t), rel, u, VFS_PATH_MAX, 1);
+    int r = 0;
+    if (n < 0) r = n;
+    else if (n == 0) r = empty_ok ? 1 : -ENOENT;
+    else if (rel[0] == '/' || (int)dirfd == AT_FDCWD) r = p_abspath(rel, out, VFS_PATH_MAX);
+    else {
+        char *base = kmalloc(VFS_PATH_MAX * 2);
+        if (!base) r = -ENOMEM;
+        else {
+            const char *pd = ux_proc_dirpath((int)dirfd);   /* from an open /proc/PID */
+            r = pd ? (int)(strlcpy(base, pd, VFS_PATH_MAX), 0) : proc_fd_path((int)dirfd, base, VFS_PATH_MAX);
+            if (!r) {
+                size_t l = strlen(base);
+                ksnprintf(base + l, VFS_PATH_MAX * 2 - l, "/%s", rel);
+                r = p_abspath(base, out, VFS_PATH_MAX);
+            }
+            kmfree(base);
+        }
+    }
+    kmfree(rel);
+    if (!r && FENCED(t)) return fence_path(t, out);
+    return !r && CAGED(t) ? cage_path(out, VFS_PATH_MAX) : r;
+}
+
+static long do_chroot(struct uthread *t, uint64_t upath)         /* ux_cage.c */
+{
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    long r = at_path(t, AT_FDCWD, upath, abs, 0);
+    if (!r) r = cage_chroot(t, abs);
+    kmfree(abs);
+    return r;
+}
+
+static void stat_out(uint8_t *o, const struct vfs_stat *s)
+{
+    memset(o, 0, 144);
+    put64(o + 0, s->dev);
+    put64(o + 8, s->ino);
+    put64(o + 16, s->nlink ? s->nlink : 1);
+    put32(o + 24, s->mode);
+    put32(o + 28, s->uid);
+    put32(o + 32, s->gid);
+    put64(o + 40, s->rdev);
+    put64(o + 48, s->size);
+    put64(o + 56, s->blksize ? s->blksize : 4096);
+    put64(o + 64, s->blocks);
+    put64(o + 72, (uint64_t)s->atime);
+    put64(o + 88, (uint64_t)s->mtime);
+    put64(o + 104, (uint64_t)s->ctime);
+}
+
+static long stat_to_user(struct uthread *t, uint64_t u, const struct vfs_stat *st)
+{
+    uint8_t o[144];
+    stat_out(o, st);
+    return ucopy_out(MM(t), u, o, sizeof o, 1) ? -EFAULT : 0;
+}
+
+/* -------------------------------------------------------------- read, write */
+/* a file call may sleep on the disk, and another thread may
+ * close the fd meanwhile: the open file stays until the call is done */
+static long do_read1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off);
+static long do_read(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off)
+{
+    struct pfile *pin = proc_fd_get(fd);
+    if (sm_list) sm_sync_file(p_file(fd));              /* what a shared mapping of it changed */
+    long r = do_read1(t, fd, buf, n, off);
+    if (pin) proc_pfile_put(pin);
+    return r;
+}
+static long do_read1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off)
+{
+    if (!n) return proc_fd_kind(fd) ? 0 : -EBADF;
+    size_t cap = n > IOBUF ? IOBUF : (size_t)n;
+    vfs_file *vf = p_file(fd);
+    if (off >= 0 && !vf && proc_fd_ops(fd, 0) != &memfd_ops) return proc_fd_kind(fd) ? -ESPIPE : -EBADF;
+    int look = vf && FENCED(t);                         /* is what was read its file's, or a newer one's in its place? */
+    char *who = look ? fence_who(fd) : 0, *kb = kmalloc(cap);
+    if (!kb) { kmfree(who); return -ENOMEM; }
+    int reg = 0;                                        /* a file: read all of n, as Linux does */
+    struct vfs_stat st;
+    if (vf && n > cap && !vfs_fstat(vf, &st)) {
+        reg = S_ISREG(st.mode);
+        /* a device that hands out whole messages (a camera frame per read) gets them in one
+         * piece, up to 4 MiB */
+        if (S_ISCHR(st.mode)) {
+            size_t big = n > (4u << 20) ? (4u << 20) : (size_t)n;
+            char *kb2 = kmalloc(big);
+            if (kb2) { kmfree(kb); kb = kb2; cap = big; }
+        }
+    }
+    uint64_t done = 0;
+    long res = 0;
+    for (;;) {
+        size_t c = n - done > cap ? cap : (size_t)(n - done);
+        if (look && p_file(fd) != vf) { res = -EBADF; break; }     /* another thread gave the number a new meaning */
+        ssize_t r = off < 0 ? p_read(fd, kb, c) : vf ? vfs_pread(vf, kb, c, (uint64_t)off + done)
+                                                     : ux_memfd_pio(fd, (uint64_t)off + done, kb, c, 0);
+        if (look && r >= 0 && !fence_still(UFENCE(t->up), vf, who)) r = -ESTALE;
+        if (r > 0 && ucopy_out(MM(t), buf + done, kb, (size_t)r, 1)) r = -EFAULT;
+        if (r < 0) { res = r; break; }
+        done += (uint64_t)r;
+        if ((size_t)r < c || !reg || done >= n) break;
+    }
+    if (!vf && n > cap && done == cap) ux_sock_cut(fd);
+    kmfree(kb);
+    kmfree(who);
+    return done ? (long)done : res;
+}
+
+static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off);
+/* writes to files by path (calls, bytes, time), for /proc/cpustat: what a program's writes cost */
+static struct { char path[56]; uint32_t n; uint64_t bytes, us; } wstat[16];
+static void wstat_add(int fd, uint64_t bytes, uint64_t us)
+{
+    char p[VFS_PATH_MAX];
+    if (proc_fd_path(fd, p, sizeof p) < 0) return;
+    const char *q = strlen(p) > 55 ? p + strlen(p) - 55 : p;
+    int free_i = -1, min_i = 0;
+    for (int i = 0; i < 16; i++) {
+        if (wstat[i].n && !strcmp(wstat[i].path, q)) { wstat[i].n++; wstat[i].bytes += bytes; wstat[i].us += us; return; }
+        if (!wstat[i].n && free_i < 0) free_i = i;
+        if (wstat[i].us < wstat[min_i].us) min_i = i;
+    }
+    int i = free_i >= 0 ? free_i : min_i;
+    strlcpy(wstat[i].path, q, sizeof wstat[i].path);
+    wstat[i].n = 1; wstat[i].bytes = bytes; wstat[i].us = us;
+}
+int ux_wstat_text(char *b, size_t cap)
+{
+    int l = 0;
+    for (int k = 0; k < 8 && (size_t)l + 100 < cap; k++) {
+        int best = -1;
+        for (int i = 0; i < 16; i++) if (wstat[i].n && (best < 0 || wstat[i].us > wstat[best].us)) best = i;
+        if (best < 0) break;
+        l += ksnprintf(b + l, cap - (size_t)l, "writes: %s %u calls %llu KiB %llu ms\n", wstat[best].path, wstat[best].n,
+                       (unsigned long long)(wstat[best].bytes >> 10), (unsigned long long)(wstat[best].us / 1000));
+        wstat[best].n = 0;
+    }
+    memset(wstat, 0, sizeof wstat);
+    return l;
+}
+
+static long do_write(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off)
+{
+    if (proc_fd_kind(fd) == 1) {                        /* a file: count it */
+        struct pfile *pin = proc_fd_get(fd);            /* see do_read */
+        uint64_t t0 = clock_us();
+        long r = do_write1(t, fd, buf, n, off);
+        if (r > 0) wstat_add(fd, (uint64_t)r, clock_us() - t0);
+        if (pin) proc_pfile_put(pin);
+        return r;
+    }
+    return do_write1(t, fd, buf, n, off);
+}
+
+static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off)
+{
+    if (!n) return proc_fd_kind(fd) ? 0 : -EBADF;
+    if (FENCED(t) && n > FENCE_ONCE) n = FENCE_ONCE;
+    size_t cap = n > IOBUF ? IOBUF : (size_t)n;
+    char *kb = kmalloc(cap);
+    if (!kb) return -ENOMEM;
+    vfs_file *vf = off >= 0 ? p_file(fd) : 0;
+    int mfd = off >= 0 && !vf && proc_fd_ops(fd, 0) == &memfd_ops;
+    if (off >= 0 && !vf && !mfd) { kmfree(kb); return proc_fd_kind(fd) ? -ESPIPE : -EBADF; }
+    uint64_t done = 0;
+    long res = 0;
+    while (done < n) {
+        size_t c = n - done > cap ? cap : (size_t)(n - done);
+        if (ucopy_in(MM(t), kb, buf + done, c, 1)) { res = -EFAULT; break; }
+        ssize_t w = FENCED(t) ? fence_write(t, fd, vf, kb, c, off < 0 ? -1 : off + (int64_t)done) : NEED;
+        if (w == NEED) w = off < 0 ? p_write(fd, kb, c) : vf ? vfs_pwrite(vf, kb, c, (uint64_t)off + done)
+                                                      : ux_memfd_pio(fd, (uint64_t)off + done, kb, c, 1);
+        if (w < 0) { res = w; break; }
+        ux_tee(fd, kb, (size_t)w);
+        done += (uint64_t)w;
+        if ((size_t)w < c) break;
+    }
+    kmfree(kb);
+    return done ? (long)done : res;
+}
+
+static long do_iov(struct uthread *t, int fd, uint64_t uiov, long cnt, int wr, int64_t off)
+{
+    if (cnt < 0 || cnt > 1024) return -EINVAL;
+    long total = 0;
+    for (long i = 0; i < cnt; i++) {
+        uint64_t iov[2];
+        if (ucopy_in(MM(t), iov, uiov + 16 * (uint64_t)i, 16, 1)) return total ? total : -EFAULT;
+        if (!iov[1]) continue;
+        long r = wr ? do_write(t, fd, iov[0], iov[1], off >= 0 ? off + total : -1)
+                    : do_read(t, fd, iov[0], iov[1], off >= 0 ? off + total : -1);
+        if (r < 0) return total ? total : r;
+        total += r;
+        if ((uint64_t)r < iov[1] || (FENCED(t) && total >= FENCE_ONCE)) break;
+    }
+    return total;
+}
+
+/* -------------------------------------------------------------- open, stat */
+/* what /dev/stdin, /dev/stdout, /dev/stderr and /dev/fd/N name: the caller's own descriptor N; -2: the
+ * directory /dev/fd; -1: another path (the nodes of these names are only there for `ls /dev`: ux_fs_init) */
+static int dev_fd(const char *abs)
+{
+    if (strncmp(abs, "/dev/", 5)) return -1;
+    const char *q = abs + 5;
+    if (*q == 's') return !strcmp(q, "stdin") ? 0 : !strcmp(q, "stdout") ? 1 : !strcmp(q, "stderr") ? 2 : -1;
+    if (strncmp(q, "fd", 2) || (q[2] && q[2] != '/')) return -1;
+    if (!q[2]) return -2;
+    int n = 0;
+    for (q += 3; *q >= '0' && *q <= '9' && n < 100000; q++) n = n * 10 + (*q - '0');
+    return *q ? -1 : n;
+}
+static int tun_n;                                       /* net_tun.c: /dev/net/tun */
+static long tun_open(int kf, int cloexec);
+long tun_ioctl(struct uthread *t, int fd, uint32_t req, uint64_t arg);
+long tun_rw(struct uthread *t, int nr, int fd, uint64_t a1, uint64_t a2);
+static long do_open(struct uthread *t, long dirfd, uint64_t upath, int flags, uint32_t mode)
+{
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    int r = at_path(t, dirfd, upath, abs, 0);
+    if (r) { kmfree(abs); return r; }
+    int kf = flags & (O_RDONLY | O_WRONLY | O_RDWR | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK |
+                      O_DIRECTORY | O_NOFOLLOW);
+    if (flags & L_O_PATH) kf = (kf & ~3) | O_RDONLY;
+    if (!strncmp(abs, "/proc/self/fd/", 14) && abs[14] >= '0' && abs[14] <= '9') {
+        int n = 0;
+        const char *q = abs + 14;
+        while (*q >= '0' && *q <= '9' && n < 100000) n = n * 10 + (*q++ - '0');
+        kmfree(abs);
+        return *q ? -ENOENT : ux_fd_reopen(n, kf, (flags & L_O_CLOEXEC) != 0);
+    }
+    if (FENCED(t) && !strcmp(abs, "/dev")) { kmfree(abs); return ux_dev_dir(kf, (flags & L_O_CLOEXEC) != 0); }
+    int dn = dev_fd(abs);
+    if (dn != -1) {
+        kmfree(abs);
+        if (dn == -2) return ux_fd_dir(kf, (flags & L_O_CLOEXEC) != 0);
+        /* a new descriptor for the file that N has open now, as on Linux (bash's process substitution) */
+        int nfd = proc_fd_kind(dn) ? p_dup(dn) : -ENOENT;
+        if (nfd >= 0 && (flags & L_O_CLOEXEC)) proc_fd_cloexec(nfd, 1);
+        return nfd;
+    }
+    if (!strncmp(abs, "/proc/", 6)) {                   /* /proc/<tid>/stat and friends */
+        long pfd = ux_proc_open(abs, kf, (flags & L_O_CLOEXEC) != 0);
+        if (pfd != -ENOSYS) { kmfree(abs); return pfd; }
+    }
+    if (ux_shm_is(abs)) {                               /* /dev/shm/NAME is a named memfd */
+        long sfd = ux_shm_open(abs, kf, mode, (flags & L_O_CLOEXEC) != 0);
+        kmfree(abs);
+        return sfd;
+    }
+    if (!strcmp(abs, "/dev/net/tun")) { kmfree(abs); return tun_open(kf, (flags & L_O_CLOEXEC) != 0); }
+    if (((kf & O_ACCMODE) != O_RDONLY || (kf & (O_CREAT | O_TRUNC))) && own_guard(abs, 1, 0)) { kmfree(abs); return -EPERM; }
+    int fd = p_open(abs, kf, mode);
+    if (fd == -ENOENT && !strcmp(abs, "/etc/mtab")) { kmfree(abs); return ux_proc_open("/proc/mounts", kf, (flags & L_O_CLOEXEC) != 0); }   /* a link to it on Linux; Java's free-space query */
+    {   /* cmdline linux.trace_open=N logs the first N opens of Linux programs */
+        static long left = -1;
+        if (left < 0) left = kcmdline_int("linux.trace_open", 0);
+        if (left > 0) { left--; klog(KLOG_INFO, "linux: open %s flags %x -> %d", abs, flags, fd); }
+    }
+    kmfree(abs);
+    if (fd >= 0 && (flags & L_O_CLOEXEC)) proc_fd_cloexec(fd, 1);
+    return fd;
+}
+
+/* /dev/shm (a directory, whatever the disk has) and the
+ * named memfds in it; -ENOSYS for every other path */
+static int shm_path_stat(const char *abs, struct vfs_stat *st)
+{
+    if (!strcmp(abs, "/dev/shm")) {
+        if (!vfs_stat(abs, st)) return 0;
+        memset(st, 0, sizeof *st);
+        st->mode = S_IFDIR | 01777;
+        st->nlink = 2;
+        st->ino = 0x5348;
+        return 0;
+    }
+    if (!strncmp(abs, "/proc/", 6)) {                   /* /proc/<tid>/... */
+        long r = ux_proc_stat(abs, st);
+        if (r != -ENOSYS) return (int)r;
+    }
+    return (int)ux_shm_stat(abs, st);
+}
+
+/* /proc/self/fd/N: N if that fd is open (Chromium stats each entry of the listing), else -1 */
+static int self_fd(const char *abs)
+{
+    int n = 0;
+    const char *q = abs + 14;
+    if (strncmp(abs, "/proc/self/fd/", 14) || !*q) return -1;
+    while (*q >= '0' && *q <= '9' && n < 100000) n = n * 10 + (*q++ - '0');
+    return !*q && proc_fd_kind(n) ? n : -1;
+}
+
+static int path_stat(const char *abs, int nofollow, struct vfs_stat *st)
+{
+    int sf = self_fd(abs);
+    if (sf >= 0 && !nofollow) return p_fstat(sf, st);
+    if (sf >= 0) {                                      /* the link itself */
+        memset(st, 0, sizeof *st);
+        st->mode = S_IFLNK | 0700;
+        st->nlink = 1;
+        st->ino = 0x71000000ull + (uint64_t)sf;
+        st->dev = 0x4;
+        return 0;
+    }
+    if (nofollow && ux_proc_exe(abs)) {                 /* the link itself */
+        memset(st, 0, sizeof *st);
+        st->mode = S_IFLNK | 0777;
+        st->nlink = 1;
+        st->ino = 0x6FFFFFFFull;
+        st->dev = 0x4;
+        return 0;
+    }
+    int r = dev_fd(abs);
+    if (r >= 0) {
+        long e = proc_fd_kind(r) ? 0 : -ENOENT;
+        if (!e && fence_hides()) e = fence_look(UFENCE(ux_cur()->up), r);       /* as fstat */
+        return e ? (int)e : p_fstat(r, st);
+    }
+    r = shm_path_stat(abs, st);
+    return r != -ENOSYS ? r : nofollow ? vfs_lstat(abs, st) : vfs_stat(abs, st);
+}
+
+static long do_statat(struct uthread *t, long dirfd, uint64_t upath, uint64_t ust, int flags)
+{
+    struct vfs_stat st;
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    int r = at_path(t, dirfd, upath, abs, (flags & AT_EMPTY_PATH) != 0);
+    if (r == 1) r = (int)dirfd == AT_FDCWD ? p_stat(".", &st) : p_fstat((int)dirfd, &st);
+    else if (!r) r = path_stat(abs, flags & AT_SYMLINK_NOFOLLOW, &st);
+    kmfree(abs);
+    return r ? r : stat_to_user(t, ust, &st);
+}
+
+/* statx (332) from the same stat; GLib calls it with no fallback */
+static long do_statx(struct uthread *t, long dirfd, uint64_t upath, int flags, uint64_t ubuf)
+{
+    struct vfs_stat st;
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    int r = at_path(t, dirfd, upath, abs, (flags & AT_EMPTY_PATH) != 0);
+    if (r == 1) r = (int)dirfd == AT_FDCWD ? p_stat(".", &st) : p_fstat((int)dirfd, &st);
+    else if (!r) r = path_stat(abs, flags & AT_SYMLINK_NOFOLLOW, &st);
+    kmfree(abs);
+    if (r) return r;
+    uint8_t o[256];
+    memset(o, 0, sizeof o);
+    put32(o + 0, 0x7FF);                                /* STATX_BASIC_STATS */
+    put32(o + 4, st.blksize ? st.blksize : 4096);
+    put32(o + 16, st.nlink ? st.nlink : 1);
+    put32(o + 20, st.uid);
+    put32(o + 24, st.gid);
+    o[28] = (uint8_t)st.mode;
+    o[29] = (uint8_t)(st.mode >> 8);
+    put64(o + 32, st.ino);
+    put64(o + 40, st.size);
+    put64(o + 48, st.blocks);
+    put64(o + 64, (uint64_t)st.atime);
+    put64(o + 96, (uint64_t)st.ctime);
+    put64(o + 112, (uint64_t)st.mtime);
+    put32(o + 128, st.rdev >> 8);
+    put32(o + 132, st.rdev & 0xFF);
+    put32(o + 140, st.dev);
+    return ucopy_out(MM(t), ubuf, o, sizeof o, 1) ? -EFAULT : 0;
+}
+
+static long do_access(struct uthread *t, long dirfd, uint64_t upath, int mode)
+{
+    struct vfs_stat st;
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    int r = at_path(t, dirfd, upath, abs, 0);
+    if (!r) r = path_stat(abs, 0, &st);
+    kmfree(abs);
+    if (r) return r;
+    if ((mode & 1) && !(st.mode & 0111) && !S_ISDIR(st.mode)) return -EACCES;
+    return 0;
+}
+
+/* one-path calls: mkdir, rmdir, unlink, chdir, truncate, chmod */
+static long do_path1(struct uthread *t, long dirfd, uint64_t upath, int what, uint64_t arg)
+{
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    int r = at_path(t, dirfd, upath, abs, 0);
+    if (!r && what != 3 && own_guard(abs, what != 2, 0)) r = -EPERM;
+    if (!r) {
+        switch (what) {
+        case 0: {
+            uint32_t m = p_umask(0); p_umask(m); r = vfs_mkdir(abs, (uint32_t)arg & 07777 & ~m);
+            struct vfs_stat st;                     /* an existing path is EEXIST, "/" and mount */
+            if (r < 0 && r != -EEXIST && !vfs_lstat(abs, &st)) r = -EEXIST;   /* points too (busybox mkdir -p) */
+            break;
+        }
+        case 1: r = vfs_rmdir(abs); break;
+        case 2:
+            if (!(arg & AT_REMOVEDIR) && ux_shm_is(abs)) r = (int)ux_shm_unlink(abs);
+            else r = (arg & AT_REMOVEDIR) ? vfs_rmdir(abs) : vfs_unlink(abs);
+            break;
+        case 3: r = p_chdir(abs); break;
+        case 4: r = vfs_truncate(abs, arg); break;
+        case 5: r = vfs_chmod(abs, (uint32_t)arg & 07777); break;
+        }
+    }
+    kmfree(abs);
+    return r;
+}
+
+static long do_rename(struct uthread *t, long d1, uint64_t u1, long d2, uint64_t u2)
+{
+    char *a = kmalloc(2 * VFS_PATH_MAX);
+    if (!a) return -ENOMEM;
+    int r = at_path(t, d1, u1, a, 0);
+    if (!r) r = at_path(t, d2, u2, a + VFS_PATH_MAX, 0);
+    if (!r && (own_guard(a, 0, 1) || own_guard(a + VFS_PATH_MAX, 0, 1))) r = -EPERM;
+    if (!r) r = vfs_rename(a, a + VFS_PATH_MAX);
+    kmfree(a);
+    return r;
+}
+
+static long do_readlink(struct uthread *t, long dirfd, uint64_t upath, uint64_t ubuf, uint64_t n)
+{
+    char *a = kmalloc(2 * VFS_PATH_MAX);
+    if (!a) return -ENOMEM;
+    int r = at_path(t, dirfd, upath, a, 0);
+    ssize_t l = r;
+    if (!r) {
+        const char *exe = strcmp(a, "/proc/self/exe") ? ux_proc_exe(a) : 0;
+        if (exe) {                                      /* another process's */
+            struct vfs_stat st;
+            strlcpy(a, exe, VFS_PATH_MAX);
+            l = (ssize_t)ksnprintf(a + VFS_PATH_MAX, VFS_PATH_MAX, "%s%s", a, vfs_stat(a, &st) ? " (deleted)" : "");
+            if (l >= VFS_PATH_MAX) l = VFS_PATH_MAX - 1;
+        } else if (!strcmp(a, "/proc/self/exe")) {
+            struct uthread *me = t;
+            (void)me;
+            l = proc_fd_path(-1, a + VFS_PATH_MAX, VFS_PATH_MAX);
+            if (!l) l = (ssize_t)strlen(a + VFS_PATH_MAX);
+        } else {
+            l = vfs_readlink(a, a + VFS_PATH_MAX, VFS_PATH_MAX);
+        }
+    }
+    if (l > 0) {
+        if ((uint64_t)l > n) l = (ssize_t)n;
+        if (ucopy_out(MM(t), ubuf, a + VFS_PATH_MAX, (size_t)l, 1)) l = -EFAULT;
+    }
+    kmfree(a);
+    return l;
+}
+
+/* -------------------------------------------------------------- directories */
+/* an entry is read only when the longest there can be still fits, so none is ever left over.  It used to be kept for the
+ * next call under the file's address: a folder closed before its end and opened again (rm -r) mostly has the same address and began
+ * with that old name, which could be gone by then ("No such file or directory"); ext4's order of names showed it, XFS had it too */
+#define DENT_MAX ((19 + VFS_NAME_MAX + 1 + 7) & ~7)
+
+static long do_getdents64_1(struct uthread *t, int fd, uint64_t ubuf, uint64_t n);
+static long do_getdents64(struct uthread *t, int fd, uint64_t ubuf, uint64_t n)
+{
+    struct pfile *pin = proc_fd_get(fd);                /* see do_read */
+    long r = do_getdents64_1(t, fd, ubuf, n);
+    if (pin) proc_pfile_put(pin);
+    return r;
+}
+static long do_getdents64_1(struct uthread *t, int fd, uint64_t ubuf, uint64_t n)
+{
+    vfs_file *vf = p_file(fd);
+    if (!vf) return proc_fd_kind(fd) ? ux_proc_getdents(t, fd, ubuf, n) : -EBADF;   /* /proc/PID, task */
+    size_t cap = n > 32768 ? 32768 : (size_t)n;
+    char *who = FENCED(t) ? fence_who(fd) : 0;
+    uint8_t *kb = kmalloc(cap);
+    struct vfs_dirent *de = kmalloc(sizeof *de);
+    if (!kb || !de) { kmfree(kb); kmfree(de); kmfree(who); return -ENOMEM; }
+    size_t pos = 0;
+    long res = 0;
+    for (;;) {
+        if (pos && pos + DENT_MAX > cap) break;
+        int r = vfs_readdir(vf, de);
+        if (r < 0) { res = r; break; }
+        if (r == 0) break;
+        size_t nl = strlen(de->name);
+        size_t rl = (19 + nl + 1 + 7) & ~(size_t)7;
+        if (pos + rl > cap) { res = -EINVAL; break; }       /* only with a buffer smaller than DENT_MAX */
+        uint8_t *e = kb + pos;
+        memset(e, 0, rl);
+        put64(e, de->ino ? de->ino : 1);
+        put64(e + 8, pos + rl);
+        e[16] = (uint8_t)rl;
+        e[17] = (uint8_t)(rl >> 8);
+        e[18] = de->type;
+        memcpy(e + 19, de->name, nl);
+        pos += rl;
+    }
+    if (FENCED(t) && !fence_still(UFENCE(t->up), vf, who)) { pos = 0; res = -ESTALE; }    /* another folder has its place by now */
+    if (pos) res = ucopy_out(MM(t), ubuf, kb, pos, 1) ? -EFAULT : (long)pos;
+    kmfree(kb);
+    kmfree(de);
+    kmfree(who);
+    return res;
+}
+
+/* -------------------------------------------------------------- pipes, fds */
+static long do_pipe(struct uthread *t, uint64_t ufds, int flags)
+{
+    int fds[2];
+    int r = p_pipe(fds);
+    if (r) return r;
+    if (flags & L_O_CLOEXEC) { proc_fd_cloexec(fds[0], 1); proc_fd_cloexec(fds[1], 1); }
+    if (flags & O_NONBLOCK) {
+        proc_fd_setflags(fds[0], proc_fd_getflags(fds[0]) | O_NONBLOCK);
+        proc_fd_setflags(fds[1], proc_fd_getflags(fds[1]) | O_NONBLOCK);
+    }
+    if (ucopy_out(MM(t), ufds, fds, 8, 1)) { p_close(fds[0]); p_close(fds[1]); return -EFAULT; }
+    return 0;
+}
+
+static long flk_fcntl(struct uthread *t, int fd, int cmd, uint64_t arg);      /* ux_lock.c */
+static long do_fcntl(struct uthread *t, int fd, int cmd, uint64_t arg)
+{
+    (void)t;
+    switch (cmd) {
+    case 0: return proc_fd_dupfrom(fd, (int)arg);
+    case 1030: { int n = proc_fd_dupfrom(fd, (int)arg); if (n >= 0) proc_fd_cloexec(n, 1); return n; }
+    case 1: { int c = proc_fd_getcloexec(fd); return c < 0 ? c : c ? FD_CLOEXEC : 0; }
+    case 2: return proc_fd_cloexec(fd, (int)(arg & FD_CLOEXEC));
+    case 3: return proc_fd_getflags(fd);
+    case 4: return proc_fd_setflags(fd, (int)arg);
+    case 5: {                                           /* F_GETLK: nobody's in the way, as every lock is granted.
+                                                         * Left as it was, it said "locked": SQLite's WAL (Firefox) tried again for ever */
+        uint16_t un = 2;                                /* F_UNLCK */
+        return proc_fd_kind(fd) ? ucopy_out(MM(t), arg, &un, 2, 1) ? -EFAULT : 0 : -EBADF; }
+    case 6: case 7: return 0;                           /* locks: granted */
+    case 36: case 37: case 38: return flk_fcntl(t, fd, cmd, arg);    /* F_OFD_GETLK, SETLK, SETLKW (ux_lock.c) */
+    case 1033: case 1034: return ux_memfd_fcntl(fd, cmd, arg);   /* F_ADD_SEALS, F_GET_SEALS */
+    case 1031: case 1032:                               /* F_SETPIPE_SZ, F_GETPIPE_SZ */
+        if (proc_fd_kind(fd) != 2) return proc_fd_kind(fd) ? -EBADF : -EBADF;
+        return 65536;
+    case 1024: case 1025: case 1026: return 0;          /* F_SETLEASE, F_GETLEASE, F_NOTIFY */
+    }
+    return -EINVAL;
+}
+
+/* -------------------------------------------------------------- terminals */
+static long do_ioctl(struct uthread *t, int fd, uint32_t req, uint64_t arg)
+{
+    vfs_file *vf = p_file(fd);
+    struct mm *mm = MM(t);
+    if (!vf) {
+        int kind = proc_fd_kind(fd);
+        if (!kind) return -EBADF;
+        long sr = ux_sock_ioctl(fd, req, arg, t);
+        if (sr != -ENOSYS && sr != -ENOTTY) return sr;
+        if ((sr = tun_ioctl(t, fd, req, arg)) != -ENOSYS) return sr;
+        switch (req) {
+        case 0x5421: {                                  /* FIONBIO */
+            int on;
+            if (ucopy_in(mm, &on, arg, 4, 1)) return -EFAULT;
+            int f = proc_fd_getflags(fd);
+            return proc_fd_setflags(fd, on ? f | O_NONBLOCK : f & ~O_NONBLOCK); }
+        case 0x5451: return proc_fd_cloexec(fd, 1);     /* FIOCLEX */
+        case 0x5450: return proc_fd_cloexec(fd, 0);
+        case 0x541B: if (kind == 2) {                   /* FIONREAD on a pipe */
+            int v = proc_fd_pipe_avail(fd);
+            return ucopy_out(mm, arg, &v, 4, 1) ? -EFAULT : 0; }
+            break;
+        }
+        return -ENOTTY;
+    }
+    size_t tsz = 36;                                    /* struct termios; termios2 (TCGETS2...) is 44 */
+    if (req == 0x802C542A || (req >= 0x402C542B && req <= 0x402C542D)) {
+        tsz = 44;
+        req = req == 0x802C542A ? 0x5401 : req - 0x402C542B + 0x5402;
+    }
+    switch (req) {
+    case 0x5401: {                                      /* TCGETS */
+        struct p_termios pt;
+        int r = vfs_ioctl(vf, TTY_TCGETS, &pt);
+        if (r) return r;
+        uint8_t k[44];
+        memset(k, 0, sizeof k);
+        uint32_t ifl = (pt.flags & P_ICRNL) ? 0x100 : 0;
+        uint32_t ofl = (pt.flags & P_ONLCR) ? 0x5 : 0;
+        uint32_t lfl = ((pt.flags & P_ISIG) ? 0x1 : 0) | ((pt.flags & P_ICANON) ? 0x2 : 0) |
+                       ((pt.flags & P_ECHO) ? 0x8 | 0x10 | 0x20 | 0x200 | 0x800 : 0) | 0x8000;
+        put32(k, ifl);
+        put32(k + 4, ofl);
+        put32(k + 8, 0xBF);
+        put32(k + 12, lfl);
+        uint8_t *cc = k + 17;
+        cc[0] = 3; cc[1] = 28; cc[2] = 127; cc[3] = 21; cc[4] = 4;
+        cc[5] = pt.vtime; cc[6] = pt.vmin; cc[8] = 17; cc[9] = 19; cc[10] = 26;
+        put32(k + 36, 38400);
+        put32(k + 40, 38400);
+        return ucopy_out(mm, arg, k, tsz, 1) ? -EFAULT : 0; }
+    case 0x5402: case 0x5403: case 0x5404: {           /* TCSETS, TCSETSW, TCSETSF */
+        uint8_t k[36];
+        if (ucopy_in(mm, k, arg, 36, 1)) return -EFAULT;
+        uint32_t ifl, ofl, lfl;
+        memcpy(&ifl, k, 4);
+        memcpy(&ofl, k + 4, 4);
+        memcpy(&lfl, k + 12, 4);
+        struct p_termios pt;
+        pt.flags = ((lfl & 0x2) ? P_ICANON : 0) | ((lfl & 0x8) ? P_ECHO : 0) | ((lfl & 0x1) ? P_ISIG : 0) |
+                   ((ifl & 0x100) ? P_ICRNL : 0) | (((ofl & 0x5) == 0x5) ? P_ONLCR : 0);
+        pt.vtime = k[17 + 5];
+        pt.vmin = k[17 + 6];
+        return vfs_ioctl(vf, req == 0x5404 ? TTY_TCSETSF : req == 0x5403 ? TTY_TCSETSW : TTY_TCSETS, &pt); }
+    case 0x5413: {                                      /* TIOCGWINSZ */
+        struct tty_winsize ws;
+        int r = vfs_ioctl(vf, TTY_TIOCGWINSZ, &ws);
+        if (r) return r;
+        return ucopy_out(mm, arg, &ws, sizeof ws, 1) ? -EFAULT : 0; }
+    case 0x5414: {
+        struct tty_winsize ws;
+        if (ucopy_in(mm, &ws, arg, sizeof ws, 1)) return -EFAULT;
+        return vfs_ioctl(vf, TTY_TIOCSWINSZ, &ws); }
+    case 0x540F: {                                      /* TIOCGPGRP */
+        int pg;
+        int r = vfs_ioctl(vf, TTY_TIOCGPGRP, &pg);
+        if (r) return r;
+        return ucopy_out(mm, arg, &pg, 4, 1) ? -EFAULT : 0; }
+    case 0x5410: {
+        int pg;
+        if (ucopy_in(mm, &pg, arg, 4, 1)) return -EFAULT;
+        return vfs_ioctl(vf, TTY_TIOCSPGRP, &pg); }
+    case 0x5421: {                                      /* FIONBIO */
+        int on;
+        if (ucopy_in(mm, &on, arg, 4, 1)) return -EFAULT;
+        int f = proc_fd_getflags(fd);
+        return proc_fd_setflags(fd, on ? f | O_NONBLOCK : f & ~O_NONBLOCK); }
+    case 0x5451: return proc_fd_cloexec(fd, 1);         /* FIOCLEX */
+    case 0x5450: return proc_fd_cloexec(fd, 0);
+    }
+    /* V4L2 (type 'V', uvc_v4l2.c): the argument is copied in and out by the size and
+     * direction the request number encodes (_IOC: dir << 30 | size << 16 | type << 8 | nr) */
+    uint32_t dir = req >> 30, sz = (req >> 16) & 0x3FFF;
+    if (((req >> 8) & 0xFF) == 'V' && dir && sz && sz <= 1024) {
+        uint8_t kb[1024];
+        if (ucopy_in(mm, kb, arg, sz, 1)) return -EFAULT;
+        int r = vfs_ioctl(vf, req, kb);
+        if (!r && (dir & 2) && ucopy_out(mm, arg, kb, sz, 1)) return -EFAULT;
+        return r;
+    }
+    long pr = pcm_ioctl(vf, req, arg, mm);
+    if (pr != -ENOTTY) return pr;
+    /* a device that reads the program's argument itself (DRM: its structs point at more) */
+    struct vfs_linux_ioctl li = { req, arg, mm };
+    int lr = vfs_ioctl(vf, VFS_IOC_LINUX, &li);
+    if (lr != -ENOTTY) return lr;
+    return vfs_ioctl(vf, req, 0) == -ENOTTY ? -ENOTTY : -EINVAL;
+}
+
+/* -------------------------------------------------------------- poll, select */
+/* pipes and kernel objects kick (kobj.h); files and
+ * terminals cannot, so a wait that watches one re-checks every few ms */
+static int fd_slow(int fd) { return proc_fd_slow(fd); }
+
+static long do_poll(struct uthread *t, uint64_t ufds, uint64_t nfds, int64_t timeout_ms)
+{
+    if (nfds > 4096) return -EINVAL;
+    uint8_t *k = kmalloc(nfds * 8 + 8);
+    if (!k) return -ENOMEM;
+    if (nfds && ucopy_in(MM(t), k, ufds, nfds * 8, 1)) { kmfree(k); return -EFAULT; }
+    uint64_t deadline = timeout_ms > 0 ? clock_ms() + (uint64_t)timeout_ms : 0;
+    long res;
+    for (;;) {
+        int n = 0, slow = 0;
+        struct kpset ks = { 0 };                        /* what may wake this wait */
+        uint32_t gen = kpoll_gen();
+        for (uint64_t i = 0; i < nfds; i++) {
+            int fd;
+            int16_t ev, rev = 0;
+            memcpy(&fd, k + 8 * i, 4);
+            memcpy(&ev, k + 8 * i + 4, 2);
+            if (fd >= 0) {
+                int m = pcm_poll(p_file(fd), proc_fd_poll(fd));
+                if (m < 0) rev = 0x20;                  /* POLLNVAL */
+                else rev = (int16_t)(m & ((uint16_t)ev | 0x18));
+                if (m >= 0 && fd_slow(fd)) slow = 1;
+                if (m >= 0) kpset_add(&ks, proc_fd_kobj(fd));
+            }
+            memcpy(k + 8 * i + 6, &rev, 2);
+            if (rev) n++;
+        }
+        if (n || timeout_ms == 0 || (deadline && clock_ms() >= deadline)) { res = n; break; }
+        if (ux_poll_sleep_set(t, gen, deadline, slow, &ks)) { res = -EINTR; break; }
+    }
+    if (res >= 0 && nfds && ucopy_out(MM(t), ufds, k, nfds * 8, 1)) res = -EFAULT;
+    kmfree(k);
+    return res;
+}
+
+static long do_select(struct uthread *t, int nfds, uint64_t ur, uint64_t uw, uint64_t ue, int64_t timeout_ms)
+{
+    if (nfds < 0 || nfds > 1024) return -EINVAL;
+    size_t bytes = (size_t)((nfds + 63) / 64) * 8;
+    uint64_t in[3][16], out[3][16];
+    uint64_t u[3] = { ur, uw, ue };
+    memset(in, 0, sizeof in);
+    for (int s = 0; s < 3; s++)
+        if (u[s] && bytes && ucopy_in(MM(t), in[s], u[s], bytes, 1)) return -EFAULT;
+    uint64_t deadline = timeout_ms > 0 ? clock_ms() + (uint64_t)timeout_ms : 0;
+    long res;
+    for (;;) {
+        int n = 0, slow = 0;
+        struct kpset ks = { 0 };
+        uint32_t gen = kpoll_gen();
+        memset(out, 0, sizeof out);
+        for (int fd = 0; fd < nfds; fd++) {
+            uint64_t b = 1ull << (fd & 63);
+            int w = fd >> 6;
+            if (!((in[0][w] | in[1][w] | in[2][w]) & b)) continue;
+            int m = proc_fd_poll(fd);
+            if (m < 0) return -EBADF;
+            if (fd_slow(fd)) slow = 1;
+            kpset_add(&ks, proc_fd_kobj(fd));
+            if ((in[0][w] & b) && (m & (VFS_POLLIN | VFS_POLLHUP | KP_ERR))) { out[0][w] |= b; n++; }
+            if ((in[1][w] & b) && (m & (VFS_POLLOUT | KP_ERR))) { out[1][w] |= b; n++; }
+            if ((in[2][w] & b) && (m & KP_PRI)) { out[2][w] |= b; n++; }
+        }
+        if (n || timeout_ms == 0 || (deadline && clock_ms() >= deadline)) { res = n; break; }
+        if (ux_poll_sleep_set(t, gen, deadline, slow, &ks)) { res = -EINTR; break; }
+    }
+    if (res >= 0)
+        for (int s = 0; s < 3; s++)
+            if (u[s] && bytes && ucopy_out(MM(t), u[s], out[s], bytes, 1)) return -EFAULT;
+    return res;
+}
+
+static int64_t ts_ms(struct uthread *t, uint64_t u, int usec)
+{
+    if (!u) return -1;
+    int64_t v[2];
+    if (ucopy_in(MM(t), v, u, 16, 1)) return -1;
+    if (v[0] < 0 || v[1] < 0) return 0;
+    return v[0] * 1000 + (usec ? v[1] / 1000 : (v[1] + 999999) / 1000000);
+}
+
+static long do_statfs(struct uthread *t, const char *path, uint64_t u)
+{
+    struct vfs_statfs s;
+    int r = vfs_statfs(path, &s);
+    if (r) return r;
+    uint8_t o[120];
+    memset(o, 0, sizeof o);
+    uint64_t type = !strcmp(s.fstype, "xfs") ? 0x58465342 : !strcmp(s.fstype, "ext4") ? 0xEF53 : !strcmp(s.fstype, "proc") ? 0x9fa0 : 0x01021994;
+    put64(o, type);
+    put64(o + 8, s.bsize);
+    put64(o + 16, s.blocks);
+    put64(o + 24, s.bfree);
+    put64(o + 32, s.bavail);
+    put64(o + 40, s.files);
+    put64(o + 48, s.ffree);
+    put64(o + 64, 255);
+    put64(o + 72, s.bsize);
+    return ucopy_out(MM(t), u, o, sizeof o, 1) ? -EFAULT : 0;
+}
+
+/* -------------------------------------------------------------- dispatcher */
+/* futimens and fchmod.  The VFS sets a file's times and mode by path: the path the file was opened with,
+ * if it still names the same file; else nothing changes (0, as before) */
+static long fd_attr(int fd, int mode, uint64_t val)
+{
+    struct pfile *pin = proc_fd_get(fd);
+    if (!pin) return -EBADF;
+    vfs_file *vf = p_file(fd);
+    struct vfs_stat a, b;
+    long r = 0;
+    char *path = vf ? kmalloc(VFS_PATH_MAX) : 0;
+    if (path && !proc_fd_path(fd, path, VFS_PATH_MAX) && !vfs_fstat(vf, &a) && !vfs_stat(path, &b) &&
+        a.dev == b.dev && a.ino == b.ino && (S_ISREG(a.mode) || S_ISDIR(a.mode)))
+        r = (r = fence_fdattr(path)) ? r : mode ? vfs_chmod(path, (uint32_t)val & 07777) : vfs_utime(path, (int64_t)val);
+    kmfree(path);
+    proc_pfile_put(pin);
+    return r;
+}
+
+long ux_sys_file(struct uthread *t, long nr)
+{
+    uint64_t a0 = UARG0(t), a1 = UARG1(t), a2 = UARG2(t), a3 = UARG3(t);
+    int fd = (int)a0;
+    if (tun_n && (nr < 2 || nr == 19 || nr == 20)) {    /* a virtual machine's network cable: a call is a frame */
+        long r = tun_rw(t, (int)nr, fd, a1, a2);
+        if (r != -ENOSYS) return r;
+    }
+    switch (nr) {
+    case 0: return do_read(t, fd, a1, a2, -1);
+    case 1: return do_write(t, fd, a1, a2, -1);
+    case 17: return (int64_t)a3 < 0 ? -EINVAL : do_read(t, fd, a1, a2, (int64_t)a3);
+    case 18: return (int64_t)a3 < 0 ? -EINVAL : do_write(t, fd, a1, a2, (int64_t)a3);
+    case 19: return do_iov(t, fd, a1, (long)a2, 0, -1);
+    case 20: return do_iov(t, fd, a1, (long)a2, 1, -1);
+    case 295: return do_iov(t, fd, a1, (long)a2, 0, (int64_t)a3);
+    case 296: return do_iov(t, fd, a1, (long)a2, 1, (int64_t)a3);
+    case 327: case 328:                                 /* preadv2, pwritev2: offset -1 = the file's; flags (hints) ignored */
+        if ((int64_t)a3 < -1) return -EINVAL;
+        return do_iov(t, fd, a1, (long)a2, nr == 328, (int64_t)a3);
+    case 2: return do_open(t, AT_FDCWD, a0, (int)a1, (uint32_t)a2);
+    case 85: return do_open(t, AT_FDCWD, a0, O_CREAT | O_WRONLY | O_TRUNC, (uint32_t)a1);
+    case 257: return do_open(t, (long)(int)a0, a1, (int)a2, (uint32_t)a3);
+    case 3: return p_close(fd);
+    case 4: return do_statat(t, AT_FDCWD, a0, a1, 0);
+    case 6: return do_statat(t, AT_FDCWD, a0, a1, AT_SYMLINK_NOFOLLOW);
+    case 5: {
+        struct vfs_stat st;
+        int r = p_fstat(fd, &st);
+        if (r) return r;
+        if (proc_fd_ops(fd, 0) == &memfd_ops) {             /* an unlinked /dev/shm object has 0 links */
+            uint8_t o[144];
+            stat_out(o, &st);
+            put64(o + 16, st.nlink);
+            return ucopy_out(MM(t), a1, o, sizeof o, 1) ? -EFAULT : 0;
+        }
+        return stat_to_user(t, a1, &st); }
+    case 262: return do_statat(t, (long)(int)a0, a1, a2, (int)a3);
+    case 332: return do_statx(t, (long)(int)a0, a1, (int)a2, UARG4(t));
+    case 436: {                                         /* close_range */
+        if ((uint32_t)a1 < (uint32_t)a0 || (a2 & ~6ull)) return -EINVAL;
+        uint32_t hi = (uint32_t)a1 < PROC_FD_MAX - 1 ? (uint32_t)a1 : PROC_FD_MAX - 1;
+        for (uint32_t i = (uint32_t)a0; i <= hi && i < PROC_FD_MAX; i++) {
+            if (!p_file((int)i) && proc_fd_getflags((int)i) < 0) continue;
+            if (a2 & 4) proc_fd_cloexec((int)i, 1); else p_close((int)i);
+        }
+        return 0; }
+    case 8: return p_lseek(fd, (int64_t)a1, (int)a2);
+    case 16: return do_ioctl(t, fd, (uint32_t)a1, a2);
+    case 21: return do_access(t, AT_FDCWD, a0, (int)a1);
+    case 269: case 439: return do_access(t, (long)(int)a0, a1, (int)a2);
+    case 22: return do_pipe(t, a0, 0);
+    case 293: return do_pipe(t, a0, (int)a1);
+    case 32: return p_dup(fd);
+    case 33: return p_dup2(fd, (int)a1);
+    case 292: {
+        if (fd == (int)a1) return -EINVAL;
+        int r = p_dup2(fd, (int)a1);
+        if (r >= 0 && (a2 & L_O_CLOEXEC)) proc_fd_cloexec(r, 1);
+        return r; }
+    case 72: return do_fcntl(t, fd, (int)a1, a2);
+    case 7: return do_poll(t, a0, a1, (int64_t)(int)a2);
+    case 271: {
+        int r = ux_temp_sigmask(t, a3, UARG4(t));
+        return r ? r : do_poll(t, a0, a1, ts_ms(t, a2, 0)); }
+    case 23: return do_select(t, (int)a0, a1, a2, a3, ts_ms(t, UARG4(t), 1));
+    case 270: {
+        uint64_t ss[2] = { 0, 0 };                      /* { sigset_t *, size } */
+        if (UARG5(t) && ucopy_in(MM(t), ss, UARG5(t), 16, 1)) return -EFAULT;
+        int r = ux_temp_sigmask(t, ss[0], ss[1]);
+        return r ? r : do_select(t, (int)a0, a1, a2, a3, ts_ms(t, UARG4(t), 0)); }
+    case 217: return do_getdents64(t, fd, a1, a2);
+    case 79: {
+        char *b = kmalloc(VFS_PATH_MAX);
+        if (!b) return -ENOMEM;
+        int r = p_getcwd(b, VFS_PATH_MAX);
+        long l = r ? r : (long)strlen(b) + 1;
+        if (!r && (uint64_t)l > a1) l = -ERANGE;
+        if (l > 0 && ucopy_out(MM(t), a0, b, (size_t)l, 1)) l = -EFAULT;
+        kmfree(b);
+        return l; }
+    case 80: return do_path1(t, AT_FDCWD, a0, 3, 0);
+    case 161: return do_chroot(t, a0);
+    case 81: {
+        char *b = kmalloc(VFS_PATH_MAX);
+        if (!b) return -ENOMEM;
+        int r = proc_fd_path(fd, b, VFS_PATH_MAX);
+        if (!r) r = p_chdir(b);
+        kmfree(b);
+        return r; }
+    case 83: return do_path1(t, AT_FDCWD, a0, 0, a1);
+    case 258: return do_path1(t, (long)(int)a0, a1, 0, a2);
+    case 84: return do_path1(t, AT_FDCWD, a0, 1, 0);
+    case 87: return do_path1(t, AT_FDCWD, a0, 2, 0);
+    case 263: return do_path1(t, (long)(int)a0, a1, 2, a2);
+    case 76: return do_path1(t, AT_FDCWD, a0, 4, a1);
+    case 90: return do_path1(t, AT_FDCWD, a0, 5, a1);
+    case 268: return do_path1(t, (long)(int)a0, a1, 5, a2);
+    case 82: return do_rename(t, AT_FDCWD, a0, AT_FDCWD, a1);
+    case 264: case 316: return do_rename(t, (long)(int)a0, a1, (long)(int)a2, a3);
+    case 89: return do_readlink(t, AT_FDCWD, a0, a1, a2);
+    case 267: return do_readlink(t, (long)(int)a0, a1, a2, a3);
+    case 77: {
+        long mr = ux_memfd_truncate(fd, a1);
+        if (mr != -ENOSYS) return mr;
+        struct pfile *pin = proc_fd_get(fd);            /* see do_read */
+        vfs_file *vf = p_file(fd);
+        long r = vf ? vfs_ftruncate(vf, a1) : proc_fd_kind(fd) ? -EINVAL : -EBADF;
+        if (pin) proc_pfile_put(pin);
+        return r; }
+    case 74: case 75: {
+        struct pfile *pin = proc_fd_get(fd);
+        vfs_file *vf = p_file(fd);
+        long r = vf ? vfs_fsync(vf) : proc_fd_kind(fd) ? 0 : -EBADF;
+        if (pin) proc_pfile_put(pin);
+        return r; }
+    case 91: return fd_attr(fd, 1, a1);
+    case 92: case 93: case 94: case 260: case 73: return 0;   /* chown, flock */
+    case 162: vfs_sync(); return 0;                     /* sync */
+    case 306: return proc_fd_kind(fd) ? vfs_sync() : -EBADF;   /* syncfs */
+    case 280: {                                         /* utimensat (touch from the ring-3 commands) */
+        int64_t ts[4] = { 0, 0x3FFFFFFF, 0, 0x3FFFFFFF };   /* UTIME_NOW */
+        if (a2 && ucopy_in(MM(t), ts, a2, sizeof ts, 1)) return -EFAULT;
+        if (ts[3] == 0x3FFFFFFE) return 0;              /* UTIME_OMIT: the mtime stays */
+        if (!a1) return fd_attr(fd, 0, ts[3] == 0x3FFFFFFF ? clock_time() : ts[2]);   /* futimens */
+        char *b = kmalloc(VFS_PATH_MAX);
+        if (!b) return -ENOMEM;
+        int r = at_path(t, (long)(int)a0, a1, b, 0);
+        if (!r) r = vfs_utime(b, ts[3] == 0x3FFFFFFF ? clock_time() : ts[2]);
+        kmfree(b);
+        return r; }
+    case 132: case 235: return 0;                       /* utime, utimes */
+    case 137: {
+        char *b = kmalloc(VFS_PATH_MAX);
+        if (!b) return -ENOMEM;
+        int r = at_path(t, AT_FDCWD, a0, b, 0);
+        long res = r ? r : do_statfs(t, b, a1);
+        kmfree(b);
+        return res; }
+    case 138: {
+        char *b = kmalloc(VFS_PATH_MAX);
+        if (!b) return -ENOMEM;
+        int r = proc_fd_path(fd, b, VFS_PATH_MAX);
+        long res = r ? do_statfs(t, "/", a1) : do_statfs(t, b, a1);
+        kmfree(b);
+        return res; }
+    case 88: case 266: {                                /* symlink, symlinkat (ln -s) */
+        char *a = kmalloc(2 * VFS_PATH_MAX);
+        if (!a) return -ENOMEM;
+        int n = ustr_in(MM(t), a, a0, VFS_PATH_MAX, 1);
+        int r = n < 0 ? n : n == 0 ? -ENOENT : at_path(t, nr == 266 ? (long)(int)a1 : AT_FDCWD, nr == 266 ? a2 : a1,
+                                                       a + VFS_PATH_MAX, 0);
+        if (!r && own_guard(a + VFS_PATH_MAX, 0, 0)) r = -EPERM;
+        if (!r) r = vfs_symlink(a, a + VFS_PATH_MAX);
+        kmfree(a);
+        return r; }
+    case 86: case 265: return -EPERM;                   /* hard links */
+    case 40: {                                          /* sendfile(out, in, off*, n) */
+        char *kb = kmalloc(IOBUF);
+        if (!kb) return -ENOMEM;
+        long done = 0;
+        uint64_t n = a3;
+        while ((uint64_t)done < n) {
+            size_t c = n - (uint64_t)done > IOBUF ? IOBUF : (size_t)(n - (uint64_t)done);
+            ssize_t r = p_read((int)a1, kb, c);
+            if (r <= 0) { if (!done && r < 0) done = r; break; }
+            ssize_t w = p_write(fd, kb, (size_t)r);
+            if (w < 0) { if (!done) done = w; break; }
+            done += w;
+            if (w < r) break;
+        }
+        kmfree(kb);
+        return done; }
+    }
+    return NEED;
+}
+
+/* /etc/resolv.conf for Linux programs, from the interfaces' DHCP (or
+ * static) DNS servers.  Without one, musl asks 127.0.0.1 and Firefox found no
+ * server at all; dv-netd's resolver (user/netd/net_dns.c) needs no file. */
+static ssize_t resolv_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+{
+    (void)ctx; (void)f;
+    char b[256];
+    int l = ksnprintf(b, sizeof b, "# DeviOS: the network's DNS servers\n");
+    uint32_t seen[4];
+    int ns = 0;
+    for (int i = 0; i < net_if_count() && ns < 3; i++) {
+        struct net_ifinfo in;
+        if (net_if_info(i, &in) || !in.configured) continue;
+        for (int j = 0; j < 2 && ns < 3; j++) {
+            uint32_t d = in.dns[j];
+            int dup = 0;
+            for (int k = 0; k < ns; k++) dup |= seen[k] == d;
+            if (!d || dup) continue;
+            seen[ns++] = d;
+            char ip[20];
+            net_format_ip(d, ip, sizeof ip);
+            l += ksnprintf(b + l, sizeof b - (size_t)l, "nameserver %s\n", ip);
+        }
+    }
+    if (off >= (uint64_t)l) return 0;
+    size_t r = (size_t)l - (size_t)off < n ? (size_t)l - (size_t)off : n;
+    memcpy(buf, b + off, r);
+    return (ssize_t)r;
+}
+static const struct vfs_node_ops resolv_ops = { .read = resolv_read };
+
+void ux_fs_init(void)
+{
+    ux_sock_init();                                     /* the IP sockets' readiness watcher */
+    vfs_synth_node("/etc/resolv.conf", S_IFREG | 0444, 0, &resolv_ops, 0);
+    vfs_synth_node("/dev/fd", S_IFDIR | 0555, 0, 0, 0);                     /* for listings, see dev_fd() */
+    vfs_synth_node("/dev/stdin", S_IFCHR | 0666, 0, 0, 0);
+    vfs_synth_node("/dev/stdout", S_IFCHR | 0666, 0, 0, 0);
+    vfs_synth_node("/dev/stderr", S_IFCHR | 0666, 0, 0, 0);
+}

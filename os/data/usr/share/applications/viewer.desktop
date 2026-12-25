@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Image Viewer
+Comment=Shows BMP, PNG, JPEG, GIF and PPM pictures
+Exec=/usr/bin/dv-viewer %U
+Icon=image
+X-DeviOS-Extensions=.bmp .png .jpg .jpeg .gif .ppm
+Categories=Accessories;
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=state

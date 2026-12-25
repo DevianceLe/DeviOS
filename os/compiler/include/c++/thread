@@ -1,0 +1,48 @@
+/* <thread> -- threads (DeviOS's C++ library; they are the C library's) */
+#ifndef _CXX_THREAD
+#define _CXX_THREAD
+
+#include <atomic>                       /* for the programs that use std::atomic and exceptions without asking */
+#include <stdexcept>
+#include <cxx/thread.h>
+#ifdef _CXX20
+#include <stop_token>
+
+namespace std {
+
+/* asks its thread to stop and waits for its end by itself */
+class jthread {
+    stop_source _M_s;
+    thread _M_t;
+    template<class _Fn, class... _Args> static thread _S_make(const stop_source &__s, _Fn &&__f, _Args &&...__args)
+    {
+        if constexpr (is_invocable_v<decay_t<_Fn>, stop_token, decay_t<_Args>...>) return thread(static_cast<_Fn &&>(__f), __s.get_token(), static_cast<_Args &&>(__args)...);
+        else return thread(static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...);
+    }
+public:
+    using id = thread::id;
+    using native_handle_type = thread::native_handle_type;
+    jthread() noexcept : _M_s(nostopstate) {}
+    template<class _Fn, class... _Args, enable_if_t<!is_same_v<remove_cvref_t<_Fn>, jthread>, int> = 0> explicit jthread(_Fn &&__f, _Args &&...__args) : _M_t(_S_make(_M_s, static_cast<_Fn &&>(__f), static_cast<_Args &&>(__args)...)) {}
+    ~jthread() { if (joinable()) { request_stop(); join(); } }
+    jthread(const jthread &) = delete;
+    jthread(jthread &&) noexcept = default;
+    jthread &operator=(const jthread &) = delete;
+    jthread &operator=(jthread &&__t) noexcept { jthread(static_cast<jthread &&>(__t)).swap(*this); return *this; }
+    void swap(jthread &__t) noexcept { _M_s.swap(__t._M_s); _M_t.swap(__t._M_t); }
+    friend void swap(jthread &__a, jthread &__b) noexcept { __a.swap(__b); }
+    bool joinable() const noexcept { return _M_t.joinable(); }
+    void join() { _M_t.join(); }
+    void detach() { _M_t.detach(); }
+    id get_id() const noexcept { return _M_t.get_id(); }
+    native_handle_type native_handle() { return _M_t.native_handle(); }
+    stop_source get_stop_source() noexcept { return _M_s; }
+    stop_token get_stop_token() const noexcept { return _M_s.get_token(); }
+    bool request_stop() noexcept { return _M_s.request_stop(); }
+    static unsigned hardware_concurrency() noexcept { return thread::hardware_concurrency(); }
+};
+
+}
+#endif
+
+#endif

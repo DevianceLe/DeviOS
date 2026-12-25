@@ -1,0 +1,11 @@
+# pkg/mod-ath10k.pkg -- the Wi-Fi driver module (ath10k*.c, wlan_scan.c, wlan_sta.c): the Qualcomm Atheros QCA9377 card; dv-wifi (pkg-netd) signs it in through
+# /dev/wifi.
+name     = mod-ath10k
+kind     = module
+summary  = Qualcomm Atheros QCA9377 Wi-Fi driver (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = ath10k
+files    = /lib/modules/$(KABI_HASH)/ath10k.ko=kernel/mod/ath10k.ko

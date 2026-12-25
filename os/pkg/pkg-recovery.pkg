@@ -1,0 +1,17 @@
+# pkg/pkg-recovery.pkg -- dv-recovery, the Recovery screen (build.dv's step `recovery`
+# makes build/apps/dv-recovery): start normally or safely, go back to the previous version (and forward
+# again), check and repair the system files, reset settings, what went wrong.  A static program that
+# needs no compositor, shell or library.  The kernel (kernel/recovery.c) starts it on F8 at the start,
+# when it was asked for, and after 3 starts that never reached the desktop.  The boot job keeps the last
+# good add-ons and a copy of this program where no update writes (docs/recovery.md).  drive-to-ext4: the
+# work on the drive for `dv-recovery next ext4`; it is not a command of the shell.
+name     = pkg-recovery
+kind     = program
+summary  = Recovery: go back to the version before, repair, safe start, reset, when DeviOS does not start
+section  = System
+required = 1
+default  = 1
+depends  = core
+files    = /usr/bin/dv-recovery=build/apps/dv-recovery \
+           /usr/lib/devios/drive-to-ext4=build/apps/drive-to-ext4 \
+           /usr/share/devios/boot-jobs.d/recovery=data/usr/share/devios/boot-jobs.d/recovery

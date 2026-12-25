@@ -1,0 +1,12 @@
+# pkg/mod-swap.pkg -- swap as a module (kernel/addons/disk/swap_mod.c: paging programs' memory out and in, the
+# low-memory warning, the out-of-memory killer; the core's side is kernel/devhook.c). A new version is swapped in with
+# swap in use (modlive.h); one whose kept state changed shape waits for the next start.
+name     = mod-swap
+kind     = module
+summary  = Swap: more memory than the RAM, and what happens when it is full (updated while it runs)
+section  = System
+required = 1
+default  = 1
+depends  = core
+module   = swap
+files    = /lib/modules/$(KABI_HASH)/swap.ko=kernel/mod/swap.ko

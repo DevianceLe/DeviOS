@@ -1,0 +1,125 @@
+/* <streambuf> -- where a stream's characters come from and go to (DeviOS's C++ library) */
+#ifndef _CXX_STREAMBUF
+#define _CXX_STREAMBUF
+
+#include <ios>
+#include <cxx/iter.h>
+
+namespace std {
+
+template<class _Ch, class _Tr> class basic_streambuf {
+    _Ch *_M_gb, *_M_g, *_M_ge;                  /* to be read: first, next, end */
+    _Ch *_M_pb, *_M_p, *_M_pe;                  /* room for writing */
+    locale _M_l;
+public:
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using int_type = typename _Tr::int_type;
+    using pos_type = typename _Tr::pos_type;
+    using off_type = typename _Tr::off_type;
+    virtual ~basic_streambuf();
+    locale pubimbue(const locale &__l) { locale __o(_M_l); imbue(__l); _M_l = __l; return __o; }
+    locale getloc() const { return _M_l; }
+    basic_streambuf *pubsetbuf(_Ch *__s, streamsize __n) { return setbuf(__s, __n); }
+    pos_type pubseekoff(off_type __o, ios_base::seekdir __d, ios_base::openmode __m = ios_base::in | ios_base::out) { return seekoff(__o, __d, __m); }
+    pos_type pubseekpos(pos_type __p, ios_base::openmode __m = ios_base::in | ios_base::out) { return seekpos(__p, __m); }
+    int pubsync() { return sync(); }
+    streamsize in_avail() { return _M_g < _M_ge ? _M_ge - _M_g : showmanyc(); }
+    int_type snextc() { return _Tr::eq_int_type(sbumpc(), _Tr::eof()) ? _Tr::eof() : sgetc(); }
+    int_type sbumpc() { if (_M_g < _M_ge) return _Tr::to_int_type(*_M_g++); return uflow(); }
+    int_type sgetc() { if (_M_g < _M_ge) return _Tr::to_int_type(*_M_g); return underflow(); }
+    streamsize sgetn(_Ch *__s, streamsize __n) { return xsgetn(__s, __n); }
+    int_type sputbackc(_Ch __c) { if (_M_gb < _M_g && _Tr::eq(__c, _M_g[-1])) return _Tr::to_int_type(*--_M_g); return pbackfail(_Tr::to_int_type(__c)); }
+    int_type sungetc() { if (_M_gb < _M_g) return _Tr::to_int_type(*--_M_g); return pbackfail(); }
+    int_type sputc(_Ch __c) { if (_M_p < _M_pe) { *_M_p++ = __c; return _Tr::to_int_type(__c); } return overflow(_Tr::to_int_type(__c)); }
+    streamsize sputn(const _Ch *__s, streamsize __n) { return xsputn(__s, __n); }
+    /* for the library: what is there to be read without a call */
+    const _Ch *__next() const { return _M_g; }
+    const _Ch *__stop() const { return _M_ge; }
+    void __skip(streamsize __n) { _M_g += __n; }
+protected:
+    basic_streambuf();
+    basic_streambuf(const basic_streambuf &);
+    basic_streambuf &operator=(const basic_streambuf &);
+    void swap(basic_streambuf &);
+    _Ch *eback() const { return _M_gb; }
+    _Ch *gptr() const { return _M_g; }
+    _Ch *egptr() const { return _M_ge; }
+    void gbump(int __n) { _M_g += __n; }
+    void __gbump(streamsize __n) { _M_g += __n; }
+    void setg(_Ch *__b, _Ch *__g, _Ch *__e) { _M_gb = __b; _M_g = __g; _M_ge = __e; }
+    _Ch *pbase() const { return _M_pb; }
+    _Ch *pptr() const { return _M_p; }
+    _Ch *epptr() const { return _M_pe; }
+    void pbump(int __n) { _M_p += __n; }
+    void __pbump(streamsize __n) { _M_p += __n; }
+    void setp(_Ch *__b, _Ch *__e) { _M_pb = _M_p = __b; _M_pe = __e; }
+    virtual void imbue(const locale &);
+    virtual basic_streambuf *setbuf(_Ch *, streamsize);
+    virtual pos_type seekoff(off_type, ios_base::seekdir, ios_base::openmode = ios_base::in | ios_base::out);
+    virtual pos_type seekpos(pos_type, ios_base::openmode = ios_base::in | ios_base::out);
+    virtual int sync();
+    virtual streamsize showmanyc();
+    virtual streamsize xsgetn(_Ch *, streamsize);
+    virtual int_type underflow();
+    virtual int_type uflow();
+    virtual int_type pbackfail(int_type = _Tr::eof());
+    virtual streamsize xsputn(const _Ch *, streamsize);
+    virtual int_type overflow(int_type = _Tr::eof());
+};
+
+/* ------------------------------------------------------------------ iterators that go right to the buffer */
+template<class _Ch, class _Tr> class istreambuf_iterator {
+    mutable basic_streambuf<_Ch, _Tr> *_M_b;                    /* null: the end */
+    using _Int = typename _Tr::int_type;
+    _Int _M_look() const { if (!_M_b) return _Tr::eof(); const _Int __c = _M_b->sgetc(); if (_Tr::eq_int_type(__c, _Tr::eof())) _M_b = nullptr; return __c; }
+public:
+    using iterator_category = input_iterator_tag;
+    using value_type = _Ch;
+    using difference_type = typename _Tr::off_type;
+    using pointer = _Ch *;
+    using reference = _Ch;
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using int_type = _Int;
+    using streambuf_type = basic_streambuf<_Ch, _Tr>;
+    using istream_type = basic_istream<_Ch, _Tr>;
+    class proxy { friend class istreambuf_iterator; _Ch _M_c; basic_streambuf<_Ch, _Tr> *_M_b; proxy(_Ch __c, basic_streambuf<_Ch, _Tr> *__b) : _M_c(__c), _M_b(__b) {} public: _Ch operator*() const { return _M_c; } };
+    constexpr istreambuf_iterator() noexcept : _M_b(nullptr) {}
+    istreambuf_iterator(const istreambuf_iterator &) noexcept = default;
+    istreambuf_iterator(basic_istream<_Ch, _Tr> &__s) noexcept : _M_b(__s.rdbuf()) {}
+    istreambuf_iterator(basic_streambuf<_Ch, _Tr> *__b) noexcept : _M_b(__b) {}
+    istreambuf_iterator(const proxy &__p) noexcept : _M_b(__p._M_b) {}
+    istreambuf_iterator &operator=(const istreambuf_iterator &) noexcept = default;
+    _Ch operator*() const { return _Tr::to_char_type(_M_look()); }
+    istreambuf_iterator &operator++() { if (_M_b) _M_b->sbumpc(); return *this; }
+    proxy operator++(int) { return proxy(_Tr::to_char_type(_M_b->sbumpc()), _M_b); }
+#ifdef _CXX20
+    constexpr istreambuf_iterator(default_sentinel_t) noexcept : _M_b(nullptr) {}
+    friend bool operator==(const istreambuf_iterator &__i, default_sentinel_t) { return _Tr::eq_int_type(__i._M_look(), _Tr::eof()); }
+#endif
+    bool equal(const istreambuf_iterator &__i) const { return _Tr::eq_int_type(_M_look(), _Tr::eof()) == _Tr::eq_int_type(__i._M_look(), _Tr::eof()); }
+};
+template<class _Ch, class _Tr> bool operator==(const istreambuf_iterator<_Ch, _Tr> &__a, const istreambuf_iterator<_Ch, _Tr> &__b) { return __a.equal(__b); }
+template<class _Ch, class _Tr> bool operator!=(const istreambuf_iterator<_Ch, _Tr> &__a, const istreambuf_iterator<_Ch, _Tr> &__b) { return !__a.equal(__b); }
+
+template<class _Ch, class _Tr> class ostreambuf_iterator : public __output_iter {
+    basic_streambuf<_Ch, _Tr> *_M_b;
+    bool _M_failed;
+public:
+    using char_type = _Ch;
+    using traits_type = _Tr;
+    using streambuf_type = basic_streambuf<_Ch, _Tr>;
+    using ostream_type = basic_ostream<_Ch, _Tr>;
+    ostreambuf_iterator(basic_ostream<_Ch, _Tr> &__s) noexcept : _M_b(__s.rdbuf()), _M_failed(!_M_b) {}
+    ostreambuf_iterator(basic_streambuf<_Ch, _Tr> *__b) noexcept : _M_b(__b), _M_failed(!__b) {}
+    ostreambuf_iterator &operator=(_Ch __c) { if (!_M_failed && _Tr::eq_int_type(_M_b->sputc(__c), _Tr::eof())) _M_failed = true; return *this; }
+    ostreambuf_iterator &operator*() { return *this; }
+    ostreambuf_iterator &operator++() { return *this; }
+    ostreambuf_iterator &operator++(int) { return *this; }
+    bool failed() const noexcept { return _M_failed; }
+};
+
+}
+
+#endif

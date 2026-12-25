@@ -1,0 +1,12 @@
+# pkg/mod-nvme.pkg -- the NVMe drive module (kernel/addons/disk/nvme.c).  Not required and not default, like mod-i219: an update
+# does not put it on a computer by itself.  On the test PC the drive it drives is a Linux: it is put there on purpose, and
+# `nvmeinfo test` (which only reads) comes first.
+name     = mod-nvme
+kind     = module
+summary  = NVMe drives (module; read-only unless the write gate is opened)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core
+module   = nvme
+files    = /lib/modules/$(KABI_HASH)/nvme.ko=kernel/mod/nvme.ko

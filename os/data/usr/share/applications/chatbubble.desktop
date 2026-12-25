@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Chat
+Comment=Talk to your own language model through the chat bubble next to Start
+Exec=/usr/bin/dv-chat
+Icon=chatbubble
+Categories=Internet;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=state
+X-DeviOS-Pinned=true
+X-DeviOS-Autostart=true

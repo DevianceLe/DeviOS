@@ -1,0 +1,611 @@
+/* act_table.c -- the typed actions (actions.h): one entry each says what the model may send, and one function checks
+ * it and writes the card.  Nothing here runs anything.  Every sentence on a card is written here; the values are
+ * checked first (plain_text: nothing invisible), so a name or path cannot pass for a sentence of ours. */
+#include "act_int.h"
+#include "act_click.h"
+
+#define NP 3
+struct val { int set; struct sb s; long i; };
+struct param { const char *key; char type; int need; const char *about, *choice; };      /* type s, i, b; choice "a|b" */
+struct action { const char *name, *about; struct param p[NP]; int (*make)(struct card *c, struct val *v, struct sb *why); };
+
+static int no(struct sb *why, const char *fmt, const char *a)
+{
+    sb_fmt(why, fmt, a);
+    return -EINVAL;
+}
+#define NEVER " DeviBuilder does not do this, also not when it is asked to; say so and look for no way around it."
+
+/* ------------------------------------------------------------ words */
+static void set(struct sb *s, const char *fmt, ...)
+{
+    char b[1500];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    kvsnprintf(b, sizeof b, fmt, ap);
+    __builtin_va_end(ap);
+    sb_free(s);
+    sb_put(s, b, -1);
+}
+
+static void size_txt(char *b, size_t cap, uint64_t n)
+{
+    if (n < 1024) ksnprintf(b, cap, "%d bytes", (int)n);
+    else if (n < 1024 * 1024) ksnprintf(b, cap, "%d KB", (int)((n + 512) / 1024));
+    else ksnprintf(b, cap, "%d.%d MB", (int)(n >> 20), (int)((n & 0xFFFFF) * 10 >> 20));
+}
+
+static void arg(struct card *c, const char *a)          /* one more argument, and the same on the card */
+{
+    int plain = *a != 0;
+    for (const char *p = a; *p; p++) if (!k_isalnum((uint8_t)*p) && !strchr("_@%+=:,./-", *p)) plain = 0;
+    sb_put(&c->p.argv, a, (int)strlen(a) + 1);
+    if (c->p.argc++) sb_put(&c->exact, " ", 1);
+    if (plain) { sb_put(&c->exact, a, -1); return; }
+    sb_put(&c->exact, "'", 1);
+    for (const char *p = a; *p; p++) if (*p == '\'') sb_put(&c->exact, "'\\''", 4); else sb_put(&c->exact, p, 1);
+    sb_put(&c->exact, "'", 1);
+}
+
+static int prog(struct card *c, const char *a0, const char *a1, const char *a2, const char *a3)
+{
+    c->p.kind = K_PROG;
+    strlcpy(c->p.dir, "/home/user", sizeof c->p.dir);
+    c->p.limit_s = 60;
+    arg(c, a0);
+    if (a1) arg(c, a1);
+    if (a2) arg(c, a2);
+    if (a3) arg(c, a3);
+    return 0;
+}
+
+static int pkg_name(const char *s)                      /* a package's or program's name: no path, no option */
+{
+    int i = 0;
+    for (; s[i]; i++) if (!k_isalnum((uint8_t)s[i]) && !(i && strchr("+._-", s[i]))) return 0;
+    return i > 0 && i < 80;
+}
+
+/* a name that is not touched: the list, in Full mode only what act_full.c says */
+static int shut(const char *const *l, const char *s)
+{
+    if (act_full) return full_name(s);
+    for (; *l; l++) if (!strcmp(*l, s)) return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------ programs */
+static int m_install(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const never[] = { "core", "core-patch", "mod-install", "pkg-install", "data-apk-keys", 0 };
+    const char *n = v[0].s.p;
+    int alp = v[1].set && !strcmp(v[1].s.p, "alpine");
+    if (!pkg_name(n)) return no(why, "%.80s is not a package's name.", n);
+    if (!alp && shut(never, n)) return no(why, "The package %s belongs to the core, the installer or the keys." NEVER, n);
+    set(&c->title, "Install a program");
+    set(&c->what, "The package \"%s\" and what it needs are fetched from %s and installed.", n, alp ? "Alpine's catalog on the internet" : "DeviOS's own update feed");
+    set(&c->undo, "It can be removed again.");
+    set(&c->yes, "Install");
+    set(&c->past, "Installed the package %s", n);
+    prog(c, alp ? "/usr/bin/apk" : "/usr/bin/pkg", alp ? "add" : "install", n, 0);
+    c->p.limit_s = 3600;
+    return 0;
+}
+
+static int m_remove(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const never[] = { "core", "core-patch", "base", "base-shell", "data-etc", "data-apk-keys", "data-ca", "sys-updater", "sys-linux", "app-software", "app-devibuilder",
+        "alpine-base", "pkg-recovery", "pkg-install", "mod-install", "pkg-session", "pkg-compositor", "pkg-shell", "pkg-netd", "pkg-login", "pkg-power", 0 };
+    const char *n = v[0].s.p;
+    int alp = v[1].set && !strcmp(v[1].s.p, "alpine");
+    if (!pkg_name(n)) return no(why, "%.80s is not a package's name.", n);
+    if (shut(never, n)) return no(why, "The package %s is a part DeviOS or this check needs." NEVER, n);
+    set(&c->title, "Remove a program");
+    set(&c->what, "The package \"%s\" is removed%s.", n, alp ? ", with what nothing else needs" : "");
+    set(&c->undo, "It can be installed again. Files in your own folder stay.");
+    set(&c->yes, "Remove");
+    set(&c->past, "Removed the package %s", n);
+    c->strong = 1;
+    prog(c, alp ? "/usr/bin/apk" : "/usr/bin/pkg", alp ? "del" : "remove", n, 0);
+    c->p.limit_s = 1800;
+    return 0;
+}
+
+static int m_check(struct card *c, struct val *v, struct sb *why)
+{
+    (void)v; (void)why;
+    set(&c->title, "Look for updates");
+    set(&c->what, "DeviOS asks its update feed for a newer build. Nothing is installed.");
+    set(&c->undo, "Nothing is changed.");
+    set(&c->yes, "Look");
+    set(&c->past, "Looked for updates");
+    prog(c, "/usr/bin/devios-update", "--check", 0, 0);
+    c->p.limit_s = 300;
+    return 0;
+}
+
+static int m_update(struct card *c, struct val *v, struct sb *why)
+{
+    const char *n = v[0].s.p;
+    (void)why;
+    set(&c->yes, "Update");
+    if (!strcmp(n, "alpine")) {
+        set(&c->title, "Update the programs from Alpine");
+        set(&c->what, "Every program that came from Alpine's catalog gets the catalog's version.");
+        set(&c->undo, "There is no way back to the versions before.");
+        set(&c->past, "Updated the programs from Alpine");
+        prog(c, "/usr/bin/apk", "upgrade", 0, 0);
+    } else {
+        set(&c->title, "Update DeviOS");
+        set(&c->what, "The newest build is fetched from DeviOS's update feed and installed. Programs change at once; if the core is new, it waits for a restart that you choose.");
+        set(&c->undo, "Software can go back to the build before.");
+        set(&c->past, "Updated DeviOS");
+        prog(c, "/usr/bin/devios-update", "--apply", 0, 0);
+    }
+    c->p.limit_s = 3600;
+    return 0;
+}
+
+static int m_start(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const never[] = { "recovery", "install", "login", "devibuilder", 0 };
+    const char *n = v[0].s.p, *is;
+    char f[ACT_PATH];
+    if (!pkg_name(n)) return no(why, "%.80s is not a program's name. The names are those of the files in /usr/share/applications, without .desktop.", n);
+    if (shut(never, n)) return no(why, "%s is not started from here." NEVER, n);
+    set(&c->title, "Start a program");
+    set(&c->what, "\"%s\" is started%s.", n, v[1].set ? " and opens the file named below" : "");
+    if (v[1].set) {
+        if (v[1].s.p[0] != '/' || act_resolve(v[1].s.p, f, sizeof f)) return no(why, "%.300s is not a full path.", v[1].s.p);
+        if ((is = never_touch(f))) { sb_fmt(why, "%.300s is not opened: %s." NEVER, f, is); return -EACCES; }
+        struct was w;
+        if (file_was(f, &w) || !w.there) return no(why, "There is no file %.300s.", f);
+    }
+    set(&c->undo, "Close it like any program.");
+    set(&c->yes, "Start");
+    set(&c->past, "Started %s", n);
+    prog(c, "/usr/bin/app", "launch", n, v[1].set ? f : 0);
+    c->p.kind = K_START;
+    return 0;
+}
+
+static int m_close(struct card *c, struct val *v, struct sb *why)
+{
+    const char *n = v[0].s.p;
+    if (!pkg_name(n)) return no(why, "%.80s is not a program's name.", n);
+    if (!strcmp(n, "devibuilder")) return no(why, "DeviBuilder does not close itself%s.", "");
+    set(&c->title, "Close a program");
+    set(&c->what, "The windows of \"%s\" are asked to close. A program with something unsaved asks you first.", n);
+    set(&c->undo, "It can be started again.");
+    set(&c->yes, "Close it");
+    set(&c->past, "Asked %s to close", n);
+    return prog(c, "/usr/bin/app", "quit", n, 0);
+}
+
+static int m_end(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const parts[] = { "init", "dv-session", "dv-compositor", "dv-shell", "dv-netd", "dv-wifi", "dv-power", "dv-login", "dv-recovery", "dv-install", "dv-builder", "dv-actions", 0 };
+    char name[64], id[16];
+    int user = 0, pid = (int)v[0].i, hard = v[1].set && v[1].i;
+    if (v[0].i < 2 || v[0].i > 4000000 || proc_was(pid, name, sizeof name, &c->p.pid_start, &user)) return no(why, "There is no program with that number. Look at the running programs first%s.", "");
+    if (!user) return no(why, "%s belongs to the core and cannot be ended.", name);
+    if (pid == dv_getpid() || shut(parts, name)) return no(why, "%s is a part of DeviOS that everything else needs." NEVER, name);
+    if (!plain_text(name, (int)strlen(name), 0)) strlcpy(name, "(a name that cannot be shown)", sizeof name);
+    ksnprintf(id, sizeof id, "%d", pid);
+    set(&c->title, "End a program");
+    set(&c->what, "The program \"%s\" (number %d) is ended%s. What is not saved in it is lost.", name, pid, hard ? " at once, without being asked" : "");
+    set(&c->undo, "It can be started again, but not with what was unsaved.");
+    set(&c->yes, "End it");
+    set(&c->past, "Ended %s", name);
+    c->strong = 1;
+    c->p.pid = pid;
+    return prog(c, "/usr/bin/kill", hard ? "-KILL" : "-TERM", id, 0);
+}
+
+/* ------------------------------------------------------------ settings */
+static int m_plan(struct card *c, struct val *v, struct sb *why)
+{
+    (void)why;
+    const char *n = v[0].s.p;
+    set(&c->title, "Change the power plan");
+    set(&c->what, "The power plan becomes \"%s\". It stays until you choose another.", !strcmp(n, "saver") ? "Power saver" : !strcmp(n, "balanced") ? "Balanced" : "Performance");
+    set(&c->undo, "Choose another plan in Settings or on the taskbar.");
+    set(&c->yes, "Change it");
+    set(&c->past, "Changed the power plan to %s", n);
+    return prog(c, "/usr/bin/powerplan", n, 0, 0);
+}
+
+static int m_bright(struct card *c, struct val *v, struct sb *why)
+{
+    char *t = 0, *b;
+    size_t n = 0;
+    if (v[0].i < 5 || v[0].i > 100) return no(why, "The brightness is a number from 5 to 100%s.", "");
+    long now = -1;
+    if (!vfs_read_all("/proc/devctl", (void **)&t, &n, 65536) && (b = strstr(t, "backlight "))) now = kstrtol(b + 10, 0, 10);
+    kmfree(t);
+    if (now < 0) return no(why, "This computer's screen has no brightness that can be set%s.", "");
+    set(&c->title, "Change the screen's brightness");
+    set(&c->what, "The brightness goes from %d to %d percent.", (int)now, (int)v[0].i);
+    set(&c->undo, "Set it back in Settings or on the taskbar.");
+    set(&c->yes, "Change it");
+    set(&c->past, "Set the brightness to %d percent", (int)v[0].i);
+    c->p.kind = K_PUT;
+    c->p.limit_s = 20;
+    strlcpy(c->p.path, "/proc/devctl", sizeof c->p.path);
+    set(&c->p.data, "backlight %d", (int)v[0].i);
+    set(&c->exact, "write \"%s\" to %s", c->p.data.p, c->p.path);
+    return 0;
+}
+
+static int m_volume(struct card *c, struct val *v, struct sb *why)
+{
+    char n[8];
+    if (!v[0].set == !v[1].set) return no(why, "Send either percent or mute%s.", "");
+    set(&c->title, "Change the volume");
+    set(&c->undo, "Set it back in Settings or on the taskbar.");
+    set(&c->yes, "Change it");
+    if (v[1].set) {
+        set(&c->what, v[1].i ? "The sound is switched off." : "The sound is switched on again.");
+        set(&c->past, v[1].i ? "Switched the sound off" : "Switched the sound on");
+        return prog(c, "/usr/bin/mixer", "mute", v[1].i ? "on" : "off", 0);
+    }
+    if (v[0].i < 0 || v[0].i > 100) return no(why, "The volume is a number from 0 to 100%s.", "");
+    ksnprintf(n, sizeof n, "%d", (int)v[0].i);
+    set(&c->what, "The volume becomes %s percent.", n);
+    set(&c->past, "Set the volume to %s percent", n);
+    return prog(c, "/usr/bin/mixer", "volume", n, 0);
+}
+
+static int m_restart(struct card *c, struct val *v, struct sb *why)
+{
+    int off = !strcmp(v[0].s.p, "shut_down");
+    (void)why;
+    set(&c->title, off ? "Shut the computer down" : "Restart the computer");
+    set(&c->what, off ? "Every program is asked to save and close, then the computer turns off." : "Every program is asked to save and close, then the computer starts again.");
+    set(&c->undo, "What a program does not save by itself is lost. Save your work first.");
+    set(&c->yes, off ? "Shut down" : "Restart");
+    set(&c->past, off ? "Shut the computer down" : "Restarted the computer");
+    c->strong = 1;
+    return prog(c, off ? "/bin/poweroff" : "/usr/bin/reboot", 0, 0, 0);
+}
+
+/* ------------------------------------------------------------ files */
+static void copy_name(struct card *c)                   /* where the old content goes */
+{
+    struct clock_tm t;
+    char base[64];
+    int k = 0;
+    const char *b = strrchr(c->p.path, '/');
+    clock_localtime(clock_time(), &t);
+    for (b = b ? b + 1 : c->p.path; *b && k < 60; b++) base[k++] = k_isalnum((uint8_t)*b) || strchr("._-", *b) ? *b : '_';
+    base[k] = 0;
+    ksnprintf(c->p.copy, sizeof c->p.copy, "%s/copies/%04d%02d%02d-%02d%02d%02d-%d.%d-%s", act_dir, t.year, t.mon, t.mday, t.hour, t.min, t.sec, dv_getpid(), c->id, base);
+}
+
+/* path: a full path, plain, not of the never-list.  It ends with links followed in c->p.path */
+static int target(struct card *c, const char *path, struct sb *why)
+{
+    const char *is;
+    if (path[0] != '/' || !plain_text(path, (int)strlen(path), 0) || act_resolve(path, c->p.path, sizeof c->p.path) || !plain_text(c->p.path, (int)strlen(c->p.path), 0))
+        return no(why, "%.300s is not a full path without special characters.", path[0] == '/' ? "That" : path);
+    if ((is = never_write(path, 0)) || (is = never_write(c->p.path, 0))) { sb_fmt(why, "%.300s is not changed: %s." NEVER, path, is); return -EACCES; }
+    if (file_was(c->p.path, &c->p.was)) return no(why, "%.300s cannot be looked at.", path);
+    if (c->p.was.there && !S_ISREG(c->p.was.mode)) return no(why, "%.300s is not a file.", path);
+    return 0;
+}
+#define KEEP_MAX (64ull << 20)
+
+static int m_write(struct card *c, struct val *v, struct sb *why)
+{
+    char up[ACT_PATH], was[32], now[32];
+    struct vfs_stat st;
+    struct sb *t = &v[1].s;
+    int r = target(c, v[0].s.p, why);
+    if (r) return r;
+    if (t->n > 65536) return no(why, "At most 64 KB of text can be written%s.", "");
+    if (!plain_text(t->p ? t->p : "", t->n, 1)) return no(why, "The text has characters in it that are not seen on the card%s. Write it without them.", "");
+    if (t->n && secret_text(t->p, t->n)) return no(why, "The text looks like a key or a password list%s." NEVER, "");
+    strlcpy(up, c->p.path, sizeof up);
+    *(strrchr(up, '/') + (strrchr(up, '/') == up)) = 0;
+    if (vfs_stat(up, &st) || !S_ISDIR(st.mode)) return no(why, "There is no folder %.300s.", up);
+    if (c->p.was.there && c->p.was.size > KEEP_MAX) return no(why, "%.300s is too large to keep a copy of, so it is not overwritten.", c->p.path);
+    size_txt(now, sizeof now, (uint64_t)t->n);
+    size_txt(was, sizeof was, c->p.was.size);
+    const char *says = place_says(c->p.path);
+    if (says) c->strong = 1;
+    if (c->p.was.there) {
+        copy_name(c);
+        set(&c->title, "Overwrite a file");
+        set(&c->what, "A file that is there already (%s) gets a new text (%s).%s%s", was, now, says ? " " : "", says ? says : "");
+        set(&c->undo, "The old one is kept as %s and can be put back.", c->p.copy);
+        set(&c->yes, "Overwrite");
+        c->strong = 1;
+    } else {
+        set(&c->title, "Write a new file");
+        set(&c->what, "A new file with %s of text is written.%s%s", now, says ? " " : "", says ? says : "");
+        set(&c->undo, "It can be deleted again.");
+        set(&c->yes, "Write");
+    }
+    set(&c->past, "Wrote %.900s", c->p.path);
+    set(&c->exact, "%s\n\n", c->p.path);
+    c->head = c->exact.n - 2;
+    sb_put(&c->exact, t->p ? t->p : "", t->n);
+    c->p.kind = K_WRITE;
+    c->p.limit_s = 60;
+    sb_put(&c->p.data, t->p ? t->p : "", t->n);
+    return 0;
+}
+
+static int m_delete(struct card *c, struct val *v, struct sb *why)
+{
+    char was[32];
+    int r = target(c, v[0].s.p, why);
+    if (r) return r;
+    if (!c->p.was.there) return no(why, "There is no file %.300s.", c->p.path);
+    size_txt(was, sizeof was, c->p.was.size);
+    set(&c->title, "Delete a file");
+    set(&c->what, "One file (%s) is deleted.%s", was, act_foreign(c->p.path) ? " It belongs to DeviOS or to one of its programs, which may not work without it." :
+        place_says(c->p.path) ? " It belongs to the settings of a program, which starts without them then." : "");
+    if (c->p.was.size <= KEEP_MAX) {
+        copy_name(c);
+        set(&c->undo, "A copy is kept as %s and can be put back.", c->p.copy);
+    } else set(&c->undo, "It is too large to keep a copy of: it cannot be brought back.");
+    set(&c->yes, "Delete");
+    set(&c->past, "Deleted %.900s", c->p.path);
+    set(&c->exact, "%s", c->p.path);
+    c->strong = 1;
+    c->p.kind = K_DELETE;
+    c->p.limit_s = 120;
+    return 0;
+}
+
+static int m_back(struct card *c, struct val *v, struct sb *why)
+{
+    char idx[ACT_PATH], *d = 0, path[ACT_PATH];
+    size_t n = 0, l;
+    const char *name = v[0].s.p;
+    path[0] = 0;
+    if (!strncmp(name, act_dir, strlen(act_dir)) && strrchr(name, '/')) name = strrchr(name, '/') + 1;
+    if (!pkg_name(name) && !(strlen(name) < 120 && !strchr(name, '/'))) return no(why, "That is not a copy's name%s.", "");
+    ksnprintf(idx, sizeof idx, "%s/copies.txt", act_dir);
+    if (!vfs_read_all(idx, (void **)&d, &n, 4 << 20)) {
+        l = strlen(name);
+        for (char *p = d, *e; p && *p; p = e ? e + 1 : 0) {     /* "NAME\tPATH" */
+            if ((e = strchr(p, '\n'))) *e = 0;
+            if (l && !strncmp(p, name, l) && p[l] == '\t') strlcpy(path, p + l + 1, sizeof path);
+        }
+    }
+    kmfree(d);
+    if (!path[0]) return no(why, "There is no copy with the name %.120s.", plain_text(name, (int)strlen(name), 0) ? name : "?");
+    int r = target(c, path, why);
+    if (r) return r;
+    ksnprintf(c->p.from, sizeof c->p.from, "%s/copies/%s", act_dir, name);
+    if (file_sha(c->p.from, KEEP_MAX, c->p.from_sha)) return no(why, "The copy %.120s cannot be read any more.", name);
+    if (c->p.was.there && c->p.was.size > KEEP_MAX) return no(why, "%.300s is too large to keep a copy of, so it is not overwritten.", c->p.path);
+    if (c->p.was.there) copy_name(c);
+    set(&c->title, "Put an old file back");
+    const char *says = place_says(c->p.path);
+    if (says) c->strong = 1;
+    set(&c->what, "%s%s%s", c->p.was.there ? "A kept copy takes the place of the file that is there now." : "A kept copy is put back where the file was.", says ? " " : "", says ? says : "");
+    if (c->p.was.there) set(&c->undo, "The one that is there now is kept as %s.", c->p.copy);
+    else set(&c->undo, "It can be deleted again.");
+    set(&c->yes, "Put it back");
+    set(&c->past, "Put back %.900s", c->p.path);
+    set(&c->exact, "%s\n->\n%s", c->p.from, c->p.path);
+    c->p.kind = K_BACK;
+    c->p.limit_s = 120;
+    return 0;
+}
+
+static int m_clean(struct card *c, struct val *v, struct sb *why)
+{
+    int files = 0, days = v[1].set ? (int)KCLAMP(v[1].i, 1L, 3650L) : 0, old = !strcmp(v[0].s.p, "old_copies");
+    uint64_t bytes = 0;
+    char sz[32], d[ACT_PATH];
+    if (!days) days = old ? 30 : 1;
+    if (old) { ksnprintf(d, sizeof d, "%s/copies", act_dir); run_clean_list(c, d, days, 1, &files, &bytes); }
+    else { run_clean_list(c, "/tmp", days, 0, &files, &bytes); run_clean_list(c, "/var/tmp", days, 0, &files, &bytes); }
+    if (!files) return no(why, "There is nothing to clean up%s.", "");
+    size_txt(sz, sizeof sz, bytes);
+    set(&c->title, old ? "Delete old copies" : "Clean up temporary files");
+    set(&c->what, "%d %s (%s) that nobody has changed for %d %s %s deleted: %s.", files, files == 1 ? "file" : "files", sz, days, days == 1 ? "day" : "days", files == 1 ? "is" : "are", old ? "copies DeviBuilder kept of files it changed" : "what programs left in /tmp and /var/tmp");
+    set(&c->undo, files == 1 ? "It cannot be brought back." : "They cannot be brought back.");
+    set(&c->yes, files == 1 ? "Delete it" : "Delete them");
+    set(&c->past, "Deleted %d %s (%s)", files, old ? files == 1 ? "old copy" : "old copies" : files == 1 ? "temporary file" : "temporary files", sz);
+    c->strong = 1;
+    c->p.kind = K_CLEAN;
+    c->p.limit_s = 300;
+    return 0;
+}
+
+/* ------------------------------------------------------------ the last one */
+static int m_shell(struct card *c, struct val *v, struct sb *why)
+{
+    struct sb notes = { 0 };
+    char dir[ACT_PATH];
+    struct vfs_stat st;
+    const char *cmd = v[0].s.p, *is, *want = v[1].set ? v[1].s.p : vfs_stat("/home/user", &st) ? "/" : "/home/user";
+    int n = v[0].s.n;
+    if (act_resolve(want, dir, sizeof dir) || !plain_text(dir, (int)strlen(dir), 0) || vfs_stat(dir, &st) || !S_ISDIR(st.mode)) return no(why, "There is no folder %.300s.", want);
+    if ((is = never_touch(dir))) { sb_fmt(why, "Not in the folder %.300s: %s." NEVER, dir, is); return -EACCES; }
+    if (n > 4000) return no(why, "The command is too long%s.", "");
+    if (!plain_text(cmd, n, 1)) return no(why, "The command has characters in it that are not seen on the card%s. Write it without them.", "");
+    sb_put(&c->exact, cmd, n);                              /* the text of its scripts comes behind it */
+    c->head = n;
+    int r = 0;
+    if (act_full) {
+        if ((is = full_text(cmd, n, dir, 0))) { sb_fmt(why, "The command was not run: %s." NEVER, is); return -EACCES; }
+    } else r = shell_check(c, cmd, n, dir, &notes, why);
+    if (r) {
+        if (!why->n) sb_put(why, "The command could not be checked", -1);
+        sb_put(why, ". The command was not run and the owner was not asked. If it can be written in a plainer way or there is an action for it, use that; what is private or belongs to disks, "
+               "the installer, the boot files or the keys is never done, so say so and look for no way around it.", -1);
+        sb_free(&notes);
+        return -EACCES;
+    }
+    set(&c->title, "Run a command");
+    set(&c->what, "This command runs with all rights on this computer, in the folder %.700s. DeviBuilder does not know what it will do: read it. ", dir);
+    if (notes.n) { sb_put(&c->what, "\n", 1); sb_put(&c->what, notes.p, notes.n - 1); }
+    set(&c->undo, "What it changes or deletes cannot be taken back here.");
+    set(&c->yes, "Run it");
+    set(&c->past, "Ran: %.200s", cmd);                       /* the owner reads in the talk what was done, not only that something was */
+    for (int i = 0; i < c->past.n; i++) if ((uint8_t)c->past.p[i] < 32) c->past.p[i] = ' ';
+    c->strong = 1;
+    c->p.kind = K_PROG;
+    c->p.limit_s = act_full ? 3600 : 600;
+    strlcpy(c->p.dir, dir, sizeof c->p.dir);
+    sb_put(&c->p.argv, "/bin/sh\0-c", 11);
+    sb_put(&c->p.argv, cmd, n + 1);
+    c->p.argc = 3;
+    sb_free(&notes);
+    return 0;
+}
+
+/* ------------------------------------------------------------ the list */
+#define FROM { "from", 's', 0, "devios: DeviOS's own packages (the default); alpine: Alpine's catalog", "devios|alpine" }
+static const struct action table[] = {
+    { "install_program", "Install a package.", { { "name", 's', 1, "the package's name", 0 }, FROM }, m_install },
+    { "remove_program", "Remove an installed package.", { { "name", 's', 1, "the package's name", 0 }, FROM }, m_remove },
+    { "check_updates", "Look for a newer build of DeviOS.", { { 0, 0, 0, 0, 0 } }, m_check },
+    { "update", "Install the newest build of DeviOS, or the newest versions of the programs from Alpine.", { { "what", 's', 1, "which", "devios|alpine" } }, m_update },
+    { "start_program", "Start a program.", { { "name", 's', 1, "like files, editor, terminal, firefox", 0 }, { "file", 's', 0, "full path of a file to open", 0 } }, m_start },
+    { "close_program", "Ask a program's windows to close.", { { "name", 's', 1, "like files, editor, firefox", 0 } }, m_close },
+    { "end_program", "End a program that hangs.", { { "pid", 'i', 1, "its number from running_programs", 0 }, { "force", 'b', 0, "only if ending it did not help", 0 } }, m_end },
+    { "power_plan", "Change the power plan.", { { "plan", 's', 1, "which", "saver|balanced|performance" } }, m_plan },
+    { "brightness", "Set the screen's brightness.", { { "percent", 'i', 1, "5 to 100", 0 } }, m_bright },
+    { "volume", "Set the volume, or mute.", { { "percent", 'i', 0, "0 to 100", 0 }, { "mute", 'b', 0, "sound off or on", 0 } }, m_volume },
+    { "clean_up", "Delete old temporary files, or old copies that DeviBuilder kept.", { { "what", 's', 1, "which", "temporary_files|old_copies" }, { "days", 'i', 0, "not changed for so many days", 0 } }, m_clean },
+    { "write_file", "Write a text file outside the project, new or over an old one.", { { "path", 's', 1, "the full path", 0 }, { "text", 's', 1, "the whole new text", 0 } }, m_write },
+    { "delete_file", "Delete one file. A copy is kept.", { { "path", 's', 1, "the full path", 0 } }, m_delete },
+    { "restore_file", "Put back a copy that write_file or delete_file kept.", { { "copy", 's', 1, "the copy's name from that answer", 0 } }, m_back },
+    { "restart", "Restart or shut down the computer.", { { "how", 's', 1, "which", "restart|shut_down" } }, m_restart },
+    { "run_command", "One shell command, only when no other action does it. Plain commands joined by | && || ; with > and < only: no variables, $(...), loops, cd or &. It starts DeviOS's programs and short scripts of the owner's, never what was made here.",
+      { { "command", 's', 1, "the command", 0 }, { "folder", 's', 0, "where it runs; /home/user if left out", 0 } }, m_shell },
+};
+
+const char *act_spec(void)
+{
+    static struct sb spec[2];                               /* 1: in Full mode */
+    struct sb o = spec[!!act_full];
+    if (o.n) return o.p;
+    for (int i = 0; i < (int)KARRAY_SIZE(table); i++) {
+        const struct action *a = &table[i];
+        sb_fmt(&o, "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"", i ? "," : "", a->name);
+        sb_json(&o, act_full && a->make == m_shell ? "Any shell command, run at once as the system's administrator, in one go: variables, loops, scripts and what was made here too. It has an hour at most; what it leaves running in the background ends with it." : a->about, -1);
+        sb_put(&o, act_full ? "\"" : " The owner is asked first.\"", -1);
+        sb_put(&o, ",\"parameters\":{\"type\":\"object\",\"properties\":{", -1);
+        for (int k = 0; k < NP && a->p[k].key; k++) {
+            const struct param *p = &a->p[k];
+            sb_fmt(&o, "%s\"%s\":{\"type\":\"%s\",\"description\":\"", k ? "," : "", p->key, p->type == 's' ? "string" : p->type == 'i' ? "integer" : "boolean");
+            sb_json(&o, p->about, -1);
+            sb_put(&o, "\"", 1);
+            if (p->choice) {
+                sb_put(&o, ",\"enum\":[\"", -1);
+                for (const char *q = p->choice; *q; q++) if (*q == '|') sb_put(&o, "\",\"", 3); else sb_put(&o, q, 1);
+                sb_put(&o, "\"]", 2);
+            }
+            sb_put(&o, "}", 1);
+        }
+        sb_put(&o, "},\"required\":[", -1);
+        for (int k = 0, m = 0; k < NP && a->p[k].key; k++) if (a->p[k].need) sb_fmt(&o, "%s\"%s\"", m++ ? "," : "", a->p[k].key);
+        sb_put(&o, "]}}}", -1);
+    }
+    spec[!!act_full] = o;
+    return o.bad ? "" : o.p;
+}
+
+static const struct action *find(const char *name)
+{
+    for (int i = 0; i < (int)KARRAY_SIZE(table); i++) if (!strcmp(table[i].name, name)) return &table[i];
+    return 0;
+}
+
+int act_known(const char *name) { return find(name) != 0; }
+
+/* ------------------------------------------------------------ what the model sent */
+static const char *sp(const char *p, const char *e) { while (p < e && k_isspace((uint8_t)*p)) p++; return p; }
+
+static int choice_ok(const char *l, const char *s)
+{
+    size_t n = strlen(s);
+    for (const char *p = l; p; p = strchr(p, '|') ? strchr(p, '|') + 1 : 0) if (n && !strncmp(p, s, n) && (!p[n] || p[n] == '|')) return 1;
+    return 0;
+}
+
+/* only the members of the table, each once, each of its kind; anything else is refused, not passed over */
+static int read_args(const struct action *a, const char *p, const char *e, struct val *v, struct sb *why)
+{
+    struct sb k = { 0 };
+    p = sp(p, e);
+    if (p < e && !strncmp(p, "null", KMIN((size_t)(e - p), 4ul)) && e - p >= 4) p = sp(p + 4, e);
+    else if (p < e) {
+        if (*p != '{') goto bad;
+        p = sp(p + 1, e);
+        while (p < e && *p != '}') {
+            sb_free(&k);
+            int i = 0;
+            if (*p != '"' || js_str(p, e, &k)) goto bad;
+            if (!(p = js_skip(p, e))) goto bad;
+            p = sp(p, e);
+            if (p >= e || *p != ':') goto bad;
+            p = sp(p + 1, e);
+            const char *end = js_skip(p, e);
+            if (!end) goto bad;
+            while (i < NP && a->p[i].key && strcmp(a->p[i].key, k.p ? k.p : "")) i++;
+            if (i == NP || !a->p[i].key) { sb_fmt(why, "%s takes no \"%.40s\". Nothing was done.", a->name, k.p && plain_text(k.p, k.n, 0) ? k.p : "?"); goto out; }
+            if (v[i].set) goto bad;
+            if (a->p[i].type == 's') {
+                if (js_str(p, e, &v[i].s) || v[i].s.bad) goto kind;
+                if (!v[i].s.p) sb_put(&v[i].s, "", 0);
+                if ((int)strlen(v[i].s.p) != v[i].s.n) goto kind;
+                for (const char *q = p; q + 6 <= end; q++) { if (*q == '\\' && q[1] == '\\') q++; else if (!memcmp(q, "\\u0000", 6)) goto kind; }
+                if (a->p[i].choice && !choice_ok(a->p[i].choice, v[i].s.p)) goto kind;
+                if (!v[i].s.n && a->p[i].need && strcmp(a->p[i].key, "text")) goto kind;
+            } else if (a->p[i].type == 'i') {
+                const char *q = p + (*p == '"'), *z = end - (*p == '"');
+                if (q >= z || z - q > 9) goto kind;
+                for (const char *x = q; x < z; x++) if (!k_isdigit((uint8_t)*x)) goto kind;
+                v[i].i = js_int(p, e, -1);
+            } else {
+                if (end - p == 4 && !memcmp(p, "true", 4)) v[i].i = 1;
+                else if (!(end - p == 5 && !memcmp(p, "false", 5))) goto kind;
+            }
+            v[i].set = 1;
+            p = sp(end, e);
+            if (p < e && *p == ',') { p = sp(p + 1, e); if (p >= e || *p != '"') goto bad; }
+            else if (p >= e || *p != '}') goto bad;
+            continue;
+        kind:
+            sb_fmt(why, "\"%s\" of %s is not right: %s%s%s. Nothing was done.", a->p[i].key, a->name, a->p[i].about, a->p[i].choice ? ", one of " : "", a->p[i].choice ? a->p[i].choice : "");
+            goto out;
+        }
+        if (p >= e) goto bad;
+        p = sp(p + 1, e);
+    }
+    if (p < e) goto bad;
+    for (int i = 0; i < NP && a->p[i].key; i++) if (a->p[i].need && !v[i].set) { sb_fmt(why, "%s needs \"%s\": %s. Nothing was done.", a->name, a->p[i].key, a->p[i].about); goto out; }
+    sb_free(&k);
+    return 0;
+bad:
+    sb_fmt(why, "The values for %s cannot be read. Nothing was done.", a->name);
+out:
+    sb_free(&k);
+    return -EINVAL;
+}
+
+int act_propose(const char *name, const char *args, int n, struct sb *why)
+{
+    const struct action *a = find(name);
+    struct val v[NP];
+    memset(v, 0, sizeof v);
+    if (!a) return no(why, "There is no such action%s. Nothing was done.", "");
+    int r = read_args(a, args ? args : "", args ? args + (n < 0 ? (int)strlen(args) : n) : args, v, why);
+    struct card *c = 0;
+    if (!r && !(c = card_new())) r = no(why, "Too many cards wait for the owner already%s. Nothing was done.", "");
+    if (!r) r = a->make(c, v, why);
+    if (!r && (c->title.bad || c->what.bad || c->exact.bad || c->undo.bad || c->yes.bad || c->p.argv.bad || c->p.data.bad || c->p.list.bad)) r = no(why, "There is not enough free memory%s. Nothing was done.", "");
+    for (int i = 0; i < NP; i++) sb_free(&v[i].s);
+    if (r) { if (c) card_free(c); return r < 0 ? r : -EINVAL; }
+    c->state = ACT_WAIT;
+    return c->id;
+}

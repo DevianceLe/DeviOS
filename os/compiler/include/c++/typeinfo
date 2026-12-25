@@ -1,0 +1,48 @@
+/* <typeinfo> -- what typeid gives (DeviOS's C++ library)
+ * The objects are made by the compiler: a vtable pointer (the classes of namespace __cxxabiv1 in the
+ * runtime), then the name.  A name with a * in front is only equal to itself (types without linkage). */
+#ifndef _CXX_TYPEINFO
+#define _CXX_TYPEINFO
+
+#include <cxx/exc.h>
+
+namespace std {
+
+class type_info {
+protected:
+    const char *__name;
+    explicit type_info(const char *__n) : __name(__n) {}
+    static bool __same_name(const char *, const char *) noexcept;
+    static size_t __hash_name(const char *) noexcept;
+public:
+    virtual ~type_info();
+    type_info(const type_info &) = delete;
+    type_info &operator=(const type_info &) = delete;
+    const char *name() const noexcept { return __name[0] == '*' ? __name + 1 : __name; }
+    bool before(const type_info &__t) const noexcept;
+    bool operator==(const type_info &__t) const noexcept { return __name == __t.__name || __same_name(__name, __t.__name); }
+#ifndef _CXX_SPACESHIP
+    bool operator!=(const type_info &__t) const noexcept { return !(*this == __t); }
+#endif
+    size_t hash_code() const noexcept { return __hash_name(name()); }
+
+    /* for the runtime: can an exception of type *__thrown be caught by a handler of this type?  __obj is
+     * moved to the part the handler gets; __outer: how many pointers around, and were they all const? */
+    virtual bool __catches(const type_info *__thrown, void **__obj, unsigned __outer) const;
+    virtual int __kind() const noexcept;                 /* 0 plain, 1 pointer, 2 function, 3 class, 4 member pointer */
+};
+
+class bad_cast : public exception {
+public:
+    ~bad_cast() noexcept override;
+    const char *what() const noexcept override;
+};
+class bad_typeid : public exception {
+public:
+    ~bad_typeid() noexcept override;
+    const char *what() const noexcept override;
+};
+
+}
+
+#endif

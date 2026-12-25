@@ -1,0 +1,9 @@
+#!/bin/sh
+# prism: Prism Launcher with DeviOS's settings.  They are written once, before its first start; what the
+# owner changes in the launcher afterwards stays.
+d="${XDG_DATA_HOME:-$HOME/.local/share}/PrismLauncher"
+if [ ! -e "$d/prismlauncher.cfg" ]; then
+    mkdir -p "$d" && cp /usr/share/PrismLauncher/devios.cfg "$d/prismlauncher.cfg"
+fi
+export PATH="/usr/share/PrismLauncher/bin:$PATH"
+exec /usr/bin/prismlauncher "$@"

@@ -1,0 +1,16 @@
+# pkg/pkg-session.pkg -- dv-session, the session manager as a ring-3 program
+# (build.dv's step `session` makes build/apps/dv-session): app launches by manifest, restarts in
+# place on an update, crash recovery and the crash-loop offer, the session record and its restore,
+# the boot jobs and browser.open=; also the `app`, `dv-open` and `xdg-open` commands.  The kernel
+# starts it at boot and again when it ends; without it apps still start, with no restarts in place.
+name     = pkg-session
+kind     = program
+summary  = The session manager: app launches, restarts after updates and crashes, saving the open apps
+section  = System
+required = 1
+default  = 1
+depends  = core
+files    = /usr/bin/dv-session=build/apps/dv-session \
+           /usr/bin/app=build/session/bin/app \
+           /usr/bin/dv-open=build/session/bin/dv-open \
+           /usr/bin/xdg-open=build/session/bin/xdg-open

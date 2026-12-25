@@ -1,0 +1,103 @@
+# ports/python/python.dv -- DeviOS: CPython 3.15.3, built by the OS
+# against its musl and zlib (included by ports/ports.dv after them).
+#
+# No configure and no makesetup: ports/python/pyconfig.h and config.c are written
+# for the OS, the file lists are python-lists.dv
+# (ports/python/gen-dv.py).  The build is CPython's own Makefile in dvmake terms:
+#   the core and the built-in modules -> _freeze_module (the core with getpath_noop)
+#   -> the frozen modules (importlib's bootstrap, os, site, ... and getpath.py as C
+#   headers) -> python3.  Result: /usr/bin/python3 and /usr/lib/python3.15/ (the
+#   standard library and the part of the test suite python-lists.dv names).
+PY_V = 3.15.3
+PY_VER = 3.15
+PY_SHA = 56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8
+PY_TXZ = $(PORTS_DL)/Python-$(PY_V).tar.xz
+PY_SRC = build/ports/Python-$(PY_V)
+PY_LIBDIR = $(PORT_ROOT)/usr/lib/python$(PY_VER)
+include ports/python/python-lists.dv
+
+# from inside $(PY_SRC); objects go to ../py-obj/<path with _ for />.o
+PY_BASE = $(PORT_CFLAGS) -std=c11 -DNDEBUG -I./Include/internal -I. -I./Include $(PORT_SYSINC)
+PY_CORE_CFLAGS = $(PY_BASE) -DPy_BUILD_CORE
+PY_MOD_CFLAGS = $(PY_BASE) -DPy_BUILD_CORE_BUILTIN
+PY_HACL_CFLAGS = -I./Modules/_hacl -I./Modules/_hacl/include -D_BSD_SOURCE -D_DEFAULT_SOURCE $(PY_MOD_CFLAGS)
+PY_LIB_OBJS = $(addprefix ../py-obj/,$(subst /,_,$(PY_CORE_C:.c=.o) $(PY_MOD_C:.c=.o) $(PY_HACLMOD_C:.c=.o) \
+    $(PY_ZLIBMOD_C:.c=.o) $(PY_HACL_C:.c=.o))) \
+    ../py-obj/Modules_config.o ../py-obj/Modules_getbuildinfo.o ../py-obj/Python_sysmodule.o \
+    ../py-obj/Python_getplatform.o
+# threads get 4 MiB of stack (musl gives 128 KiB; -O0 frames are big): PT_GNU_STACK via ld
+PY_LDFLAGS = -z stack-size=0x400000
+PY_LINK_LIBS = $(ROOT)/$(PORT_ROOT)/usr/lib/libz.a $(PORT_LIBC) $(PORT_CRTN)
+
+step python
+ifeq ($(wildcard $(PY_TXZ)),)
+echo python: $(PY_TXZ) is not there: skipped
+else
+need $(PORT_DVTAR) $(PORT_CC) $(PORT_LD)
+mkdir build/ports build/ports/py-obj
+for t in $(PY_TXZ)
+    uptodate build/ports/python.stamp $(t)
+    run $(PORT_DVTAR) -x -f $(t) --sha256 $(PY_SHA) -C build/ports
+    write build/ports/python.stamp python $(PY_V) unpacked
+end
+cp ports/python/pyconfig.h $(PY_SRC)/pyconfig.h
+cp ports/python/config.c $(PY_SRC)/Modules/config.c
+mkdir $(PY_SRC)/Python/frozen_modules
+cd $(PY_SRC)
+# the core and the built-in modules
+for f in $(PY_CORE_C)
+    uptodate ../py-obj/$(subst /,_,$(f:.c=.o)) $(f) pyconfig.h ../python.stamp
+    run $(PORT_CC) $(PY_CORE_CFLAGS) -c $(f) -o ../py-obj/$(subst /,_,$(f:.c=.o))
+end
+for f in $(PY_MOD_C) $(PY_ZLIBMOD_C)
+    uptodate ../py-obj/$(subst /,_,$(f:.c=.o)) $(f) pyconfig.h ../python.stamp
+    run $(PORT_CC) $(PY_MOD_CFLAGS) -c $(f) -o ../py-obj/$(subst /,_,$(f:.c=.o))
+end
+for f in $(PY_HACLMOD_C) $(PY_HACL_C)
+    uptodate ../py-obj/$(subst /,_,$(f:.c=.o)) $(f) pyconfig.h ../python.stamp
+    run $(PORT_CC) $(PY_HACL_CFLAGS) -c $(f) -o ../py-obj/$(subst /,_,$(f:.c=.o))
+end
+run $(PORT_CC) $(PY_CORE_CFLAGS) -c Modules/config.c -o ../py-obj/Modules_config.o
+run $(PORT_CC) $(PY_CORE_CFLAGS) -DGITVERSION="" -DGITTAG="" -DGITBRANCH="" -c Modules/getbuildinfo.c -o ../py-obj/Modules_getbuildinfo.o
+run $(PORT_CC) $(PY_CORE_CFLAGS) -DABIFLAGS="" -DMULTIARCH="x86_64-linux-musl" -c Python/sysmodule.c -o ../py-obj/Python_sysmodule.o
+run $(PORT_CC) $(PY_CORE_CFLAGS) -DPLATFORM="linux" -c Python/getplatform.c -o ../py-obj/Python_getplatform.o
+# _freeze_module: the core without the frozen modules, getpath_noop for getpath
+run $(PORT_CC) $(PY_CORE_CFLAGS) -c Programs/_freeze_module.c -o ../py-obj/Programs__freeze_module.o
+run $(PORT_CC) $(PY_CORE_CFLAGS) -c Modules/getpath_noop.c -o ../py-obj/Modules_getpath_noop.o
+run $(PORT_LD) -static $(PY_LDFLAGS) $(PORT_CRT1) ../py-obj/Programs__freeze_module.o ../py-obj/Modules_getpath_noop.o $(PY_LIB_OBJS) $(PY_LINK_LIBS) -o ../py-obj/_freeze_module
+chmod +x ../py-obj/_freeze_module
+# the frozen modules (NAME=PATH) and getpath.py
+for m in $(PY_FROZEN)
+    run $(ROOT)/build/ports/py-obj/_freeze_module $(firstword $(subst =, ,$(m))) $(subst $(firstword $(subst =, ,$(m)))=,,$(m)) Python/frozen_modules/$(firstword $(subst =, ,$(m))).h
+end
+run $(ROOT)/build/ports/py-obj/_freeze_module getpath Modules/getpath.py Python/frozen_modules/getpath.h
+run $(PORT_CC) $(PY_CORE_CFLAGS) -c Python/frozen.c -o ../py-obj/Python_frozen.o
+run $(PORT_CC) $(PY_CORE_CFLAGS) -DPYTHONPATH="" -DPREFIX="/usr" -DEXEC_PREFIX="/usr" -DVERSION="$(PY_VER)" -DVPATH="" -DPLATLIBDIR="lib" -DPYTHONFRAMEWORK="" -c Modules/getpath.c -o ../py-obj/Modules_getpath.o
+run $(PORT_CC) $(PY_CORE_CFLAGS) -c Programs/python.c -o ../py-obj/Programs_python.o
+run $(PORT_LD) -static $(PY_LDFLAGS) $(PORT_CRT1) ../py-obj/Programs_python.o ../py-obj/Python_frozen.o ../py-obj/Modules_getpath.o $(PY_LIB_OBJS) $(PY_LINK_LIBS) -o ../py-obj/python3
+chmod +x ../py-obj/python3
+cd .
+# the result: python3, the standard library, the tests that ship
+cp build/ports/py-obj/python3 $(PORT_ROOT)/usr/bin/python3
+chmod +x $(PORT_ROOT)/usr/bin/python3
+output $(PORT_ROOT)/usr/bin/python3 /usr/bin/python3
+for f in $(PY_LIB) $(PY_TESTLIB)
+    cp $(PY_SRC)/Lib/$(f) $(PY_LIBDIR)/$(f)
+    output $(PY_LIBDIR)/$(f) /usr/lib/python$(PY_VER)/$(f)
+end
+cp ports/python/_sysconfigdata.py $(PY_LIBDIR)/_sysconfigdata__linux_x86_64-linux-musl.py
+output $(PY_LIBDIR)/_sysconfigdata__linux_x86_64-linux-musl.py /usr/lib/python$(PY_VER)/_sysconfigdata__linux_x86_64-linux-musl.py
+# getpath's landmark for the platform-dependent part (no dynamic modules yet)
+mkdir $(PY_LIBDIR)/lib-dynload
+write $(PY_LIBDIR)/lib-dynload/README DeviOS: no dynamic modules yet; every C module of python3 is built in.
+output $(PY_LIBDIR)/lib-dynload/README /usr/lib/python$(PY_VER)/lib-dynload/README
+endif
+
+step python-check
+# python3, built by the OS a moment ago, runs in the OS
+ifeq ($(wildcard $(PY_TXZ)),)
+echo python-check: $(PY_TXZ) is not there: skipped
+else
+# (from the staged tree, so getpath finds its standard library next to it)
+run $(ROOT)/$(PORT_ROOT)/usr/bin/python3 -I $(ROOT)/ports/python/check.py
+endif

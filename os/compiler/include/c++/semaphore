@@ -1,0 +1,51 @@
+/* <semaphore> -- a count that threads take from and give back to (C++20; DeviOS's C++ library) */
+#ifndef _CXX_SEMAPHORE
+#define _CXX_SEMAPHORE
+
+#include <atomic>
+#include <chrono>
+
+#ifdef _CXX20
+namespace std {
+
+bool __wait_sleep_ns(const volatile void *, unsigned, long) noexcept;           /* false: the time is over; in the runtime */
+template<ptrdiff_t _Most = numeric_limits<long>::max()> class counting_semaphore {
+    static_assert(_Most >= 0, "std::counting_semaphore: the maximum cannot be negative");
+    long _M_n;
+    bool _M_none() const noexcept { return __atomic_load_n(&_M_n, __ATOMIC_SEQ_CST) == 0; }
+public:
+    static constexpr ptrdiff_t max() noexcept { return _Most; }
+    constexpr explicit counting_semaphore(ptrdiff_t __n) noexcept : _M_n(__n) {}
+    counting_semaphore(const counting_semaphore &) = delete;
+    counting_semaphore &operator=(const counting_semaphore &) = delete;
+    void release(ptrdiff_t __k = 1) { __atomic_fetch_add(&_M_n, __k, __ATOMIC_SEQ_CST); std::__wait_wake(&_M_n); }
+    bool try_acquire() noexcept
+    {
+        long __v = __atomic_load_n(&_M_n, __ATOMIC_SEQ_CST);
+        while (__v > 0) if (__atomic_compare_exchange_n(&_M_n, &__v, __v - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return true;
+        return false;
+    }
+    void acquire() noexcept
+    {
+        while (!try_acquire()) { const unsigned __t = std::__wait_begin(&_M_n); if (_M_none()) std::__wait_sleep(&_M_n, __t); std::__wait_end(&_M_n); }
+    }
+    template<class _Ck, class _Du> bool try_acquire_until(const chrono::time_point<_Ck, _Du> &__e)
+    {
+        while (!try_acquire()) {
+            const auto __d = __e - _Ck::now();
+            if (!(__d > __d.zero())) return false;
+            const long __ns = chrono::duration<double>(__d).count() > 9e8 ? 900000000000000000 : chrono::ceil<chrono::nanoseconds>(__d).count();
+            const unsigned __t = std::__wait_begin(&_M_n);
+            if (_M_none()) std::__wait_sleep_ns(&_M_n, __t, __ns);
+            std::__wait_end(&_M_n);
+        }
+        return true;
+    }
+    template<class _Rp, class _Pd> bool try_acquire_for(const chrono::duration<_Rp, _Pd> &__d) { return try_acquire_until(chrono::steady_clock::now() + chrono::ceil<chrono::nanoseconds>(__d)); }
+};
+using binary_semaphore = counting_semaphore<1>;
+
+}
+#endif
+
+#endif
