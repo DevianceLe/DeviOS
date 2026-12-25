@@ -26,7 +26,28 @@ Play with it, break it, change it, share it, build your own thing from it.</p>
 
 ---
 
+## DeviBuilder: say what you want, get an app
+
+[![DeviBuilder and the tiny piano it made](os/docs/pictures/devibuilder-piano.png)](os/docs/devibuilder.md)
+
+DeviBuilder is a program in the [full DeviOS for real PCs](#the-whole-system-for-real-pcs). Write a wish in plain words. Your own language model writes the app, DeviOS's own compiler builds it,
+and DeviBuilder tries it before it opens. One more sentence puts it into the Start menu.
+
+This piano came from one sentence: *Make me a tiny piano with one octave. I play it with the mouse and the letter keys, and a key lights up while it sounds.*
+
+| | |
+|:---:|:---:|
+| [![DeviBuilder writes the app](os/docs/pictures/devibuilder-works.png)](os/docs/pictures/devibuilder-works.png)<br>**It writes, builds and tries** | [![A card asks for a click](os/docs/pictures/devibuilder-asks.png)](os/docs/pictures/devibuilder-asks.png)<br>**It asks before it changes your computer** |
+
+- **Your model, your network.** DeviBuilder has no model of its own. It talks to a server that you run, such as llama.cpp's server.
+- **New apps live behind a fence.** They see none of your files, and there is no internet for them until you click yes.
+- **You decide.** Installing programs, changing files, running commands: each needs your click, unless you turn on Full mode.
+
+It makes small apps, and it is only as good as your model. It is not in the web page version. **[More about DeviBuilder](os/docs/devibuilder.md)**
+
 ## What's inside
+
+The version in the web page:
 
 - **A real operating system.** The same DeviOS kernel that starts on real 64-bit PCs, with memory management, processes, files and networking.
 - **A desktop** with windows, a start menu, a taskbar, and light and dark themes.
@@ -100,7 +121,7 @@ Then open http://127.0.0.1:8020/. Only your own computer can use this server.
 - **Linux programs**, and packages from Alpine Linux's catalog, Firefox among them.
 - **A desktop made of programs** with its own Wayland compositor, more apps, a mixer, a camera, virtual machines.
 - **Its own compiler for C and C++.** DeviOS can build itself.
-- **DeviBuilder**, which makes small apps with your own language model and keeps them behind a fence.
+- **[DeviBuilder](os/docs/devibuilder.md)**, which makes small apps with your own language model and keeps them behind a fence.
 - **An installer, updates and a Recovery screen.** There is no update server; you can run your own.
 
 There is no ready-made image to download. [The readme there](os/README.md) shows how to build it, try it in QEMU and put it on a drive.

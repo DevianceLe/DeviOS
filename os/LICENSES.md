@@ -55,6 +55,7 @@ those. The code behind them is DeviOS's. `boot/efi/main.c` uses two facts from L
 
 | Path | Made by |
 |---|---|
+| `docs/pictures/` | pictures of DeviOS's own screen |
 | `data/pictures/wallpaper.bmp` | `tools/mkwallpaper.py` |
 | `data/usr/share/wallpapers/` | `tools/mkwallpaper.py` |
 | `data/usr/share/sounds/` | `tools/mksounds.py`, computed, no recordings |

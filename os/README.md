@@ -9,7 +9,7 @@ It is a hobby system. It works, people have fun with it, and it can still lose y
 
 - **A desktop** with windows, a taskbar, a start menu, themes and event sounds, drawn by its own Wayland compositor.
 - **Programs of its own:** Files, Editor, Browser, Terminal, Settings, Mixer, Camera, Image Viewer, Software, Virtual Machines, a chat with your own language
-  model, and DeviBuilder, which writes small apps with that model and keeps them behind a fence.
+  model, and [DeviBuilder](docs/devibuilder.md), which writes small apps with that model and keeps them behind a fence.
 - **Linux programs.** Static and dynamic programs for 64-bit Linux run on it. It can install packages from Alpine Linux's catalog, Firefox among them.
 - **A small kernel.** Drivers and most other parts are add-ons that can be exchanged while the computer runs.
 - **Its own compiler** for C and C++, with assembler and linker. DeviOS can build itself.
@@ -87,8 +87,8 @@ DeviOS writes to the drive it was installed on and to USB sticks. All other fixe
 ## Settings worth knowing
 
 - **Updates:** there is no update server behind DeviOS, so it looks for none. [Your own feed](docs/update-contract.md) needs a key pair and a small web server.
-- **Chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Put its address into the
-  settings of Chat. Without one they do nothing.
+- **Chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Put its address into
+  Settings > Chat. Without one they do nothing. [How DeviBuilder works](docs/devibuilder.md).
 - **The clock** starts in the time zone of New York. Settings > Date and time changes it.
 - **Programs run as the administrator**, except the apps DeviBuilder makes, which run behind [the fence](docs/fence.md). Treat DeviOS as a system without users and passwords.
 

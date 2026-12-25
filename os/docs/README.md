@@ -13,6 +13,7 @@ For people who want to change DeviOS. [The readme](../README.md) says how to bui
 | [core-slots.md](core-slots.md) | Two kernels on a drive, and the one try of a new one |
 | [recovery.md](recovery.md) | The Recovery screen |
 | [session.md](session.md) | How an open app is replaced by a newer version |
+| [devibuilder.md](devibuilder.md) | **DeviBuilder for its users**, with pictures: making an app, what needs a click, Full mode, connecting a language model |
 | [fence.md](fence.md) | What an app that nobody has read may do |
 | [actions.md](actions.md), [appkit.md](appkit.md), [keeper.md](keeper.md), [self-kit.md](self-kit.md) | DeviBuilder: administrative actions, building apps, its two halves, changing DeviOS itself |
 | [kvm.md](kvm.md), [virtual-machines.md](virtual-machines.md) | Virtual machines |
