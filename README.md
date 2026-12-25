@@ -2,10 +2,11 @@
   <a href="https://deviancele.github.io/DeviOS/"><img src="docs/pictures/banner.jpg" alt="DeviOS" width="100%"></a>
 </p>
 
-<h3 align="center">A whole operating system in one web page. And it plays Doom.</h3>
+<h3 align="center">A whole operating system in one web page. For no good reason. And yes, it runs Doom.</h3>
 
 <p align="center">
-  Its own kernel, desktop, apps and web browser, all written from scratch.<br>
+  Its own kernel, desktop, apps and web browser, all written from scratch,<br>
+  so that you can open a browser inside an operating system inside your browser.<br>
   1.69 MB, plus 1.5 MB for Doom. Nothing to install.
 </p>
 
@@ -26,34 +27,37 @@ Play with it, break it, change it, share it, build your own thing from it.</p>
 
 ---
 
-## DeviBuilder: say what you want, get an app
+## Silly things to try
 
-[![DeviBuilder and the tiny piano it made](os/docs/pictures/devibuilder-piano.png)](os/docs/devibuilder.md)
+**[Open the demo](https://deviancele.github.io/DeviOS/)**, wait a few seconds for the desktop, and then:
 
-DeviBuilder is a program in the [full DeviOS for real PCs](#the-whole-system-for-real-pcs). Write a wish in plain words. Your own language model writes the app, DeviOS's own compiler builds it,
-and DeviBuilder tries it before it opens. One more sentence puts it into the Start menu.
+1. **Play Doom.** It is on the desktop. There is no sound, so you have to make the noises yourself.
+2. **Delete everything.** Open the Terminal *in the demo* and type `rm -rf /*`. The apps are gone, and the desktop doesn't even blink. **Never type this into your own computer's terminal:** there it deletes your files for real.
+3. **Now try to open the Browser.** Oh no.
+4. **Switch it off.** Type `poweroff`, then click **Start again**. Everything is back, as if nothing had happened.
+5. **Go deeper.** Open Browser and type `devios.web`: a website that lives inside the page, served to a computer that lives inside the page.
+6. **Show it to somebody** in full screen and tell them it's your new laptop.
 
-This piano came from one sentence: *Make me a tiny piano with one octave. I play it with the mouse and the letter keys, and a key lights up while it sounds.*
+[![DeviOS after rm -rf /*: the desktop is still there, and a message says that the browser is not installed on this system](docs/pictures/wreck.png)](https://deviancele.github.io/DeviOS/)
 
-| | |
-|:---:|:---:|
-| [![DeviBuilder writes the app](os/docs/pictures/devibuilder-works.png)](os/docs/pictures/devibuilder-works.png)<br>**It writes, builds and tries** | [![A card asks for a click](os/docs/pictures/devibuilder-asks.png)](os/docs/pictures/devibuilder-asks.png)<br>**It asks before it changes your computer** |
+*Step 3. You can't break anything that a click doesn't bring back.*
 
-- **Your model, your network.** DeviBuilder has no model of its own. It talks to a server that you run, such as llama.cpp's server.
-- **New apps live behind a fence.** They see none of your files, and there is no internet for them until you click yes.
-- **You decide.** Installing programs, changing files, running commands: each needs your click, unless you turn on Full mode.
+**Fun facts**
 
-It makes small apps, and it is only as good as your model. It is not in the web page version. **[More about DeviBuilder](os/docs/devibuilder.md)**
+- The moving picture at the top is almost as big as the whole operating system.
+- It misses fitting on a floppy disk by about 300 KB. So close.
+- There is a complete PC in the page, made of JavaScript: a processor, memory, a network card. DeviOS has no idea.
+- Your fast computer works hard to pretend to be a much slower one.
 
 ## What's inside
 
-The version in the web page:
+It is a joke, but it's a real one:
 
 - **A real operating system.** The same DeviOS kernel that starts on real 64-bit PCs, with memory management, processes, files and networking.
 - **A desktop** with windows, a start menu, a taskbar, and light and dark themes.
 - **A web browser** with its own HTML, CSS and HTTPS code.
 - **A Terminal** with a Unix-style shell, more than 100 commands and built-in manual pages for most of them.
-- **Doom**, the 1993 shareware episode, with mouse and keyboard.
+- **Doom**, the 1993 shareware episode, with mouse and keyboard. Of course.
 - **A PC made of JavaScript** that turns the machine code of DeviOS into WebAssembly while it runs.
 
 | | |
@@ -113,24 +117,30 @@ python3 emulator/serve.py docs
 
 Then open http://127.0.0.1:8020/. Only your own computer can use this server.
 
-## The whole system, for real PCs
+## It got out of hand: the whole system, for real PCs
 
-[`os/`](os) has the complete source of DeviOS as it runs on real computers. It is much bigger than the version in the web page. New since then:
+The demo is the small one. [`os/`](os) has the complete source of DeviOS as it runs on real computers. It is much bigger than the version in the web page. New since then:
 
 - **Real hardware:** SATA, USB, sound, webcams, Wi-Fi, 10-gigabit network cards, and 3D on one Radeon. It has run on three PCs so far.
 - **Linux programs**, and packages from Alpine Linux's catalog, Firefox among them.
 - **A desktop made of programs** with its own Wayland compositor, more apps, a mixer, a camera, virtual machines.
 - **Its own compiler for C and C++.** DeviOS can build itself.
-- **[DeviBuilder](os/docs/devibuilder.md)**, which makes small apps with your own language model and keeps them behind a fence.
 - **An installer, updates and a Recovery screen.** There is no update server; you can run your own.
 
 There is no ready-made image to download. [The readme there](os/README.md) shows how to build it, try it in QEMU and put it on a drive.
 **Installing it erases that drive.**
 
+### DeviBuilder: say what you want, get an app
+
+[![DeviBuilder and the tiny piano it made](os/docs/pictures/devibuilder-piano.png)](os/docs/devibuilder.md)
+
+This piano came from one sentence: *Make me a tiny piano with one octave. I play it with the mouse and the letter keys, and a key lights up while it sounds.*
+Your own language model writes the app, DeviOS's own compiler builds it, and it stays behind a fence, away from your files. DeviBuilder is in the full system only, not in the web demo.
+**[See it work, and what it asks before it does things](os/docs/devibuilder.md)**
+
 ## Change it and build it
 
 This is about the version in the web page.
-
 
 On 64-bit Linux with `gcc`, `binutils`, `nasm`, `make` and Python 3:
 
