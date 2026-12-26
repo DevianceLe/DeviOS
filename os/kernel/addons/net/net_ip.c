@@ -23,15 +23,14 @@ static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 uint16_t netp_csum(const void *p, int len, uint32_t sum)
 {
     /* eight bytes at a time, each with its carry; in the CPU's byte order the sum is the same with its two bytes swapped
-     * (RFC 1071) */
+     * (RFC 1071).  It is most of what a frame costs, so the adding is in assembler, where the carry goes from one adc to the
+     * next: get_le64 is a call for each eight bytes with -Os.  The loop itself is C: our own compiler takes no jumps in here. */
     const uint8_t *b = p;
     uint64_t s = 0, w;
-    for (; len >= 32; b += 32, len -= 32) {
-        w = get_le64(b); s += w; s += s < w;
-        w = get_le64(b + 8); s += w; s += s < w;
-        w = get_le64(b + 16); s += w; s += s < w;
-        w = get_le64(b + 24); s += w; s += s < w;
-    }
+    for (; len >= 64; b += 64, len -= 64)
+        __asm__ volatile ("addq (%1), %0\n\tadcq 8(%1), %0\n\tadcq 16(%1), %0\n\tadcq 24(%1), %0\n\t"
+                          "adcq 32(%1), %0\n\tadcq 40(%1), %0\n\tadcq 48(%1), %0\n\tadcq 56(%1), %0\n\t"
+                          "adcq $0, %0" : "+&r"(s) : "r"(b) : "cc", "memory");
     for (; len >= 8; b += 8, len -= 8) { w = get_le64(b); s += w; s += s < w; }
     if (len > 0) {
         w = 0;

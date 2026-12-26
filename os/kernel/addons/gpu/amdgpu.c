@@ -36,6 +36,7 @@ static const struct vga_blitter *cur_blt;
 void vga_set_blitter(const struct vga_blitter *b, struct module *owner) { (void)owner; cur_blt = b; }
 const struct vga_blitter *vga_blitter(void) { return cur_blt; }
 
+#include "gfxaccel.c"        /* /dev/gfxaccel (kernel/gfxaccel.h); gpu_eng.c's SDMA is its engine */
 #include "gpu.c"
 #include "gpu_atom.c"
 #include "gpu_dcn.c"
@@ -122,6 +123,7 @@ static int amdgpu_load(struct module *self, const void *buf, size_t len, uint32_
 static int amdgpu_init(struct module *self)
 {
     gpu_self = self;
+    gxa_init_mod(self);                         /* selftest=gxa */
     gpu_module_init();
     return 0;
 }

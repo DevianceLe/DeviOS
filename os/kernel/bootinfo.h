@@ -32,6 +32,8 @@
                                            and this boot is the drive's anyway; netonce says why */
 #define BI_SLOT         0x10u           /* bootslot.h: stage 2 chose the kernel slot on a layout-2
                                            drive; slot and slot_boot say which and why */
+#define BI_AREA         0x20u           /* bootarea.h: devios.efi started a DeviOS that shares its drive; a block of its
+                                           own says where its partitions are, disk_sig is the boot partition's */
 
 struct bootinfo {
     uint32_t magic;         /* +0  BOOTINFO_MAGIC when valid */

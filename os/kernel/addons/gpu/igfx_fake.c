@@ -1,0 +1,364 @@
+/* igfx_fake.c -- a stand-in Gen9 graphics device for QEMU (whose own Intel-free
+ * display is not this GPU), so the driver's register writes, GGTT entries, ring commands and the
+ * way back can be checked in a guest.  intel.fake=1 (with modules.load=intelgfx) runs the driver
+ * against it; intel.fakeport=dp makes its output DisplayPort (EDID over AUX), else HDMI (GMBUS).
+ *
+ * What it models: a register file (RAM) with the side effects the driver relies on (vblank every
+ * 16.7 ms that latches PLANE_SURF into PLANE_SURFLIVE and the cursor's base, the frame counter and
+ * scan line, forcewake acks, GMBUS and DP AUX transactions answering with an EDID, the blitter's
+ * ring executing XY_SRC_COPY_BLT, XY_COLOR_BLT and MI_FLUSH_DW through its GGTT), a GGTT, 32 MiB of
+ * stolen memory, and the "monitor": at each vblank the buffer the plane scans out (and the cursor
+ * plane) is copied to QEMU's real framebuffer, so the guest's screen shows what the plane shows.
+ * The firmware framebuffer of the model is a RAM copy of QEMU's (GGTT 0), as on the test PC it is
+ * stolen memory behind GGTT 0.
+ *
+ * Every rule the driver breaks is counted and logged ("intel: fake: BAD ..."): a surface not
+ * 256 KiB-aligned or not fully mapped, a cursor base not mapped, a GMBUS read on the wrong pin,
+ * AUX timing fields not SKL's, a BCS register written without forcewake, an unknown or malformed
+ * command, a blit outside mapped memory or with a wrong depth or raster operation. */
+
+#define FK_REGS   0x140000u
+#define FK_PERIOD 16667u
+static uint32_t *fk_reg;
+static void *fk_stolen_raw, *fk_fb0_raw;
+static uint64_t fk_stolen;
+static uint32_t *fk_fb0, *fk_screen;           /* the model's firmware framebuffer, QEMU's real one */
+static int fk_dp, fk_bad, fk_fw;
+static uint32_t fk_armed, fk_live, fk_cur_armed, fk_cur_live, fk_frames_n, fk_latched, fk_shown, fk_arm_frame, fk_cur_frame;
+static int fk_cur_pending;
+static uint64_t fk_t0;
+static volatile int fk_show;
+static int fk_gm_left, fk_gm_off, fk_gm_active, fk_aux_off;
+static uint32_t fk_gm_status;
+static uint32_t fk_head;
+static uint32_t fk_cmds, fk_blits, fk_fills, fk_fences, fk_tlb;
+static uint8_t fk_edid[128];
+static struct pci_dev fk_pd;
+
+static void fk_badf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void fk_badf(const char *fmt, ...)
+{
+    char l[200];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    kvsnprintf(l, sizeof l, fmt, ap);
+    __builtin_va_end(ap);
+    if (fk_bad++ < 20) klog(KLOG_WARN, "intel: fake: BAD %s", l);
+}
+
+static uint32_t fk_cfg32(uint32_t off)
+{
+    if (off == IG_CFG_GMCH) return (1u << 8) | (1u << 6);     /* 32 MiB stolen, 2 MiB of GGTT entries */
+    if (off == IG_CFG_BDSM) return (uint32_t)fk_stolen | 1u;
+    return 0;
+}
+
+/* a GGTT address to the CPU (identity map), or 0 when its page is not present */
+static uint8_t *fk_xlate(uint64_t a)
+{
+    uint64_t idx = a >> 12;
+    if (idx >= fk_gtt_n || !(fk_gtt[idx] & 1)) return 0;
+    return (uint8_t *)(uintptr_t)(pte_phys(fk_gtt[idx]) + (a & 0xFFF));
+}
+
+/* [a, a + n) mapped and contiguous behind the GGTT */
+static uint8_t *fk_span(uint64_t a, uint64_t n)
+{
+    uint8_t *p = fk_xlate(a);
+    if (!p || !n) return p;
+    for (uint64_t o = (0x1000 - (a & 0xFFF)) & 0xFFF; o < n; o += 0x1000)
+        if (fk_xlate(a + o) != p + o) return 0;
+    if (fk_xlate(a + n - 1) != p + n - 1) return 0;
+    return p;
+}
+
+static void fk_gtt_written(uint32_t idx, uint64_t pte)
+{
+    if (idx >= fk_gtt_n) { fk_badf("GGTT entry %u past the end", idx); return; }
+    if (pte && !(pte & 1)) fk_badf("GGTT entry %u = %llx: not present but not 0", idx, (unsigned long long)pte);
+    fk_gtt[idx] = pte;
+}
+
+/* vblank: the armed surface and cursor become live */
+static uint32_t fk_frame_now(void) { return (uint32_t)((clock_us() - fk_t0) / FK_PERIOD); }
+
+/* a frame starts at the start of vblank (line 1080 of 1125): what was armed in an earlier frame is taken */
+static void fk_time(void)
+{
+    uint32_t f = fk_frame_now();
+    fk_frames_n = f;
+    if (fk_live != fk_armed && f > fk_arm_frame) { fk_live = fk_armed; fk_latched++; fk_show = 1; }
+    if (fk_cur_pending && f > fk_cur_frame) { fk_cur_live = fk_cur_armed; fk_cur_pending = 0; fk_show = 1; }
+}
+
+/* ------------------------------------------------------------ the blitter */
+static void fk_exec(uint32_t tail)
+{
+    uint32_t ctl = fk_reg[RING_CTL(BCS) >> 2], size = (ctl & RING_NR_PAGES) + 4096;
+    uint8_t *ring = fk_span(fk_reg[RING_START(BCS) >> 2], size);
+    if (tail == fk_head) return;                             /* nothing to run (a stop writes 0 to both) */
+    if (!(ctl & RING_VALID)) { fk_badf("RING_TAIL %x written with the ring not valid", tail); return; }
+    if (fk_reg[RING_MI_MODE(BCS) >> 2] & STOP_RING) { fk_badf("RING_TAIL written with the ring stopped"); return; }
+    if (!ring) { fk_badf("the ring at GGTT %08x is not mapped", fk_reg[RING_START(BCS) >> 2]); return; }
+    if (tail & 7) fk_badf("RING_TAIL %x not qword-aligned", tail);
+    int guard = 0;
+    while (fk_head != tail && guard++ < 4096) {
+        uint32_t *c = (uint32_t *)(ring + fk_head), d0 = c[0], n = 1;
+        fk_cmds++;
+        if (d0 == MI_NOOP) n = 1;
+        else if ((d0 >> 23) == 0x26) {                       /* MI_FLUSH_DW */
+            n = (d0 & 0x3F) + 2;
+            if (n != 4) { fk_badf("MI_FLUSH_DW length %u", n); fk_head = tail; break; }
+            if (d0 & FLUSH_DW_STOREDW) {
+                uint32_t *dst = (uint32_t *)fk_xlate(c[1] & ~7u);
+                if (!(c[1] & FLUSH_DW_USE_GTT) || !dst || c[2]) fk_badf("MI_FLUSH_DW post-sync to %08x:%08x", c[2], c[1]);
+                else { *dst = c[3]; fk_fences++; }
+            }
+        } else if (d0 == XY_SRC_COPY_BLT || d0 == XY_COLOR_BLT) {
+            int copy = d0 == XY_SRC_COPY_BLT;
+            n = copy ? 10 : 7;
+            uint32_t br13 = c[1], dp = br13 & 0xFFFF;
+            int x1 = (int)(c[2] & 0xFFFF), y1 = (int)(c[2] >> 16), x2 = (int)(c[3] & 0xFFFF), y2 = (int)(c[3] >> 16);
+            if ((br13 & (3u << 24)) != BLT_DEPTH_32 || (br13 & (0xFFu << 16)) != (copy ? BLT_ROP_SRC_COPY : BLT_ROP_COLOR) ||
+                !dp || x2 <= x1 || y2 <= y1 || c[5] || (copy && (c[7] == 0 || c[9]))) {
+                fk_badf("blit %08x: br13 %08x, (%d,%d)-(%d,%d), high dwords %x %x", d0, br13, x1, y1, x2, y2, c[5], copy ? c[9] : 0);
+                fk_head = tail;
+                break;
+            }
+            int w = x2 - x1, h = y2 - y1;
+            int sx = copy ? (int)(c[6] & 0xFFFF) : 0, sy = copy ? (int)(c[6] >> 16) : 0;
+            uint32_t sp = copy ? c[7] : 0;
+            for (int j = 0; j < h; j++) {
+                uint64_t da = (uint64_t)c[4] + (uint64_t)(y1 + j) * dp + (uint64_t)x1 * 4;
+                uint32_t *dr = (uint32_t *)fk_span(da, (uint64_t)w * 4);
+                const uint32_t *sr = 0;
+                if (copy) sr = (const uint32_t *)fk_span((uint64_t)c[8] + (uint64_t)(sy + j) * sp + (uint64_t)sx * 4, (uint64_t)w * 4);
+                if (!dr || (copy && !sr)) { fk_badf("blit row %d outside mapped memory (dst %llx)", j, (unsigned long long)da); break; }
+                for (int i = 0; i < w; i++) dr[i] = copy ? sr[i] : c[6];
+            }
+            if (copy) fk_blits++; else fk_fills++;
+        } else { fk_badf("unknown command %08x at ring offset %x", d0, fk_head); fk_head = tail; break; }
+        fk_head = (fk_head + n * 4) % size;
+    }
+}
+
+/* ------------------------------------------------------------ GMBUS and AUX */
+static void fk_gmbus1(uint32_t v)
+{
+    if (v & GMBUS_SW_CLR_INT) { fk_gm_status = 0; fk_gm_active = 0; return; }
+    if (!(v & GMBUS_SW_RDY)) return;
+    if (v & GMBUS_CYCLE_STOP) { fk_gm_status = 0; fk_gm_active = 0; return; }
+    int pin = (int)(fk_reg[GMBUS0 >> 2] & 7), want = 5;     /* port B on a pre-CNP PCH (QEMU's is neither) */
+    if (pin != want) { fk_badf("GMBUS read on pin %d, port B is pin %d", pin, want); fk_gm_status = GMBUS_SATOER; return; }
+    if (((v >> 1) & 0x7F) != 0x50 || !(v & 1)) { fk_gm_status = GMBUS_SATOER; return; }
+    fk_gm_off = (v & GMBUS_CYCLE_INDEX) ? (int)((v >> 8) & 0xFF) : fk_gm_off;
+    fk_gm_left = (int)((v >> 16) & 0x1FF);
+    fk_gm_active = 1;
+    fk_gm_status = GMBUS_HW_RDY | GMBUS_ACTIVE;
+}
+
+static uint32_t fk_gmbus3(void)
+{
+    uint32_t v = 0;
+    if (!fk_gm_active || !(fk_gm_status & GMBUS_HW_RDY)) { fk_badf("GMBUS3 read with no data ready"); return 0; }
+    for (int k = 0; k < 4; k++) v |= (uint32_t)fk_edid[(fk_gm_off + k) & 127] << (8 * k);
+    fk_gm_off += 4;
+    fk_gm_left -= 4;
+    fk_gm_status = fk_gm_left > 0 ? GMBUS_HW_RDY | GMBUS_ACTIVE : GMBUS_HW_WAIT | GMBUS_ACTIVE;
+    return v;
+}
+
+static void fk_aux(uint32_t ch, uint32_t v)
+{
+    uint32_t ctl = DP_AUX_CTL(ch);
+    if (!(v & AUX_SEND_BUSY)) { fk_reg[ctl >> 2] &= ~(v & (AUX_DONE | AUX_TIMEOUT_ERR | AUX_RECEIVE_ERR)); return; }
+    if ((v & 0x3FF) != (AUX_FW_SYNC(18) | AUX_SYNC(32)) || (v & (3u << 26)) != AUX_TIMEOUT_MAX)
+        fk_badf("AUX control %08x: not SKL's sync and timeout fields", v);
+    if (!fk_dp) { fk_reg[ctl >> 2] = AUX_DONE | AUX_TIMEOUT_ERR; return; }  /* HDMI: nothing on AUX */
+    int n = (int)((v >> 20) & 0x1F);
+    uint8_t b[20], r[20];
+    for (int i = 0; i < n && i < 20; i++) b[i] = (uint8_t)(fk_reg[DP_AUX_DATA(ch, i / 4) >> 2] >> (24 - 8 * (i & 3)));
+    int cmd = b[0] >> 4, addr = (b[0] & 15) << 16 | b[1] << 8 | b[2], rn = 1;
+    r[0] = 0;                                                /* ACK */
+    if (cmd == 9 && n == 4) {                                /* native read: DPCD 1.2, HBR2, 4 lanes */
+        static const uint8_t dpcd[16] = { 0x12, 0x14, 0x84 };
+        for (int i = 0; i <= b[3] && i < 16; i++) r[rn++] = (uint8_t)(addr + i < 16 ? dpcd[addr + i] : 0);
+    } else if (cmd == 4 && addr == 0x50 && n == 5) fk_aux_off = b[4];
+    else if (cmd == 5 && addr == 0x50 && n == 4) {
+        for (int i = 0; i <= b[3] && i < 16; i++) r[rn++] = fk_edid[(fk_aux_off++) & 127];
+    } else if ((cmd == 1 || cmd == 0) && addr == 0x50 && n == 3) { }
+    else { fk_badf("AUX message %02x %02x %02x size %d", b[0], b[1], b[2], n); r[0] = 0x10; }
+    for (int i = 0; i < 5; i++) fk_reg[DP_AUX_DATA(ch, i) >> 2] = 0;
+    for (int i = 0; i < rn; i++) fk_reg[DP_AUX_DATA(ch, i / 4) >> 2] |= (uint32_t)r[i] << (24 - 8 * (i & 3));
+    fk_reg[ctl >> 2] = AUX_DONE | AUX_SIZE(rn);
+}
+
+/* ------------------------------------------------------------ the register file */
+static uint32_t fk_rd(uint32_t off)
+{
+    if (off >= FK_REGS || (off & 3)) { fk_badf("read of register %x", off); return 0; }
+    if (off == PIPE_FRMCOUNT(0)) { fk_time(); return fk_frames_n; }
+    if (off == PIPEDSL(0)) return (uint32_t)((1080 + ((clock_us() - fk_t0) % FK_PERIOD) * 1125 / FK_PERIOD) % 1125);
+    if (off == PLANE_SURFLIVE(0)) { fk_time(); return fk_live; }
+    if (off == CURSURFLIVE(0)) { fk_time(); return fk_cur_live; }
+    if (off == GMBUS2) return fk_gm_status;
+    if (off == GMBUS3) return fk_gmbus3();
+    if (off == FORCEWAKE_ACK_GT) return (uint32_t)fk_fw;
+    if (off == RING_HEAD(BCS)) return fk_head;
+    if (off == RING_MI_MODE(BCS)) return fk_reg[off >> 2] | MODE_IDLE;
+    return fk_reg[off >> 2];
+}
+
+static void fk_wr(uint32_t off, uint32_t v)
+{
+    if (off >= FK_REGS || (off & 3)) { fk_badf("write of %08x to register %x", v, off); return; }
+    if (off >= BCS && off < BCS + 0x300 && !fk_fw) fk_badf("BCS register %x written without forcewake", off);
+    if (off == PLANE_SURF(0)) {
+        uint32_t a = v & 0xFFFFF000u;
+        if (a & (IG_ALIGN_SURF - 1)) fk_badf("PLANE_SURF %08x not 256 KiB-aligned", v);
+        else if (!fk_span(a, (uint64_t)vga_fb_pitch() * 4 * (uint64_t)vga_h)) fk_badf("PLANE_SURF %08x: the surface is not fully mapped", v);
+        if (v & 8) fk_badf("PLANE_SURF %08x asks for an async flip", v);
+        fk_armed = a;
+        fk_arm_frame = fk_frame_now();
+    } else if (off == CURBASE(0)) {
+        if ((v & 0xFFF) || !fk_span(v, CUR_SZ * CUR_SZ * 4)) fk_badf("CURBASE %08x not a mapped 4 KiB-aligned surface", v);
+        fk_cur_armed = v;                                    /* the cursor's registers latch at the next vblank */
+        fk_cur_pending = 1;
+        fk_cur_frame = fk_frame_now();
+    } else if (off == GMBUS1) { fk_gmbus1(v); }
+    else if (off == FORCEWAKE_GT) { if (v & 0x10000) fk_fw = (int)(v & 1); }
+    else if (off == RING_TAIL(BCS)) { fk_reg[off >> 2] = v; fk_exec(v & 0x1FFFF8); return; }
+    else if (off == RING_HEAD(BCS)) { fk_head = v & HEAD_ADDR; }
+    else if (off == RING_MI_MODE(BCS)) {
+        uint32_t m = v >> 16;
+        fk_reg[off >> 2] = (fk_reg[off >> 2] & ~m) | (v & m & 0xFFFF);
+        return;
+    } else if (off == GFX_FLSH_CNTL) { fk_tlb++; return; }
+    else {
+        for (uint32_t ch = 0; ch < 5; ch++) if (off == DP_AUX_CTL(ch)) { fk_aux(ch, v); return; }
+    }
+    fk_reg[off >> 2] = v;
+}
+
+/* ------------------------------------------------------------ the "monitor" (the module's poller) */
+static int fk_poll(void *arg)
+{
+    (void)arg;
+    if (!fk_reg) return 0;
+    fk_time();
+    if (!fk_show || vga_driver() != &drv_flip) return 0;
+    fk_show = 0;
+    const uint32_t *live = (const uint32_t *)fk_span(fk_live, (uint64_t)vga_fb_pitch() * 4 * (uint64_t)vga_h);
+    if (!live) return 0;
+    size_t n = (size_t)vga_fb_pitch() * (size_t)vga_h;
+    memcpy(fk_screen, live, n * 4);
+    fk_shown++;
+    uint32_t cc = fk_reg[CURCNTR(0) >> 2];
+    if ((cc & 0x27) == CUR_MODE_64_ARGB && fk_cur_live) {     /* the cursor plane, blended (premultiplied) */
+        const uint32_t *ci = (const uint32_t *)fk_span(fk_cur_live, CUR_SZ * CUR_SZ * 4);
+        uint32_t pos = fk_reg[CURPOS(0) >> 2];
+        int px = (int)(pos & 0x7FFF), py = (int)((pos >> 16) & 0x7FFF);
+        if (pos & (1u << 15)) px = -px;
+        if (pos & (1u << 31)) py = -py;
+        for (int j = 0; ci && j < CUR_SZ; j++)
+            for (int i = 0; i < CUR_SZ; i++) {
+                int x = px + i, y = py + j;
+                uint32_t c = ci[j * CUR_SZ + i], a = c >> 24;
+                if (x < 0 || y < 0 || x >= vga_w || y >= vga_h || !a) continue;
+                uint32_t *d = fk_screen + (size_t)y * (size_t)vga_fb_pitch() + (size_t)x, o = *d;
+                uint32_t r = ((c >> 16) & 255) + ((o >> 16) & 255) * (255 - a) / 255;
+                uint32_t gg = ((c >> 8) & 255) + ((o >> 8) & 255) * (255 - a) / 255;
+                uint32_t b = (c & 255) + (o & 255) * (255 - a) / 255;
+                *d = (r > 255 ? 255 : r) << 16 | (gg > 255 ? 255 : gg) << 8 | (b > 255 ? 255 : b);
+            }
+    }
+    return 0;
+}
+
+/* an EDID for a 1920x1080 monitor at 60 Hz (148.5 MHz, CEA timing), name "DVFAKE" */
+static void fk_make_edid(void)
+{
+    static const uint8_t base[128] = {
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x12, 0xC6, 0x34, 0x12, 0, 0, 0, 0,
+        0x01, 0x20, 0x01, 0x04, 0xA5, 0x35, 0x1E, 0x78, 0x3A, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0x00, 0x13, 0x2B, 0x21, 0x00, 0x00, 0x1E,
+        0x00, 0x00, 0x00, 0xFC, 0x00, 'D', 'V', 'F', 'A', 'K', 'E', 0x0A, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+        0x00, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x00, 0x00 };
+    uint8_t sum = 0;
+    memcpy(fk_edid, base, 128);
+    for (int i = 0; i < 127; i++) sum = (uint8_t)(sum + fk_edid[i]);
+    fk_edid[127] = (uint8_t)(0x100 - sum);
+}
+
+/* the model, set up as the firmware would leave the test PC: pipe A, plane 1 on, linear XRGB8888,
+ * GGTT 0 = the framebuffer (a RAM copy of QEMU's), transcoder A on port B (HDMI or DP) */
+static int fk_setup(void)
+{
+    char v[8];
+    int pitch = vga_fb_pitch(), w = vga_w, h = vga_h;
+    size_t fb = (size_t)pitch * 4 * (size_t)h;
+    fk_dp = ig_opt("intel.fakeport", v, sizeof v) && !strcmp(v, "dp");
+    fk_reg = kzalloc(FK_REGS);
+    fk_gtt_n = (2u << 20) / 8;
+    fk_gtt = kzalloc(fk_gtt_n * 8);
+    fk_stolen_raw = kmalloc((33u << 20));
+    fk_fb0_raw = kmalloc(fb + 4096);
+    if (!fk_reg || !fk_gtt || !fk_stolen_raw || !fk_fb0_raw) { ii("fake: no memory for the stand-in"); return -1; }
+    fk_stolen = ((uint64_t)(uintptr_t)fk_stolen_raw + 0xFFFFF) & ~0xFFFFFull;
+    fk_fb0 = (uint32_t *)(((uintptr_t)fk_fb0_raw + 4095) & ~(uintptr_t)4095);
+    fk_screen = vga_fb();
+    memcpy(fk_fb0, fk_screen, fb);
+    for (uint32_t i = 0; i < (fb + 4095) >> 12; i++) fk_gtt[i] = ((uint64_t)(uintptr_t)fk_fb0 + ((uint64_t)i << 12)) | 1;
+    fk_make_edid();
+    fk_reg[PIPECONF(0) >> 2] = 1u << 31;
+    fk_reg[PLANE_CTL(0) >> 2] = PLANE_CTL_ENABLE | PLANE_CTL_XRGB8888;
+    fk_reg[PLANE_STRIDE(0) >> 2] = (uint32_t)pitch * 4 / 64;
+    fk_reg[PLANE_SIZE(0) >> 2] = (uint32_t)(h - 1) << 16 | (uint32_t)(w - 1);
+    fk_reg[PIPESRC(0) >> 2] = (uint32_t)(w - 1) << 16 | (uint32_t)(h - 1);
+    fk_reg[HTOTAL(0) >> 2] = (uint32_t)(w + 280 - 1) << 16 | (uint32_t)(w - 1);
+    fk_reg[VTOTAL(0) >> 2] = (uint32_t)(h + 45 - 1) << 16 | (uint32_t)(h - 1);
+    fk_reg[TRANS_DDI_FUNC_CTL(0) >> 2] = DDI_FUNC_ENABLE | (1u << 28) | (fk_dp ? 2u << 24 : 0);
+    fk_reg[PLANE_BUF_CFG(0) >> 2] = (0x1F7u << 16);
+    fk_reg[CUR_BUF_CFG(0) >> 2] = (0x1FFu << 16) | 0x1F8u;
+    fk_reg[CUR_WM0(0) >> 2] = WM_EN | (1u << 14) | 8u;
+    fk_reg[PRIVATE_PAT_LO >> 2] = 0x0A090807u;                 /* entry 0 write-back in the LLC, as i915 leaves it */
+    fk_t0 = clock_us();
+    memset(&fk_pd, 0, sizeof fk_pd);
+    fk_pd.dev = 2;
+    fk_pd.vendor = 0x8086;
+    fk_pd.device = 0x3E92;
+    fk_pd.class_code = 3;
+    fk_pd.subsys_vendor = 0x1028;
+    fk_pd.subsys_id = 0x085A;
+    fk_pd.bar[0] = (uint64_t)(uintptr_t)fk_reg;
+    fk_pd.bar_size[0] = 0x1000000;
+    fk_pd.bar[2] = (uint64_t)(uintptr_t)fk_screen;
+    fk_pd.bar_size[2] = 0x10000000;
+    ig_fake = 1;
+    mod_poller_add(ig_self, fk_poll, 0);
+    ii("fake: the stand-in Gen9 device (port B %s, stolen 32 MiB, GGTT 1 GiB of addresses) instead of real hardware",
+       fk_dp ? "DisplayPort" : "HDMI");
+    return 0;
+}
+
+static void fk_sync_fb0(void)
+{
+    memcpy(fk_fb0, fk_screen, (size_t)vga_fb_pitch() * 4 * (size_t)vga_h);
+}
+
+static void fk_free(void)
+{
+    if (!ig_fake) return;
+    kmfree(fk_reg); kmfree(fk_gtt); kmfree(fk_stolen_raw); kmfree(fk_fb0_raw);
+    fk_reg = 0; fk_gtt = 0; fk_stolen_raw = fk_fb0_raw = 0;
+}
+
+static void fk_summary(char *out, int cap)
+{
+    ksnprintf(out, (size_t)cap, "%d BAD, %u flips latched, %u frames shown, %u commands (%u copies, %u fills, %u fences), %u GGTT flushes",
+              fk_bad, fk_latched, fk_shown, fk_cmds, fk_blits, fk_fills, fk_fences, fk_tlb);
+}

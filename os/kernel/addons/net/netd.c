@@ -47,6 +47,7 @@ static void ntp_done(const struct nc_ntp *n)
 #define EVQ (64 * 1024)
 struct ncl { int pid, hello; uint8_t *ev; uint32_t evn, dropped; struct waitq q; };
 static struct ncl *cl;                  /* the one client */
+static uint64_t nc_seen;                /* when it last asked for something: it does so five times a second */
 static kspinlock lk;
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
@@ -334,6 +335,7 @@ static ssize_t nc_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
 static int nc_poll(void *ctx)
 {
     struct ncl *c = ctx;
+    nc_seen = clock_ms();
     return VFS_POLLOUT | (c->evn ? VFS_POLLIN : 0);
 }
 
@@ -383,6 +385,7 @@ static void d_start(struct dmn *d, uint64_t now)
     }
     d->pid = pid;
     d->missing_said = 0;
+    if (d == &dmns[0]) nc_seen = now;
     klog(KLOG_INFO, "netd: %s starts (pid %d)", d->name, pid);
 }
 
@@ -401,7 +404,13 @@ static int d_poll(void *arg)
         int wanted = !d->needs || !vfs_synth_lookup(d->needs, &o, &x);
         if (d->pid > 0) {
             int st = 0, r = proc_exit_status(d->pid, &st);
-            if (r == 0) continue;
+            if (r == 0) {
+                if (i || now - nc_seen < 120000) continue;
+                nc_seen = now;
+                klog(KLOG_ERR, "netd: %s (pid %d) has not asked for anything for 2 minutes: ended, a new one starts (the addresses stay)", d->name, d->pid);
+                proc_kill(d->pid, 9);
+                continue;
+            }
             if (r == 1) proc_reap(d->pid);
             klog(KLOG_WARN, "netd: %s (pid %d) ended (status %d)", d->name, d->pid, st);
             d->pid = 0;
@@ -417,6 +426,7 @@ static int d_poll(void *arg)
 static void netd_start(struct module *self, int how)
 {
     if (how == 2) lk.locked = 0;                 /* the crashed call held it */
+    nc_seen = clock_ms();
     if (!how) vfs_synth_remove(NETCTL_PATH);     /* fresh data: a file open from another version is not for it */
     vfs_synth_node_mod(NETCTL_PATH, S_IFCHR | 0600, (10u << 8) | 220, &nc_ops, 0, self);   /* a crash in a call is net.ko's */
     mod_poller_add(self, d_poll, 0);

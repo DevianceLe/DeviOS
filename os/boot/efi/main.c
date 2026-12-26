@@ -13,8 +13,15 @@
  *
  * DeviOS's drive is known by its boot area: stage 2's marks at the end of LBA 16, a disk signature, and every
  * partition at LBA 65536 or later.  Never by its place in the firmware's list.  With two such drives the menu entry
- * has to name one: "options disk=1a2b3c4d" (its MBR signature).  The only sector this program ever writes is the
- * boot-control sector (LBA 65535) of that drive, and only for a slot's one try.
+ * has to name one: "options disk=1a2b3c4d" (its MBR signature).
+ *
+ * On a drive that DeviOS shares with others (kernel/bootarea.h) the same boot area is a partition of ours.  Its type
+ * and the identity in its first sector have to fit in every point, and the root is the one partition of that drive with
+ * the ext4 UUID the identity names; the kernel is told where both begin.  This program reads the partition table itself:
+ * the firmware's own list of partitions follows whatever old marks (an ISO's, a GPT's) lie in the first sectors.
+ *
+ * All sectors this program ever writes are in the boot area: the boot-control sector (65535), only for a slot's one
+ * try, and one line of text (65500).
  *
  * With "options ram=FILE" it takes everything from one file into memory instead, and no drive is touched (ram.c).
  *
@@ -22,6 +29,9 @@
 #include "efi.h"
 #include "../../kernel/bootinfo.h"
 #include "../../kernel/bootslot.h"
+#include "../../kernel/bootarea.h"
+#include "../../kernel/bootextra.h"
+#include "../../kernel/bootmods.h"
 
 #define KERNEL_ADDR     0x100000u
 #define KERNEL_MAGIC    0x4C4B5644u             /* "DVKL" (kernel/pm.asm) */
@@ -62,6 +72,7 @@ struct block {
     uint64_t gdt[4];
     struct go go;
     struct bootinfo bi;
+    struct area_info ai;
     uint8_t  one;
     uint16_t ebda_seg;
     struct e820 work[2048];
@@ -133,11 +144,17 @@ static void say(const char *f, ...)
     __builtin_va_start(ap, f); vsay(f, ap); __builtin_va_end(ap);
 }
 /* the reason it cannot, long enough to be read; the caller returns to the menu */
+static int way_back;                            /* else-ram=: what stops the start from a drive is said, and the start from memory follows (ram.c) */
 static efi_status stop(const char *f, ...)
 {
     __builtin_va_list ap;
-    say("\nDeviOS cannot start: ");
+    say(way_back ? "\nDeviOS cannot start from its drive: " : "\nDeviOS cannot start: ");
     __builtin_va_start(ap, f); vsay(f, ap); __builtin_va_end(ap);
+    if (way_back) {
+        say("\nIt starts from memory instead.\n");
+        bs->stall(3 * 1000000ull);
+        return EFI_LOAD_ERROR;
+    }
     say("\nBack to the start menu in 30 seconds.\n");
     bs->stall(30 * 1000000ull);
     return EFI_LOAD_ERROR;
@@ -187,8 +204,9 @@ static void teal(void)
 
 /* ---------------------------------------------------------------- the drive */
 static struct efi_block_io *disk;
+static uint64_t base;                           /* where its boot area begins: 0, or our partition on a shared drive */
 
-static int disk_read(struct efi_block_io *d, uint32_t lba, uint32_t n, void *to)
+static int disk_read(struct efi_block_io *d, uint64_t lba, uint32_t n, void *to)
 {
     return d->read(d, d->media->id, lba, (uint64_t)n * 512, to) ? -1 : 0;
 }
@@ -204,6 +222,97 @@ static uint32_t boot_area(struct efi_block_io *d)
     for (int i = 0; i < 4; i++)
         if (s[446 + 16 * i + 4] && rd32(s + 446 + 16 * i + 8) < BOOTSLOT_PART_MIN) return 0;
     return rd32(s + 440);
+}
+/* ---- a drive shared with others (kernel/bootarea.h) */
+struct part { uint64_t lba, sectors; uint8_t ours; };
+static struct part parts[132];
+static int nparts;
+static uint8_t drive_id[16];
+static uint32_t drive_kind;
+static const char *no_why;                      /* the last partition that is DeviOS's only in part: why it was not taken */
+static uint32_t no_part;
+
+static uint32_t crc32(const uint8_t *p, uint32_t n) { return bootx_crc(0, p, n); }
+/* the drive's partitions into parts[] (index = number - 1), its id into drive_id: 0, or why the table cannot be used.
+ * Sector 0 decides which table counts, as in the kernel (part.c): a GPT only behind an entry of type EE. */
+static const char *table(struct efi_block_io *d)
+{
+    static const uint8_t type[16] = AREA_TYPE_GUID;
+    uint8_t *s = b->sect, *t = kbuf;
+    nparts = 0;
+    memset(parts, 0, sizeof parts);
+    memset(drive_id, 0, sizeof drive_id);
+    if (disk_read(d, 0, 1, s) || s[510] != 0x55 || s[511] != 0xAA) return "it has no partition table";
+    int gpt = 0;
+    for (int i = 0; i < 4; i++) if (s[446 + 16 * i + 4] == 0xEE) gpt = 1;
+    if (!gpt) {
+        drive_kind = AREA_DRIVE_MBR;
+        memcpy(drive_id, s + 440, 4);
+        for (int i = 0; i < 4; i++) {
+            const uint8_t *e = s + 446 + 16 * i;
+            if (e[4]) parts[i] = (struct part){ rd32(e + 8), rd32(e + 12), e[4] == AREA_TYPE_MBR };
+        }
+        nparts = 4;
+        return 0;
+    }
+    drive_kind = AREA_DRIVE_GPT;
+    if (disk_read(d, 1, 1, s) || !same(s, "EFI PART", 8)) return "its GPT cannot be read";
+    uint32_t hl = rd32(s + 12), hc = rd32(s + 16), n = rd32(s + 80), es = rd32(s + 84), ec = rd32(s + 88);
+    uint64_t at = rd64(s + 72);
+    memcpy(drive_id, s + 56, 16);
+    wr32(s + 16, 0);
+    if (hl < 92 || hl > 512 || crc32(s, hl) != hc || rd64(s + 24) != 1 || es != 128 || !n || n > 128) return "its GPT is damaged";
+    if (disk_read(d, at, (n * es + 511) / 512, t) || crc32(t, n * es) != ec) return "its GPT is damaged";
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = t + i * es;
+        uint64_t a = rd64(e + 32), z = rd64(e + 40);
+        if (a && z >= a) parts[i] = (struct part){ a, z - a + 1, (uint8_t)same(e, type, 16) };
+    }
+    nparts = (int)n;
+    return 0;
+}
+/* the partition with this ext4 UUID: its first sector, 0 none, 1 more than one */
+static uint64_t root_of(struct efi_block_io *d, const uint8_t *uuid)
+{
+    uint64_t at = 0;
+    uint8_t *s = b->sect + 512;
+    for (int i = 0; i < nparts; i++) {
+        if (parts[i].sectors < 2048 || parts[i].lba + 2 > d->media->last_block || disk_read(d, parts[i].lba + 2, 1, s)) continue;
+        if (s[56] != 0x53 || s[57] != 0xEF || !same(s + 104, uuid, 16)) continue;
+        if (at) return 1;
+        at = parts[i].lba;
+    }
+    return at;
+}
+/* DeviOS's partitions on this drive?  Its signature, *area and *root, uuid; or 0, and why in no_why when one was nearly it */
+static uint32_t shared_area(struct efi_block_io *d, struct area_info *ai)
+{
+    struct efi_block_media *m = d->media;
+    const struct area_id *id = (const struct area_id *)b->sect;
+    uint32_t sig = 0;
+    if (m->logical_partition || !m->present || m->block_size != 512) return 0;
+    if (table(d)) return 0;
+    for (int i = 0; i < nparts; i++) {
+        const struct part *p = &parts[i];
+        if (!p->sectors || p->lba + p->sectors - 1 > m->last_block || disk_read(d, p->lba, 1, b->sect) || !same(id->magic, AREA_ID_MAGIC, 8)) continue;
+        const char *why = p->ours ? area_id_bad(id, drive_kind, drive_id, p->lba, p->sectors) : "its partition has not DeviOS's type";
+        for (int k = 0; !why && k < nparts; k++)
+            if (k != i && parts[k].sectors && parts[k].lba < p->lba + p->sectors && p->lba < parts[k].lba + parts[k].sectors) why = "another partition overlaps it";
+        uint32_t its = id->sig;
+        uint64_t root = 0;
+        if (!why) {
+            root = root_of(d, id->root_uuid);
+            if (root < 2) why = root ? "two partitions have its root's UUID" : "its root partition is not on this drive";
+        }
+        struct area_info a = { AREA_INFO_MAGIC, sizeof a, p->lba, root, { 0 }, 0, 0 };
+        memcpy(a.uuid, id->uuid, 16);
+        if (!why && (disk_read(d, p->lba + 16, 1, b->sect + 1024) || !same(b->sect + 1536 - 24, "DVSLOTS1NETONCE1KMAX", 20))) why = "its boot code is damaged";
+        if (!why && sig) why = "there are two on this drive";
+        if (why) { no_why = why; no_part = (uint32_t)i + 1; if (sig) return 0; continue; }
+        sig = its;
+        *ai = a;
+    }
+    return sig;
 }
 /* "disk=1a2b3c4d" in the menu entry's options, or 0 */
 static uint32_t wanted_disk(const struct efi_loaded_image *li)
@@ -236,35 +345,83 @@ static void wake_drives(void)
         if (cls >> 24 == 0x01 && (cls >> 16 & 0xFF) != 0x08) bs->connect_controller(h[i], 0, 0, 1);      /* storage, not NVMe */
     }
 }
-static uint32_t look(uint32_t want, uint32_t *drives)
+/* a handle's device path: a chain of (type, subtype, length) nodes; type 7F ends it */
+static const uint8_t *dev_path(efi_handle h)
+{
+    static const struct efi_guid dg = GUID_DEVICE_PATH;
+    uint8_t *p = 0;
+    return h && !bs->handle_protocol(h, &dg, (void **)&p) ? p : 0;
+}
+static uint32_t node_len(const uint8_t *p) { return p[2] | (uint32_t)p[3] << 8; }
+static int is_nvme(const uint8_t *p)            /* "messaging", "NVM Express namespace" */
+{
+    for (int i = 0; p && i < 32 && p[0] != 0x7F && node_len(p) >= 4; i++, p += node_len(p)) if (p[0] == 3 && p[1] == 0x17) return 1;
+    return 0;
+}
+/* a drive's path is where the path of its partitions begins */
+static int holds(const uint8_t *drive, const uint8_t *part)
+{
+    for (int i = 0; drive && part && i < 32; i++) {
+        if (drive[0] == 0x7F) return i > 0;
+        uint32_t n = node_len(drive);
+        if (n < 4 || n != node_len(part) || !same(drive, part, n)) return 0;
+        drive += n;
+        part += n;
+    }
+    return 0;
+}
+/* every DeviOS drive (the wanted one, when the menu entry names one); one of them into disk, base, b.  The number of candidates: 1 is
+ * the only good answer.  twice: two have the same number, one is a copy.  odd: drives whose sectors are not 512 bytes */
+static uint32_t twice, odd;
+static uint32_t look(uint32_t want, efi_handle from, uint32_t *drives)
 {
     static const struct efi_guid bg = GUID_BLOCK_IO;
+    static struct { struct efi_block_io *d; struct area_info ai; uint32_t sig; int here; } c[8];
+    const uint8_t *mine = dev_path(from);
     efi_handle *h = (efi_handle *)b->map;
     uint64_t size = sizeof b->map;
-    uint32_t found = 0;
+    uint32_t found = 0, here = 0, it = 0;
     *drives = 0;
     if (bs->locate_handle(EFI_LOCATE_BY_PROTOCOL, &bg, 0, &size, h)) return 0;
     for (uint64_t i = 0; i < size / sizeof *h; i++) {
         struct efi_block_io *d;
         if (bs->handle_protocol(h[i], &bg, (void **)&d) || !d || !d->media) continue;
-        if (!d->media->logical_partition && d->media->present) ++*drives;
+        if (!d->media->logical_partition && d->media->present) { ++*drives; odd += d->media->block_size != 512; }
+        struct area_info ai = { 0 };
         uint32_t sig = boot_area(d);
+        if (!sig) sig = shared_area(d, &ai);
         if (!sig || (want && sig != want)) continue;
-        say("DeviOS's drive: %x, %u GB\n", sig, (uint32_t)((d->media->last_block + 1) / 1953125));
-        disk = d;
-        b->bi.disk_sig = sig;
+        ai.bus = is_nvme(dev_path(h[i])) ? AREA_BUS_NVME : 0;
+        say("DeviOS's drive: %x, %u GB%s%s\n", sig, (uint32_t)((d->media->last_block + 1) / 1953125), ai.bus ? ", NVMe" : "", ai.magic ? ", in partitions" : "");
+        for (uint32_t k = 0; k < found; k++) if (c[k].sig == sig) twice = sig;
+        if (found == 8) break;
+        c[found].d = d;
+        c[found].ai = ai;
+        c[found].sig = sig;
+        if ((c[found].here = holds(dev_path(h[i]), mine))) { here++; it = found; }
         found++;
     }
+    if (!found || twice) return found;
+    if (found > 1 && !want && here == 1) found = 1;                       /* several, and this program lies on one of them */
+    else it = 0;
+    disk = c[it].d;
+    base = c[it].ai.area_lba;
+    b->ai = c[it].ai;
+    b->bi.disk_sig = c[it].sig;
     return found;
 }
-static efi_status find_disk(uint32_t want)
+static efi_status find_disk(uint32_t want, efi_handle from)
 {
     uint32_t drives, found;
     wake_drives();
-    found = look(want, &drives);
-    if (found == 1) { b->bi.flags |= BI_DISKBOOT; return 0; }
+    found = look(want, from, &drives);
+    if (twice) return stop("%u drives are the DeviOS drive %x: one is a copy. Take it out", found, twice);
+    if (found == 1 && b->ai.bus && !base) return stop("its drive is an NVMe one with the layout for SATA drives (a copy of one?)");
+    if (found == 1) { b->bi.flags |= base ? BI_DISKBOOT | BI_AREA : BI_DISKBOOT; return 0; }
     if (found) return stop("there are %u DeviOS drives. Name one in the menu entry: options disk=<number>", found);
+    if (no_why) return stop("partition %u of a drive looks like its boot partition, but %s", no_part, no_why);
     if (want) return stop("the menu entry asks for the DeviOS drive %x, and none of the %u drives is it", want, drives);
+    if (odd) return stop("none of the %u drives the firmware shows holds an installed DeviOS (%u have sectors that are not 512 bytes: DeviOS cannot start from those)", drives, odd);
     return stop("none of the %u drives the firmware shows holds an installed DeviOS", drives);
 }
 
@@ -278,7 +435,7 @@ static uint32_t slots_sum(void)
 /* the boot-control sector into b->sect; 1 when it holds a valid slots block of this drive */
 static int slots_read(void)
 {
-    return !disk_read(disk, BOOTSLOT_CTL_LBA, 1, b->sect) && same(b->sect + 32, "DVSLOTS1", 8) &&
+    return !disk_read(disk, base + BOOTSLOT_CTL_LBA, 1, b->sect) && same(b->sect + 32, "DVSLOTS1", 8) &&
            rd32(b->sect + 40) == b->bi.disk_sig && !slots_sum();
 }
 /* a new state, written and read back */
@@ -288,20 +445,58 @@ static int slots_put(uint32_t state)
     wr32(b->sect + 96, rd32(b->sect + 96) + 1);
     wr32(b->sect + 124, 0);
     wr32(b->sect + 124, 0u - slots_sum());
-    if (disk->write(disk, disk->media->id, BOOTSLOT_CTL_LBA, 512, b->sect) || disk->flush(disk)) return 0;
+    if (disk->write(disk, disk->media->id, base + BOOTSLOT_CTL_LBA, 512, b->sect) || disk->flush(disk)) return 0;
     wr32(b->sect + 52, 0xFFFFFFFFu);
     return slots_read() && rd32(b->sect + 52) == state;
 }
+/* the slot's add-on (kernel/bootextra.h) becomes the last one of the kernel's own archive (kernel/bootmods.h), in memory */
+static int extra(uint64_t slot_lba)
+{
+    struct bootx *x = (struct bootx *)b->sect;
+    if (disk_read(disk, slot_lba + BOOTX_AT, 1, b->sect)) return -1;
+    uint32_t len = x->len, crc = x->crc, n = (len + 511) / 512, room = 4096 + 32 * BOOTMODS_ENT;
+    if (!same(x->magic, BOOTX_MAGIC, 8) || bootx_sum(x) || !len || len > BOOTX_MAX || x->kernel_len != ksize || x->kernel_crc != crc32(kbuf, ksize) ||
+        x->name[BOOTMODS_NAME - 1] || (uint64_t)ksize + len + room > KERNEL_MAX) return -3;
+    char name[BOOTMODS_NAME];
+    static uint8_t ent[(BOOTMODS_MAX + 1) * BOOTMODS_ENT];
+    memcpy(name, x->name, sizeof name);
+    uint8_t *t = kbuf + ksize - BOOTMODS_TRAILER;
+    uint32_t count = rd32(t + 8), total = rd32(t + 12);
+    if (!same(t, BOOTMODS_MAGIC, 8) || count >= BOOTMODS_MAX || total > ksize || count * BOOTMODS_ENT + BOOTMODS_TRAILER > total) return -3;
+    uint32_t start = ksize - total, at = ksize - BOOTMODS_TRAILER - count * BOOTMODS_ENT;
+    memcpy(ent, kbuf + at, count * BOOTMODS_ENT);
+    at = (at + 15) & ~15u;
+    uint32_t to = (at + 511) & ~511u;                                     /* read to whole sectors, then moved to its place */
+    for (uint32_t o = 0; o < n; o += 1024)
+        if (disk_read(disk, slot_lba + BOOTX_AT + 1 + o, n - o < 1024 ? n - o : 1024, kbuf + to + o * 512)) return -1;
+    if (crc32(kbuf + to, len) != crc) return -3;
+    memcpy(kbuf + at, kbuf + to, len);                                    /* downwards: from the front on */
+    uint8_t *e = ent + count * BOOTMODS_ENT;
+    memcpy(e, name, sizeof name);
+    wr32(e + 24, at - start);
+    wr32(e + 28, len);
+    count++;
+    at = (at + len + 15) & ~15u;
+    memcpy(kbuf + at, ent, count * BOOTMODS_ENT);
+    at += count * BOOTMODS_ENT;
+    memcpy(kbuf + at, BOOTMODS_MAGIC, 8);
+    wr32(kbuf + at + 8, count);
+    ksize = at + BOOTMODS_TRAILER;
+    wr32(kbuf + at + 12, ksize - start);
+    wr32(kbuf + 8, KERNEL_ADDR + ksize);
+    say("With the kernel: %s, %u KB\n", name, len / 1024);
+    return 0;
+}
 static int load(uint32_t slot)
 {
-    uint32_t lba = slot ? BOOTSLOT_LBA_B : BOOTSLOT_LBA_A;
+    uint64_t lba = base + (slot ? BOOTSLOT_LBA_B : BOOTSLOT_LBA_A);
     if (disk_read(disk, lba, 1, kbuf)) return -1;
     uint32_t end = rd32(kbuf + 8);
     if (rd32(kbuf + 4) != KERNEL_MAGIC || end <= KERNEL_ADDR || end - KERNEL_ADDR > KERNEL_MAX) return -2;
     ksize = end - KERNEL_ADDR;
     for (uint32_t at = 0, n = (ksize + 511) / 512; at < n; at += 1024)
         if (disk_read(disk, lba + at, n - at < 1024 ? n - at : 1024, kbuf + at * 512)) return -1;
-    return 0;
+    return b->ai.bus == AREA_BUS_NVME ? extra(lba) : 0;
 }
 static efi_status kernel(void)
 {
@@ -316,9 +511,15 @@ static efi_status kernel(void)
         if (state == BOOTSLOT_ST_TRYING) {
             how = BOOTSLOT_BOOT_FAILED;
             slots_put(BOOTSLOT_ST_FAILED);
+            state = BOOTSLOT_ST_FAILED;
         } else if (state == BOOTSLOT_ST_ARMED && try_slot <= 1 && rd32(b->sect + 56 + 4 * try_slot)) {
             how = BOOTSLOT_BOOT_NOWRITE;
             if (slots_put(BOOTSLOT_ST_TRYING)) { how = BOOTSLOT_BOOT_TRY; slot = try_slot; }
+        }
+        /* the first start after an install onto an NVMe drive is a try of slot A, and no kernel is before it (user/install/dv_install.c, first_start) */
+        if (state == BOOTSLOT_ST_FAILED && try_slot == active) {
+            if (way_back) return stop("its first start did not get as far as the desktop");
+            how = BOOTSLOT_BOOT_ACTIVE;
         }
     }
 plain:;
@@ -329,7 +530,7 @@ plain:;
         slot = active;
         e = load(slot);
     }
-    if (e) return stop(e == -1 ? "slot %c of its drive cannot be read" : "there is no kernel in slot %c of its drive", 'A' + slot);
+    if (e) return stop(e == -1 ? "slot %c of its drive cannot be read" : e == -3 ? "the add-on for NVMe drives in slot %c is damaged or another kernel's" : "there is no kernel in slot %c of its drive", 'A' + slot);
     say("Kernel slot %c%s, %u KB\n", 'A' + slot, how == BOOTSLOT_BOOT_TRY ? ", tried once" :
         how == BOOTSLOT_BOOT_FAILED ? " (the last try failed)" : how == BOOTSLOT_BOOT_NOWRITE ? " (a try could not be noted)" :
         how == BOOTSLOT_BOOT_LOADERR ? " (the try cannot be loaded)" : "", ksize / 1024);
@@ -544,7 +745,7 @@ static void ocwdt_off(void)
     uint16_t p = ocwdt();
     if (p && inl(p) != 0xFFFFFFFF && (inl(p) & (OCWDT_EN | OCWDT_LCK)) == OCWDT_EN) outl(p, inl(p) & ~(uint32_t)OCWDT_EN);
 }
-/* what the first real starts need to be understood: one line of text on DeviOS's own drive, LBA 65500 (inside the boot
+/* what the first real starts need to be understood: one line of text on DeviOS's own drive, sector 65500 of the boot area (inside the boot
  * area, used by nothing), read from Linux with dd */
 static void note(void)
 {
@@ -562,7 +763,7 @@ static void note(void)
     p += sizeof head - 1;
     for (int i = 0; i < n; i++) { for (int k = 28; k >= 0; k -= 4) *p++ = hex[v[i] >> k & 15]; *p++ = ' '; }
     *p = '\n';
-    if (!disk->media->read_only) { disk->write(disk, disk->media->id, 65500, 512, b->sect); disk->flush(disk); }
+    if (!disk->media->read_only) { disk->write(disk, disk->media->id, base + 65500, 512, b->sect); disk->flush(disk); }
 }
 
 /* ---------------------------------------------------------------- the processor and its timer */
@@ -679,17 +880,31 @@ static void copies(void)
     *c++ = (struct copy){ 0x40E, (uint64_t)&b->ebda_seg, 2 };
     *c++ = (struct copy){ 0x510, (uint64_t)&b->one, 1 };
     *c++ = (struct copy){ BOOTINFO_ADDR, (uint64_t)&b->bi, sizeof b->bi };
+    if (base) *c++ = (struct copy){ AREA_INFO_ADDR, (uint64_t)&b->ai, sizeof b->ai };
     *c++ = (struct copy){ E820_AT, (uint64_t)b->e820, sizeof b->e820 };
     *c++ = (struct copy){ (uint64_t)b->ebda_seg << 4, (uint64_t)b->ebda, sizeof b->ebda };
     c->to = ~0ull;
 }
 
 efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table);
+/* the way back: nothing of the drive that was looked at goes to the kernel, for which this is a start without a drive */
+static efi_status from_memory(const struct efi_loaded_image *li, char16 *path)
+{
+    way_back = 0;                                         /* a second failure ends as ever */
+    b->bi.flags &= ~(uint32_t)(BI_DISKBOOT | BI_AREA | BI_SLOT);
+    b->bi.disk_sig = b->bi.slot = b->bi.slot_boot = 0;
+    memset(&b->ai, 0, sizeof b->ai);
+    base = 0;
+    disk = 0;
+    memset(kbuf, 0, KERNEL_MAX);                          /* a slot's kernel may lie there */
+    return ram_start(li, path);
+}
+
 efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
 {
     static const struct efi_guid lg = GUID_LOADED_IMAGE;
     struct efi_loaded_image *li = 0;
-    char16 path[128] = { 0 };
+    char16 path[128] = { 0 }, back[128] = { 0 };
     int ram = 0;                                          /* all from one file, no drive (ram.c) */
     uint64_t size, key, dsize;
     const char *why;
@@ -705,8 +920,11 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
     say("\nDeviOS\n%ux%u\n", (uint32_t)b->bi.width, (uint32_t)b->bi.height);
     if ((why = cpu()) || (why = acpi())) return stop("%s", why);
     if (bs->handle_protocol(image, &lg, (void **)&li)) li = 0;
-    ram = li && ram_path(li, path, 128);
-    if ((e = ram ? ram_start(li, path) : find_disk(li ? wanted_disk(li) : 0))) return e;
+    ram = li && ram_path(li, "ram=", path, 128);
+    way_back = !ram && li && ram_path(li, "else-ram=", back, 128);
+    e = ram ? ram_start(li, path) : find_disk(li ? wanted_disk(li) : 0, li ? li->device : 0);
+    if (e && way_back) { ram = 1; e = from_memory(li, back); }
+    if (e) return e;
     if (memory_map(&size, &key, &dsize)) return stop("the firmware gives no memory map");
     if ((why = memory(size, dsize))) return stop("%s", why);
     timer();
@@ -717,7 +935,11 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
     for (int i = 0; i < 512; i++) ((uint64_t *)none)[i] = 0;
 #endif
     /* from here on only the drive can fail: a slot's one try is not lost to anything above */
-    if (!ram && (e = kernel())) return e;
+    if (!ram && (e = kernel())) {
+        if (!way_back) return e;
+        ram = 1;
+        if ((e = from_memory(li, back))) return e;
+    }
     teal();
     for (int i = 0; ; i++) {
         if (memory_map(&size, &key, &dsize)) return stop("the firmware gives no memory map");

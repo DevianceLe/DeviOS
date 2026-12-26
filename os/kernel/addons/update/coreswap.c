@@ -35,6 +35,7 @@
 #include "modset.h"        /* mod_core_id */
 #include "bootmods.h"
 #include "ptext.h"
+#include "bootarea.h"
 
 DV_NOPATCH_FILE;           /* runs while the core is being replaced */
 
@@ -281,6 +282,10 @@ int coreswap_restart(const char *path, const char *to, char *why, size_t cap)
     if (!path || !*path) path = "/boot/kernel.bin";
     if (!to || !*to) to = "new";
     if (task_self() == 0) { ksnprintf(why, cap, "called on the main loop"); return -EBUSY; }
+    if (area_info() && area_info()->bus == AREA_BUS_NVME) {      /* a core that is started like this would have no nvme.ko */
+        ksnprintf(why, cap, "from an NVMe drive a core starts by devios.efi only");
+        return -EOPNOTSUPP;
+    }
     if (__atomic_exchange_n(&cs_busy, 1, __ATOMIC_ACQUIRE)) { ksnprintf(why, cap, "a core swap is under way"); return -EBUSY; }
     if ((rc = stage(path, &img, &ilen, why, cap))) goto out;
     if (same_core(img, ilen)) {

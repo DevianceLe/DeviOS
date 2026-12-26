@@ -139,6 +139,9 @@ static int curl_main(int argc, char **argv)
                     else { p_dprintf(2, "curl: option -o: requires parameter\n"); return 2; }
                     k = (int)strlen(a) - 1;
                     break;
+                case 'd': case 'F': case 'T': case 'X': case 'H':
+                    p_dprintf(2, "curl: option -%c: this curl only fetches, it cannot send data or headers\n", a[k]);
+                    return 2;
                 default:
                     p_dprintf(2, "curl: option -%c: is unknown\ncurl: try 'curl --help' for more information\n", a[k]);
                     return 2;
@@ -150,6 +153,10 @@ static int curl_main(int argc, char **argv)
         else if (!strcmp(a, "--insecure")) insecure = 1;
         else if (!strcmp(a, "--fail")) fail = 1;
         else if (!strcmp(a, "--output") && i + 1 < argc) out = argv[++i];
+        else if (!strncmp(a, "--data", 6) || !strcmp(a, "--json") || !strcmp(a, "--form") || !strcmp(a, "--header") || !strcmp(a, "--request")) {
+            p_dprintf(2, "curl: option %s: this curl only fetches, it cannot send data or headers\n", a);
+            return 2;
+        }
         else if (a[0] == '-' && a[1] == '-') { p_dprintf(2, "curl: option %s: is unknown\n", a); return 2; }
         else if (!url) url = a;
         else { p_dprintf(2, "curl: only one URL at a time\n"); return 2; }

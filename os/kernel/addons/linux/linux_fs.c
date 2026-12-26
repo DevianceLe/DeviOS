@@ -280,7 +280,7 @@ static long do_open(struct uthread *t, long dirfd, uint64_t upath, int flags, ui
         if (nfd >= 0 && (flags & L_O_CLOEXEC)) proc_fd_cloexec(nfd, 1);
         return nfd;
     }
-    if (!strncmp(abs, "/proc/", 6)) {                   /* /proc/<tid>/stat and friends */
+    if (!strncmp(abs, "/proc/", 6) || !strcmp(abs, "/proc")) {     /* /proc/<tid>/stat and friends */
         long pfd = ux_proc_open(abs, kf, (flags & L_O_CLOEXEC) != 0);
         if (pfd != -ENOSYS) { kmfree(abs); return pfd; }
     }
@@ -697,18 +697,25 @@ static long do_ioctl(struct uthread *t, int fd, uint32_t req, uint64_t arg)
  * terminals cannot, so a wait that watches one re-checks every few ms */
 static int fd_slow(int fd) { return proc_fd_slow(fd); }
 
-static long do_poll(struct uthread *t, uint64_t ufds, uint64_t nfds, int64_t timeout_ms)
+static long do_poll(struct uthread *t, uint64_t ufds, uint64_t nfds, int64_t timeout_ns)
 {
     if (nfds > 4096) return -EINVAL;
     uint8_t *k = kmalloc(nfds * 8 + 8);
     if (!k) return -ENOMEM;
     if (nfds && ucopy_in(MM(t), k, ufds, nfds * 8, 1)) { kmfree(k); return -EFAULT; }
-    uint64_t deadline = timeout_ms > 0 ? clock_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = until(timeout_ns), ln_dl;
+    if (ln_again(t, 7, &ln_dl) && ln_dl) deadline = ln_dl;     /* it began without the kernel's lock */
+    for (uint64_t i = 0; i < nfds && nfds <= LN_FDS && !FENCED(t); i++) {
+        int fd;
+        memcpy(&fd, k + 8 * i, 4);
+        if (fd >= 0) ln_note(t, fd);
+    }
     long res;
     for (;;) {
         int n = 0, slow = 0;
         struct kpset ks = { 0 };                        /* what may wake this wait */
-        uint32_t gen = kpoll_gen();
+        struct ksnap sn;
+        ksnap_take(&sn);
         for (uint64_t i = 0; i < nfds; i++) {
             int fd;
             int16_t ev, rev = 0;
@@ -724,15 +731,15 @@ static long do_poll(struct uthread *t, uint64_t ufds, uint64_t nfds, int64_t tim
             memcpy(k + 8 * i + 6, &rev, 2);
             if (rev) n++;
         }
-        if (n || timeout_ms == 0 || (deadline && clock_ms() >= deadline)) { res = n; break; }
-        if (ux_poll_sleep_set(t, gen, deadline, slow, &ks)) { res = -EINTR; break; }
+        if (n || timeout_ns == 0 || (deadline && clock_ns() >= deadline)) { res = n; break; }
+        if (ksnap_sleep(t, &sn, deadline, slow, &ks)) { res = -EINTR; break; }
     }
     if (res >= 0 && nfds && ucopy_out(MM(t), ufds, k, nfds * 8, 1)) res = -EFAULT;
     kmfree(k);
     return res;
 }
 
-static long do_select(struct uthread *t, int nfds, uint64_t ur, uint64_t uw, uint64_t ue, int64_t timeout_ms)
+static long do_select(struct uthread *t, int nfds, uint64_t ur, uint64_t uw, uint64_t ue, int64_t timeout_ns)
 {
     if (nfds < 0 || nfds > 1024) return -EINVAL;
     size_t bytes = (size_t)((nfds + 63) / 64) * 8;
@@ -741,12 +748,13 @@ static long do_select(struct uthread *t, int nfds, uint64_t ur, uint64_t uw, uin
     memset(in, 0, sizeof in);
     for (int s = 0; s < 3; s++)
         if (u[s] && bytes && ucopy_in(MM(t), in[s], u[s], bytes, 1)) return -EFAULT;
-    uint64_t deadline = timeout_ms > 0 ? clock_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = until(timeout_ns);
     long res;
     for (;;) {
         int n = 0, slow = 0;
         struct kpset ks = { 0 };
-        uint32_t gen = kpoll_gen();
+        struct ksnap sn;
+        ksnap_take(&sn);
         memset(out, 0, sizeof out);
         for (int fd = 0; fd < nfds; fd++) {
             uint64_t b = 1ull << (fd & 63);
@@ -760,8 +768,8 @@ static long do_select(struct uthread *t, int nfds, uint64_t ur, uint64_t uw, uin
             if ((in[1][w] & b) && (m & (VFS_POLLOUT | KP_ERR))) { out[1][w] |= b; n++; }
             if ((in[2][w] & b) && (m & KP_PRI)) { out[2][w] |= b; n++; }
         }
-        if (n || timeout_ms == 0 || (deadline && clock_ms() >= deadline)) { res = n; break; }
-        if (ux_poll_sleep_set(t, gen, deadline, slow, &ks)) { res = -EINTR; break; }
+        if (n || timeout_ns == 0 || (deadline && clock_ns() >= deadline)) { res = n; break; }
+        if (ksnap_sleep(t, &sn, deadline, slow, &ks)) { res = -EINTR; break; }
     }
     if (res >= 0)
         for (int s = 0; s < 3; s++)
@@ -769,13 +777,12 @@ static long do_select(struct uthread *t, int nfds, uint64_t ur, uint64_t uw, uin
     return res;
 }
 
-static int64_t ts_ms(struct uthread *t, uint64_t u, int usec)
+static int64_t ts_limit(struct uthread *t, uint64_t u, int usec)
 {
     if (!u) return -1;
     int64_t v[2];
     if (ucopy_in(MM(t), v, u, 16, 1)) return -1;
-    if (v[0] < 0 || v[1] < 0) return 0;
-    return v[0] * 1000 + (usec ? v[1] / 1000 : (v[1] + 999999) / 1000000);
+    return ts_ns(v[0], usec ? (int64_t)((uint64_t)v[1] * 1000) : v[1]);
 }
 
 static long do_statfs(struct uthread *t, const char *path, uint64_t u)
@@ -878,16 +885,16 @@ long ux_sys_file(struct uthread *t, long nr)
         if (r >= 0 && (a2 & L_O_CLOEXEC)) proc_fd_cloexec(r, 1);
         return r; }
     case 72: return do_fcntl(t, fd, (int)a1, a2);
-    case 7: return do_poll(t, a0, a1, (int64_t)(int)a2);
+    case 7: return do_poll(t, a0, a1, ms_ns((int)a2));
     case 271: {
         int r = ux_temp_sigmask(t, a3, UARG4(t));
-        return r ? r : do_poll(t, a0, a1, ts_ms(t, a2, 0)); }
-    case 23: return do_select(t, (int)a0, a1, a2, a3, ts_ms(t, UARG4(t), 1));
+        return r ? r : do_poll(t, a0, a1, ts_limit(t, a2, 0)); }
+    case 23: return do_select(t, (int)a0, a1, a2, a3, ts_limit(t, UARG4(t), 1));
     case 270: {
         uint64_t ss[2] = { 0, 0 };                      /* { sigset_t *, size } */
         if (UARG5(t) && ucopy_in(MM(t), ss, UARG5(t), 16, 1)) return -EFAULT;
         int r = ux_temp_sigmask(t, ss[0], ss[1]);
-        return r ? r : do_select(t, (int)a0, a1, a2, a3, ts_ms(t, UARG4(t), 0)); }
+        return r ? r : do_select(t, (int)a0, a1, a2, a3, ts_limit(t, UARG4(t), 0)); }
     case 217: return do_getdents64(t, fd, a1, a2);
     case 79: {
         char *b = kmalloc(VFS_PATH_MAX);

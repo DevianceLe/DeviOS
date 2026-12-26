@@ -191,6 +191,8 @@ int task_bkl_owner(void) { return bkl_owner; }
 static int next_tid = 1;
 static int ready;
 static uint32_t pass;               /* kloop_step passes */
+uint32_t task_passes(void);
+uint32_t task_passes(void) { return __atomic_load_n(&pass, __ATOMIC_RELAXED); }        /* debug.c: does the main loop still come round? */
 static int nzombies;
 
 static struct { const char *name; kloop_fn fn; void *arg; uint64_t us; } pollers[MAX_POLLERS];   /* us */

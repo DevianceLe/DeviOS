@@ -12,6 +12,8 @@
 #include "klib.h"
 #include "debug.h"
 #include "bootinfo.h"
+#include "bootarea.h"
+#include "livepatch.h"   /* DV_INUSE_OK */
 #include "disk_int.h"
 #include "names.h"
 #include "uproc.h"       /* ucopy_in (the block ioctls) */
@@ -41,6 +43,14 @@ blk_dev *blk_find(const char *name)
 }
 
 static blk_dev *whole(blk_dev *d) { return d->parent ? d->parent : d; }
+
+/* the drive we started from is shared with others (bootarea.h), and d is not one of our two partitions on it: never
+ * written, whatever the gate says.  The one place that decides this; the drive as a whole is foreign too. */
+static int foreign(blk_dev *d)
+{
+    const struct area_info *a = area_info();
+    return a && (whole(d)->flags & BLK_BOOT) && d->start_lba != a->area_lba && d->start_lba != a->root_lba;
+}
 
 static void boot_info(void)
 {
@@ -194,6 +204,15 @@ static void drop_partitions(blk_dev *disk)
     }
 }
 
+/* the root is open for writing on the drive we started from: one that turns up now is another one, whatever is written on it
+ * (a copy of ours that is plugged in).  Asked for shared drives only */
+static int ours_is_open(void)
+{
+    for (int i = 0; i < ndev; i++)
+        if (!devs[i]->parent && (devs[i]->flags & (BLK_BOOT | BLK_WRITABLE)) == (BLK_BOOT | BLK_WRITABLE)) return 1;
+    return 0;
+}
+
 int blk_register(blk_dev *d)
 {
     boot_info();
@@ -222,9 +241,10 @@ int blk_register(blk_dev *d)
     /* the boot medium: a disk booted through the DISKBOOT stage 2 is found by
      * its MBR disk signature; otherwise the drivers flag it (hda, ram0) */
     if (boot_from_disk && d->bus != BLK_BUS_RAM && d->bus != BLK_BUS_NVME) {      /* a copy of our drive on an NVMe one is not it */
-        uint8_t *s = kmalloc(512);
-        if (s && d->ops->read(d, 0, 1, s) == 0 && get_le16(s + 510) == 0xAA55 &&
-            get_le32(s + 440) == boot_sig && boot_sig)
+        const struct area_info *a = area_info();      /* a shared drive: our boot partition's first sector stands for the MBR */
+        uint8_t *s = a && (a->bus || ours_is_open()) ? 0 : kmalloc(512);     /* a->bus: nvme.ko says which one it is */
+        if (s && (!a || a->area_lba < d->sectors) && d->ops->read(d, a ? a->area_lba : 0, 1, s) == 0 && get_le16(s + 510) == 0xAA55 &&
+            get_le32(s + 440) == boot_sig && boot_sig && (!a || !memcmp(s + offsetof(struct area_id, uuid), a->uuid, 16)))
             d->flags |= BLK_BOOT;
         kmfree(s);
     }
@@ -341,7 +361,7 @@ static void disks_text(struct ptext *t)
         char mp[128];
         vfs_dev_mountpoint(d, mp, sizeof mp);
         ptext_printf(t, "%s %s %u %u %d %llu %d %s\n", d->name, d->parent ? "part" : "disk", rd >> 8, rd & 0xFF,
-                     !!(d->flags & BLK_REMOVABLE), (unsigned long long)d->sectors, !(whole(d)->flags & BLK_WRITABLE), mp);
+                     !!(d->flags & BLK_REMOVABLE), (unsigned long long)d->sectors, !(whole(d)->flags & BLK_WRITABLE) || foreign(d), mp);
     }
     ptext_printf(t, "trouble %u %d\n", trouble, flt.mode);
 }
@@ -381,11 +401,12 @@ int blk_read(blk_dev *d, uint64_t lba, uint32_t count, void *buf)
 }
 
 static int refusals;
+DV_INUSE_OK(blk_write, "on a drive shared with others only our own partitions; elsewhere nothing changes");
 int blk_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf)
 {
     if (!d || !d->ops) return -ENODEV;
     blk_dev *w = whole(d);
-    if (!(w->flags & BLK_WRITABLE) || !d->ops->write || (w->flags & BLK_READONLY)) {
+    if (!(w->flags & BLK_WRITABLE) || !d->ops->write || (w->flags & BLK_READONLY) || foreign(d)) {
         if (refusals++ < 32)
             klog(KLOG_WARN, "blk: write refused on %s (not write-enabled)", d->name);
         return -EROFS;
@@ -486,8 +507,8 @@ int blk_allow_write(blk_dev *d, const char *who)
     const char *why = 0;
     struct vfs_stat st;
     boot_info();
-    if (w->flags & BLK_WRITABLE) return 0;
-    if ((w->flags & BLK_READONLY) || !w->ops->write) why = 0;
+    if ((w->flags & BLK_WRITABLE) && !foreign(d)) return 0;
+    if ((w->flags & BLK_READONLY) || !w->ops->write || foreign(d)) why = 0;
     else if (w->flags & BLK_BOOT) {
         /* 2: our own root, booted from this very disk */
         if (boot_from_disk && who && !strcmp(who, "root")) why = "root";

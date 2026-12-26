@@ -11,6 +11,8 @@ An MBR table on such a drive is not translated.
 
 ## Nothing writes to it unasked
 
+One exception: a drive that DeviOS lives on and was started from by UEFI ([nvme-root.md](nvme-root.md)). In every other start all of this holds.
+
 - `blk_write` and `blk_flush` pass only when the disk is BLK_WRITABLE; nvme.ko checks that once more itself.
 - `blk_allow_write` is the only place that opens it. For an NVMe drive every rule of blk.h fails: it is never the start drive (blk.c does
   not even compare its signature: a cloned drive has the same), never the installer's target (AHCI only), never removable. What is
@@ -18,7 +20,7 @@ An MBR table on such a drive is not translated.
 - Who asks: the root's mount, crash reports, the boot area and slots, network boot once (all: the start drive); the installer; swap
   (own file, or a removable disk); mkfs (BLKROSET); `mount -o rw`. Tried from a shell on both test drives: write to the device,
   mkfs.xfs, swapon, mount -o rw. All refused, QEMU counted no write, no flush, no trim, the images stayed the same.
-- nvme.ko has no panic_write, so a crash report cannot go there.
+- A crash report cannot go there: nvme.ko's panic_write asks for the start drive too.
 - **`mount -o rw` is refused too.** Writing by the owner's own act needs a new rule in `blk_allow_write`; there is none.
   Whoever changes `blk_install_target` (ext4 as the root, other installers) must leave BLK_BUS_NVME out.
 

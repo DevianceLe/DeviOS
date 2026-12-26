@@ -84,7 +84,7 @@ anim-disk.bin: anim.asm
 EFI_CFLAGS = -std=gnu11 -Os -Wall -Wextra -ffreestanding -fpie -fno-plt -mno-red-zone -mgeneral-regs-only -fno-stack-protector \
              -fcf-protection=none -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns
 efi: boot/efi/devios.efi
-boot/efi/devios.efi: boot/efi/main.c boot/efi/ram.c boot/efi/efi.h boot/efi/start.asm boot/efi/efi.ld kernel/bootinfo.h kernel/bootslot.h
+boot/efi/devios.efi: boot/efi/main.c boot/efi/ram.c boot/efi/efi.h boot/efi/start.asm boot/efi/efi.ld kernel/bootinfo.h kernel/bootslot.h kernel/bootarea.h kernel/bootextra.h kernel/bootmods.h
 	gcc $(EFI_CFLAGS) -c boot/efi/main.c -o boot/efi/main.o
 	@if readelf -rW boot/efi/main.o | grep -E 'R_X86_64_(64|32|32S|GOT[A-Z0-9]*) '; then echo "error: devios.efi would hold an address" >&2; exit 1; fi
 	$(ASM) -f elf64 boot/efi/start.asm -o boot/efi/start.o
@@ -264,11 +264,14 @@ selfbuild-bootstrap: $(if $(wildcard ports/tools/dvtar.c),ports/tools/dvtar.bin)
 # `make image`: devios.img, a disk to start in QEMU (tools/mkimage.py).  README.md says how to go on.
 all: boot.bin anim.bin anim-disk.bin kernel/kernel.bin apps modules
 tools: compiler/cc64.bin $(SB_ASLD)
-image: all tools appkit
+image: all tools appkit efi
 	python3 tools/mkimage.py devios.img
 # a medium that ERASES the computer's first SATA drive and installs DeviOS there
-install-image: all tools appkit
+install-image: all tools appkit efi
 	python3 tools/mkimage.py devios-install.img --install
+# a medium that asks on the screen: which drive, and beside the system there or on all of it (docs/shared-drive.md)
+ask-image: all tools appkit efi
+	python3 tools/mkimage.py devios-ask.img --ask
 print-%:
 	@echo $($*)
-.PHONY: all tools image install-image
+.PHONY: all tools image install-image ask-image

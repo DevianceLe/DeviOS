@@ -29,6 +29,7 @@ int netp_nifs, netp_tx_off;
 
 /* ------------------------------------------------------------ interfaces */
 static void first_attach(struct netp_if *n);
+static void why_tick(uint64_t now);              /* net_why.c */
 static int netp_tx_card(struct netp_if *n, const void *frame, int len);
 static void txq_flush(struct netp_if *n, int send);
 
@@ -47,6 +48,7 @@ struct netp_if *netp_attach(const struct netp_drv *drv, const struct pci_dev *d,
         n->drv = drv;
         n->owner = owner;
         strlcpy(n->i.driver, drv->name, sizeof n->i.driver);
+        big_attach(n);
         if (moved) memcpy(n->i.mac, mac, 6);
         klog(KLOG_INFO, "net: %s attached to %s again (%s%s)", n->i.name, drv->name,
              n->i.link_up ? "link held" : "no link", moved ? ", new MAC" : "");
@@ -374,6 +376,7 @@ void net_poll(void)
             }
             br_tick();
             big_tick(now);
+            why_tick(now);
             gw_watch(now);
             netp_sw_tick(now);                               /* a lost interface's address moves */
         }

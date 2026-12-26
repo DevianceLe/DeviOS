@@ -1,5 +1,8 @@
 /* ram.c -- part of main.c: DeviOS from one file, all in memory.  Menu entry: "options ram=\EFI\DeviOS\devios.img".
  *
+ * "options else-ram=\EFI\DeviOS\devios.img" is the way back: DeviOS on a drive as usual, and when none is there that can start (none installed, an install
+ * that was cut off, both kernel slots damaged) this file instead, with nobody at the screen.
+ *
  * The file is a MEMDISK image (tools/mkmemdiskimg.sh), the one the test laptop's network start uses: the kernel at LBA 17, the files
  * behind it at the first MiB from LBA 2048 on.  It is read from the partition this program was started from, into memory that the kernel is told to leave
  * alone, and handed over as stage 2's RAM disk (BI_RDISK in kernel/bootinfo.h).  No drive is looked for and none is written: without BI_DISKBOOT the kernel
@@ -7,16 +10,16 @@
 #define RAM_MANIFEST_LBA 4000000u                        /* where the kernel looks for the manifest (kernel/addons/disk/mediafs.c) */
 #define RAM_MAX          0x40000000ull
 
-static int ram_path(const struct efi_loaded_image *li, char16 *to, uint32_t cap)
+static int ram_path(const struct efi_loaded_image *li, const char *key, char16 *to, uint32_t cap)       /* key: "ram=" or "else-ram=" */
 {
-    static const char key[] = "ram=";
     const char16 *o = li->options;
-    uint32_t n = li->options_size / 2, k = 0;
-    for (uint32_t i = 0; o && i + 4 < n; i++) {
+    uint32_t n = li->options_size / 2, k = 0, kl = 0;
+    while (key[kl]) kl++;
+    for (uint32_t i = 0; o && i + kl < n; i++) {
         uint32_t j = 0;
-        while (j < 4 && o[i + j] == (char16)key[j]) j++;
-        if (j < 4 || (i && o[i - 1] != ' ')) continue;
-        for (i += 4; i < n && o[i] > ' ' && k + 1 < cap; i++) to[k++] = o[i] == '/' ? '\\' : o[i];
+        while (j < kl && o[i + j] == (char16)key[j]) j++;
+        if (j < kl || (i && o[i - 1] != ' ')) continue;
+        for (i += kl; i < n && o[i] > ' ' && k + 1 < cap; i++) to[k++] = o[i] == '/' ? '\\' : o[i];
         break;
     }
     to[k] = 0;

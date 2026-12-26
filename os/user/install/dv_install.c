@@ -30,6 +30,13 @@
  * Then "install: done build <id>" and either the drive is entered with no
  * restart (the drive holds the running core: the kernel's install_go_live,
  * "install: entered the drive with no restart") or the restart.
+ * a medium whose flag file has the line "choose=1" asks first, on the screen: which
+ * drive, and beside what is there or on all of it.  "drive=<model>|<serial>" with "place=beside" or "place=whole" answers
+ * for a test.  Without them nothing changes: one drive is taken, with several the installer refuses.
+ * with choose=1 the NVMe drives are offered too, whole only: a new GPT with an EFI partition of its own
+ * (devios.efi in it), DeviOS's boot partition and the root.  Every whole drive that is erased asks for the word ERASE.
+ * "dv-install --hand --drive 'MODEL|SERIAL' [--partition PARTUUID] [--also DIR]" does it from a terminal, in a DeviOS that runs from memory, once
+ * install.ko is loaded: it copies what this computer was started with, the files under DIR (DIR/boot/kernel.bin ...) over it.
  * On any error: "install: failed <reason>"; the screen says what failed and
  * stays (never the desktop) until Enter or Ctrl+Alt+Del restarts the computer.
  * Log: "install: start build <id> on /dev/sda", "install: mode first|update",
@@ -44,6 +51,7 @@
  * bytes, also for kept files). */
 #include <stdint.h>
 #include <stddef.h>
+#include "bootslot.h"
 #include "klib.h"
 #include "debug.h"
 #include "clock.h"
@@ -52,8 +60,10 @@
 #include "names.h"
 #include "input.h"
 #include "instdev.h"
+#include "beside.h"
 #include "mkfs_ext4.h"      /* the formatter (kernel/mkfs_ext4.c, -DMKFS_RING3) */
 #include "dvsys.h"
+#include "bootextra.h"
 
 #define FLAG "/etc/devios/autoinstall"
 #define OLD_FLAG OLD_ETC_DIR "/autoinstall"     /* names.h: media an older release tool made */
@@ -66,12 +76,40 @@ static vfs_file *dev;           /* /dev/install */
 static vfs_file *disk;          /* the target, /dev/sdX */
 static char build[64];
 static int media_number;        /* the media's release file "number=" (DeviOS Build 101), 0: none */
+static int choose;              /* the flag's choose=1 */
+static int hand;                /* --hand: in a terminal */
+static const char *also;        /* --also DIR: files that go over the medium's */
+static int fresh;               /* an NVMe drive, whole: a new table first, then as beside others */
+static struct inst_drive it;    /* that drive */
+static char want_model[48], want_serial[24], want_place[16];
+static int shared;              /* beside others: the plan below counts */
+static int own_part;            /* --partition: DeviOS goes into the place of one partition that is given up; the EFI partition and all others are not written */
+static uint8_t want_part[16];
+static struct bs_table tab;
+static struct bs_plan plan;
+static uint8_t *efi;            /* the medium's devios.efi */
+static size_t efi_len;
 static int slow, last_logged = -100, cur_pct, failed;
 static char step_name[48];
 static uint64_t copy_total, copy_done;
 
 static int io(uint32_t req, const void *arg) { return vfs_ioctl(dev, req, (void *)arg); }
 static int io_n(uint32_t req, long v) { return vfs_ioctl(dev, req, (void *)v); }
+
+/* by hand the lines are for the terminal, and the kernel's log has them too */
+static void ilog(int level, const char *fmt, ...)
+{
+    char l[320];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    kvsnprintf(l, sizeof l - 1, fmt, ap);
+    __builtin_va_end(ap);
+    klog(level, "%s", l);
+    if (!hand) return;
+    strlcat(l, "\n", sizeof l);
+    vfs_write(dev, l, strlen(l));
+}
+#define klog ilog
 
 /* ---------------------------------------------------------- SHA-256 */
 struct sha { uint32_t h[8]; uint64_t len; uint8_t buf[64]; uint32_t n; };
@@ -232,31 +270,42 @@ static void progress(int pct, const char *step)
 static int fail(const char *why)
 {
     klog(KLOG_ERR, "install: failed %s", why);
+    if (hand) { io_n(INSTIO_CACHE, 0); return -1; }
     io_n(INSTIO_CACHE, 0);      /* what the cache holds goes out, as it did with no cache */
     failed = 1;
     char t[160];
     ksnprintf(t, sizeof t, "Installation failed: %s", why);
     screen_text(T_HEAD, t);
-    screen_text(T_LINE, "The disk was not made bootable.");
+    screen_text(T_LINE, fresh ? "The drive does not start now. This can be tried again." : own_part ? "The start partition is as it was. The same again goes on from here." : shared ? "The other system starts as before. This can be tried again." : "The disk was not made bootable.");
     screen_text(T_HINT, "Press Enter or Ctrl+Alt+Del to restart.");
     return -1;
 }
 
-/* after a failure: Enter or Ctrl+Alt+Del restarts (/dev/input, every key) */
+/* the next key that is pressed; Ctrl+Alt+Del is KEY_DELETE */
+static int key(void)
+{
+    for (;;) {
+        int k = io_n(INSTIO_KEY, 0), mods = k >> 16;
+        if (k <= 0) { task_sleep_ms(50); continue; }
+        k &= 0xFFFF;
+        if (k == KEY_DELETE && !((mods & MOD_CTRL) && (mods & MOD_ALT))) continue;
+        return k == KEY_KPENTER ? KEY_ENTER : k;
+    }
+}
+
+static void restart_now(const char *why)
+{
+    klog(KLOG_NOTICE, "install: restarting (%s)", why);
+    io_n(INSTIO_RESTART, 0);
+    for (;;) task_sleep_ms(1000);
+}
+
+/* after a failure: Enter or Ctrl+Alt+Del restarts */
 static void wait_restart(void)
 {
-    int e;
-    vfs_file *in = vfs_open("/dev/input", O_RDONLY, 0, &e);
     for (;;) {
-        struct input_event ev;
-        if (!in || vfs_read(in, &ev, sizeof ev) != (ssize_t)sizeof ev) { task_sleep_ms(250); continue; }
-        const struct input_key *k = &ev.key;
-        if (ev.type == INPUT_KEY && k->down && !k->repeat && (k->code == KEY_ENTER || k->code == KEY_KPENTER ||
-            (k->code == KEY_DELETE && (k->mods & MOD_CTRL) && (k->mods & MOD_ALT)))) {
-            klog(KLOG_NOTICE, "install: restarting (a key after the failure)");
-            io_n(INSTIO_RESTART, 0);
-            for (;;) task_sleep_ms(1000);
-        }
+        int k = key();
+        if (k == KEY_ENTER || k == KEY_DELETE) restart_now("a key after the failure");
     }
 }
 
@@ -316,6 +365,15 @@ static int walk(const char *root, const char *rel, const struct walkfn *w, int d
 
 /* a copied file, for the read-back at the end */
 struct vent { char *rel; uint64_t size; uint8_t sha[32]; };
+static const char *from = SRC;                  /* copy_fn's side: the medium, then `also` */
+static int has_also(const char *rel)
+{
+    char p[VFS_PATH_MAX];
+    struct vfs_stat st;
+    if (!also) return 0;
+    ksnprintf(p, sizeof p, "%s%s", also, rel);
+    return !vfs_stat(p, &st) && !S_ISDIR(st.mode);
+}
 struct copyst { int update; uint32_t files, skipped; uint64_t bytes; uint8_t *buf; char why[128];
                 char *list; size_t llen, lcap; int list_oom;
                 struct vent *v; uint32_t nv, capv; };
@@ -324,9 +382,34 @@ struct copyst { int update; uint32_t files, skipped; uint64_t bytes; uint8_t *bu
  * the updater's own state the medium carries (/var/lib/dvpkg, the package
  * database, and /var/lib/devios): no release has those files, so the first
  * update after an install took them for dropped files and removed them */
+/* a file of this computer and of no release (its name, its keys, what was kept of the system before): an update takes away every file in the list that
+ * the new release does not have, so these must not be in it.  An image for one computer names its own ones in the file below; of --also's folder
+ * only the kernel's parts and the add-ons are DeviOS's */
+#define OWN_FILES "/usr/share/devios/installer/own-files"
+static int computers_own(const char *rel)
+{
+    static char *own;
+    static int asked;
+    if (also && from == also) return strncmp(rel, "/boot/", 6) && strncmp(rel, "/lib/modules/", 13) && strcmp(rel, "/etc/devios-release");
+    if (!asked) {
+        void *d = 0;
+        size_t n = 0;
+        asked = 1;
+        if (!vfs_read_all(SRC OWN_FILES, &d, &n, 1u << 16) && (own = kzalloc(n + 1))) memcpy(own, d, n);
+        kmfree(d);
+    }
+    size_t l = strlen(rel);
+    for (const char *p = own; p && *p; ) {
+        if (!strncmp(p, rel, l) && (p[l] == '\n' || !p[l])) return 1;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+
 static void list_add(struct copyst *c, const char *rel, uint64_t size, const uint8_t *sha)
 {
-    if (!strncmp(rel, "/var/lib/dvpkg/", 15) || !strncmp(rel, "/var/lib/devios/", 16)) return;
+    if (!strncmp(rel, "/var/lib/dvpkg/", 15) || !strncmp(rel, "/var/lib/devios/", 16) || computers_own(rel)) return;
     size_t need = strlen(rel) + 96;
     if (c->llen + need > c->lcap) {
         size_t nc = c->lcap ? c->lcap * 2 : 16384;
@@ -369,6 +452,16 @@ static int sum_fn(const char *rel, int isdir, uint64_t size, void *arg)
 }
 
 /* chmod(2): this program's kernel API shim has no vfs_chmod */
+/* the mode a file gets on the drive, from the one it has on the medium: a program 0755, a private file (a key: no bits for group and others) stays private,
+ * everything else 0644.  A medium that knows no modes says 0 */
+static uint32_t drive_mode(uint32_t mode, int bin)
+{
+    mode &= 0777;
+    if (bin) return 0755;
+    if (mode && !(mode & 077)) return mode & 0100 ? 0700 : 0600;
+    return mode & 0111 ? 0755 : 0644;
+}
+
 static int inst_chmod(const char *path, uint32_t mode) { return (int)dv_syscall(90, (long)path, (long)mode, 0, 0, 0, 0); }
 
 static int copy_fn(const char *rel, int isdir, uint64_t size, void *arg)
@@ -377,7 +470,10 @@ static int copy_fn(const char *rel, int isdir, uint64_t size, void *arg)
     char *s = kmalloc(VFS_PATH_MAX), *d = kmalloc(VFS_PATH_MAX);
     int rc = (!s || !d) ? -ENOMEM : 0;
     if (rc) goto out;
-    ksnprintf(s, VFS_PATH_MAX, SRC "%s", rel);
+    size_t al = also ? strlen(also) : 0;
+    if (al && from != also && !strncmp(rel, also, al) && (!rel[al] || rel[al] == '/')) { rc = 1; goto out; }     /* DIR lies on the medium itself: not as a folder */
+    if (!isdir && from != also && has_also(rel)) goto out;
+    ksnprintf(s, VFS_PATH_MAX, "%s%s", from, rel);
     ksnprintf(d, VFS_PATH_MAX, DST "%s", rel);
     if (isdir) {
         struct vfs_stat st;
@@ -390,7 +486,9 @@ static int copy_fn(const char *rel, int isdir, uint64_t size, void *arg)
     struct vfs_stat st;
     uint8_t sum[32];
     if (c->update && keep_path(rel) && vfs_stat(d, &st) == 0) {
+        struct vfs_stat ms;
         c->skipped++;
+        if ((st.mode & 077) && !vfs_stat(s, &ms) && !(drive_mode(ms.mode, 0) & 077)) inst_chmod(d, 0600);       /* it is private on the medium: here too */
         if (!hash_src(s, c->buf, sum)) list_add(c, rel, size, sum);
         goto out;
     }
@@ -398,8 +496,8 @@ static int copy_fn(const char *rel, int isdir, uint64_t size, void *arg)
     /* programs keep their exec bit (the media's mode, or a bin
      * directory): dvsh is a ring-3 program and execs them by their mode */
     struct vfs_stat ss;
-    uint32_t fmode = (vfs_stat(s, &ss) == 0 && (ss.mode & 0111)) || !strncmp(rel, "/bin/", 5) ||
-                     !strncmp(rel, "/sbin/", 6) || !strncmp(rel, "/usr/bin/", 9) ? 0755 : 0644;
+    uint32_t fmode = drive_mode(vfs_stat(s, &ss) == 0 ? ss.mode : 0, !strncmp(rel, "/bin/", 5) || !strncmp(rel, "/sbin/", 6) || !strncmp(rel, "/usr/bin/", 9));
+    if (!(fmode & 077) && vfs_stat(d, &st) == 0) inst_chmod(d, fmode);        /* before its content is there */
     if (in) o = vfs_open(d, O_WRONLY | O_CREAT | O_TRUNC, fmode, &rc);
     uint64_t done = 0;
     struct sha sh;
@@ -588,7 +686,7 @@ static int unpack_src(const char *tar, const char *dir, uint8_t *buf, char *why,
         else if (type == '0' || type == 0) {
             char *sl = strrchr(path, '/');
             if (sl && sl != path) { *sl = 0; vfs_mkdir_p(path, 0755); *sl = '/'; }
-            o = vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC, (mode & 0111) ? 0755 : 0644, &rc);
+            o = vfs_open(path, O_WRONLY | O_CREAT | O_TRUNC, drive_mode(mode, 0), &rc);
             nf++;
         }
         while (!rc && left) {
@@ -650,16 +748,20 @@ static int format_part(const char *part)
 /* ------------------------------------------------------------ the disk */
 static int read_media(const char *path, void **data, size_t *len, size_t max)
 {
-    char p[96];
-    ksnprintf(p, sizeof p, SRC "%s", path);
+    char p[VFS_PATH_MAX];
+    ksnprintf(p, sizeof p, "%s%s", has_also(path) ? also : SRC, path);
     return vfs_read_all(p, data, len, max);
 }
 
 static int disk_rw(uint64_t lba, uint32_t n, void *buf, int wr)
 {
-    size_t b = (size_t)n * 512;
-    ssize_t r = wr ? vfs_pwrite(disk, buf, b, lba * 512) : vfs_pread(disk, buf, b, lba * 512);
-    return r == (ssize_t)b ? 0 : r < 0 ? (int)r : -EIO;
+    size_t b = (size_t)n * 512, o = 0;
+    while (o < b) {                             /* a drive's node takes a part of a long piece */
+        ssize_t r = wr ? vfs_pwrite(disk, (uint8_t *)buf + o, b - o, lba * 512 + o) : vfs_pread(disk, (uint8_t *)buf + o, b - o, lba * 512 + o);
+        if (r <= 0 || r % 512) return r < 0 ? (int)r : -EIO;
+        o += (size_t)r;
+    }
+    return 0;
 }
 
 static int write_check(uint64_t lba, uint32_t n, const void *buf)
@@ -672,6 +774,16 @@ static int write_check(uint64_t lba, uint32_t n, const void *buf)
     if (!rc && memcmp(v, buf, (size_t)n * 512)) rc = -EIO;
     kmfree(v);
     return rc;
+}
+
+/* nvme.ko that belongs to a kernel.bin: 0 or why not */
+static const char *extra_file(const void *ker, size_t lk, void **ko, size_t *kn)
+{
+    char abi[17], p[64];
+    *ko = 0;
+    if (!bootx_kabi(ker, lk, abi)) return "/boot/kernel.bin does not say which add-ons are its own";
+    ksnprintf(p, sizeof p, "/lib/modules/%s/nvme.ko", abi);
+    return read_media(p, ko, kn, BOOTX_MAX) ? "there is no nvme.ko for /boot/kernel.bin: it could not start from an NVMe drive" : 0;
 }
 
 /* stage 2 and the kernel behind the MBR, then the MBR's boot code (the
@@ -690,6 +802,15 @@ static int boot_code(char *why, size_t wcap)
         ksnprintf(why, wcap, "no /boot/kernel.bin that stage 2 can load");
         goto out;
     }
+    if (fresh || own_part) {                    /* an NVMe drive: nvme.ko beside the kernel */
+        void *ko = 0;
+        size_t kn = 0;
+        const char *w = extra_file(ker, lk, &ko, &kn);
+        struct inst_extra x = { (uint64_t)(uintptr_t)ko, kn };
+        rc = w ? -EINVAL : io(INSTIO_EXTRA, &x);
+        kmfree(ko);
+        if (rc) { ksnprintf(why, wcap, "%s", w ? w : "nvme.ko cannot be handed over"); goto out; }
+    }
     static struct inst_boot b;
     memset(&b, 0, sizeof b);
     b.mbr = (uint64_t)(uintptr_t)mbr; b.lm = lm;
@@ -704,6 +825,412 @@ static int boot_code(char *why, size_t wcap)
 out:
     kmfree(mbr); kmfree(st2); kmfree(ker);
     return rc;
+}
+
+/* ------------------------------------------ which drive, and beside others */
+#define ROOT_LEAST (16ull << 21)                /* 16 GiB in sectors; at most 200 GiB */
+#define ROOT_MOST  (200ull << 21)
+static const char *const EFI_TO = "EFI/DeviOS/devios.efi", *const ENTRY_TO = "loader/entries/devios.conf";
+
+static const char *gb(uint64_t sectors)
+{
+    static char b[4][24];
+    static int i;
+    i = (i + 1) & 3;
+    ksnprintf(b[i], sizeof b[i], "%llu.%llu GB", (unsigned long long)(sectors / 1953125), (unsigned long long)(sectors % 1953125 * 10 / 1953125));
+    return b[i];
+}
+
+/* the menu's two files on the drive's EFI partition: 0 or why not; write 0: only looks */
+static const char *menu_files(int write)
+{
+    static char conf[128];
+    int e = bs_esp(&tab);
+    if (own_part) return 0;                     /* its entry is there already (docs/nvme-root.md); not one sector of that partition is written */
+    if (fresh && e >= 0) {                      /* our own EFI partition: the firmware starts BOOTX64.EFI by itself */
+        struct fa_file o[2] = { { EFI_TO, efi, (uint32_t)efi_len }, { "EFI/BOOT/BOOTX64.EFI", efi, (uint32_t)efi_len } };
+        fa_any = 1;
+        return fa_menu(disk_rw, tab.p[e].lba, tab.p[e].n, o, 2, write);
+    }
+    if (e < 0) return "it has no EFI partition (a start menu on another drive does not count)";
+    ksnprintf(conf, sizeof conf, "title   DeviOS\nefi     /EFI/DeviOS/devios.efi\noptions disk=%08x\n", plan.sig);
+    struct fa_file f[2] = { { EFI_TO, efi, (uint32_t)efi_len }, { ENTRY_TO, conf, (uint32_t)strlen(conf) } };
+    return fa_menu(disk_rw, tab.p[e].lba, tab.p[e].n, f, 2, write);
+}
+
+static const char OWN[] = "this is a DeviOS's own drive";
+static int cut_off;             /* an install was cut off in the drive's table: the old one goes back first */
+
+/* can DeviOS go beside what is on the drive that is open as `disk`?  Fills tab and plan; writes nothing */
+static const char *beside_look(uint64_t sectors)
+{
+    uint8_t rnd[52];
+    bs_free(&tab);
+    if (!efi && read_media("/boot/devios.efi", (void **)&efi, &efi_len, 1 << 20)) { efi = 0; return "this medium has no devios.efi"; }
+    if ((cut_off = bs_cut_off(&tab, disk_rw, sectors))) return "an install was cut off in its partition table";
+    const char *w = bs_read(&tab, disk_rw, sectors);
+    if (!w) w = bs_place(&tab, &plan, ROOT_LEAST, ROOT_MOST);
+    if (!w && dv_syscall(318, (long)rnd, sizeof rnd, 0, 0, 0, 0) != (long)sizeof rnd) w = "no random numbers";
+    if (!w) w = bs_make(&tab, &plan, rnd);
+    return w ? w : menu_files(0);
+}
+
+static int is_nvme(const struct inst_drive *d) { return !strncmp(d->name, "nvme", 4); }
+
+/* what an NVMe drive needs, before anything is asked or written: 0 or why not */
+static const char *whole_nvme(const struct inst_drive *d)
+{
+    void *k = 0, *ko = 0;
+    size_t n = 0, kn = 0;
+    static char why[96];
+    if (d->bytes != 512) { ksnprintf(why, sizeof why, "its sectors have %u bytes: DeviOS can read it, not start from it", d->bytes); return why; }
+    if (d->sectors < ESP_SECTORS + AREA_SECTORS + ROOT_LEAST) return "it is too small";
+    if (!efi && read_media("/boot/devios.efi", (void **)&efi, &efi_len, 1 << 20)) { efi = 0; return "this medium has no devios.efi"; }
+    if (read_media("/boot/kernel.bin", &k, &n, BOOTX_AT * 512u)) return "there is no /boot/kernel.bin, or it is too big";
+    const char *w = extra_file(k, n, &ko, &kn);
+    kmfree(k);
+    kmfree(ko);
+    return w;
+}
+
+static int open_disk(const char *name)
+{
+    char p[32];
+    int rc;
+    if (disk) vfs_close(disk);
+    ksnprintf(p, sizeof p, "/dev/%s", name);
+    disk = vfs_open(p, O_RDWR, 0, &rc);
+    return disk ? 0 : rc;
+}
+
+/* beside 0: all of the drive, 1: our places, 2: the table alone */
+static int choose_drive(const struct inst_drive *d, int beside)
+{
+    static struct inst_choose c;
+    memset(&c, 0, sizeof c);
+    strlcpy(c.model, d->model, sizeof c.model);
+    strlcpy(c.serial, d->serial, sizeof c.serial);
+    if (beside) {
+        int e = bs_esp(&tab), n = 0;
+        if (beside == 1) {
+            c.range[0].lba = plan.area; c.range[0].n = AREA_SECTORS;
+            c.range[1].lba = plan.root; c.range[1].n = plan.root_n;
+            n = 2;
+        }
+        for (int i = 0; i < tab.nraw; i++, n++) { c.range[n].lba = tab.raw[i].lba; c.range[n].n = tab.raw[i].n; }
+        if (beside == 1 && !own_part) { c.range[n].lba = tab.p[e].lba; c.range[n++].n = tab.p[e].n; }
+        c.nranges = (uint32_t)n;
+    }
+    return io(INSTIO_CHOOSE, &c);
+}
+
+/* the drives there are, by name (NVMe drives answer in any order) */
+static int drives(struct inst_drive d[8])
+{
+    int n = 0;
+    for (; n < 8; n++) { d[n].i = (uint32_t)n; if (io(INSTIO_DRIVE, &d[n])) break; }
+    for (int i = 1; i < n; i++)
+        for (int k = i; k && strcmp(d[k - 1].name, d[k].name) > 0; k--) { struct inst_drive x = d[k]; d[k] = d[k - 1]; d[k - 1] = x; }
+    return n;
+}
+
+/* the word that lets a drive be erased, on the screen; 0: another key or word */
+static int typed(void)
+{
+    char w[8];
+    int n = 0;
+    for (;;) {
+        w[n] = 0;
+        ksnprintf(det_rate, sizeof det_rate, "EVERYTHING ON IT IS LOST. Type ERASE and press Enter: %s_      Esc goes back.", w);
+        screen_text(T_LINE, "");
+        int k = key();
+        if (k == KEY_ENTER) return !strcmp(w, "ERASE");
+        if (k == KEY_ESC || k == KEY_DELETE) return 0;
+        if (k == KEY_BACKSPACE) { if (n) n--; continue; }
+        if (k < KEY_A || k > KEY_A + 25 || n == 7) continue;
+        w[n++] = (char)('A' + k - KEY_A);
+    }
+}
+
+/* one line from the terminal; 0: it ended */
+static int ask(const char *q, char *to, size_t cap)
+{
+    size_t n = 0;
+    char c;
+    dv_write(1, q, strlen(q));
+    while (dv_read(0, &c, 1) == 1) {
+        if (c == '\n' || c == '\r') { to[n] = 0; return 1; }
+        if (n + 1 < cap) to[n++] = c;
+    }
+    return 0;
+}
+
+static void uuid_text(char to[40], const uint8_t u[16])     /* as Linux writes a GPT's UUIDs */
+{
+    ksnprintf(to, 40, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+}
+static int uuid_read(uint8_t u[16], const char *s)
+{
+    static const uint8_t at[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    int k = 0;
+    if (strlen(s) != 36) return -EINVAL;
+    for (int i = 0; i < 36; ) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i++] != '-') return -EINVAL; continue; }
+        int v = 0;
+        for (int j = 0; j < 2; j++, i++) {
+            int c = s[i] >= 'A' && s[i] <= 'F' ? s[i] + 32 : s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -EINVAL;
+            v = v * 16 + (c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        u[at[k++]] = (uint8_t)v;
+    }
+    return 0;
+}
+
+/* --partition: the one partition with that UUID goes, DeviOS takes its place, and nothing else on the drive is written: install.ko lets writes through
+ * to our two places and the table's sectors only.  After a cut the same command goes on: with the old table it is as if nothing had been, with
+ * half of the new one the old one is put back first, with the new one our own unfinished partitions are there */
+static const char *choice_part(const struct inst_drive *d, int cut)
+{
+    static char why[200];
+    uint8_t rnd[52];
+    char a[64], l[200];
+    const char *w, *gone = "nothing was written";
+    if (cut) {
+        if (!ask("An install was cut off here while it changed the partition table. Type ERASE to go on with it, anything else stops: ", a, sizeof a) || strcmp(a, "ERASE"))
+            return "ERASE was not typed, nothing was written";
+        if (choose_drive(d, 2)) return "the drive cannot be opened for writing (something uses it?)";
+        if ((w = bs_back(&tab))) return w;
+        io_n(INSTIO_FLUSH, 0);
+        klog(KLOG_NOTICE, "install: the partition table from before the install that was cut off is back");
+        bs_free(&tab);
+        if ((w = bs_read(&tab, disk_rw, d->sectors))) return w;
+        gone = "the table from before the install is back";
+    }
+    w = bs_give_up(&tab, want_part);
+    int given = !w;
+    const char *p = bs_place(&tab, &plan, ROOT_LEAST, ~0ull);
+    if (!plan.again && !given) p = w;           /* neither that partition nor an install that was cut off */
+    if (!p && plan.again == 2) p = "DeviOS is installed there already";
+    if (!p && plan.again && given) p = "there is an unfinished DeviOS beside that partition";
+    if (!p && dv_syscall(318, (long)rnd, sizeof rnd, 0, 0, 0, 0) != (long)sizeof rnd) p = "no random numbers";
+    if (!p) p = bs_make(&tab, &plan, rnd);
+    if (p) { ksnprintf(why, sizeof why, "%s; %s", p, gone); return why; }
+    if (!cut) {
+        if (given) ksnprintf(l, sizeof l, "EVERYTHING IN PARTITION %d IS LOST, for good; the others stay. Type ERASE to install DeviOS in its place, anything else stops: ", tab.gone);
+        else ksnprintf(l, sizeof l, "An install was cut off here: DeviOS's own two partitions are not finished. Type ERASE to begin them again, anything else stops: ");
+        if (!ask(l, a, sizeof a) || strcmp(a, "ERASE")) return "ERASE was not typed, nothing was written";
+    }
+    klog(KLOG_NOTICE, "install: chosen: /dev/%s, %s", d->name, given ? "the place of one partition" : "the install that was cut off");
+    it = *d;
+    shared = 1;
+    return choose_drive(d, 1) ? "the drive's places cannot be opened for writing (something uses it?)" : 0;
+}
+
+/* the same in a terminal (--hand), NVMe drives only.  The drive has to be named by its model and its serial number: a number in a list or a name like
+ * nvme0n1 says nothing about what lies on it, and can be another drive's at the next start */
+static const char *choice_hand(void)
+{
+    static struct inst_drive d[8];
+    char a[64], l[200];
+    int n = drives(d), at = -1, same = 0;
+    if (!n) return "there is no NVMe drive here";
+    /* serial numbers and UUIDs are said in the terminal only, not in the log */
+    for (int i = 0; i < n; i++) {
+        ksnprintf(l, sizeof l, "drive %d: %s|%s   %s, /dev/%s\n", i + 1, d[i].model, d[i].serial, gb(d[i].sectors), d[i].name);
+        dv_write(1, l, strlen(l));
+        klog(KLOG_NOTICE, "install: drive %d: /dev/%s, %s, %s", i + 1, d[i].name, d[i].model, gb(d[i].sectors));
+    }
+    if (!want_model[0] || !want_serial[0]) return "say which drive: --drive 'MODEL|SERIAL', both as in the list above; nothing was written";
+    for (int i = 0; i < n; i++) if (!strcmp(d[i].model, want_model) && !strcmp(d[i].serial, want_serial)) { at = i; same++; }
+    if (!same) return "no NVMe drive here has that model and that serial number; nothing was written";
+    if (same > 1) return "more than one drive has that model and serial number; nothing was written";
+    const char *no = whole_nvme(&d[at]);
+    if (no) return no;
+    if (open_disk(d[at].name)) return "the drive cannot be opened";
+    int cut = 0;
+    if (own_part) {
+        bs_free(&tab);
+        if (!(cut = bs_cut_off(&tab, disk_rw, d[at].sectors)) && (no = bs_read(&tab, disk_rw, d[at].sectors))) return no;
+    } else beside_look(d[at].sectors);
+    ksnprintf(l, sizeof l, "\n%s, serial %s, %s. On it now:\n", d[at].model, d[at].serial, gb(d[at].sectors));
+    dv_write(1, l, strlen(l));
+    for (int i = 0; i < tab.np && !cut; i++) {
+        char u[40];
+        uuid_text(u, tab.p[i].uuid);
+        ksnprintf(l, sizeof l, "  partition %d: %s, %s, PARTUUID %s\n", tab.p[i].no, tab.p[i].what, gb(tab.p[i].n), tab.gpt ? u : "-");
+        dv_write(1, l, strlen(l));
+    }
+    if (own_part) return choice_part(&d[at], cut);
+    if (!tab.np) dv_write(1, "  no partitions that can be read\n", 33);
+    if (!ask("EVERYTHING ON IT IS LOST, for good. Type ERASE to install DeviOS on the whole drive, anything else stops: ", a, sizeof a) || strcmp(a, "ERASE"))
+        return "ERASE was not typed, nothing was written";
+    klog(KLOG_NOTICE, "install: chosen: /dev/%s, the whole drive", d[at].name);
+    it = d[at];
+    fresh = shared = 1;
+    return choose_drive(&d[at], 0) ? "the chosen drive cannot be opened for writing (something uses it?)" : 0;
+}
+
+/* the chosen NVMe drive gets its new table; then the places in it are planned, and only they stay writable */
+static const char *fresh_table(void)
+{
+    uint8_t rnd[52];
+    if (dv_syscall(318, (long)rnd, sizeof rnd, 0, 0, 0, 0) != (long)sizeof rnd) return "no random numbers";
+    const char *w = bs_fresh(disk_rw, it.sectors, rnd);
+    if (!w && io_n(INSTIO_FLUSH, 0)) w = "flushing the disk cache failed";
+    if (w) return w;
+    klog(KLOG_NOTICE, "install: %s has a new partition table and an EFI partition", it.name);
+    bs_free(&tab);
+    if (dv_syscall(318, (long)rnd, sizeof rnd, 0, 0, 0, 0) != (long)sizeof rnd) return "no random numbers";
+    if ((w = bs_read(&tab, disk_rw, it.sectors)) || (w = bs_place(&tab, &plan, ROOT_LEAST, ~0ull)) || (w = bs_make(&tab, &plan, rnd)) || (w = menu_files(0))) return w;
+    return choose_drive(&it, 1) ? "the drive's places cannot be opened for writing" : 0;
+}
+
+/* the screen with the drives and the two ways; 0: chosen, or why nothing was */
+static const char *choice(void)
+{
+    static struct inst_drive d[8];
+    int n = drives(d), at = -1;
+    if (!n) return "no candidate disk";
+    for (int i = 0; i < n; i++) klog(KLOG_NOTICE, "install: drive %d: /dev/%s, %s, %s", i + 1, d[i].name, d[i].model, gb(d[i].sectors));
+    if (want_serial[0]) {                       /* the flag file answers */
+        for (int i = 0; i < n; i++) if (!strcmp(d[i].model, want_model) && !strcmp(d[i].serial, want_serial)) at = i;
+        if (at < 0) return "the drive that the medium names is not here";
+    }
+    for (;;) {
+        char l[INST_DET][120];
+        int k = 0, i;
+        if (at < 0) {
+            det_nlog = 0;
+            for (i = 0; i < n; i++) { ksnprintf(l[0], sizeof l[0], "%d   %s, %s, serial %s", i + 1, d[i].model, gb(d[i].sectors), d[i].serial); det_push(l[0]); }
+            det_target[0] = det_steps[0] = det_file[0] = det_rate[0] = 0;
+            strlcpy(det_target, "Press its number. Esc restarts the computer. Nothing is written before you confirm.", sizeof det_target);
+            strlcpy(st_head, "Which drive is for DeviOS?", sizeof st_head);
+            screen_text(T_LINE, "");
+            klog(KLOG_NOTICE, "install: asks for the drive");
+            k = key();
+            if (k == KEY_ESC || k == KEY_DELETE) restart_now("nothing was chosen");
+            if (k >= KEY_1 && k < KEY_1 + n) at = k - KEY_1;
+            continue;
+        }
+        if (open_disk(d[at].name)) return "the drive cannot be opened";
+        const char *no = beside_look(d[at].sectors), *never = 0;
+        if (is_nvme(&d[at])) { no = "an NVMe drive is taken whole or not at all"; cut_off = 0; never = whole_nvme(&d[at]); }
+        ksnprintf(det_target, sizeof det_target, "%s, %s, serial %s", d[at].model, gb(d[at].sectors), d[at].serial);
+        det_nlog = 0;
+        for (i = 0; i < tab.np && i < 8; i++) { ksnprintf(l[0], sizeof l[0], "Partition %d: %s, %s", tab.p[i].no, tab.p[i].what, gb(tab.p[i].n)); det_push(l[0]); }
+        if (cut_off) strlcpy(det_steps, "B   beside them: an install was cut off here, the partition table from before it is put back first", sizeof det_steps);
+        else if (no) ksnprintf(det_steps, sizeof det_steps, "Not beside them: %s", no);
+        else if (plan.again == 2) ksnprintf(det_steps, sizeof det_steps, "B   DeviOS is on it already, beside the others: only its menu entry is put back");
+        else ksnprintf(det_steps, sizeof det_steps, "B   beside them: DeviOS takes %s of the free space, all else stays", gb(AREA_SECTORS + plan.root_n));
+        int own = no && !strcmp(no, OWN);
+        strlcpy(det_file, own ? "W   the whole drive, as now: DeviOS is on it; it is made new, your files stay" : "W   the whole drive: everything on it is erased", sizeof det_file);
+        if (never) ksnprintf(det_file, sizeof det_file, "Not the whole drive: %s", never);
+        klog(KLOG_NOTICE, "install: drive %d: beside others: %s", at + 1, no ? no : "possible");
+        if (never) klog(KLOG_NOTICE, "install: drive %d: the whole drive: %s", at + 1, never);
+        if (want_place[0]) k = !strcmp(want_place, "beside") ? KEY_B : !strcmp(want_place, "whole") ? KEY_W : 0;
+        else {
+            strlcpy(st_head, "Beside what is there, or the whole drive?", sizeof st_head);
+            strlcpy(det_rate, never ? "Press Esc for another drive." : no && !cut_off ? "Press W, or Esc for another drive." : "Press B or W, or Esc for another drive.", sizeof det_rate);
+            screen_text(T_LINE, "");
+            k = key();
+            if (k == KEY_DELETE) restart_now("nothing was chosen");
+            if (k == KEY_ESC) { at = -1; continue; }
+        }
+        if (k == KEY_B && no && !cut_off) { if (want_place[0]) return no; continue; }
+        if (k == KEY_W && never) { if (want_place[0]) return never; continue; }
+        if (k != KEY_B && k != KEY_W) { if (want_place[0]) return "place= is neither beside nor whole"; continue; }
+        if (!want_place[0]) {
+            if (k == KEY_B) det_file[0] = 0;
+            else det_steps[0] = 0;
+            strlcpy(st_head, k == KEY_B ? "Install DeviOS beside the others?" : "Erase this drive and install DeviOS?", sizeof st_head);
+            if (k == KEY_W && !own) { if (!typed()) continue; }
+            else {
+                strlcpy(det_rate, "Press Y to begin. Any other key goes back.", sizeof det_rate);
+                screen_text(T_LINE, "");
+                if (key() != KEY_Y) continue;
+            }
+        }
+        if (k == KEY_B && cut_off) {
+            const char *w = choose_drive(&d[at], 2) ? "the chosen drive cannot be opened for writing" : bs_back(&tab);
+            if (w) return w;
+            io_n(INSTIO_FLUSH, 0);
+            klog(KLOG_NOTICE, "install: the partition table from before the install that was cut off is back");
+            continue;                           /* and look again */
+        }
+        shared = k == KEY_B;
+        klog(KLOG_NOTICE, "install: chosen: /dev/%s, %s", d[at].name, shared ? "beside others" : "the whole drive");
+        det_nlog = 0;
+        det_steps[0] = det_file[0] = det_rate[0] = 0;
+        if (choose_drive(&d[at], shared)) return "the chosen drive cannot be opened for writing";
+        if (is_nvme(&d[at])) { it = d[at]; fresh = shared = 1; }
+        return 0;
+    }
+}
+
+/* the partition of the target that begins at lba */
+static int part_at(const char *drive, int no, uint64_t n, char *part, size_t cap)
+{
+    char p[40];
+    struct vfs_stat st;
+    size_t l = strlen(drive);
+    ksnprintf(part, cap, "%s%s%d", drive, l && drive[l - 1] >= '0' && drive[l - 1] <= '9' ? "p" : "", no);    /* sda1, nvme0n1p1 */
+    ksnprintf(p, sizeof p, "/dev/%s", part);
+    return vfs_stat(p, &st) || st.size != n * 512 ? -ENODEV : 0;
+}
+
+/* our two partitions in the drive's table; part: the root's name */
+static const char *beside_parts(const struct inst_target *t, char *part, size_t cap)
+{
+    const char *w = bs_keep(&tab, &plan);
+    if (!w && io_n(INSTIO_FLUSH, 0)) w = "flushing the disk cache failed";
+    if (!w && !plan.again) w = bs_write(&tab);
+    if (w) return w;
+    if (io_n(INSTIO_FLUSH, 0) || io_n(INSTIO_RESCAN, 0) || part_at(t->name, plan.root_no, plan.root_n, part, cap)) {
+        if (!plan.again) bs_back(&tab);
+        return "the new partitions did not appear; the old table is back";
+    }
+    klog(KLOG_NOTICE, "install: %s: boot partition %d at %llu, root %d at %llu + %llu", fresh ? "the whole drive" : own_part ? "in the place of the partition that was given up" : "beside others", plan.area_no, (unsigned long long)plan.area,
+         plan.root_no, (unsigned long long)plan.root, (unsigned long long)plan.root_n);
+    return 0;
+}
+
+/* An NVMe drive's first start is a try (kernel/bootslot.h) of the kernel in slot A, with no other one behind it: the core's watch (trywd.c) restarts the computer
+ * when no desktop comes, and devios.efi then takes the way back that the menu entry names (else-ram=) instead of the same kernel again.  60 s after the first
+ * desktop the kernel confirms itself, and all is as on every other drive */
+static const char *first_start(void)
+{
+    uint8_t s[512];
+    if (disk_rw(plan.area + BOOTSLOT_LBA_A, 1, s, 0) || memcmp(s + 4, "DVKL", 4)) return "the kernel on the drive cannot be read";
+    uint32_t n = (get_le32(s + 8) - 0x100000u + 511) / 512, sum = 0;
+    if (disk_rw(plan.area + BOOTSLOT_CTL_LBA, 1, s, 0)) return "the boot-control sector cannot be read";
+    memset(s + BOOTSLOT_BLOCK_OFF, 0, BOOTSLOT_BLOCK_LEN);
+    memcpy(s + 32, "DVSLOTS1", 8);
+    put_le32(s + 40, plan.sig);
+    put_le32(s + 52, BOOTSLOT_ST_ARMED);        /* +44 active and +48 try: slot A */
+    put_le32(s + 56, n);
+    put_le32(s + 96, 1);
+    for (int i = 32; i < 128; i += 4) sum += get_le32(s + i);
+    put_le32(s + 124, 0u - sum);
+    return disk_rw(plan.area + BOOTSLOT_CTL_LBA, 1, s, 1) ? "the boot-control sector cannot be written" : 0;
+}
+
+/* the last steps: the identity, then the start menu */
+static const char *beside_end(void)
+{
+    uint8_t s[1024];
+    if (plan.again != 2) {
+        if (disk_rw(plan.root + 2, 2, s, 0) || s[56] != 0x53 || s[57] != 0xEF) return "the new root cannot be read";
+        const char *w = fresh || own_part ? first_start() : 0;
+        if (!w) w = bs_done(&tab, &plan, s + 104);
+        if (w) return w;
+        if (io_n(INSTIO_FLUSH, 0)) return "flushing the disk cache failed";
+    }
+    const char *w = menu_files(1);
+    if (w) return w;
+    if (fresh || own_part) klog(KLOG_NOTICE, "install: the drive starts DeviOS by UEFI");
+    else klog(KLOG_NOTICE, "install: the start menu has DeviOS (disk=%08x); the other system stays its default", plan.sig);
+    return io_n(INSTIO_FLUSH, 0) ? "flushing the disk cache failed" : 0;
 }
 
 static int partition(const struct inst_target *t, char *why, size_t wcap)
@@ -851,13 +1378,29 @@ static int verify_all(struct copyst *c, const char *part, char *why, size_t wcap
     return rc;
 }
 
+static int mount_media(void)
+{
+    struct inst_mount m;
+    memset(&m, 0, sizeof m);
+    strlcpy(m.dst, SRC, sizeof m.dst);
+    strlcpy(m.fstype, "media", sizeof m.fstype);
+    m.ro = 1;
+    return io(INSTIO_MOUNT, &m);
+}
+
 static int install_run(void)
 {
     char why[160];
     uint64_t t0 = clock_ms(), ts;
     struct inst_target t;
     memset(&t, 0, sizeof t);
-    int rc = io(INSTIO_TARGET, &t);
+    int rc = 0;
+    if (choose) {
+        if ((rc = mount_media())) return fail("cannot read the boot medium");
+        const char *w = hand ? choice_hand() : choice();
+        if (w) return fail(w);
+    }
+    rc = io(INSTIO_TARGET, &t);
     if (rc == -EEXIST) return fail("more than one candidate disk");
     if (rc) return fail("no candidate disk");
     /* it joins at the first heartbeat it hears and keeps the log
@@ -874,16 +1417,18 @@ static int install_run(void)
     ksnprintf(part, sizeof part, "%s1", t.name);
     if (!(disk = vfs_open(dpath, O_RDWR, 0, &rc))) { ksnprintf(why, sizeof why, "cannot open %s: %s", dpath, kstrerror(rc)); return fail(why); }
     /* the boot medium, bare (no RAM overlay), as the source */
-    {
-        struct inst_mount m;
-        memset(&m, 0, sizeof m);
-        strlcpy(m.dst, SRC, sizeof m.dst);
-        strlcpy(m.fstype, "media", sizeof m.fstype);
-        m.ro = 1;
-        if ((rc = io(INSTIO_MOUNT, &m))) return fail(rc == -ENOENT ? "the boot medium is not a media root" : "cannot read the boot medium");
-    }
+    if (!choose && (rc = mount_media())) return fail(rc == -ENOENT ? "the boot medium is not a media root" : "cannot read the boot medium");
     vfs_mkdir_p(DST, 0755);
-    int update = is_installed(part, media_kernel_sectors());
+    if (shared && plan.again == 2) {            /* only the menu */
+        const char *w = beside_end();
+        if (w) return fail(w);
+        klog(KLOG_NOTICE, "install: done build %s", build);
+        screen_text(T_HEAD, "Restarting...");
+        task_sleep_ms(500);
+        io_n(INSTIO_RESTART, 60000);
+        for (;;) task_sleep_ms(1000);
+    }
+    int update = !shared && is_installed(part, media_kernel_sectors());
     {
         /* the USB installer stick carries /etc/devios/install-fresh: it always
          * repartitions and formats (two update-mode installs over
@@ -899,10 +1444,14 @@ static int install_run(void)
     struct vfs_stat pst;
     if (!update) {
         ts = clock_ms();
-        if (partition(&t, why, sizeof why)) return fail(why);
+        if (shared) {
+            const char *w = fresh ? fresh_table() : 0;
+            if (!w) w = beside_parts(&t, part, sizeof part);
+            if (w) return fail(w);
+        } else if (partition(&t, why, sizeof why)) return fail(why);
         progress(1, "format");
         ksnprintf(why, sizeof why, "/dev/%s", part);
-        if (vfs_stat(why, &pst)) return fail("partition 1 did not appear");
+        if (vfs_stat(why, &pst)) return fail("DeviOS's partition did not appear");
         io_n(INSTIO_CACHE, 1);  /* after the partition table (its rescan), before mkfs */
         if ((rc = format_part(part))) { ksnprintf(why, sizeof why, "formatting: %s", kstrerror(rc)); return fail(why); }
         progress(4, "format");
@@ -930,10 +1479,12 @@ static int install_run(void)
     copy_total = copy_done = 0;
     struct walkfn sw = { sum_fn, &copy_total };
     walk(SRC, "", &sw, 0);
+    if (also) walk(also, "", &sw, 0);
     progress(5, "copy");
     ts = clock_ms();
     struct walkfn cf = { copy_fn, &c };
-    if ((rc = walk(SRC, "", &cf, 0))) return fail(c.why[0] ? c.why : kstrerror(rc));
+    if (!(rc = walk(SRC, "", &cf, 0)) && also) { from = also; rc = walk(also, "", &cf, 0); from = SRC; }
+    if (rc) return fail(c.why[0] ? c.why : kstrerror(rc));
     uint64_t ms = clock_ms() - ts;
     klog(KLOG_INFO, "install: copied %u files (%llu bytes) in %llu ms, %llu KB/s%s", c.files,
          (unsigned long long)c.bytes, (unsigned long long)ms, (unsigned long long)(ms ? c.bytes / ms : 0),
@@ -997,6 +1548,10 @@ static int install_run(void)
     /* boot code */
     progress(93, "boot");
     if (boot_code(why, sizeof why)) return fail(why);
+    if (shared) {
+        const char *w = beside_end();
+        if (w) return fail(w);
+    }
     progress(99, "finish");
     struct inst_live lv;                        /* before the medium goes: its kernel's size */
     memset(&lv, 0, sizeof lv);
@@ -1009,6 +1564,10 @@ static int install_run(void)
     disk = 0;
     progress(100, "finish");
     klog(KLOG_INFO, "install: took %llu ms", (unsigned long long)(clock_ms() - t0));
+    if (hand) {
+        klog(KLOG_NOTICE, "install: done build %s: restart the computer and let it start from %s", build, it.model);
+        return 0;
+    }
     if (live) {                                 /* owner: into the installed system with no restart */
         screen_text(T_HEAD, "Starting DeviOS");
         screen_text(T_LINE, "From the internal disk, with no restart");
@@ -1023,6 +1582,14 @@ static int install_run(void)
     task_sleep_ms(slow ? 3000 : 500);
     io_n(INSTIO_RESTART, 60000);    /* a link drop during the install: its log goes out first */
     for (;;) task_sleep_ms(1000);
+}
+
+/* MODEL|SERIAL */
+static void drive_named(const char *d)
+{
+    size_t k = 0;
+    for (; *d && *d != '|' && *d != '\n' && k < sizeof want_model - 1; ) want_model[k++] = *d++;
+    for (k = 0, d += *d == '|'; *d && *d != '\n' && k < sizeof want_serial - 1; ) want_serial[k++] = *d++;
 }
 
 /* the flag: "build=<id>" and "target=disk"; 0, or why it cannot be used */
@@ -1040,6 +1607,14 @@ static const char *read_flag(void)
         build[k] = 0;
     }
     int isdisk = t && !strncmp(t + 7, "disk", 4);
+    choose = strstr(flag, "choose=1") != 0;
+    char *d = strstr(flag, "drive="), *p = strstr(flag, "place=");
+    if (d && p) {
+        size_t k;
+        drive_named(d + 6);
+        for (k = 0, p += 6; *p > ' ' && k < sizeof want_place - 1; ) want_place[k++] = *p++;
+        choose = 1;
+    }
     kmfree(flag);
     if (!build[0]) return "the flag has no build=<id>";
     if (!isdisk) return "the flag has no target=disk";
@@ -1062,6 +1637,44 @@ static int read_number(void)
     return num < 0 ? 0 : num;
 }
 
+/* --hand */
+static int by_hand(int argc, char **argv)
+{
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--also")) {
+            size_t l = strlen(argv[i + 1]);
+            while (l > 1 && argv[i + 1][l - 1] == '/') argv[i + 1][--l] = 0;
+            also = argv[i + 1];
+        }
+        else if (!strcmp(argv[i], "--drive")) drive_named(argv[i + 1]);
+        else if (!strcmp(argv[i], "--partition")) {
+            if (uuid_read(want_part, argv[i + 1])) { klog(KLOG_ERR, "dv-install: --partition wants a PARTUUID, as in the list; nothing was written"); return 2; }
+            own_part = 1;
+        }
+        else argc = 1;
+    }
+    if (argc < 2 || argc % 2) { klog(KLOG_ERR, "dv-install: usage: dv-install --hand --drive 'MODEL|SERIAL' [--partition PARTUUID] [--also DIR]"); return 2; }
+    int rc = io_n(INSTIO_HAND, 0);
+    if (rc) {
+        klog(KLOG_ERR, "dv-install: %s", rc == -EBUSY ? "only in a DeviOS that runs from memory, and one at a time" : kstrerror(rc));
+        return 1;
+    }
+    hand = choose = 1;
+    media_number = debug_build_number();
+    strlcpy(build, debug_build_id(), sizeof build);
+    void *d = 0;
+    size_t n;
+    if (has_also("/etc/devios-release") && !read_media("/etc/devios-release", &d, &n, 4096)) {      /* the files under DIR are of this build */
+        char *b = strstr(d, "build="), *u = strstr(d, "number=");
+        size_t k = 0;
+        for (b = b ? b + 6 : ""; b[k] > ' ' && k < sizeof build - 1; k++) build[k] = b[k];
+        build[k] = 0;
+        media_number = u ? (int)kstrtol(u + 7, 0, 10) : 0;
+        kmfree(d);
+    }
+    return install_run() < 0;
+}
+
 int main(int argc, char **argv)
 {
     int e;
@@ -1069,6 +1682,7 @@ int main(int argc, char **argv)
         klog(KLOG_ERR, "install: failed dv-install: no /dev/install (%s): not an installer boot", kstrerror(e));
         return 1;
     }
+    if (argc > 1 && !strcmp(argv[1], "--hand")) return by_hand(argc, argv);
     if (argc < 2 || strcmp(argv[1], "--auto")) {
         klog(KLOG_ERR, "dv-install: usage: dv-install --auto (the kernel starts it on an auto-install medium)");
         return 2;

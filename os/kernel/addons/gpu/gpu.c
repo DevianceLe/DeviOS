@@ -420,6 +420,61 @@ static int fkb_sync(void)
 }
 static const struct vga_blitter fk_blt = { "fake-sdma", fkb_copy, fkb_sync };
 
+/* gfxaccel's engine done by the CPU (gpu.fakeflip=1, gpu.accel=0 turns it off), for QEMU: what a
+ * batch draws lands only at its wait, as the SDMA engine's does, so dv-compositor composes the other
+ * rectangles meanwhile as on the test laptop.  gpu.accelfail=N: the Nth batch first draws magenta into every
+ * rectangle it was given, then fails: dv-compositor must draw them all again before the frame is shown. */
+static struct { struct gxa_surf d, s; int kind, dx, dy, sx, sy, w, h; uint32_t color; } fxa[GXA_OPS_MAX];
+static int nfxa;
+static void *fxa_pool;
+static uint32_t fxa_pool_bytes, fxa_batches, fxa_failat, fxa_ops;
+static uint32_t *fxa_px(const struct gxa_surf *s, uint32_t *pitch)
+{
+    if (s->mem == GXA_SCENE) { *pitch = (uint32_t)vga_w; return (uint32_t *)(uintptr_t)vga_backbuf(); }
+    *pitch = s->pitch;
+    return (uint32_t *)((uint8_t *)fxa_pool + s->off);
+}
+static int fxa_map(void *pool, uint32_t bytes) { fxa_pool = pool; fxa_pool_bytes = bytes; return 0; }
+static void fxa_unmap(void) { fxa_pool = 0; }
+static int fxa_fill(const struct gxa_surf *d, int x, int y, int w, int h, uint32_t color)
+{
+    if (nfxa >= GXA_OPS_MAX || (d->mem == GXA_POOL && !fxa_pool)) return -1;
+    fxa[nfxa].kind = GXA_FILL; fxa[nfxa].d = *d; fxa[nfxa].dx = x; fxa[nfxa].dy = y; fxa[nfxa].w = w; fxa[nfxa].h = h;
+    fxa[nfxa++].color = color;
+    return 0;
+}
+static int fxa_copy(const struct gxa_surf *d, int dx, int dy, const struct gxa_surf *s, int sx, int sy, int w, int h)
+{
+    if (nfxa >= GXA_OPS_MAX || ((d->mem == GXA_POOL || s->mem == GXA_POOL) && !fxa_pool)) return -1;
+    fxa[nfxa].kind = GXA_COPY; fxa[nfxa].d = *d; fxa[nfxa].s = *s;
+    fxa[nfxa].dx = dx; fxa[nfxa].dy = dy; fxa[nfxa].sx = sx; fxa[nfxa].sy = sy; fxa[nfxa].w = w; fxa[nfxa++].h = h;
+    return 0;
+}
+static int fxa_kick(void) { return 0; }
+static int fxa_wait(void)
+{
+    int fail = fxa_failat && ++fxa_batches == fxa_failat;
+    if (!fxa_failat) fxa_batches++;
+    for (int i = 0; i < nfxa; i++) {
+        uint32_t dp, sp;
+        uint32_t *d = fxa_px(&fxa[i].d, &dp);
+        const uint32_t *s = fxa[i].kind == GXA_COPY ? fxa_px(&fxa[i].s, &sp) : 0;
+        for (int y = 0; y < fxa[i].h; y++) {
+            uint32_t *dr = d + (size_t)(fxa[i].dy + y) * dp + (size_t)fxa[i].dx;
+            if (fail) { for (int x = 0; x < fxa[i].w; x++) dr[x] = 0x00FF00FFu; continue; }
+            if (s) memcpy(dr, s + (size_t)(fxa[i].sy + y) * sp + (size_t)fxa[i].sx, (size_t)fxa[i].w * 4);
+            else for (int x = 0; x < fxa[i].w; x++) dr[x] = fxa[i].color;
+        }
+    }
+    fxa_ops += (uint32_t)nfxa;
+    nfxa = 0;
+    if (fail) { klog(KLOG_WARN, "gpu: fakeaccel: batch %u fails on purpose (gpu.accelfail), its rectangles drawn magenta", fxa_batches); return -1; }
+    return 0;
+}
+static const struct gxa_engine fxa_engine = {
+    "fake-sdma", GXA_CAP_FILL | GXA_CAP_COPY | GXA_CAP_ASYNC, 24u << 20, fxa_map, fxa_unmap, fxa_fill, fxa_copy, fxa_kick, fxa_wait
+};
+
 /* the module's poller (a task would hold the module: no reload): the first call attaches the fake driver
  * (after load_state, so a reload hands it the buffers), then every 5 s the evidence: frames, and the shown
  * buffer = the scene */
@@ -454,6 +509,11 @@ static int fake_poll(void *arg)
         } else fk_mb = 0;
         vga_attach(fk_mb ? &drv_fake3 : &drv_fake, gpu_self);
         if (gpu_flag("compose_sdma", 0)) vga_set_blitter(&fk_blt, gpu_self);
+        if (gpu_flag("accel", 1)) {
+            fxa_failat = (uint32_t)gpu_flag("accelfail", 0);
+            nfxa = 0;
+            gxa_register(&fxa_engine, gpu_self);
+        }
         klog(KLOG_INFO, "gpu: fakeflip: on (vga.c double-buffered with %s RAM buffers)%s", fk_mb ? "three (mailbox)" : "two",
              fk_adopted ? "; buffers and frame count handed over by the reload" : "");
         fk_next = clock_ms() + 5000;
@@ -476,6 +536,7 @@ static void fake_stop(int handover)
 {
     if (!fk_on) return;
     if (vga_blitter() == &fk_blt) vga_set_blitter(0, 0);
+    gxa_unregister(&fxa_engine);
     if (vga_driver() == &drv_fake || vga_driver() == &drv_fake3) vga_set_driver(0);   /* the real framebuffer already shows the shown buffer */
     fk_on = 0;
     fk_fb = 0;
@@ -746,6 +807,7 @@ static int gpu_adopt_run(void)
     if (gpu_was.flip || gpu_was.cursor) gpu_flip_start();
     g.sdma_present = gpu_was.sdma_present && g.sdma_on && g.flip_on;
     gpu_compose_sdma_start();
+    gpu_accel_start();
     if (gpu_was.drm ? gpu_gfx_on() || gpu_gl_offer() : g.sdma_on && !gpu_gfx_on() && gpu_gl_offer()) gpu_drm_start();
     g.ro_done = g.stages_done = 1;
     gi("adopted the running GPU in %llu us: flip %s, cursor %s, backlight %s (%d%%), sdma %s, gfx %s, /dev/dri %s; "
@@ -812,6 +874,7 @@ int gpu_probe(const struct pci_dev *d)
 void gpu_remove(int handover)
 {
     if (gpu_ok) {
+        gpu_accel_stop();                       /* dv-compositor draws with the CPU until the next instance */
         gpu_compose_sdma_stop();                /* the compositor copies with the CPU (a reload re-attaches it) */
         gpu_flip_stop();                        /* VBE framebuffer on screen, cursor plane off, vga_set_driver(0) */
         gpu_drm_stop();                         /* /dev/dri goes (no file is open: each holds the module) */
@@ -833,6 +896,7 @@ void gpu_module_exit(int handover)
 {
     gpu_remove(handover);
     fake_stop(handover);
+    gxa_exit();
     if (gfx_fake) gpu_drm_stop();
     if (gpu_registered) {
         vfs_synth_remove(gpuinfo_file.path);

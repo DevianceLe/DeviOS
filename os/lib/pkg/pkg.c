@@ -1781,6 +1781,8 @@ static int put_one(struct uctx *c, const char *pkgname, struct ufile *f, int *ke
         const char *x = f->path;
         uint32_t mode = !strncmp(x, "/bin/", 5) || !strncmp(x, "/sbin/", 6) || !strncmp(x, "/usr/bin/", 9) ? 0755 : 0644;
         if (mode != 0755 && pkg_is_program(tmp)) mode = 0755;   /* Alpine's /usr/lib/firefox/firefox */
+        struct vfs_stat was;
+        if (mode != 0755 && !vfs_lstat(x, &was) && S_ISREG(was.mode) && (was.mode & 0777) && !(was.mode & 077)) mode = 0600;    /* a private file stays private */
         vfs_chmod(tmp, mode);
         int r = prev_save(pkgname, f->path);
         if (r < 0) rc = r;
@@ -2787,7 +2789,7 @@ static void keep_core_modules(void)
             ksnprintf(to, sizeof to, "%s/installed.json.sig", kd);
             if (!rc) rc = upd_copy_file(D_FEEDSIG, to);
             if (rc == -ENOENT) {
-                klog(KLOG_WARN, "pkg: the feed has no signed list of the installed build: if the new core fails, this one starts without its modules");
+                klog(KLOG_INFO, "pkg: the feed has no signed list of the installed build: nothing vouches for its modules yet (keep_signed)");
                 rc = 0;
             }
         }
@@ -2869,6 +2871,23 @@ static int boot_ent(const void *img, size_t n, size_t at, uint32_t k, struct boo
     return e->off <= n - at && e->len <= n - at - e->off;
 }
 
+#ifdef UPD_RING3
+/* this run brought an nvme.ko, and this system starts with one beside its kernel (/proc/bootslot, kernel/bootextra.h) */
+static int nvme_beside(struct uctx *c)
+{
+    void *d = 0;
+    size_t n = 0;
+    int is = 0;
+    for (int i = 0; i < c->m.n && !is; i++) {
+        size_t l = strlen(c->m.f[i].path);
+        is = c->m.f[i].chg == F_DONE && l > 21 && !strncmp(c->m.f[i].path, "/lib/modules/", 13) && !strcmp(c->m.f[i].path + l - 8, "/nvme.ko");
+    }
+    if (is) is = !vfs_read_all("/proc/bootslot", &d, &n, 4096) && d && strstr(d, "\nextra nvme");
+    kmfree(d);
+    return is;
+}
+#endif
+
 /* An update whose kernel.bin differs from the installed one only in the boot modules at its
  * end (bootmods.h; the header's bytes 8..11, the image's end, move with them): the core is
  * the same, so nothing waits for a new core; the slot is written so the new boot drivers load
@@ -2943,6 +2962,39 @@ static int rel_build(struct uctx *c, int kernel)
     return vfs_write_all(D_REL "/build", line, strlen(line));
 }
 
+/* The running core's kept modules have no signed list (a build that was never on the feed: installed by hand): the new release's list is the installed one
+ * now and does not name them, so after a failed first start of the new core this one would come up without network, updater, programs and desktop, for
+ * good.  The release's own modules are signed; when they are for the same ABI they take the kept ones' place, right before the new core is written */
+static void keep_signed(struct uctx *c)
+{
+    char core[17], abi[17], dir[80], mainf[64], kd[64], to[200], h[65];
+    struct vfs_stat sb;
+    uint64_t sz;
+    int n = 0, rc = 0;
+    if (modset_info(core, abi, dir) || !c->m.raw || !c->m.sig) return;
+    ksnprintf(mainf, sizeof mainf, "/lib/modules/%s/", abi);
+    ksnprintf(kd, sizeof kd, "/lib/modules/core-%s", core);
+    ksnprintf(to, sizeof to, "%s/installed.json", kd);
+    if (vfs_stat(kd, &sb) || !vfs_stat(to, &sb)) return;
+    for (int i = 0; i < c->m.n && !rc; i++) {
+        struct ufile *f = &c->m.f[i];
+        size_t l = strlen(f->path);
+        if (strncmp(f->path, mainf, strlen(mainf)) || l < 4 || strcmp(f->path + l - 3, ".ko") || vfs_stat(f->path, &sb)) continue;
+        ksnprintf(to, sizeof to, "%s/%s", kd, f->path + strlen(mainf));
+        rc = upd_copy_hashed(f->path, to, h, &sz);
+        if (!rc && strcmp(h, f->sha)) rc = -EBADMSG;
+        n++;
+    }
+    if (n && !rc) {
+        ksnprintf(to, sizeof to, "%s/installed.json.sig", kd);
+        rc = vfs_write_all(to, c->m.sig, c->m.sign);
+        ksnprintf(to, sizeof to, "%s/installed.json", kd);
+        if (!rc) rc = vfs_write_all(to, c->m.raw, c->m.rawn);
+    }
+    if (n && !rc) klog(KLOG_NOTICE, "pkg: nothing vouches for the running core's modules: it gets this release's (%d, the same ABI) for the case that the new core's try fails", n);
+    else klog(KLOG_WARN, "pkg: if the new core fails, this one starts without its modules (%s)", n ? kstrerror(rc) : "nothing vouches for them, and this release's are for another ABI");
+}
+
 /* the boot area: 0 done, or -errno.  A stopped run may have done it, and the core may be there already */
 static int boot_new(struct uctx *c)
 {
@@ -2963,6 +3015,7 @@ static int boot_new(struct uctx *c)
         p->boot_written = 1;
         return 0;
     }
+    keep_signed(c);
     int r = upd_boot_write(c);
     if (!r) p->boot_written = 1;
     return r;
@@ -3265,6 +3318,11 @@ static int apply_all(struct uctx *c)
             }
         }
     }
+#ifdef UPD_RING3
+    /* a new nvme.ko and the same core, on the drive it starts from: it goes beside the kernel in the other slot, for one try.
+     * What runs was patched or waits for the restart like any add-on (sw_live.c) */
+    if (!p->boot_written && !p->disarmed && nvme_beside(c) && upd_boot_write(c)) klog(KLOG_ERR, "pkg: FAILED nvme.ko beside the kernel: %s", c->why);
+#endif
     /* boot code or a kernel that no core package carried (a feed without one) */
     if (!p->boot_written && !p->disarmed) {
         int any = 0;
@@ -4168,6 +4226,15 @@ static void need_sum(struct uman *m, struct pman **pm, struct pkg_info *v, int j
     }
 }
 
+/* section "On request": a package for certain computers.  It is listed where it is installed, and where a line of /etc/devios/offers is its name */
+#define P_OFFERS "/etc/devios/offers"
+static int not_offered(const struct pkg_info *x, const char *offers)
+{
+    size_t l = strlen(x->name);
+    if (x->installed || strcmp(x->section, "On request")) return 0;
+    for (const char *p = offers; p && *p; p = strchr(p, '\n'), p = p ? p + 1 : 0) if (!strncmp(p, x->name, l) && (!p[l] || p[l] == '\n' || p[l] == '\r')) return 0;
+    return 1;
+}
 int pkg_list_all(struct pkg_info **out)
 {
     struct uman m;
@@ -4239,8 +4306,14 @@ int pkg_list_all(struct pkg_info **out)
     }
     upd_man_free(&m);
     db_free(&db);
+    void *of = 0;
+    size_t on;
+    int k = 0;
+    if (vfs_read_all(P_OFFERS, &of, &on, 4096)) of = 0;                 /* one extra NUL byte is behind it */
+    for (int i = 0; i < cnt; i++) if (!not_offered(&v[i], of)) { if (k != i) v[k] = v[i]; k++; }
+    kmfree(of);
     *out = v;
-    return cnt;
+    return k;
 }
 
 /* ============================================================== command */

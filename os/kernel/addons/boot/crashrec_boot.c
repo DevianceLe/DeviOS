@@ -9,6 +9,7 @@
 #include "debug.h"
 #include "clock.h"
 #include "vfs.h"
+#include "bootdev.h"
 
 int blk_booted_from_disk(void);                 /* blk.c (disk_int.h) */
 
@@ -55,6 +56,18 @@ static blk_dev *boot_disk(void)
     return 0;
 }
 
+/* on a drive shared with others the crash area is in our boot partition.  A panic writes past the block
+ * layer, to the drive's own driver, which knows only the whole drive: crashrec.c in the core gets this stand-in for it,
+ * which adds the partition's start and lets nothing out of the crash area */
+static blk_dev part_dev, *part_of;
+static int part_panic_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf)
+{
+    (void)d;
+    if (lba != CR_LBA || count > CR_SECTORS || !part_dev.start_lba) return -EINVAL;
+    return part_of->ops->panic_write(part_of, part_dev.start_lba + lba, count, buf);
+}
+static const struct blk_ops part_ops = { .panic_write = part_panic_write };
+
 /* the installed drive's crash area, if it has one (layout 2, a driver with a panic write: AHCI) */
 static void disk_init(uint8_t *buf)
 {
@@ -62,8 +75,19 @@ static void disk_init(uint8_t *buf)
     if (crashrec_st.no_disk || !blk_booted_from_disk() || !d || !d->ops->panic_write || d->sector_size != 512 ||
         d->sectors <= CR_PART_MIN)
         return;
-    if (blk_read(d, 0, 1, buf) || buf[510] != 0x55 || buf[511] != 0xAA) return;
-    for (int i = 0; i < 4; i++) {
+    blk_dev *disk = d;
+    if (area_info()) {
+        char why[160];
+        if (!(d = boot_part(why, sizeof why))) {
+            klog(KLOG_WARN, "crashrec: %s", why);
+            return;
+        }
+        part_of = disk;
+        part_dev = *d;
+        part_dev.ops = &part_ops;
+        disk = &part_dev;
+    } else if (blk_read(d, 0, 1, buf) || buf[510] != 0x55 || buf[511] != 0xAA) return;
+    for (int i = 0; i < 4 && !d->parent; i++) {
         const uint8_t *e = buf + 446 + 16 * i;
         uint32_t start = (uint32_t)e[8] | (uint32_t)e[9] << 8 | (uint32_t)e[10] << 16 | (uint32_t)e[11] << 24;
         if (e[4] && start < CR_PART_MIN) {
@@ -81,7 +105,7 @@ static void disk_init(uint8_t *buf)
         if (!rc) rc = blk_write(d, CR_LBA, 1, buf);
         if (rc) klog(KLOG_WARN, "crashrec: could not clear the report on /dev/%s: %s", d->name, kstrerror(rc));
     }
-    crashrec_st.disk = d;
+    crashrec_st.disk = disk;
 }
 
 static void crashrec_boot(void)

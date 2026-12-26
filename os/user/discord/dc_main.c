@@ -8,7 +8,7 @@
  * of Discord (user/include/fence.h, DVFP_BIG; what is open to it: docs/fence.md).  When the fence cannot be put up, this says so and starts nothing; there is
  * no switch, variable or file that starts Discord without it.  This program is the only one that linux.ko lets use DVFP_BIG.
  *
- * What Discord prints goes nowhere: names and messages could be in it, and the system's log goes to the PC. */
+ * What Discord prints goes nowhere: names and messages could be in it, and they do not belong in the log. */
 #include "discord.h"
 
 #define NR_dup2     33

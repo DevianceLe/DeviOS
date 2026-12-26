@@ -121,14 +121,15 @@ Then open http://127.0.0.1:8020/. Only your own computer can use this server.
 
 The demo is the small one. [`os/`](os) has the complete source of DeviOS as it runs on real computers. It is much bigger than the version in the web page. New since then:
 
-- **Real hardware:** SATA, USB, sound, webcams, Wi-Fi, 10-gigabit network cards, and 3D on one Radeon. It has run on three PCs so far.
+- **Real hardware:** SATA and NVMe drives, USB, sound, webcams, Wi-Fi, 10-gigabit network cards, Intel's UHD 630 graphics, and 3D on one Radeon. It has run on three PCs so far.
+- **The graphics chip draws the windows** on that Radeon and on Intel's graphics, so the processor has less to do.
 - **Linux programs**, and packages from Alpine Linux's catalog, Firefox among them.
 - **A desktop made of programs** with its own Wayland compositor, more apps, a mixer, a camera, virtual machines.
 - **Its own compiler for C and C++.** DeviOS can build itself.
-- **An installer, updates and a Recovery screen.** There is no update server; you can run your own.
+- **An installer,** also for a place beside another system on the same drive, **updates and a Recovery screen.** There is no update server; you can run your own.
 
 There is no ready-made image to download. [The readme there](os/README.md) shows how to build it, try it in QEMU and put it on a drive.
-**Installing it erases that drive.**
+**Installing it erases the drive or the partition you give it.** Make a backup first.
 
 ### DeviBuilder: say what you want, get an app
 

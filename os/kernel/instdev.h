@@ -4,9 +4,9 @@
  * pkg-install, user/install/).  The kernel starts it at boot when the boot
  * medium carries /etc/devios/autoinstall (installer mode, install.c), with
  * its stdout and stderr on /dev/install: every line it writes there goes to
- * the kernel log as it is ("install: done build <id>", the markers the release tool reads).  The
- * ioctls below are what it cannot do with files alone. Only the installer process the kernel
- * started may use them, and only in installer mode; each returns 0 or -errno.
+ * the kernel log as it is ("install: done build <id>", the markers the release tool reads).  The ioctls below are what it cannot do
+ * with files alone. Only the installer process the kernel started may use them, and only in
+ * installer mode; each returns 0 or -errno.
  *
  *   INSTIO_TARGET   out struct inst_target: the one fixed AHCI disk that is
  *                   not the boot medium (-ENODEV none, -EEXIST several)
@@ -35,6 +35,18 @@
  *   INSTIO_GO       enter the drive: the desktop task mounts the partition,
  *                   switches the root to it and starts the desktop
  *                   ("install: entered the drive with no restart")
+ *   INSTIO_DRIVE    in/out struct inst_drive: the i-th fixed SATA or NVMe drive that is not
+ *                   the boot medium (for the choice on the screen)
+ *   INSTIO_CHOOSE   in struct inst_choose: the target is the one drive with this
+ *                   model and serial number, chosen by the owner; from now on it is
+ *                   held by install.ko, which lets writes through only inside the
+ *                   ranges (none given: the whole drive).  Before INSTIO_TARGET,
+ *                   which then names this drive; again only for the same one
+ *   INSTIO_KEY      the next key that was pressed: input_key.mods << 16 | code, 0 for none yet
+ *                   (in installer mode no key gets to /dev/input: kdisp.c)
+ *   INSTIO_HAND     `dv-install --hand` in a DeviOS that runs from memory (install.ko loaded by hand): the caller becomes the
+ *                   installer; no screen, no restart.  -EBUSY: a system that was started from a drive, or a second one
+ *   INSTIO_EXTRA    in struct inst_extra: nvme.ko's bytes for the next INSTIO_BOOT, which an NVMe drive needs (kernel/bootextra.h)
  *   INSTIO_RESTART  arg: ms to wait for the log to reach the PC; then the
  *                   restart (the shutdown sound, as every restart) */
 #ifndef INSTDEV_H
@@ -55,6 +67,11 @@
 #define INSTIO_LIVE     0x4456490Cu
 #define INSTIO_GO       0x4456490Du
 #define INSTIO_RESTART  0x4456490Eu
+#define INSTIO_DRIVE    0x4456490Fu
+#define INSTIO_CHOOSE   0x44564910u
+#define INSTIO_KEY      0x44564911u
+#define INSTIO_HAND     0x44564912u
+#define INSTIO_EXTRA    0x44564913u
 
 #define INST_SRC "/mnt/install-src"
 #define INST_DST "/mnt/install-target"
@@ -66,5 +83,11 @@ struct inst_boot   { uint64_t mbr, lm, st2, ls, ker, lk; char why[160]; };
 #define INST_DET 14
 struct inst_status { int32_t permille; uint32_t ndet; char head[96]; char line[160]; char det[INST_DET][120]; };
 struct inst_live   { char part[16]; char why[160]; };
+/* bytes: in one of the drive's own sectors */
+struct inst_extra  { uint64_t p, n; };
+struct inst_drive  { uint32_t i, bytes; uint64_t sectors; char name[16], model[48], serial[24]; };
+#define INST_RANGES 8
+/* the first range is DeviOS's boot partition: INSTIO_BOOT writes there (kernel/bootarea.h) */
+struct inst_choose { char model[48], serial[24]; uint32_t nranges, pad; struct { uint64_t lba, n; } range[INST_RANGES]; };
 
 #endif

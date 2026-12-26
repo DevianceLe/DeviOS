@@ -244,6 +244,14 @@ static int slots_read(char *dev, size_t cap, struct slots *b)
     }
     kmfree(m);
     for (size_t i = strlen(dev); i > 0 && dev[i - 1] >= '0' && dev[i - 1] <= '9'; i--) dev[i - 1] = 0;
+    /* a drive shared with others: "area /dev/PART" (kernel/bootarea.h), and all sectors count from there */
+    char *bs = text_of("/proc/bootslot", 4096), *a = bs ? strstr(bs, "\narea /dev/") : 0;
+    if (a) {
+        size_t n = 0;
+        for (a += 6; a[n] && a[n] != '\n'; n++) { }
+        if (n < cap) { memcpy(dev, a, n); dev[n] = 0; }
+    }
+    kmfree(bs);
     memset(b, 0, sizeof *b);
     b->tr = BOOTSLOT_NONE;
     vfs_file *f = dev[0] ? vfs_open(dev, O_RDONLY, 0, &err) : 0;

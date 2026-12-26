@@ -37,6 +37,7 @@ void power_request(int reboot);   /* power.c (net.h): reboot(2) */
 
 #define SA_ONSTACK   0x08000000ull
 #define SA_RESTART   0x10000000ull
+#define VM_ANONSHARE 0x01000000u                /* vma.flags, ours alone: MAP_SHARED | MAP_ANONYMOUS (fork_share) */
 #define SA_NODEFER   0x40000000ull
 #define SA_RESETHAND 0x80000000ull
 #define SS_ONSTACK   1
@@ -215,8 +216,10 @@ static void exe_set(struct uproc *up, const char *path)         /* 0: none.  No 
     ux_exes = x;
 }
 
+static void ln_drop_up(const struct uproc *up);
 static void up_free(struct uproc *up)
 {
+    ln_drop_up(up);
     if (up->sa[0].handler) fence_drop(up);
     else cage_drop(up);
     exe_set(up, 0);
@@ -290,6 +293,73 @@ static int pk_should_stop(struct uthread *t)
     return pend || t->up->exiting || t->dead;
 }
 
+static volatile uint64_t pk_soonest = ~0ull;   /* the earliest parked deadline (fw_lock; read without) */
+
+/* WAITS THAT END IN TIME.  CPU 0 ends them all, and it halts until an interrupt, at the latest the 1 kHz tick: a wait could end up to 1 ms late.  For a
+ * limit that comes before the next tick it sets the timer of its own interrupt controller, which the core leaves alone on CPU 0 (on the others it is the
+ * programs' time slice).  The vector is the wake-up's, whose handler does nothing.  Threads that are parked are on pk_head; those that wait in the kernel
+ * (poll, select, epoll_wait) put a struct due on their stack into due_head (under the kernel's lock) and are woken by it. */
+#define TM_NEAR 1100000ull                      /* ns: what is further away waits for a tick to come near */
+struct due { struct due *next; uint64_t at; struct waitq *q; };
+static struct due *due_head;
+static volatile uint64_t due_soonest = ~0ull;
+static volatile uint64_t tm_armed;              /* CPU 0's timer fires then (clock_ns); in the past: it is not set */
+static volatile uint32_t tm_apic0 = ~0u;        /* CPU 0's number at the interrupt controllers, for the others */
+volatile uint32_t *smp_lapic_base(void);
+static void tm_arm(uint64_t at)                 /* on CPU 0 */
+{
+    volatile uint32_t *L = smp_lapic_base();
+    uint64_t per10ms = percpu[1].tick_init, now = clock_ns();       /* the same clock for all of them; 0: no other CPU, then the tick has to do */
+    if (!L || !per10ms) return;
+    tm_apic0 = L[0x20 / 4] >> 24;
+    uint64_t f = kirq_save();
+    L[0x3E0 / 4] = 0x3;
+    L[0x320 / 4] = UV_IPI;                      /* once */
+    L[0x380 / 4] = (uint32_t)((at > now ? at - now : 0) * per10ms / 10000000) + 1;
+    tm_armed = at > now ? at : now + 1;
+    kirq_restore(f);
+}
+/* a wait ends at `at`: does CPU 0 wake up in time?  Any CPU */
+static void tm_need(uint64_t at)
+{
+    uint64_t now = clock_ns();
+    if (!at || at > now + TM_NEAR || (tm_armed > now && tm_armed <= at)) return;
+    if (!smp_cpu_index()) { tm_arm(at); return; }
+    volatile uint32_t *L = smp_lapic_base();
+    if (!L || tm_apic0 == ~0u) return;
+    uint64_t f = kirq_save();                   /* the wake-up to CPU 0: its main loop looks (pk_timeouts) and sets its timer */
+    while (L[0x300 / 4] & 1u << 12) __asm__ volatile ("pause");
+    L[0x310 / 4] = tm_apic0 << 24;
+    L[0x300 / 4] = 0x4000u | UV_IPI;
+    while (L[0x300 / 4] & 1u << 12) __asm__ volatile ("pause");
+    kirq_restore(f);
+}
+static void due_add(struct due *d, struct waitq *q, uint64_t at)
+{
+    d->q = q;
+    d->at = at;
+    d->next = due_head;
+    due_head = d;
+    if (at < due_soonest) due_soonest = at;
+    tm_need(at);
+}
+static void due_del(struct due *d)
+{
+    for (struct due **p = &due_head; *p; p = &(*p)->next)
+        if (*p == d) { *p = d->next; break; }
+}
+static void due_wake(uint64_t now)              /* the main loop */
+{
+    if (now < due_soonest) return;
+    uint64_t soon = ~0ull;
+    for (struct due *d = due_head; d; d = d->next) {
+        if (now >= d->at) { d->at = ~0ull; waitq_wake_all(d->q); }
+        else if (d->at < soon) soon = d->at;
+    }
+    due_soonest = soon;
+}
+#include "ux_lane.h"                         /* sockets and eventfds without the kernel's lock */
+
 int ux_unpark_kick(struct uthread *t)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);     /* the caller stored t->kick (see futex_park) */
@@ -299,9 +369,10 @@ int ux_unpark_kick(struct uthread *t)
     int sleep = t->pk_sleep;
     if (was && sleep == 2) {                     /* a guest in HLT: it looks itself, KVM_RUN runs again */
         pk_unlink_locked(t);
+        ln_unslot(t);
         t->pk_sleep = 0;
         kspin_unlock(&fw_lock);
-        if (pk_should_stop(t)) sched_to_cpu0(t);
+        if (pk_should_stop(t)) { ln_intr(t); sched_to_cpu0(t); }
         else sched_enqueue(t);
         return 1;
     }
@@ -325,16 +396,18 @@ int ux_unpark_kick(struct uthread *t)
 }
 
 /* CPU 0's poller: parked waits whose time is up */
-static volatile uint64_t pk_soonest = ~0ull;   /* the earliest parked deadline (fw_lock; read without) */
 static int pk_timeouts(void *arg)
 {
     (void)arg;
     static uint64_t rt_check;                   /* the vDSO's realtime re-checked each second */
     uint64_t ms = clock_ms();
     if (ms - rt_check >= 1000) { rt_check = ms; (void)ux_real_ns(); }
-    if (pk_soonest == ~0ull) return 0;
-    uint64_t now = clock_ns();
-    if (now < pk_soonest) return 0;
+    if (ln_kq) ln_kq_wake();
+    uint64_t now = clock_ns(), next;
+    if (tm_apic0 == ~0u) tm_arm(now);                                    /* once: the others learn CPU 0's number */
+    due_wake(now);
+    next = pk_soonest < due_soonest ? pk_soonest : due_soonest;
+    if (now < pk_soonest) { if (next != ~0ull) tm_need(next); return 0; }
     struct uthread *l = 0;
     uint64_t soon = ~0ull;
     kspin_lock(&fw_lock);
@@ -342,6 +415,7 @@ static int pk_timeouts(void *arg)
         struct uthread *u = *pp;
         if (u->pk_deadline_ns && now >= u->pk_deadline_ns) {
             *pp = u->pk_next;
+            ln_unslot(u);
             u->parked = 0;
             u->pk_next = l;
             l = u;
@@ -352,6 +426,8 @@ static int pk_timeouts(void *arg)
     }
     pk_soonest = soon;
     kspin_unlock(&fw_lock);
+    next = soon < due_soonest ? soon : due_soonest;
+    if (next != ~0ull) tm_need(next);
     while (l) {
         struct uthread *n = l->pk_next;
         l->pk_next = 0;
@@ -401,7 +477,7 @@ static long futex_park(struct uthread *t, uint64_t uaddr, uint32_t val, uint64_t
         t->parked = 1;
         t->pk_next = pk_head;
         pk_head = t;
-        if (deadline && deadline < pk_soonest) pk_soonest = deadline;
+        if (deadline && deadline < pk_soonest) { pk_soonest = deadline; tm_need(deadline); }
         /* a kick (signal, exit) that came before it was on the list saw
          * parked == 0 and would be lost: look again, after a full fence
          * (sched_kick stores kick, fences, then reads parked) */
@@ -448,7 +524,7 @@ static long sleep_park(struct uthread *t, uint64_t ureq, uint64_t urem, int abso
     t->parked = 1;
     t->pk_next = pk_head;
     pk_head = t;
-    if (t->pk_deadline_ns < pk_soonest) pk_soonest = t->pk_deadline_ns;
+    if (t->pk_deadline_ns < pk_soonest) { pk_soonest = t->pk_deadline_ns; tm_need(pk_soonest); }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (t->kick || pk_should_stop(t)) {
         pk_unlink_locked(t);
@@ -919,6 +995,31 @@ static int sig_default_ignored(int s)
     return s == SIGCHLD || s == SIGCONT || s == SIGURG || s == SIGWINCH;
 }
 
+/* poll, select and epoll_wait count in ns (clock_ns), -1 without a limit: in whole milliseconds they ended up to 1 ms too early, and rounded up to 2 ms late */
+static int64_t ms_ns(int ms) { return ms < 0 ? -1 : (int64_t)ms * 1000000; }
+static int64_t ts_ns(int64_t s, int64_t ns) { return s < 0 || ns < 0 ? 0 : s > 4000000000ll || ns > 4000000000000000000ll ? -1 : s * 1000000000 + ns; }
+static uint64_t until(int64_t timeout_ns) { return timeout_ns > 0 ? clock_ns() + (uint64_t)timeout_ns : 0; }
+
+/* a signal for this one thread (tgkill, pthread_kill) that ends a wait; those that it ignores are dropped, as ux_check does */
+static int sig_for_thread(struct uthread *t)
+{
+    uint64_t pend;
+    while ((pend = t->sigpend & ~(t->sigmask & ~UNBLOCKABLE))) {
+        int s = __builtin_ctzll(pend) + 1;
+        uint64_t h = t->up->sa[s].handler;
+        if (h > 1 || (h == 0 && !sig_default_ignored(s) && s != SIGSTOP && s != SIGTSTP)) return 1;
+        t->sigpend &= ~SIGB(s);
+    }
+    return 0;
+}
+/* proc_block for calls of programs.  The core looks at the signals of the process alone: a recv that pthread_kill was to end woke up, found nothing and slept
+ * on for ever.  Looked at before each sleep and not after it: who waits looks for what it waits for first */
+int ux_wait(struct waitq *q, uint32_t ms)
+{
+    struct uthread *t = ux_cur();
+    return t && sig_for_thread(t) ? -EINTR : proc_block(q, ms);
+}
+
 /* push a signal frame for sig and enter its handler; 0 or -EFAULT */
 static int sig_frame(struct uthread *t, int sig, int code, uint64_t addr, int fault)
 {
@@ -1024,6 +1125,7 @@ static long sys_sigreturn(struct uthread *t)
 static void role_set(int pid, const char *nm);
 static void ux_group_exit(struct uthread *t, int wstatus) __attribute__((noreturn));
 static void ux_thread_end(struct uthread *t) __attribute__((noreturn));
+static void ln_init(void);                              /* ux_lane.c */
 
 static int ux_where(struct mm *mm, uint64_t addr, char *b, size_t cap, int code);
 static void ux_fatal(struct uthread *t, int sig)
@@ -1096,6 +1198,7 @@ deliver:
 static void ux_check(struct uthread *t)
 {
     t->kick = 0;
+    if (ln_mine(t) && pk_should_stop(t)) ln_intr(t);
     for (int round = 0; round < 8; round++) {
         if (t->up->exiting || t->dead) ux_thread_end(t);
         uint64_t tp = t->sigpend & ~(t->sigmask & ~UNBLOCKABLE);
@@ -1366,7 +1469,7 @@ static long sys_brk(struct uthread *t)
 #define VFILE_IO 2ull                          /* vm.c: "not read yet": it calls vm_vfile_fill */
 extern int (*vm_vfile_fill)(struct vfile *f, uint64_t idx);
 #define FC_KEEP_MS 30000
-#define FC_MAX_PAGES (1ull << 18)              /* 1 GiB: bigger files keep the copy */
+#define FC_MAX_PAGES (1ull << 18)              /* 1 GiB: bigger files have their own way (ux_bigmap.c) */
 struct fcache {
     struct vfile vf;                           /* first: vm.c sees a struct vfile */
     int refs;                                  /* VMAs and the creator (atomic) */
@@ -1402,9 +1505,13 @@ static uint64_t fc_page(struct vfile *v, uint64_t idx, uint64_t *spare, int *nsp
     kspin_unlock(&c->lock);
     return pa ? pa : VFILE_IO;
 }
+#include "ux_bigmap.c"                         /* files over FC_MAX_PAGES */
+#include "ux_trace.c"                          /* /proc/calltrace */
 /* read the cluster around idx (the pages not read yet); CPU 0, a task */
 static int fc_fill(struct vfile *v, uint64_t idx)
 {
+    struct bigmap *big = big_of(v);
+    if (big) return big_fill(big, idx);
     struct fcache *c = (struct fcache *)v;
     if (idx >= c->npages) return 0;
     uint64_t first = idx & ~(uint64_t)(FC_CLUSTER - 1), n = c->npages - first;
@@ -1504,6 +1611,7 @@ static uint64_t fc_trim(uint64_t want, uint64_t *cached)
         freed += (uint64_t)xt(want > freed ? want - freed : 0, &h);
         have += h;
     }
+    freed += big_trim(want > freed ? want - freed : 0, &have);
     for (struct fcache *c = fc_list; c; c = c->next) {
         for (uint64_t i = 0; i < c->npages; i++) {
             if (!c->pages[i]) continue;
@@ -1823,7 +1931,7 @@ static long sys_mmap_body(struct uthread *t, int ap, uint64_t *resv)
         if (!addr) return -ENOMEM;
         *resv = addr;
     }
-    uint32_t vf = (anon && (flags & MAP_SHARED)) ? VM_SHARED : 0;
+    uint32_t vf = (anon && (flags & MAP_SHARED)) ? VM_SHARED | VM_ANONSHARE : 0;
     if (anon) {
         int r = mm_map(mm, addr, len, prot, vf);
         return r ? r : (long)addr;
@@ -1864,6 +1972,7 @@ static long sys_mmap_body(struct uthread *t, int ap, uint64_t *resv)
      * need writing back; not a file this program may write: the cache would go stale under it) */
     if (!((flags & 3) == MAP_SHARED && (prot & PROT_WRITE)) && (proc_fd_getflags(fd) & 3) == O_RDONLY) {
         struct vfile *fv = fc_open(fd, vf2);
+        if (!fv && !FENCED(t)) fv = big_open(fd, vf2);
         if (fv) {
             int r = FENCED(t) ? fence_maps(t, fd, vf2, fv) : 0;
             if (!r) r = mm_map_file(mm, addr, len, prot, 0, fv, off >> 12);   /* takes its own reference */
@@ -1883,6 +1992,7 @@ static long sys_mmap_body(struct uthread *t, int ap, uint64_t *resv)
         }
     }
     char *who = FENCED(t) && p_file(fd) == vf2 ? fence_who(fd) : 0;
+    if (len > FC_MAX_PAGES * PAGE_SIZE) klog(KLOG_WARN, "linux: pid %d (%s) gets %llu MiB of a file as a copy in memory", proc_pid(t->p), proc_name(t->p), (unsigned long long)(len >> 20));
     int r = mm_map(mm, addr, len, prot | PROT_WRITE | PROT_READ, 0);
     uint8_t *buf = r ? 0 : kmalloc(65536);
     if (!buf) { kmfree(who); if (!r) mm_unmap(mm, addr, len); return r ? r : -ENOMEM; }
@@ -2165,6 +2275,47 @@ static long sys_getrandom(struct uthread *t)
 }
 
 /* the syscalls an AP may do itself (ap = 1), or CPU 0 (ap = 0); NEED otherwise */
+/* A program that waits by asking again and again (recv that does not wait, MSG_DONTWAIT): each question took the thread's
+ * kernel task and the kernel's lock, 13 us, 45000 times in one answer of the language model, and whoever had to bring the
+ * data stood in line behind it.  Now the CPU that runs the thread answers by itself while nothing has changed: every
+ * change of what a socket has to give moves kpoll_gen (kpoll_kick), and what a program does to its open files moves
+ * ask_files.  An entry belongs to one thread; only that thread's calls write it (another one with the same place in the
+ * table takes it over: then the number does not fit, looked at before and after). */
+static struct asked { volatile int tid; int fd, flags; uint32_t gen, files; struct uproc *up; } asked[512];
+static uint32_t ask_files;
+static uint64_t ask_again;                              /* answered that way (/proc/cpustat) */
+static int ask_same(struct uthread *t, int fd, int flags)
+{
+    struct asked *a = &asked[(unsigned)t->tid & 511];
+    if (a->tid != t->tid) return 0;
+    int same = a->fd == fd && a->flags == flags && a->up == t->up && a->gen == kpoll_gen() &&
+               a->files == __atomic_load_n(&ask_files, __ATOMIC_ACQUIRE);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (!same || a->tid != t->tid) return 0;
+    ask_again++;                                        /* not exact with several CPUs */
+    return 1;
+}
+/* the kernel's lock is held: fd had nothing when kpoll_gen was gen */
+static void ask_note(struct uthread *t, int fd, int flags, uint32_t gen)
+{
+    struct asked *a = &asked[(unsigned)t->tid & 511];
+    __atomic_store_n(&a->tid, 0, __ATOMIC_SEQ_CST);
+    a->fd = fd;
+    a->flags = flags;
+    a->gen = gen;
+    a->files = ask_files;
+    a->up = t->up;
+    __atomic_store_n(&a->tid, t->tid, __ATOMIC_SEQ_CST);
+}
+/* calls that change what a number of an open file stands for, or whether it waits */
+static void ask_changed(struct uthread *t, long nr, int a1)
+{
+    int wait = (nr == 72 && a1 == 4) || (nr == 16 && a1 == 0x5421);     /* F_SETFL, FIONBIO: also for the other programs that have the file */
+    if (!wait && nr != 3 && nr != 33 && nr != 59 && nr != 60 && nr != 231 && nr != 292 && nr != 436) return;
+    __atomic_add_fetch(&ask_files, 1, __ATOMIC_SEQ_CST);
+    ln_drop_up(wait ? 0 : t->up);
+}
+
 static long sys_fast(struct uthread *t, long nr, int ap)
 {
     struct mm *mm = t->up->mm;
@@ -2173,7 +2324,8 @@ static long sys_fast(struct uthread *t, long nr, int ap)
     case 9: return sys_mmap(t, ap);
     case 11: return mm_unmap(mm, UARG0(t), UARG1(t));
     case 10: return mm_protect(mm, UARG0(t), UARG1(t), (uint32_t)UARG2(t) & 7);
-    case 28: return (int)UARG2(t) == 4 ? mm_discard(mm, UARG0(t), UARG1(t)) : 0;   /* madvise */
+    case 28: return (int)UARG2(t) == 4 ? mm_discard(mm, UARG0(t), UARG1(t)) :       /* madvise: DONTNEED, WILLNEED */
+                    (int)UARG2(t) == 3 ? big_advise(t, UARG0(t), UARG1(t), ap) : 0;
     case 25: return ap ? NEED : sys_mremap(t);
     case 202: return sys_futex(t, ap);
     case 228: return sys_clock_gettime(t, ap);
@@ -2193,6 +2345,10 @@ static long sys_fast(struct uthread *t, long nr, int ap)
             if (r) return r == -EAGAIN ? NEED : -EFAULT;
         }
         return s; }
+    case 0: case 1: case 7: case 44: case 46: return ap ? ln_fast(t, nr) : NEED;           /* read, write, poll, sendto, sendmsg */
+    case 45: {                                                                            /* recvfrom */
+        long r = ap ? ln_fast(t, nr) : NEED;
+        return r == NEED && ap && ask_same(t, (int)UARG0(t), (int)UARG3(t)) ? -EAGAIN : r; }
     case 39: return proc_pid(t->p);
     case 110: return proc_ppid(t->p);
     case 186: return t->tid;
@@ -2259,7 +2415,7 @@ int ux_park_halt(struct uthread *t, uint64_t deadline, int (*ready)(void *), voi
     t->parked = 1;
     t->pk_next = pk_head;
     pk_head = t;
-    if (deadline && deadline < pk_soonest) pk_soonest = deadline;
+    if (deadline && deadline < pk_soonest) { pk_soonest = deadline; tm_need(deadline); }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     int stop = t->kick || pk_should_stop(t), go = !stop && ready(arg);
     if (stop || go) {
@@ -2295,9 +2451,16 @@ int ux_fast_syscall(struct percpu *pc, struct uthread *t)
     if (FENCED(t) ? !fence_fast(t) : CAGED(t)) return 0;    /* before KVM's way, which would go round the cage */
     if (t->regs.rax == 16 && ((uint32_t)t->regs.rsi >> 8 & 0xFF) == 0xAE) {      /* ioctl, KVM's letter */
         int (*k)(struct percpu *, struct uthread *) = ux_kvm_fn;
+        ln_kvm = 1;                                          /* its eventfds may stand for a guest's interrupts */
         return k ? k(pc, t) : 0;
     }
-    long r = sys_fast(t, (long)t->regs.rax, 1);
+    int tr = trc_mine(t);
+    long nr = (long)t->regs.rax;
+    uint64_t in = tr ? clock_ns() : 0, a0 = UARG0(t), a1 = UARG1(t), a2 = UARG2(t);
+    struct trc *e = tr && (nr == 202 || nr == 35 || nr == 230) ? trc_park(t, nr, in, a0, a1, a2) : 0;   /* t may run elsewhere already once it is parked */
+    long r = sys_fast(t, nr, 1);
+    if (e) { e->ret = r; if (r != UX_PARKED) e->out = e->last = clock_ns(); }
+    if (tr && (r == NEED || !e) && r != UX_PARKED) trc_fast(t, nr, in, a0, a1, a2, r);
     if (r == NEED) return 0;
     if (r == UX_PARKED) return 2;
     t->regs.rax = (uint64_t)r;
@@ -2306,6 +2469,35 @@ int ux_fast_syscall(struct percpu *pc, struct uthread *t)
 
 /* -------------------------------------------------------------- processes */
 /* ux_thread_task (a new thread's K task) is the core's (uxcore.c) */
+
+/* Memory that a fork shares (MAP_SHARED | MAP_ANONYMOUS): mm_fork hands on the pages that are there, and one that was not touched yet would become one for each
+ * side.  So they are made here, before it: at most FORK_SHARE new pages, and a line in the log when there are more.  Only areas that sys_mmap marked: a
+ * device's area (sound, the graphics cards) is shared and without a file too, and its holes are the driver's */
+#define FORK_SHARE 4096
+static void fork_share(struct mm *mm)
+{
+    uint64_t at = 0, left = FORK_SHARE;
+    for (;;) {
+        uint64_t a = 0, e = 0;
+        int w = 0;
+        kspin_lock(&mm->lock);
+        for (struct vma *v = mm->vmas; v && !e; v = v->next) {
+            if (v->file || !(v->flags & VM_ANONSHARE) || !(v->prot & (PROT_READ | PROT_WRITE)) || v->end <= at) continue;
+            a = v->start > at ? v->start : at;
+            e = v->end;
+            w = (v->prot & PROT_WRITE) != 0;
+        }
+        kspin_unlock(&mm->lock);
+        if (!e) return;
+        for (; a < e && left; a += PAGE_SIZE) {
+            uint64_t had = mm->rss;
+            if (!vm_user_pa(mm, a, w)) break;           /* no memory: mm_fork will say so */
+            if (mm->rss != had) left--;
+        }
+        if (!left) { klog(KLOG_WARN, "linux: a fork with more than %d MB of shared memory not used yet: the rest of it is not shared", FORK_SHARE / 256); return; }
+        at = e;
+    }
+}
 
 static void (*volatile ux_kvm_fork)(struct mm *mm, int after);
 void ux_set_kvm_fork(void (*fn)(struct mm *mm, int after));
@@ -2358,6 +2550,7 @@ static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t
         } else {
             void (*k)(struct mm *, int) = ux_kvm_fork;             /* a program with a virtual machine: kvm_main.c, kvm_forked */
             if (k) k(up->mm, 0);
+            fork_share(up->mm);
             cu->mm = mm_fork(up->mm);
             if (k) k(up->mm, 1);
         }
@@ -2861,13 +3054,23 @@ static long sys_proc(struct uthread *t, long nr)
     return NEED;
 }
 
-static int restartable(long nr)
+/* a call that a handler with SA_RESTART lets go on, as Linux: also the sockets' calls (accept, send, recv, sendmsg, recvmsg, accept4) and waitid, but not on a
+ * socket with a time limit, whose limit would begin again */
+static int sock_limited(int fd, int sends);
+static int call_restarts(long nr);
+static int restartable(struct uthread *t, long nr)          /* in t's own task: the number is looked up in the program that runs */
 {
-    return nr == 0 || nr == 1 || nr == 19 || nr == 20 || nr == 17 || nr == 18 || nr == 61 || nr == 2 ||
+    int sock = (nr >= 43 && nr <= 47) || nr == 288 || nr == 0 || nr == 1 || nr == 19 || nr == 20;
+    return call_restarts(nr) && !(sock && sock_limited((int)UARG0(t), nr == 1 || nr == 20 || nr == 44 || nr == 46));
+}
+static int call_restarts(long nr)
+{
+    return (nr >= 43 && nr <= 47) || nr == 288 || nr == 247 || nr == 0 || nr == 1 || nr == 19 || nr == 20 || nr == 17 || nr == 18 || nr == 61 || nr == 2 ||
            nr == 257 || nr == 16 || (nr == 202);
 }
 
 static void ux_syscall_body(struct uthread *t, long nr);
+static void ln_note(struct uthread *t, int fd);
 
 /* what each Linux thread is waiting in (/proc/dvsys), for a
  * program that hangs: a slot per thread (tid mod 512), filled on entry and
@@ -2995,7 +3198,10 @@ static void ux_syscall(struct uthread *t)
     in->t0 = clock_ms();
     in->nr = nr;
     uint64_t c0 = task_cpu_self_us();
+    int tr = trc_mine(t);
+    uint64_t k = tr ? clock_ns() : 0, ka[3] = { in->a0, in->a1, in->a2 };
     ux_syscall_body(t, nr);
+    if (tr) trc_k(t, (int)nr, k, ka, (int64_t)t->regs.rax);
     if (nr >= 0 && nr < 512) { sc_count[nr]++; sc_us[nr] += task_cpu_self_us() - c0; }
     if (in->tid == t->tid) in->nr = -1;
 }
@@ -3003,6 +3209,8 @@ static void ux_syscall(struct uthread *t)
 static void ux_syscall_body(struct uthread *t, long nr)
 {
     t->restart_nr = -1;
+    int a0 = (int)UARG0(t), a1 = (int)UARG1(t);
+    ask_changed(t, nr, a1);                             /* before and after: nothing may look at a number that is being given away */
     struct pfile *pin = 0;
     long r = FENCED(t) ? fence_call(t, nr, &pin) : CAGED(t) ? cage_call(t, nr) : NEED;
     if (r == NEED) r = sys_fast(t, nr, 0);
@@ -3018,14 +3226,17 @@ static void ux_syscall_body(struct uthread *t, long nr)
                  proc_name(t->p), nr);
         }
     }
+    ask_changed(t, nr, a1);
+    if ((nr < 2 || (nr >= 44 && nr <= 46)) && r != -EBADF) ln_note(t, a0);
     if (pin) proc_pfile_put(pin);
     fence_used(t);
     if (nr == 15 || (nr == 59 && r == 0)) {
         if (nr == 59) t->regs.rax = 0;
         return;
     }
+    if (ln_mine(t)) t->pk_uaddr = 0;
     t->regs.rax = (uint64_t)r;
-    if (r == -EINTR && restartable(nr)) t->restart_nr = nr;
+    if (r == -EINTR && restartable(t, nr)) t->restart_nr = nr;
 }
 
 /* -------------------------------------------------------------- the K loop */
@@ -3035,7 +3246,10 @@ static void ux_trap(struct uthread *t, int v)
     if (v == UV_SYSCALL) {
         ux_syscall(t);
     } else if (v == 14) {
+        int tr = trc_mine(t);
+        uint64_t k = tr ? clock_ns() : 0, ka[3] = { t->cr2, t->regs.err, 0 };
         int r = vm_fault(t->up->mm, t->cr2, (uint32_t)t->regs.err, 1);
+        if (tr) trc_k(t, -14, k, ka, r);
         if (r == -ENOMEM) {
             if (!FENCED(t)) klog(KLOG_ERR, "oom: pid %d (%s) could not get memory for %llx", proc_pid(t->p), proc_name(t->p),
                  (unsigned long long)t->cr2);
@@ -3375,6 +3589,55 @@ static long pdir_open(const char *abs, struct uthread *u, int whole, const char 
     if (fd < 0) kmfree(x);
     return fd;
 }
+/* /proc itself: the nodes that lie there and a folder for each process, lowest number first, as Linux programs look for
+ * processes ("/proc/[0-9]*").  Not behind the fence: such a program gets the nodes alone, as before. */
+static long proot_open(int flags, int cloexec)
+{
+    if ((flags & O_ACCMODE) != O_RDONLY) return -EISDIR;
+    int last = 0, err = 0;
+    size_t cap = 1024;
+    vfs_file *d = vfs_open("/proc", O_RDONLY | O_DIRECTORY, 0, &err);
+    if (!d) return err;
+    struct vfs_dirent *de = kmalloc(sizeof *de);
+    if (!de) { vfs_close(d); return -ENOMEM; }
+    while (vfs_readdir(d, de) > 0) cap += (19 + strlen(de->name) + 1 + 7) & ~(size_t)7;
+    vfs_close(d);
+    for (struct uproc *up = ux_all; up; up = up->next_all) cap += 32;
+    struct pdir *x = kmalloc(sizeof *x + cap);
+    if (!x) { kmfree(de); return -ENOMEM; }
+    x->n = x->pos = 0;
+    x->links = 2;
+    strlcpy(x->path, "/proc", sizeof x->path);
+    pd_add(x, cap, ".", 1, 1);
+    pd_add(x, cap, "..", 1, 1);
+    if ((d = vfs_open("/proc", O_RDONLY | O_DIRECTORY, 0, &err)) != 0) {
+        while (vfs_readdir(d, de) > 0) {
+            const char *q = de->name;
+            if (!strcmp(q, ".") || !strcmp(q, "..") || num_at(&q) >= 0) continue;
+            size_t at = x->n;
+            pd_add(x, cap, de->name, 0, de->ino ? de->ino : 1);
+            if (x->n > at) x->t[at + 18] = de->type;
+        }
+        vfs_close(d);
+    }
+    kmfree(de);
+    for (;;) {                                          /* nothing waits from here on: the list stays as it is */
+        int next = 0;
+        char nm[16];
+        for (struct uproc *up = ux_all; up; up = up->next_all) {
+            int pid = up->p && up->main && !up->main->dead ? proc_pid(up->p) : 0;
+            if (pid > last && (!next || pid < next)) next = pid;
+        }
+        if (!next) break;
+        ksnprintf(nm, sizeof nm, "%d", next);
+        pd_add(x, cap, nm, 1, 0x70000000ull + (uint64_t)next * 8);
+        x->links++;
+        last = next;
+    }
+    int fd = proc_fd_new_obj(&pdir_ops, x, O_RDONLY | (flags & O_NONBLOCK), cloexec);
+    if (fd < 0) kmfree(x);
+    return fd;
+}
 /* /dev as a large program behind the fence sees it: what it may open */
 long ux_dev_dir(int flags, int cloexec)
 {
@@ -3568,6 +3831,39 @@ static int is_oom_adj(const char *abs)
 }
 
 /* open of such a path: an fd, or -ENOSYS (not ours: the VFS goes on) */
+/* /proc/meminfo.  The core's (vm_mem_summary) looks at every page frame there is, 3 to 7 ms with the kernel's lock; the
+ * language model's two programs asked 7 times a second each, and everybody else stood still meanwhile.  So the frames are
+ * counted every 10 s, and in between what is free and what the file cache holds is brought up to date from the counters. */
+static struct { struct vm_summary s; uint64_t ms, tot, fr, cache; } mi_last;
+static int meminfo_text(char *b, size_t cap)
+{
+    uint64_t tot, fr, used, cache = vm_cache_pages(), now = clock_ms();
+    pm_stats(&tot, &fr, &used);
+    if (!mi_last.ms || now - mi_last.ms >= 10000) {
+        vm_mem_summary(&mi_last.s);
+        mi_last.ms = now;
+        mi_last.tot = tot;
+        mi_last.fr = fr;
+        mi_last.cache = cache;
+    }
+    struct vm_summary s = mi_last.s;
+    int64_t d = ((int64_t)(fr - mi_last.fr) - (int64_t)(tot - mi_last.tot)) * 4096, c = (int64_t)(cache - mi_last.cache) * 4096;
+    int64_t f = (int64_t)s.free + d, a = (int64_t)s.avail + d + c, h = (int64_t)s.cache + c;
+    s.free = f < 0 ? 0 : (uint64_t)f > s.total ? s.total : (uint64_t)f;
+    s.avail = a < 0 ? 0 : (uint64_t)a > s.total ? s.total : (uint64_t)a;
+    s.cache = h < 0 ? 0 : (uint64_t)h;
+#define KB(x) (unsigned long long)((x) >> 10)
+    int l = ksnprintf(b, cap,
+        "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:               0 kB\n"
+        "Cached:         %8llu kB\nSwapCached:            0 kB\nAnonPages:      %8llu kB\nMapped:         %8llu kB\n"
+        "Shmem:          %8llu kB\nKernel:         %8llu kB\nPageTables:     %8llu kB\nSwapTotal:      %8llu kB\n"
+        "SwapFree:       %8llu kB\nCommitLimit:    %8llu kB\n",
+        KB(s.total), KB(s.free), KB(s.avail), KB(s.cache), KB(s.anon), KB(s.cache), KB(s.shm), KB(s.kernel),
+        KB(s.ptables), KB(s.swap_total), KB(s.swap_free), KB(s.total / 2 + s.swap_total));
+#undef KB
+    return l;
+}
+
 long ux_proc_open(const char *abs, int flags, int cloexec)
 {
     struct uthread *u;
@@ -3619,6 +3915,16 @@ long ux_proc_open(const char *abs, int flags, int cloexec)
         if (fd < 0) kmfree(x);
         return fd;
     }
+    if (!strcmp(abs, "/proc/meminfo") && (flags & O_ACCMODE) == O_RDONLY) {
+        struct ptext *x = kmalloc(sizeof *x + 1024);
+        if (!x) return -ENOMEM;
+        x->n = (size_t)meminfo_text(x->t, 1024);
+        x->pos = 0;
+        int fd = proc_fd_new_obj(&ptext_ops, x, O_RDONLY | (flags & O_NONBLOCK), cloexec);
+        if (fd < 0) kmfree(x);
+        return fd;
+    }
+    if (!strcmp(abs, "/proc") && ux_cur() && !FENCED(ux_cur())) return proot_open(flags, cloexec);
     int k = proc_path(abs, &u, &whole, &what);
     if (k == 0) return -ENOSYS;
     if (k == 2) return pdir_open(abs, u, whole, what, flags, cloexec);
@@ -3675,6 +3981,7 @@ static size_t maps_cap(void)
     return n < 16384 ? 16384 : n;
 }
 
+int kloop_top_text(char *b, size_t cap);
 int kloop_busy_text(char *b, size_t cap);
 extern uint64_t wm_idle_us;                 /* desktop.c: CPU 0's halted time */
 extern uint64_t ahci_cmds, ahci_wait_us, ahci_spin_us, ahci_sleep_us;    /* ahci.c */
@@ -3707,10 +4014,19 @@ static ssize_t self_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
         l += ksnprintf(b + l, 16384 - (size_t)l, "main loop kept awake by:");
         l += kloop_busy_text(b + l, 16384 - (size_t)l - 2);
         l += ksnprintf(b + l, 16384 - (size_t)l, "\n");
+        l += ksnprintf(b + l, 16384 - (size_t)l, "main loop's time since the last read, ms: ");      /* it holds the kernel's lock meanwhile */
+        l += kloop_top_text(b + l, 1024);
+        l += ksnprintf(b + l, 16384 - (size_t)l, "\n");
         l += sc_text(b + l, 16384 - (size_t)l);
         l += task_bkl_text(b + l, 16384 - (size_t)l);
         l += task_io_text(b + l, 16384 - (size_t)l);
         l += fc_text(b + l, 16384 - (size_t)l);
+        l += big_text(b + l, 16384 - (size_t)l);
+        l += ksnprintf(b + l, 16384 - (size_t)l, "asked again with nothing new: %llu\n", (unsigned long long)ask_again);
+        l += ksnprintf(b + l, 16384 - (size_t)l, "without the lock%s: sent %llu received %llu empty %llu eventfd %llu polls %llu parked %llu woken %llu, not %llu\n",
+                       ln_on ? "" : " (off)", (unsigned long long)ln_did[0], (unsigned long long)ln_did[1], (unsigned long long)ln_did[2],
+                       (unsigned long long)ln_did[3], (unsigned long long)ln_did[4], (unsigned long long)ln_did[5],
+                       (unsigned long long)ln_did[6], (unsigned long long)ln_did[7]);
         l += procs_text(b + l, 16384 - (size_t)l);
         l += ux_wstat_text(b + l, 16384 - (size_t)l);
         if (wl_stats_text) {
@@ -3829,13 +4145,14 @@ static int cpu0_watch(void *arg)
 }
 
 /* one poller for both: a module has room for 4 (module.c's MOD_MAX_POLL), and ux_sock.c's net_watch, the fifth, got none */
-static int files_poll(void *arg) { return fc_reap(arg) | sm_poll(arg); }
+static int files_poll(void *arg) { return fc_reap(arg) | sm_poll(arg) | big_reap(); }
 
 void ux_init(void)
 {
     kloop_add("cpu0watch", cpu0_watch, 0);
     kloop_add("futex-park", pk_timeouts, 0);
     kloop_add("files", files_poll, 0);
+    big_init();
     vm_vfile_fill = fc_fill;
     vm_vfile_trim = fc_trim;
     vm_vfile_clean = &fc_vops;
@@ -3845,5 +4162,7 @@ void ux_init(void)
     limit_nodes();
     vfs_synth_node("/proc/cpustat", S_IFREG | 0444, 0, &self_ops, (void *)2);
     vfs_synth_node("/proc/dvsys", S_IFREG | 0444, 0, &self_ops, (void *)3);
+    vfs_synth_node("/proc/calltrace", S_IFREG | 0600, 0, &trc_ops, 0);
+    ln_init();
     ux_fs_init();
 }

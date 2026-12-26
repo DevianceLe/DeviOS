@@ -17,7 +17,11 @@ For people who want to change DeviOS. [The readme](../README.md) says how to bui
 | [fence.md](fence.md) | What an app that nobody has read may do |
 | [actions.md](actions.md), [appkit.md](appkit.md), [keeper.md](keeper.md), [self-kit.md](self-kit.md) | DeviBuilder: administrative actions, building apps, its two halves, changing DeviOS itself |
 | [kvm.md](kvm.md), [virtual-machines.md](virtual-machines.md) | Virtual machines |
-| [nvme.md](nvme.md) | NVMe drives |
+| [nvme-root.md](nvme-root.md) | **DeviOS on an NVMe drive**: installing, a partition's place, the way back |
+| [shared-drive.md](shared-drive.md) | **DeviOS beside another system** on one drive |
+| [nvme.md](nvme.md) | NVMe drives: the driver |
+| [intel-driver.md](intel-driver.md) | Intel graphics |
+| [gfxaccel.md](gfxaccel.md) | The desktop's copies on the graphics chip |
 | [sound-control.md](sound-control.md), [sound-capture.md](sound-capture.md) | Volumes, recording |
 
 The compiler has [a readme of its own](../compiler/README.md), and so has [the start on UEFI computers](../boot/efi/README.md). Most source files say at their top how they work.

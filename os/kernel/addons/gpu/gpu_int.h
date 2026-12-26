@@ -87,6 +87,9 @@ void gpu_flip_stop(void);                      /* gpu_dcn.c */
 void gpu_engines_stop(void);                   /* gpu_eng.c */
 void gpu_compose_sdma_start(void);             /* gpu_eng.c: gpu.compose_sdma=1, vga.c's copy engine */
 void gpu_compose_sdma_stop(void);
+void gpu_accel_start(void);                   /* gpu_eng.c: the compositor's fills and copies (gfxaccel.h) */
+void gpu_accel_stop(void);
+extern uint64_t gpu_accel_batches, gpu_accel_us;
 void gpu_gfx_stop(void);                       /* gpu_gfx.c */
 void gpu_drm_stop(void);                       /* gpu_drm.c */
 int  gpu_backlight_get(void);                  /* gpu_dcn.c (vga.h's backlight_register gets them) */

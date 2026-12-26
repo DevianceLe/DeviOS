@@ -21,7 +21,11 @@ LM_DEPS_aqc113 := addons/net/aqc113_hw.c
 LM_SRC_rtl81xx := addons/net/net_rtl.c
 # the Radeon: display, VBIOS and engines, the GFX and compute rings, GPU memory, the Linux DRM interface (/dev/dri)
 LM_SRC_amdgpu := addons/gpu/amdgpu.c
-LM_DEPS_amdgpu := $(addprefix addons/gpu/,gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c)
+LM_DEPS_amdgpu := $(addprefix addons/gpu/,gfxaccel.c gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c)
+# Intel Gen9 graphics: page flips, cursor plane, blitter; /etc/devios/intel.off switches it off
+LM_MODULES += intelgfx
+LM_SRC_intelgfx := addons/gpu/intelgfx.c
+LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_fake.c)
 LM_SRC_sensors := addons/power/sensors.c
 LM_SRC_powerplan := addons/power/powerplan.c
 # Wi-Fi (QCA9377)
@@ -35,7 +39,7 @@ LM_DEPS_uvcvideo := addons/usb/usb_uvc.c uvc_parse.c addons/usb/uvc_v4l2.c
 LM_SRC_vfat := addons/disk/vfat.c
 # NVMe drives; nvme_info.c is its command nvmeinfo (with the reading test)
 LM_SRC_nvme := addons/disk/nvme.c
-LM_DEPS_nvme := addons/disk/nvme_info.c
+LM_DEPS_nvme := addons/disk/nvme_info.c addons/disk/nvme_own.c
 
 # BOOT_MODULES: what a start needs before the drive can be read.  The core's boot image carries them (mk/kernel.mk,
 # kernel/bootmods.asm lists the same names; bootmods.h says when each is loaded); they are not installed in /lib/modules
@@ -61,7 +65,7 @@ LM_SRC_r8152 := addons/net/r8152.c
 # the network: IP, TCP, UDP, sockets, dv-netd's channel, network boot once
 LM_MODULES += net
 LM_SRC_net := addons/net/net_mod.c
-LM_DEPS_net := $(addprefix addons/net/,net_ip.c net_big.c net_sock.c net_if.c net_switch.c net_bridge.c netd.c netonce.c)
+LM_DEPS_net := $(addprefix addons/net/,net_ip.c net_big.c net_sock.c net_if.c net_why.c net_switch.c net_bridge.c netd.c netonce.c)
 # the installer's kernel half (/dev/install); only install media load it
 LM_MODULES += install
 LM_SRC_install := addons/update/install_mod.c
@@ -84,7 +88,7 @@ LM_SRC_livepatch := addons/update/livepatch.c
 # ALSA's shared pages, fences, the settings channel (devctl.c), the services (svc.c)
 LM_MODULES += linux
 LM_SRC_linux := addons/linux/linux_mod.c
-LM_DEPS_linux := $(addprefix addons/linux/,linux.c linux_fs.c ux_lock.c elf.c ux_event.c ux_memfd.c ux_sock.c net_linux.c net_tun.c dvseat.c ux_pcm.c ux_itimer.c ux_cage.c ux_cage.h ux_fence.c \
+LM_DEPS_linux := $(addprefix addons/linux/,linux.c ux_bigmap.c ux_trace.c ux_lane.h ux_lane.c linux_fs.c ux_lock.c elf.c ux_event.c ux_memfd.c ux_sock.c net_linux.c net_tun.c dvseat.c ux_pcm.c ux_itimer.c ux_cage.c ux_cage.h ux_fence.c \
                  ux_fence.h devctl.c svc.c) ../user/include/fence.h
 # devices and power; module.c's autoload loads them first, devhook.c is the core's side (devhook.h)
 LM_MODULES += hwfacts sound swap acpi

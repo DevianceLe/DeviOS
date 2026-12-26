@@ -734,7 +734,13 @@ struct wd_loop {
 /* one round: wait for the 50 ms (running threads meanwhile), then look.  wd_main, below it on the stack, is the old one
  * until the restart.  This one is in use at nearly every stop, but not for long: a change of it goes in with DV_INUSE_OK,
  * as ap_round's in smp.c */
+/* a main loop that waits for something for ever and beats meanwhile (a disk's wait does, up to about two minutes) stands still all the same */
+#define PASS_MOST_MS 130000u
+uint32_t task_passes(void);                         /* task.c */
+static uint32_t pass_was;
+static uint64_t pass_at;
 DV_NOPATCH(wd_round);
+DV_INUSE_OK(wd_round, "it also counts the main loop's passes; a round that runs now ends in the old code");
 static __attribute__((noinline)) void wd_round(struct wd_loop *w)
 {
     int me = w->me;
@@ -760,9 +766,13 @@ static __attribute__((noinline)) void wd_round(struct wd_loop *w)
     if (debug_panic_cpu < 0) trywd_ap_check();
     if (debug_panic_cpu >= 0) { trywd_park(me); park(); }
     uint64_t now = clock_ms();
-    if (hb_count != w->last || !wd_judge) { w->last = hb_count; w->since = now; return; }
-    if (now - w->since < wd_limit_ms) return;
-    debug_wd_stall_ms = now - w->since;
+    uint32_t passes = task_passes();
+    if (passes != pass_was || !wd_judge) { pass_was = passes; pass_at = now; }
+    int stands = now - pass_at >= PASS_MOST_MS;
+    if (!stands && (hb_count != w->last || !wd_judge)) { w->last = hb_count; w->since = now; return; }
+    if (!stands && now - w->since < wd_limit_ms) return;
+    debug_wd_stall_ms = stands ? now - pass_at : now - w->since;
+    if (stands) klog(KLOG_ERR, "watchdog: the main loop beats, but has not come round for %u ms", (unsigned)debug_wd_stall_ms);
     __atomic_store_n(&debug_wd_fired, 1, __ATOMIC_SEQ_CST);
     klog(KLOG_ERR, "watchdog: no heartbeat from CPU 0 for %u ms, sending it an NMI",
          (unsigned)debug_wd_stall_ms);

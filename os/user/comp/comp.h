@@ -93,5 +93,21 @@ extern int wm_open_behind;                                       /* 1: ui_window
 void wm_pointer_warp(int x, int y);
 void comp_kwin(const uint8_t *p, uint32_t len);                  /* WME_KWIN (comp_main.c) */
 void comp_wop(const uint8_t *p, uint32_t len);                   /* WME_WOP (comp_main.c) */
+int  wm_stats_rect(struct ui_rect *r);                           /* wm_stats.c: where the corner text is (0: none) */
+
+/* comp_gxa.c: the scene's copies on the graphics chip (/dev/gfxaccel, kernel/gfxaccel.h) */
+void gxa_init(void);                                             /* before wm_init: the pool for the wallpaper */
+int  gxa_tick(void);                                             /* wm_tick: 1 when an engine came late */
+int  gxa_ready(void);
+void *gxa_alloc(size_t bytes);                                   /* pool memory the engine reaches, or 0 */
+int  gxa_free(void *p);                                          /* 1: it was the pool's */
+int  gxa_in_pool(const void *p, size_t bytes);
+void gxa_begin(void);
+int  gxa_add_copy(const uint32_t *src, int spitch, int sx, int sy, int dx, int dy, int w, int h);
+int  gxa_run(void);                                              /* ops taken (a prefix), < 0 none */
+int  gxa_sync(void);                                             /* < 0: draw the batch again with the CPU */
+const char *gxa_engine(void);
+extern int gxa_check_on, gxa_min_px;
+extern uint64_t gxa_frames, gxa_rects, gxa_px, gxa_cpu_rects, gxa_refused, gxa_fails;
 
 #endif

@@ -7,7 +7,8 @@ It is a hobby system. It works, people have fun with it, and it can still lose y
 
 ## What it has
 
-- **A desktop** with windows, a taskbar, a start menu, themes and event sounds, drawn by its own Wayland compositor.
+- **A desktop** with windows, a taskbar, a start menu, themes and event sounds, drawn by its own Wayland compositor. On Radeon Vega 8 and Intel Gen9 graphics
+  [the graphics chip](docs/gfxaccel.md) does the copying.
 - **Programs of its own:** Files, Editor, Browser, Terminal, Settings, Mixer, Camera, Image Viewer, Software, Virtual Machines, a chat with your own language
   model, and [DeviBuilder](docs/devibuilder.md), which writes small apps with that model and keeps them behind a fence.
 - **Linux programs.** Static and dynamic programs for 64-bit Linux run on it. It can install packages from Alpine Linux's catalog, Firefox among them.
@@ -22,10 +23,10 @@ A 64-bit PC (no AVX needed) with 2 GB of memory or more; 4 GB is better. **It ha
 | | What has a driver |
 |---|---|
 | Start | BIOS; UEFI with [`boot/efi`](boot/efi/README.md); from memory over the network |
-| Drives | SATA (AHCI), old IDE, USB sticks; NVMe: reading only |
+| Drives | SATA (AHCI), old IDE, USB sticks; NVMe: DeviOS can live on one ([UEFI only](docs/nvme-root.md)), all others are only read |
 | File systems | ext4 and XFS; FAT on USB sticks |
 | Network | Intel I219 and e1000, Realtek RTL8101 to 8169 and RTL8152 (USB), Aquantia AQC113 (10 Gbit/s), Qualcomm QCA9377 Wi-Fi |
-| Graphics | any screen the firmware sets up; 3D on the Radeon Vega 8 (Raven) only |
+| Graphics | any screen the firmware sets up; Intel Gen9, such as the UHD Graphics 630 ([no tearing, no 3D](docs/intel-driver.md)); Radeon Vega 8 (Raven) with 3D |
 | Sound | Intel HD Audio, tried with Realtek codecs |
 | USB | xHCI: keyboards, mice, touchscreens, sticks, webcams |
 | Virtual machines | Intel VT-x and AMD-V |
@@ -57,6 +58,16 @@ it and tells you how it went. In the Terminal `help` lists the commands and `man
 
 ## Install it on a drive
 
+| You want | Take |
+|---|---|
+| To be asked which drive, and to put DeviOS **beside another system** on a SATA drive | `make ask-image`: [how it works](docs/shared-drive.md) |
+| DeviOS **on an NVMe drive**, all of it or in the place of one partition | `make ask-image`, or by hand in the Terminal: [how it works](docs/nvme-root.md) |
+| No questions: the first SATA drive is erased, for a virtual machine or a computer that is only for DeviOS | `make install-image`, see below |
+
+**Make a backup first.** DeviOS is a hobby system, and all three change a drive's partition table.
+
+### Without questions
+
 > **Installing erases the drive.** An image made with `make install-image` asks nothing: whatever computer starts from it, **its first SATA drive is erased**,
 > with every system and file on it, and DeviOS goes there. Never leave such an image on a stick or a server where another computer could start from it.
 > Unplug the drives you want to keep.
@@ -82,10 +93,15 @@ qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4G -vga std -nic user,model=e
 `tools/mkmemdiskimg.sh devios-install.img devios-install-ram.img` makes (it prints MEMDISK's options). Starting it from a USB stick has not been tried. On a PC with UEFI only,
 `devios.efi` starts an installed drive, or the whole system from memory without touching a drive: [boot/efi/README.md](boot/efi/README.md).
 
-DeviOS writes to the drive it was installed on and to USB sticks. All other fixed drives stay read-only.
+DeviOS writes to the drive it was installed on and to USB sticks; on a drive that it shares, only to its own two partitions. All other fixed drives stay read-only.
 
 ## Settings worth knowing
 
+- **Settings for the drivers** go into `/etc/devios/cmdline`, one line with spaces between them. They count from the next start on.
+- **10-gigabit card (Aquantia AQC113):** it holds arriving data back for a moment, so that the processor is not called for every packet. `aqc113.usecs=N` makes that a fixed time at
+  10 Gbit/s, 2 to 510 microseconds, as `ethtool -C rx-usecs N` does on Linux. Less answers faster and costs more work. Without it the driver chooses.
+- **Intel graphics:** `touch /etc/devios/intel.off` goes back to the firmware's picture from the next start on.
+- **No network?** `ifconfig` and Settings > Network say what each card waits for.
 - **Updates:** there is no update server behind DeviOS, so it looks for none. [Your own feed](docs/update-contract.md) needs a key pair and a small web server.
 - **Chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Put its address into
   Settings > Chat. Without one they do nothing. [How DeviBuilder works](docs/devibuilder.md).

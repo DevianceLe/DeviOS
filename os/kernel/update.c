@@ -3031,13 +3031,19 @@ static struct uman trust_kept;    /* a kept module set's manifest (upd_module_tr
 static int trust_kept_state;
 static char trust_kept_list[96];
 #define P_FIRST_INST "/var/lib/dvpkg/first.json"
+/* this computer's own add-ons, which no release has (a graphics card's driver that its owner put there): one more list, signed with the same key,
+ * and only for add-ons.  No update writes it or takes it away; format as installed.json: format, build, files with the path that is loaded */
+static struct uman trust_here;
+static int trust_here_state;
+#define P_HERE "/etc/devios/addons.json"
 static void trust_reset(void)
 {
     man_free(&trust_man);
     man_free(&trust_prev);
     man_free(&trust_first);
     man_free(&trust_kept);
-    trust_state = trust_prev_state = trust_first_state = trust_kept_state = 0;
+    man_free(&trust_here);
+    trust_state = trust_prev_state = trust_first_state = trust_kept_state = trust_here_state = 0;
 }
 
 /* the release before the last update (pkg.c keeps its signed
@@ -3145,6 +3151,11 @@ int upd_module_trusted(const char *path, const void *data, size_t len, char *why
     }
     if (signed_lists(P_FIRST_INST, &trust_first, &trust_first_state, path, hex)) {
         klog(KLOG_NOTICE, "update: %s is the new release's updater, installed first (its signed manifest lists it)", path);
+        return 1;
+    }
+    size_t pl = strlen(path);
+    if (pl > 3 && !strcmp(path + pl - 3, ".ko") && signed_lists(P_HERE, &trust_here, &trust_here_state, path, hex)) {
+        klog(KLOG_NOTICE, "update: %s is this computer's own (" P_HERE ", signed, lists it)", path);
         return 1;
     }
 #ifdef UPD_TRUST_ONLY

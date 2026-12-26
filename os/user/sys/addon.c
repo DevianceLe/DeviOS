@@ -1,4 +1,4 @@
-/* addon.c -- the commands whose work is an add-on's: gpuinfo, sensors, lights, wifi, lsusb,
+/* addon.c -- the commands whose work is an add-on's: gpuinfo, intelinfo, gfxaccel, sensors, lights, wifi, lsusb,
  * nvmeinfo and lptest.  Their main() is in the add-on and runs in this process while it writes the words to /proc/cmd/NAME
  * (kernel/modcmd.h): it prints to this program's output; what comes back is the exit status. */
 #include "sys.h"
@@ -30,6 +30,8 @@ static int addon(int argc, char **argv, const char *pkg)
     return rc;
 }
 int gpuinfo_main(int argc, char **argv) { return addon(argc, argv, "mod-amdgpu"); }
+int intelinfo_main(int argc, char **argv) { return addon(argc, argv, "mod-intelgfx"); }
+int gfxaccel_main(int argc, char **argv) { return addon(argc, argv, "mod-amdgpu or mod-intelgfx"); }
 int sensors_main(int argc, char **argv) { return addon(argc, argv, "mod-sensors"); }
 int lights_main(int argc, char **argv) { return addon(argc, argv, "mod-sensors"); }
 int wifi_main(int argc, char **argv) { return addon(argc, argv, "mod-ath10k"); }

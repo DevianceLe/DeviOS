@@ -131,7 +131,7 @@ static ssize_t tun_write(void *o, const void *b, size_t n, int ff)
     if (t->hdr && h[1] && get_le16(h + 4) >= TUN_MSS_MIN) k = len / get_le16(h + 4) + 1;
     while (!t->br->room(t->tap, t->need = k)) {
         if (ff & O_NONBLOCK) return -EAGAIN;
-        rc = proc_block(&t->q, 2);
+        rc = ux_wait(&t->q, 2);
         if (rc == -EINTR) return rc;
     }
     t->need = 1;
@@ -174,7 +174,7 @@ static ssize_t tun_read(void *o, void *b, size_t n, int ff)
             return (ssize_t)t->hdr + len;
         }
         if (ff & O_NONBLOCK) return -EAGAIN;
-        int r = proc_block(&t->q, 0);
+        int r = ux_wait(&t->q, 0);
         if (r == -EINTR || r == -EAGAIN) return r;
     }
 }

@@ -4,8 +4,8 @@
  * THE DRIVES ARE NOT OURS: the NVMe drive may hold another system.  Nothing here writes by itself: a write
  * or a flush is sent only when blk.c's gate is open for the disk (BLK_WRITABLE; blk.h says who may open it), which is
  * checked here once more.  No command that changes the drive's settings for good is known to this file: no format, no
- * trim, no write zeroes, no firmware, no feature with the "save" bit.  There is no panic_write: a crash report never
- * goes to an NVMe drive.
+ * trim, no write zeroes, no firmware, no feature with the "save" bit.
+ * One exception, in nvme_own.c: a DeviOS that was started from an NVMe drive.  That file says how the one drive is told from all others.
  *
  * ONE QUEUE PAIR for reading and writing, 64 deep, and the admin pair.  The kernel gives commands under the big
  * kernel lock, so more pairs would not carry more.  A call is cut into commands of at most 512 KiB (less when the
@@ -112,6 +112,10 @@ struct nvq {
     struct slot s[DEPTH];
 };
 
+/* nvme_own.c: the queue for a crash report, on the drive DeviOS started from */
+#define OWNQ 4
+struct ownq { volatile struct sqe *sq; volatile struct cqe *cq; uint64_t *prp; uint16_t tail, head; uint8_t phase; int ok; };
+
 struct nvc;
 struct nvns {
     blk_dev dev;
@@ -137,12 +141,16 @@ struct nvc {
     volatile int calls;
     volatile int strikes;            /* resets since the last command that worked */
     uint64_t dead_ms;
+    uint32_t by_main, by_main_ms;    /* reads and writes the main loop itself waited for, and how long in all */
     int fault;                       /* tests: 1 the next answer is lost, 2 all are, 3 the drive is gone, 4 it never gets ready */
     char model[41], fw[9];
     uint64_t cmds, rbytes, wbytes, errors, resets;
     struct nvns ns[MAXNS];
+    int nns, with_kernel;            /* with_kernel: brought up at once, before the root (nvme_own.c) */
+    struct ownq own;
 };
 static struct nvc *ctrl[MAXC];
+static int t_main;                       /* tests: nvmeinfo fault main... (nvme_info.c) */
 
 /* ------------------------------------------------------------ registers */
 static uint32_t rd(struct nvc *c, uint32_t off)
@@ -156,10 +164,19 @@ static void wr64(struct nvc *c, uint32_t off, uint64_t v) { wr(c, off, (uint32_t
 
 static int64_t now_ms(void) { return (int64_t)clock_ms(); }
 
-/* a moment: a task sleeps, the main loop halts with the big lock let go, an AP job pauses */
+static uint32_t timeout_ms(void);
+/* a moment: a task sleeps, the main loop halts with the big lock let go, an AP job pauses.  The main loop's heartbeat goes on only as long as a wait may
+ * take (each has its end; this is for one that has lost it): after that the core's watchdog may act */
+#define MAIN_MOST_MS (2 * timeout_ms() + 60000u)
 static void moment(uint32_t ms)
 {
-    debug_heartbeat();
+    static int64_t since, last;
+    if (task_in_main()) {
+        int64_t t = now_ms();
+        if (t - last > 200) since = t;                    /* a new wait */
+        last = t;
+        if (t - since < (int64_t)MAIN_MOST_MS) debug_heartbeat();
+    }
     if (!task_in_main()) task_sleep_ms(ms);
     else task_main_disk_halt();
 }
@@ -395,6 +412,8 @@ static int health(struct nvc *c)
     return admin(c, &e, 512, 0, ADMIN_MS);
 }
 
+static void own_queue(struct nvc *c);
+
 /* from off to working queues */
 static int ctrl_start(struct nvc *c)
 {
@@ -413,6 +432,7 @@ static int ctrl_start(struct nvc *c)
     /* one queue pair, please.  Not every drive minds being asked; the answer does not matter */
     memset(&e, 0, sizeof e);
     e.op = ADM_SET_FEAT; e.d10 = 7;                       /* for this start only: the "save" bit (31) stays 0 */
+    if (c->with_kernel) e.d11 = 1u | 1u << 16;            /* two: nvme_own.c */
     if ((rc = admin(c, &e, 0, 0, ADMIN_MS)) == -ETIMEDOUT) return rc;
     memset(&e, 0, sizeof e);
     e.op = ADM_CREATE_CQ; e.prp1 = (uintptr_t)c->io.cq;
@@ -425,6 +445,7 @@ static int ctrl_start(struct nvc *c)
     e.d11 = 1u | 1u << 16;                                /* in one piece; its answers go to queue 1 */
     if ((rc = admin(c, &e, 0, 0, ADMIN_MS))) return rc;
     c->io.off = 0;
+    if (c->own.sq) own_queue(c);
     return 0;
 }
 
@@ -439,12 +460,21 @@ static void give_up(struct nvc *c, const char *why)
     else klog(KLOG_ERR, "nvme%d: %s: given up", c->no, why);
 }
 
-/* rq's commands do not end: switch the controller off and on.  After it no command of before runs */
-static void ctrl_reset(struct nvc *c, struct nvq *q, struct req *rq, const char *why)
+/* rq's commands do not end (rq 0: the queue stays full): switch the controller off and on.  After it no command of before runs */
+static int still(struct nvc *c, struct nvq *q, struct req *rq)
 {
     struct rwait w = { c, q, rq };
+    if (rq) return !req_done(&w);
+    kspin_lock(&q->lk);
+    reap(c, q);
+    int full = !q->nfree;
+    kspin_unlock(&q->lk);
+    return full;
+}
+static void ctrl_reset(struct nvc *c, struct nvq *q, struct req *rq, const char *why)
+{
     kmutex_lock(&c->rmx);
-    if (c->state == ST_LIVE && !req_done(&w)) {
+    if (c->state == ST_LIVE && still(c, q, rq)) {
         c->state = ST_RESET;
         c->resets++;
         klog(KLOG_WARN, "nvme%d: %s: reset (status %08x, %d commands running)", c->no, why, rd(c, R_CSTS), c->io.depth - 1 - c->io.nfree);
@@ -511,7 +541,7 @@ static int io(struct nvns *ns, uint8_t op, uint64_t slba, uint32_t n, void *buf)
             e.op = op; e.nsid = ns->nsid;
             if (n) { e.d10 = (uint32_t)at; e.d11 = (uint32_t)(at >> 32); e.d12 = k - 1; }
             while ((rc = submit(c, &c->io, &e, a, k << (9 + ns->shift), &rq)) && !c->io.off) {
-                if (clock_us() - t0 > timeout_ms() * 1000ull) ctrl_reset(c, &c->io, &rq, "the queue stays full");
+                if (clock_us() - t0 > timeout_ms() * 1000ull) { ctrl_reset(c, &c->io, 0, "the queue stays full"); t0 = clock_us(); }
                 if (task_io_wait(slot_or_off, &c->io, clock_us() + 1000000)) moment(1);
             }
             if (rc) break;
@@ -571,6 +601,7 @@ static int rw(blk_dev *d, uint64_t lba, uint32_t count, uint8_t *b, int wrt)
     if (c->state == ST_DEAD) return -EIO;
     if (lba > d->sectors || count > d->sectors - lba) return -EINVAL;
     __atomic_add_fetch(&c->calls, 1, __ATOMIC_RELAXED);
+    int64_t t0 = task_in_main() ? now_ms() : -1;
     while (count && !rc) {
         uint32_t k = count & ~mask;
         if (!((uintptr_t)b & 3) && !(lba & mask) && k)
@@ -579,6 +610,7 @@ static int rw(blk_dev *d, uint64_t lba, uint32_t count, uint8_t *b, int wrt)
         lba += k; count -= k; b += (size_t)k * 512;
         if (!rc) __atomic_add_fetch(wrt ? &c->wbytes : &c->rbytes, k * 512ull, __ATOMIC_RELAXED);
     }
+    if (t0 >= 0) { c->by_main++; c->by_main_ms += (uint32_t)(now_ms() - t0); }
     __atomic_sub_fetch(&c->calls, 1, __ATOMIC_RELAXED);
     return rc;
 }
@@ -597,7 +629,8 @@ static int n_flush(blk_dev *d)
     __atomic_sub_fetch(&c->calls, 1, __ATOMIC_RELAXED);
     return rc;
 }
-static const struct blk_ops nops = { n_read, n_write, n_flush, 0 };
+static int n_panic_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf);      /* nvme_own.c: our own drive only */
+static const struct blk_ops nops = { n_read, n_write, n_flush, n_panic_write };
 
 /* ------------------------------------------------------------ start and end */
 static int n_ack(void *arg)
@@ -671,6 +704,7 @@ static int start(struct nvc *c)
         uint32_t t = (rd(c, R_CRTO) & 0xFFFF) * 500;
         if (t > c->ready_ms && t <= 300000) c->ready_ms = t;
     }
+    if (c->with_kernel && c->ready_ms > 15000) c->ready_ms = 15000;       /* the start waits for it */
     c->stop_ms = 5000;
     if (!(hi & 1u << 5)) { klog(KLOG_WARN, "nvme%d: it takes no disk commands (cap %016llx)", c->no, (unsigned long long)cap); return -ENODEV; }
     if (hi >> 16 & 15) { klog(KLOG_WARN, "nvme%d: it wants memory pages larger than 4 KiB", c->no); return -ENODEV; }
@@ -717,8 +751,9 @@ static void show_linux(struct nvc *c)
     for (int i = 0; i < blk_count() && n < MNTS; i++) if (of_drive(blk_get(i), c)) strlcpy(nm[n++], blk_get(i)->name, sizeof nm[0]);
     for (int i = 0; i < n; i++) {
         blk_dev *d = blk_find(nm[i]);
-        int k = 0;
-        if (!d || d->sectors < 8 || blk_read(d, 2, 2, b) || get_le16(b + 56) != 0xEF53) continue;      /* ext2, 3, 4 */
+        int k = 0, there = 0;
+        for (int j = 0; j < MNTS; j++) there |= !strcmp(shown[j], nm[i]);
+        if (there || !d || (d->flags & BLK_BOOT) || d->sectors < 8 || blk_read(d, 2, 2, b) || get_le16(b + 56) != 0xEF53) continue;      /* ext2, 3, 4 */
         while (k < MNTS && shown[k][0]) k++;
         if (k == MNTS) break;
         if (!mod_find("ext4") && mod_load("ext4", 0, msg, sizeof msg)) {
@@ -754,10 +789,9 @@ static void unshow(void *arg)
     }
 }
 
-/* the start-up's task: the computer goes on meanwhile */
-static void bring_up(void *arg)
+/* the drive works, or is given up */
+static int up(struct nvc *c)
 {
-    struct nvc *c = arg;
     const struct pci_dev *pd = c->pd;
     int64_t t0 = now_ms();
     kmutex_lock(&c->rmx);
@@ -767,15 +801,32 @@ static void bring_up(void *arg)
         give_up(c, n == -ENODEV ? "it cannot be used" : "it does not work");
     } else c->state = ST_LIVE;
     kmutex_unlock(&c->rmx);
-    if (n < 0) return;
+    if (n < 0) return n;
+    c->nns = n;
     c->start_ms = (uint32_t)(now_ms() - t0);
     klog(KLOG_INFO, "nvme%d: %02x:%02x.%d %04x:%04x \"%s\" firmware %s, NVMe %u.%u, %u KiB a command, %d at once, %s, ready in %u ms",
          c->no, pd->bus, pd->dev, pd->fn, pd->vendor, pd->device, c->model, c->fw, c->vs >> 16, c->vs >> 8 & 0xFF, c->maxb / 1024,
          c->io.depth - 1, c->irq ? "interrupts" : "polled", c->start_ms);
     if (c->hmpre) klog(KLOG_INFO, "nvme%d: it would like %u MiB of the computer's memory; it gets none", c->no, c->hmpre / 256);
-    for (int i = 0; i < n; i++) if (!blk_register(&c->ns[i].dev)) c->ns[i].reg = 1;
-    show_linux(c);
+    return n;
 }
+
+/* the start-up's task: the computer goes on meanwhile */
+static void bring_up(void *arg)
+{
+    struct nvc *c = arg;
+    int n = up(c);
+    for (int i = 0; i < n; i++) if (!blk_register(&c->ns[i].dev)) c->ns[i].reg = 1;
+    if (n > 0) show_linux(c);
+}
+
+static void show_all(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < MAXC; i++) if (ctrl[i] && ctrl[i]->state == ST_LIVE) show_linux(ctrl[i]);
+}
+
+#include "nvme_own.c"
 
 /* something is mounted from the disk or one of its partitions (a mount keeps a pointer to its disk) */
 static int mounted(blk_dev *d)
@@ -793,9 +844,11 @@ static int mounted(blk_dev *d)
 }
 
 /* the names of a drive that was given up go, once nothing is mounted from them */
+static void test_main(struct module *self);
 static int n_poll(void *arg)
 {
-    (void)arg;
+    if (t_main) test_main(arg);
+    if (show_due && mod_task_spawn(arg, "nvme", show_all, 0, 0) >= 0) show_due = 0;
     for (int i = 0; i < MAXC; i++) {
         struct nvc *c = ctrl[i];
         if (!c || c->state != ST_DEAD || !c->dead_ms || c->calls || clock_ms() - c->dead_ms < 2000) continue;
@@ -822,13 +875,15 @@ static void n_free(struct nvc *c)
     mod_dma_free(c->self, c->io.prp);
     mod_dma_free(c->self, c->idbuf);
     mod_dma_free(c->self, c->bounce);
+    mod_dma_free(c->self, (void *)(uintptr_t)c->own.sq);
+    mod_dma_free(c->self, (void *)(uintptr_t)c->own.cq);
+    mod_dma_free(c->self, c->own.prp);
     kmfree(c);
 }
 
-static int n_probe(struct module *self, const struct pci_dev *pd)
+static int probe(struct module *self, const struct pci_dev *pd, int now)
 {
     int no = 0;
-    if (pd->class_code != 1 || pd->subclass != 8 || pd->prog_if != 2) return -ENODEV;
     while (no < MAXC && ctrl[no]) no++;
     if (no == MAXC) return -ENOSPC;
     struct nvc *c = kzalloc(sizeof *c);
@@ -856,10 +911,25 @@ static int n_probe(struct module *self, const struct pci_dev *pd)
     }
     char cl[512];
     long n = kfwcfg_read("opt/devios/cmdline", cl, sizeof cl - 1);         /* QEMU only */
-    if (n > 0) { cl[n] = 0; if (strstr(cl, "nvme.stuck=1") && !no) c->fault = 4; }
+    if (n > 0) { cl[n] = 0; if (strstr(cl, "nvme.stuck=1") && !no) c->fault = 4; if (now && strstr(cl, "nvme.hang=1")) for (;;) __asm__ volatile ("cli; pause"); }
     ctrl[no] = c;
+    if (now) {
+        c->with_kernel = 1;
+        up(c);
+        return 0;
+    }
     if (mod_task_spawn(self, "nvme", bring_up, c, 0) < 0) { ctrl[no] = 0; n_free(c); return -ENOMEM; }
     return 0;
+}
+
+static int n_probe(struct module *self, const struct pci_dev *pd)
+{
+    static int seen;
+    const struct area_info *a = seen < nvme_count() ? from_nvme() : 0;
+    if (pd->class_code != 1 || pd->subclass != 8 || pd->prog_if != 2) return -ENODEV;
+    int rc = probe(self, pd, a != 0);
+    if (a && ++seen == nvme_count()) own_decide(a);       /* DeviOS started from an NVMe drive: all of them first, then the decision, once */
+    return rc;
 }
 
 /* unload, or the core gives way to a new one (then no other task runs any more: no mutex here) */
@@ -905,18 +975,28 @@ void nvme_power_off(void)
 }
 MOD_EXPORT(nvme_power_off)
 
+static int reading(char *msg, int cap)
+{
+    for (int i = 0; i < MAXC; i++) if (ctrl[i] && ctrl[i]->calls) { ksnprintf(msg, (size_t)cap, "something is reading"); return 1; }
+    return 0;
+}
+
+/* what it shows in /media goes first; when the answer is "in use" after that, it comes back (n_poll) */
 static int n_busy(struct module *self, int reload, char *msg, int cap)
 {
     (void)self; (void)reload;
+    if (reading(msg, cap)) return -EBUSY;
     if (!task_in_main()) unshow(0);
     for (int i = 0; i < MAXC; i++)
         for (int k = 0; ctrl[i] && k < MAXNS; k++)
             if (ctrl[i]->ns[k].reg && mounted(&ctrl[i]->ns[k].dev)) {
                 ksnprintf(msg, (size_t)cap, "%s is mounted", ctrl[i]->ns[k].dev.name);
+                show_due = 1;
                 return -EBUSY;
             }
-    for (int i = 0; i < MAXC; i++) if (ctrl[i] && ctrl[i]->calls) { ksnprintf(msg, (size_t)cap, "something is reading"); return -EBUSY; }
-    return 0;
+    if (!reading(msg, cap)) return 0;
+    show_due = 1;
+    return -EBUSY;
 }
 static const struct mod_hook n_hooks[] = { { "busy", (const void *)n_busy }, { 0, 0 } };
 
@@ -925,7 +1005,7 @@ static const struct mod_hook n_hooks[] = { { "busy", (const void *)n_busy }, { 0
 static int n_init(struct module *self)
 {
     ptext_add(&nvmeinfo_file, self);
-    return mod_poller_add(self, n_poll, 0);
+    return mod_poller_add(self, n_poll, self);
 }
 
 MOD_INFO_BEGIN("nvme", "1.0", "NVMe drives")

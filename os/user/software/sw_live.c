@@ -78,6 +78,18 @@ static int unpatch(const char *name, const char *path)
     return r > 0;
 }
 
+/* something of an NVMe drive is mounted.  nvme.ko shows the file systems of another system's drive in /media and takes them away for its exchange: a program that has
+ * no file open there at that moment (a bot whose settings lie there) would stand without them, for good when the exchange is refused after that */
+static int nvme_mounted(void)
+{
+    void *d = 0;
+    size_t n = 0;
+    if (vfs_read_all("/proc/mounts", &d, &n, 1u << 20) || !d) return 1;          /* not known: as if */
+    int yes = !strncmp(d, "/dev/nvme", 9) || strstr(d, "\n/dev/nvme") != 0;
+    kmfree(d);
+    return yes;
+}
+
 int sw_live_module(const char *path, const char *what, int back)
 {
     char name[40], why[160];
@@ -97,10 +109,14 @@ int sw_live_module(const char *path, const char *what, int back)
         return 0;
     }
     if (k != -ENOENT && why[0]) klog(KLOG_INFO, "pkg: module %s: not patched (%s)", what, why);
-    klog(KLOG_NOTICE, "pkg: module %s: reloading %s", what, path);
-    int r = mod_update_hook(path);
-    if (!r) return 0;
-    klog(KLOG_WARN, "pkg: module %s: the module loader said %d for %s", what, r, path);
+    int r = !strcmp(name, "nvme") && nvme_mounted() ? -EBUSY : 0;
+    if (r) klog(KLOG_NOTICE, "pkg: module %s: a file system of an NVMe drive is mounted: the new one takes over at the next start", what);
+    else {
+        klog(KLOG_NOTICE, "pkg: module %s: reloading %s", what, path);
+        r = mod_update_hook(path);
+        if (!r) return 0;
+        klog(KLOG_WARN, "pkg: module %s: the module loader said %d for %s", what, r, path);
+    }
     if (k == -EXDEV && !patch(name, LP_FORCE, why, sizeof why)) {
         klog(KLOG_NOTICE, "pkg: module %s: patched while it runs; what it does at its start changes at the next one", what);
         return 0;

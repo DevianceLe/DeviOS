@@ -147,6 +147,7 @@ int net_linux_ifconf(uint8_t *buf, int cap)
 /* ------------------------------------------------------------ /proc/net */
 static uint32_t le_ip(uint32_t ip) { return (ip >> 24) | ((ip >> 8) & 0xFF00u) | ((ip << 8) & 0xFF0000u) | (ip << 24); }
 
+static int local_text(int tcp, int sl, char *b, int o, int cap);       /* ux_sock.c: sockets that the network add-on does not know */
 static int procnet_text(int which, char *b, int cap)
 {
     int o = 0;
@@ -184,6 +185,7 @@ static int procnet_text(int which, char *b, int cap)
             o += ksnprintf(b + o, (size_t)(cap - o), "%4d: %08X:%04X %08X:%04X %02X %08X:%08X 00:00000000 %08X     0        0 0\n",
                            sl++, le_ip(s.laddr), s.lport, le_ip(s.raddr), s.rport, st, s.tx_queued, s.rx_queued, s.retransmits);
         }
+        o = local_text(tcp, sl, b, o, cap);
     }
     return o < cap ? o : cap - 1;
 }

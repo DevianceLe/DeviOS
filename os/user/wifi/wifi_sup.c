@@ -197,7 +197,7 @@ static struct ws_saved *ws_saved_find(const char *ssid, int len)
     return 0;
 }
 
-/* a network in the log: its place in the saved ones, 0 when it is not saved; never its name (the log goes to the PC) */
+/* a network in the log: its place in the saved ones, 0 when it is not saved; never its name */
 static int ws_num(const char *ssid)
 {
     struct ws_saved *s = ws_saved_find(ssid, (int)strlen(ssid));

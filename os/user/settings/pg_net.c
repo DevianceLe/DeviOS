@@ -111,9 +111,26 @@ static void wifi_build(void)
     }
     kmfree(t);
 }
+/* /proc/netwhy (net.ko): the step that an interface waits for; 0 when it works */
+static const char *why_not(const char *name, char *b, size_t cap)
+{
+    char *t = rd("/proc/netwhy", 4096);
+    size_t n = strlen(name), k = 0;
+    for (char *l = t; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if (strncmp(l, name, n) || strncmp(l + n, ": ", 2)) continue;
+        for (l += n + 2; *l && *l != '\n' && k < cap - 1; l++) b[k++] = *l;
+        break;
+    }
+    b[k] = 0;
+    kmfree(t);
+    if (!k || !strcmp(b, "works")) return 0;
+    b[0] = (char)(b[0] >= 'a' && b[0] <= 'z' ? b[0] - 32 : b[0]);
+    return b;
+}
 static void build(void)
 {
     struct net_ifinfo in;
+    char w[240];
     char a[20], b[120], v[40], g[20];
     int best = -1, rank = -1, ncable = 0;
     for (int i = 0; i < NET_IF_MAX && !net_if_info(i, &in); i++) {
@@ -142,6 +159,7 @@ static void build(void)
             if (in.link_up) ksnprintf(b, sizeof b, "Plugged in, %u Mb/s", in.mbps);
             else strlcpy(b, "Nothing plugged in", sizeof b);
             f_state(ID_CABLE, "Cable", b);
+            if (why_not(in.name, w, sizeof w)) f_note(w);
         }
         f_choice(ID_HOW, i, "Address", 0, how, 2, fixed);
         net_format_ip(in.addr, a, sizeof a);

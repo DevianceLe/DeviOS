@@ -153,7 +153,7 @@ static void msg_free(struct umsg *m)
     kmfree(m->fds);
     kmfree(m);
 }
-static void q_push(struct usock *s, struct umsg *m)
+static void q_add(struct usock *s, struct umsg *m)       /* ln_lock */
 {
     m->next = 0;
     if (s->rq_tail) s->rq_tail->next = m;
@@ -163,19 +163,31 @@ static void q_push(struct usock *s, struct umsg *m)
     s->rq_n++;
     s->seq_in++;
 }
+static void q_push(struct usock *s, struct umsg *m)
+{
+    ln_get();
+    q_add(s, m);
+    ln_put();
+}
 static void q_pop(struct usock *s)
 {
+    ln_get();
     struct umsg *m = s->rq;
     s->rq = m->next;
     if (!s->rq) s->rq_tail = 0;
     s->rq_bytes -= m->len - m->off;
     s->rq_n--;
+    ln_put();
     msg_free(m);
 }
 static void q_flush(struct usock *s)
 {
-    while (s->rq) q_pop(s);
-    s->rq_bytes = 0;
+    ln_get();                     /* and a send without the kernel's lock that still saw s is over */
+    struct umsg *m = s->rq;
+    s->rq = s->rq_tail = 0;
+    s->rq_bytes = s->rq_n = 0;
+    ln_put();
+    while (m) { struct umsg *n = m->next; msg_free(m); m = n; }
 }
 
 /* ------------------------------------------------------------ addresses */
@@ -400,6 +412,7 @@ static void us_free(struct usock *s)
 {
     for (struct usock **pp = &all_socks; *pp; pp = &(*pp)->next_all)
         if (*pp == s) { *pp = s->next_all; break; }
+    ln_drop_obj(s);
     kmfree(s);
 }
 
@@ -436,6 +449,22 @@ static int queue_room(struct usock *r)
     uint32_t cap = r->rcvbuf * 2 > UNIX_BUF ? r->rcvbuf * 2 : UNIX_BUF;
     if (r->rq_n >= FENCE_QUEUE && r->peer && r->peer->kernel) return 0;
     return r->rq_bytes >= cap ? 0 : (int)(cap - r->rq_bytes);
+}
+
+/* /proc/net/tcp and udp, from line sl on: the sockets that live here alone (127.0.0.1, or both ends on this computer).
+ * One bound to ::1 is not there: that would be tcp6, which there is not */
+static int local_text(int tcp, int sl, char *b, int o, int cap)
+{
+    for (struct usock *s = all_socks; s && o < cap - 200; s = s->next_all) {
+        if (!is_inet(s) || s->ns >= 0 || s->icmp || s->name.kind != 3 || (s->type == SOCK_STREAM) != tcp) continue;
+        if (!ip_any(s->name.ip) && !ip_mapped(s->name.ip)) continue;
+        int con = s->state == ST_CONNECTED && s->pname.kind == 3 && ip_mapped(s->pname.ip);
+        if (tcp && s->state != ST_LISTEN && !con) continue;
+        o += ksnprintf(b + o, (size_t)(cap - o), "%4d: %08X:%04X %08X:%04X %02X %08X:%08X 00:00000000 %08X     0        0 0\n",
+                       sl++, le_ip(ip_v4(s->name.ip)), s->name.port, con ? le_ip(ip_v4(s->pname.ip)) : 0, con ? s->pname.port : 0,
+                       s->state == ST_LISTEN ? 0x0A : con ? 1 : 7, 0, s->rq_bytes, 0);
+    }
+    return o;
 }
 
 /* a pair of connected sockets: s (the client or socketpair end) and n */
@@ -525,7 +554,10 @@ static long stream_send(struct usock *s, const uint8_t *buf, size_t n, struct se
         if (room <= 0) {
             if (nonblock) return done ? (long)done : -EAGAIN;
             if (done) return (long)done;               /* a partial write, as Linux returns it once blocked */
-            int w = proc_block(&s->q, timeo(s->sndtimeo_ms));
+            struct lnw lw;
+            lnw_add(&lw, s);
+            int w = queue_room(r) > 0 ? 0 : ux_wait(&s->q, timeo(s->sndtimeo_ms));
+            lnw_del(&lw);
             if (w == -EINTR) return -EINTR;
             if (w == -ETIMEDOUT) return -EAGAIN;
             if (w == -EAGAIN) return -EAGAIN;
@@ -552,7 +584,7 @@ static long dgram_deliver(struct usock *s, struct usock *r, const uint8_t *buf, 
     for (;;) {
         if (r->rq_n < DGRAM_QMAX && (queue_room(r) >= (int)n || !r->rq)) break;
         if (nonblock) return -EAGAIN;
-        int w = proc_block(&s->q, timeo(s->sndtimeo_ms));
+        int w = ux_wait(&s->q, timeo(s->sndtimeo_ms));
         if (w == -EINTR) return -EINTR;
         if (w) return -EAGAIN;
         if ((s->type == SOCK_SEQPACKET || s->kernel) && (s->peer != r || s->peer_gone)) return -EPIPE;     /* another may live at r's address now */
@@ -595,7 +627,17 @@ static void take_fds(struct umsg *m, struct recvinfo *ri)
 }
 
 /* wait until s has something to read (or EOF/error); 0 ready, 1 EOF, -errno */
+static int wait_readable1(struct usock *s, int nonblock);
 static int wait_readable(struct usock *s, int nonblock)
+{
+    if (s->rq) return 0;
+    struct lnw w;                               /* known before it looks: a send on another CPU goes the old way and wakes it */
+    lnw_add(&w, s);
+    int r = wait_readable1(s, nonblock);
+    lnw_del(&w);
+    return r;
+}
+static int wait_readable1(struct usock *s, int nonblock)
 {
     for (;;) {
         if (s->rq) return 0;
@@ -607,7 +649,7 @@ static int wait_readable(struct usock *s, int nonblock)
             if (s->state == ST_CLOSED) return 1;
         }
         if (nonblock) return -EAGAIN;
-        int w = proc_block(&s->q, timeo(s->rcvtimeo_ms));
+        int w = ux_wait(&s->q, timeo(s->rcvtimeo_ms));
         if (w == -EINTR) return -EINTR;
         if (w == -ETIMEDOUT || w == -EAGAIN) return -EAGAIN;
     }
@@ -621,7 +663,12 @@ static long stream_recv(struct usock *s, uint8_t *buf, size_t n, int flags, int 
         int w = wait_readable(s, nonblock || (copied && !(flags & MSG_WAITALL)));
         if (w < 0) return copied ? (long)copied : w;
         if (w == 1) return (long)copied;
+        struct umsg *gone = 0;                  /* freed after ln_lock: files in them may be sockets that close */
+        struct pfile **ffds = 0;
+        int nffds = 0;
+        ln_get();
         struct umsg *m = s->rq;
+        if (!m) { ln_put(); continue; }                  /* another thread took it without the kernel's lock */
         int peek_skip = 0;
         uint32_t cap0 = s->rcvbuf * 2 > UNIX_BUF ? s->rcvbuf * 2 : UNIX_BUF;   /* see the wake below */
         int room0 = queue_room(s), room_half = (int)(cap0 / 2);
@@ -650,16 +697,26 @@ static long stream_recv(struct usock *s, uint8_t *buf, size_t n, int flags, int 
             m->off += (uint32_t)c;
             s->rq_bytes -= (uint32_t)c;
             int had_fds = m->nfds > 0;
-            if (had_fds) take_fds(m, ri);
+            if (had_fds) { ffds = m->fds; nffds = m->nfds; m->fds = 0; m->nfds = 0; }
             if (m->off < m->len) break;
             s->rq = m->next;
             if (!s->rq) s->rq_tail = 0;
             s->rq_n--;
             m->len = m->off;
-            msg_free(m);
+            m->next = gone;
+            gone = m;
             m = s->rq;
             if (had_fds) break;
         }
+        ln_put();
+        if (nffds) {
+            struct umsg fm;
+            memset(&fm, 0, sizeof fm);
+            fm.fds = ffds;
+            fm.nfds = nffds;
+            take_fds(&fm, ri);
+        }
+        while (gone) { struct umsg *x = gone->next; msg_free(gone); gone = x; }
         if (!(flags & MSG_PEEK)) {
             s->seq_out++;
             /* the sender only hears about the room if it may have been
@@ -768,7 +825,7 @@ static long net_stream_connect(struct usock *s, const struct saddr *d, int nonbl
 /* wait for the IP stack (it cannot kick): proc_block with a short timeout */
 static int net_wait(struct usock *s)
 {
-    int w = proc_block(&s->q, 5);
+    int w = ux_wait(&s->q, 5);
     return w == -EINTR ? -EINTR : 0;
 }
 
@@ -941,6 +998,13 @@ static struct usock *sock_of(int fd, long *err)
     *err = proc_fd_kind(fd) ? -ENOTSOCK : -EBADF;
     return 0;
 }
+/* a socket whose sends or receives have a time limit (linux.c, restartable) */
+static int sock_limited(int fd, int sends)
+{
+    long err;
+    struct usock *s = sock_of(fd, &err);
+    return s && (sends ? s->sndtimeo_ms : s->rcvtimeo_ms) != 0;
+}
 
 /* ------------------------------------------------------------ operations */
 static uint32_t autobind_seq = 0x10000;  /* named (not a static local): linux.ko adopts statics by name */
@@ -1041,7 +1105,7 @@ static long so_connect(struct usock *s, struct saddr *d, int nonblock)
             int r = mem_connect(s, l, d);
             if (r != -EAGAIN) return r;
             if (nonblock) return -EAGAIN;
-            int w = proc_block(&l->q, 10);
+            int w = ux_wait(&l->q, 10);
             if (w == -EINTR) return -EINTR;
             l = unix_lookup(d, 0);
             if (!l || l->state != ST_LISTEN) return -ECONNREFUSED;
@@ -1143,7 +1207,7 @@ static struct usock *so_accept(struct usock *s, int nonblock, long *err)
             }
         }
         if (nonblock) { *err = -EAGAIN; return 0; }
-        int w = proc_block(&s->q, s->ns >= 0 ? 5 : 0);
+        int w = ux_wait(&s->q, s->ns >= 0 ? 5 : 0);
         if (w == -EINTR) { *err = -EINTR; return 0; }
         if (s->state != ST_LISTEN) { *err = -EINVAL; return 0; }
     }
@@ -1334,7 +1398,7 @@ static long so_recv(struct usock *s, uint8_t *buf, size_t n, int flags, int nonb
             }
             if (s->shut_rd) return 0;
             if (nonblock) return -EAGAIN;
-            int w = proc_block(&s->q, s->ns >= 0 ? 5 : timeo(s->rcvtimeo_ms));
+            int w = ux_wait(&s->q, s->ns >= 0 ? 5 : timeo(s->rcvtimeo_ms));
             if (w == -EINTR) return -EINTR;
             if (w == -ETIMEDOUT && s->ns < 0) return -EAGAIN;
             if (s->rcvtimeo_ms && clock_ms() - t0 >= s->rcvtimeo_ms) return -EAGAIN;   /* a lost answer waited for ever */
@@ -1801,7 +1865,11 @@ static long sys_recvfrom(struct uthread *t, int fd, uint64_t ubuf, uint64_t n, i
     if (!k) return -ENOMEM;
     struct recvinfo ri;
     memset(&ri, 0, sizeof ri);
-    long r = so_recv(s, k, cap, flags, (proc_fd_getflags(fd) & O_NONBLOCK) != 0, &ri);
+    uint32_t gen = kpoll_gen();
+    int nonblock = (proc_fd_getflags(fd) & O_NONBLOCK) != 0;
+    long r = so_recv(s, k, cap, flags, nonblock, &ri);
+    /* both ends are here (what comes over the network moves no kpoll_gen) */
+    if (r == -EAGAIN && (nonblock || (flags & MSG_DONTWAIT)) && s->peer && is_conn(s)) ask_note(t, fd, flags, gen);
     for (int i = 0; i < ri.nfds; i++) proc_pfile_put(ri.fds[i]);   /* recv(2) has no room for fds */
     kmfree(ri.fds);
     if (n > cap && r == (long)cap) sock_cut(s);

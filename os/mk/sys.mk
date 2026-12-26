@@ -9,7 +9,7 @@ SYS_CMDS += poweroff swapon swapoff memstat memfg
 SYS_CMDS += bootslot coreswap
 SYS_CMDS += livepatch
 # the add-ons' commands:
-SYS_CMDS += gpuinfo sensors lights wifi lsusb lptest nvmeinfo
+SYS_CMDS += gpuinfo intelinfo gfxaccel sensors lights wifi lsusb lptest nvmeinfo
 SYS_SRCS := $(sort $(patsubst %.c,%,$(wildcard user/sys/*.c)))
 # these have a folder of their own (build/sys/lib): user/sys/irq.c and kernel/irq.c may have the same name
 SYS_LSRCS = kernel/klib $(DVSYS_SRCS)

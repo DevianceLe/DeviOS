@@ -1844,7 +1844,8 @@ static int write_new(struct dvm *d, const char *rel, const char *data, unsigned 
  * OUTDIR/<name>.json" in LIST.  The keys: name kind summary section required
  * default depends conflicts app exec module files.  files: no size or hash here).
  * depends, conflicts: entries separated by commas; an entry without '=' may
- * also be several names separated by blanks. */
+ * also be several names separated by blanks.
+ * abi, sums: for files that this build does not make (pkg_foreign). */
 
 /* SHA-256 (FIPS 180-4), for the manifests' file hashes */
 static const unsigned int sha_k[64] = {
@@ -1924,10 +1925,10 @@ static void sha256_hex(const char *data, unsigned long n, char *out)
     out[64] = 0;
 }
 
-#define PKG_KEYS 13
+#define PKG_KEYS 15
 static const char *const pkg_keys[PKG_KEYS + 1] = {
     "name", "kind", "summary", "section", "required", "default", "depends", "conflicts", "app", "exec", "module",
-    "files", "optional", 0
+    "files", "optional", "abi", "sums", 0
 };
 #define PK_NAME 0
 #define PK_KIND 1
@@ -1941,6 +1942,9 @@ static const char *const pkg_keys[PKG_KEYS + 1] = {
 #define PK_EXEC 9
 #define PK_MODULE 10
 #define PK_FILES 11
+#define PK_ABI 13           /* the package has add-ons that this build did not make: for this kernel (KABI_HASH) and no other */
+#define PK_SUMS 14          /* DISK=SHA256 of files from the release tool: PKGDIR/alpine-files.txt has to say the
+                             * same */
 #define PK_OPTIONAL 12      /* 1: a package whose files are empty is left out, not an error */
 
 static void json_str(struct dvm *d, struct sb *b, const char *s)
@@ -2134,6 +2138,41 @@ static int pkg_tree_json(struct dvm *d, struct sb *b, int *first, const char *di
     return rc;
 }
 
+/* abi and sums: a release never carries a file from the release tool that was made for another kernel, or another one than the package
+ * means */
+static int pkg_foreign(struct dvm *d, const char *rel, char *abi, const char *now, const char *sums)
+{
+    char dir[PATH_CAP], p[PATH_CAP], *t = 0, **w;
+    unsigned long n = 0, i, k;
+    int nw = 0, j, rc = DV_OK;
+    if (abi && s_cmp(trim_in_place(abi), now))
+        return fail(d, "packages: its add-ons were made for another kernel and have to be made anew (the package file says how): ", rel);
+    if (!sums) return DV_OK;
+    for (i = k = 0; rel[i]; i++) if (rel[i] == '/') k = i + 1;
+    if (k + sizeof "alpine-files.txt" > sizeof dir) return fail(d, "packages: too long a path: ", rel);
+    m_copy(dir, rel, k);
+    s_copy(dir + k, "alpine-files.txt", sizeof "alpine-files.txt");
+    root_path(d, dir, p, sizeof p);
+    if (d->h->read_file(d->h->ctx, p, &t, &n) < 0 || !t) return fail(d, "packages: cannot read ", p);
+    w = split_words(d, sums, &nw);
+    for (j = 0; w && j < nw && rc == DV_OK; j++) {
+        unsigned long pl = 0, l = s_len(w[j]);
+        int hit = 0;
+        while (w[j][pl] && w[j][pl] != '=') pl++;
+        for (i = 0; i < n && l == pl + 65 && !hit; ) {      /* "DISK SIZE SHA256 ..." */
+            unsigned long e = i, x;
+            while (e < n && t[e] != '\n') e++;
+            for (x = i + pl + 1; x < e && t[x] != ' '; x++) { }
+            hit = x + 65 < e && t[i + pl] == ' ' && t[x + 65] == ' ' && !s_ncmp(t + i, w[j], pl) && !s_ncmp(t + x + 1, w[j] + pl + 1, 64);
+            i = e + 1;
+        }
+        if (!hit) rc = fail(d, "packages: alpine-files.txt has no such file with this sum: ", w[j]);
+    }
+    d_free(d, w);
+    d_free(d, t);
+    return rc;
+}
+
 /* one .pkg file -> its manifest in b; name and kind out */
 static int pkg_one(struct dvm *d, const char *rel, struct sb *b, char *name, char *kind, struct pkg_seen *seen,
                    unsigned long *nfiles, int *skip)
@@ -2191,6 +2230,7 @@ static int pkg_one(struct dvm *d, const char *rel, struct sb *b, char *name, cha
         }
     }
     abi = var_find(d, "KABI_HASH", 9);
+    if (rc == DV_OK) rc = pkg_foreign(d, rel, val[PK_ABI], abi && abi->value ? abi->value : "", val[PK_SUMS]);
     if (rc == DV_OK) {
         sb_add(d, b, "{\n \"pkg_format\": 1,\n \"name\": ");
         json_str(d, b, name);

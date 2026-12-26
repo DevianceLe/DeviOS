@@ -87,6 +87,7 @@ static int uxm_poller(const char *name, int (*fn)(void *), void *arg)
 #include "ux_memfd.c"
 #include "net_linux.c"
 #include "ux_sock.c"
+#include "ux_lane.c"                 /* sockets and eventfds without the kernel's lock */
 #include "net_tun.c"                 /* /dev/net/tun, a virtual machine's network cable */
 #include "dvseat.c"                  /* /dev/dvseat */
 /* what every ring-3 program may need, with the desktop or without it: /proc/devctl, kmsg, procs and
@@ -148,6 +149,8 @@ static int uxm_mod_init(struct module *self)
     if (mod_live_reason(self) == 2) {
         /* after a crash nobody else is inside: a lock the crashed call held is free */
         fw_lock.locked = 0;
+        ln_lock.locked = 0;
+        lnw_head = 0;               /* its entries stood on the stacks of calls that are over */
         vv_lock.locked = 0;
     }
     fence_back(self);               /* before anything here can give up the CPU */

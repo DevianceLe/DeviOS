@@ -475,6 +475,11 @@ void netp_tcp_input(struct netp_if *n, uint32_t src, uint32_t dst, const uint8_t
     if (s->used && s->state != CLOSED && s->state != TIME_WAIT) tcp_output(s);
 }
 
+static void netp_small_again(void)
+{
+    for (int i = 0; i < NSOCK; i++) if (socks[i].used && socks[i].type == NET_TCP && socks[i].mss > NETP_MSS) socks[i].mss = NETP_MSS;
+}
+
 /* ------------------------------------------------------------ timers */
 static void tcp_timer(struct sock *s, uint64_t now)
 {

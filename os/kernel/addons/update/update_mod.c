@@ -8,7 +8,7 @@
  * MOD_F_LIVE: a new version takes over with the running one's data, so the daemon's open file, the lock and a try
  * that waits for its confirmation go on.  The device nodes are the add-on's (vfs_synth_node_mod): a crash in a call is
  * its own, and the next version takes them over, open files too.
- * Exports (install.ko): install_write_boot, bootslot_adopt, update_root_switched. */
+ * Exports (install.ko): install_write_boot, bootslot_wants_extra, bootslot_put_extra, bootslot_adopt, update_root_switched. */
 #include "module.h"
 #include "modlive.h"
 #include "updmod.h"
@@ -81,6 +81,8 @@ static int um_busy(struct module *self, int reload, char *msg, int cap)
 static const struct mod_hook um_hooks[] = { { "busy", (const void *)um_busy }, { 0, 0 } };
 
 MOD_EXPORT(install_write_boot)
+MOD_EXPORT(bootslot_wants_extra)      /* nvme.ko beside the kernel */
+MOD_EXPORT(bootslot_put_extra)
 MOD_EXPORT(bootslot_adopt)
 MOD_EXPORT(update_root_switched)
 

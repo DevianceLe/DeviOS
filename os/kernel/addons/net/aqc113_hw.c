@@ -467,7 +467,9 @@ static void rings_go(void)
 static void itr_set(int mbps)
 {
     uint32_t lo = 0x06, hi = 0x38;                           /* 10 Gbit/s, and before a link */
-    if (mbps == 5000) { lo = 0x0C; hi = 0x70; }
+    long us = kcmdline_int("aqc113.usecs", 0);               /* a fixed wait as `ethtool -C rx-usecs N` sets it */
+    if (us > 0 && us <= 510 && (mbps == 10000 || !mbps)) lo = hi = (uint32_t)(us / 2 ? us / 2 : 1);
+    else if (mbps == 5000) { lo = 0x0C; hi = 0x70; }
     else if (mbps == 2500) { lo = 0x18; hi = 0xE0; }
     else if (mbps == 1000) { lo = 0x30; hi = 0x80; }
     else if (mbps && mbps <= 100) { lo = 0x04; hi = 0x50; }

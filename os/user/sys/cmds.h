@@ -46,8 +46,8 @@ SYS_CMD("ksym", ksym_main, "look up the running kernel's symbols",
     "Exit status 1 when something was not found.\n")
 SYS_CMD("debug", debug_main, "crash the kernel on purpose (DEBUG builds only)",
     "usage: debug panic|pagefault|gpf|divzero|overflow|hang|assert\n"
-    "Crashes the kernel the named way, to test the panic screen, the log\n"
-    "flush to the PC and the watchdog.  Only in kernels built with make DEBUG=1.\n")
+    "Crashes the kernel the named way, to test the panic screen\n"
+    "and the watchdog.  Only in kernels built with make DEBUG=1.\n")
 SYS_CMD("bootinstall", bootinstall_main, "write boot code and a kernel to this installed drive",
     "Usage: bootinstall MBR STAGE2 KERNEL\n"
     "Writes the MBR's boot code, stage 2 and the kernel (LBA 17) to the drive this\n"
@@ -96,6 +96,23 @@ SYS_CMD("gpuinfo", gpuinfo_main, "show the Radeon driver's state (VBIOS, panel, 
     "auto = the engine unless its last start froze the machine.\n"
     "gpuinfo gl stats shows how long programs waited for the engine since the last time\n"
     "(on, off: also when each job starts and ends).\n")
+SYS_CMD("gfxaccel", gfxaccel_main, "switch the desktop's copies on the graphics engine off, on, or checked",
+    "Usage: gfxaccel [off|on|check on|check off]\n"
+    "dv-compositor copies windows, the wallpaper and the desktop into the screen with the\n"
+    "graphics engine (Radeon SDMA, Intel blitter) and draws the rest with the CPU.\n"
+    "Without words: the engine, its pool and its counters.  off: the CPU draws everything\n"
+    "from the next frame; on: the engine again (within 2 seconds).  check on: every\n"
+    "rectangle the engine draws is drawn again by the CPU and the log says how many pixels\n"
+    "differ (gxa: check: ...); check off stops it.  None of it lasts past a restart:\n"
+    "gpu.accel=0, intel.accel=0 or comp.gxa=0 on the command line do.\n")
+SYS_CMD("intelinfo", intelinfo_main, "show the Intel graphics driver's state (display, EDID, page flips, blitter)",
+    "Usage: intelinfo [check|fallback|test]\n"
+    "Show what the Intel Gen9 graphics add-on (intelgfx) found and does: the display the\n"
+    "firmware left on, the monitor's EDID, page flips, the cursor plane, the blitter.\n"
+    "check: 2 seconds of evidence without touching the desktop (frames by page flip, the\n"
+    "screen against the composed scene).  fallback: the next frame fails on purpose, so the\n"
+    "firmware's framebuffer comes back.  test: the self-test (it drags the Settings window).\n"
+    "The add-on drives nothing when /etc/devios/intel.off exists.\n")
 SYS_CMD("sensors", sensors_main, "show the CPU temperature and the fan speeds",
     "Usage: sensors [fan auto|quiet|normal|max]\n"
     "Show what the sensors module reads every 2 s: an AMD Zen CPU's Tctl (and Tdie\n"

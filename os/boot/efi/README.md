@@ -17,6 +17,9 @@ On the EFI partition of the system that starts the computer (here Linux with sys
 - A new kernel's one try (`kernel/bootslot.h`) waits until DeviOS is chosen again.
 - Secure Boot has to be off: the program is not signed.
 
+- DeviOS on a drive that it shares with another system: [docs/shared-drive.md](../../docs/shared-drive.md). On an NVMe drive: [docs/nvme-root.md](../../docs/nvme-root.md). The program finds
+  all kinds by the drive's own table, and says why when it is not certain.
+
 ## Without a drive: everything from one file in memory
 
     make image
@@ -25,3 +28,5 @@ On the EFI partition of the system that starts the computer (here Linux with sys
 `devios-ram.img` goes to `EFI/DeviOS/devios.img` on the same partition, and the menu entry gets `options ram=\EFI\DeviOS\devios.img` (`ram.c`). The whole
 system then lives in memory: what is written there is gone after a restart, and the kernel refuses to write to any fixed drive. Never use an image made with
 `--install` for this: that one erases a drive.
+
+`options else-ram=\EFI\DeviOS\devios.img` starts DeviOS from its drive as usual, and that file only when no drive has a DeviOS that can start.

@@ -83,6 +83,19 @@ static int gone, all_frames, proven;
 static int max_frame = 1518;         /* a VLAN tag more than 1514 */
 static uint64_t probation;           /* since when this version has to show that it works; 0: it has, or it is no new one */
 static uint32_t health;
+/* A NETWORK THAT DOES NOT COME UP (a start with a desktop and no network, and nobody could see why): whatever it was,
+ * everything from the card's reset on is done again, for as long as it takes.  Without a link after 30 s; with one but without
+ * an address after 45 s, because a switch with spanning tree keeps a new port shut for its first 30 s and a new start would
+ * begin that again.  After four times more rarely, and with one line in the log each.  A card that does not answer at all is
+ * looked for every 10 s. */
+static int again;                    /* new starts in a row without a network */
+static uint64_t t_net;               /* the network worked, or the card was set up, or got its first link since then */
+static uint64_t t_gone;
+static const char *why;              /* the last start that failed */
+static uint32_t bars[6];
+static int have_bars;
+#define FEW (again < 4)
+#define TELL(level, ...) do { if (FEW) klog(level, __VA_ARGS__); } while (0)
 #define SAID_TX    1                 /* log lines written since the start */
 #define SAID_RX    2
 #define SAID_5S    4
@@ -115,6 +128,7 @@ static void wr(int r, uint32_t v) { *(volatile uint32_t *)(mmio + r) = v; }
 static void log_regs(const char *when)
 {
     uint32_t m[2], p[2];
+    if (!FEW) return;
     fw_read(O_MAC_HEALTH, m, 2);
     fw_read(O_PHY_HEALTH, p, 2);
     klog(KLOG_INFO, "aqc113: %s: BOOT %08x request %x mailbox %x/%x mode %08x MTU %u wishes %08x link %08x can %08x partner %08x MAC %08x %08x PHY %08x %08x (%u C)",
@@ -250,13 +264,14 @@ static void begin(void)
     starts++;
 }
 
-static void failed(const char *why)
+static void failed(const char *reason)
 {
     uint32_t wait = fails < 5 ? 2000u << fails : 60000u;
     fails++;
     st = S_FAILED;
+    why = reason;
     t_retry = clock_ms() + wait;
-    klog(KLOG_ERR, "aqc113: the start FAILED: %s (BOOT %08x request %x mailbox %x/%x alive %08x); again in %u s", why, rd(R_BOOT), rd(R_FW_REQ),
+    klog(KLOG_ERR, "aqc113: the start FAILED: %s (BOOT %08x request %x mailbox %x/%x alive %08x); again in %u s", reason, rd(R_BOOT), rd(R_FW_REQ),
          rd(R_FW_WROTE), rd(R_FW_BUSY), rd(R_ALIVE), wait / 1000);
 }
 
@@ -265,7 +280,7 @@ static void fw_hello(void)
 {
     uint32_t v[4], f[3];
     int rc = fw_read(O_VERSION, v, 4), rc2 = filter_caps(f);
-    klog(rc || rc2 ? KLOG_WARN : KLOG_INFO, "aqc113: [3 firmware] version %u.%u.%u (MAC %u.%u.%u, PHY %u.%u.%u), interface %u, chip %08x, filters %08x %08x %08x (ours from %d, address %d)%s",
+    TELL(rc || rc2 ? KLOG_WARN : KLOG_INFO, "aqc113: [3 firmware] version %u.%u.%u (MAC %u.%u.%u, PHY %u.%u.%u), interface %u, chip %08x, filters %08x %08x %08x (ours from %d, address %d)%s",
          v[0] & 0xFF, v[0] >> 8 & 0xFF, v[0] >> 16, v[1] & 0xFF, v[1] >> 8 & 0xFF, v[1] >> 16, v[2] & 0xFF, v[2] >> 8 & 0xFF, v[2] >> 16, v[3] & 15,
          rd(R_HW_VER), f[0], f[1], f[2], art_base, uc_base, rc || rc2 ? ": its answers do NOT settle" : "");
     wr(IN(I_CONTROL), (rd(IN(I_CONTROL)) & ~15u) | MODE_ACTIVE);
@@ -286,7 +301,7 @@ static void get_mac(void)
         mac[1] = pdev->bus;
     }
     have_mac = 1;
-    klog(ok ? KLOG_INFO : KLOG_ERR, "aqc113: [4 address] %s", ok ? "from the card" : "the card has NONE of its own: made up");
+    TELL(ok ? KLOG_INFO : KLOG_ERR, "aqc113: [4 address] %s", ok ? "from the card" : "the card has NONE of its own: made up");
     if (nif) memcpy(nif->i.mac, mac, 6);
 }
 
@@ -305,10 +320,10 @@ static void set_up(void)
     rings_go();
     itr_set(0);
     st = S_RUN;
-    t_link = t_hang = t_tick = clock_ms();
+    t_link = t_hang = t_tick = t_net = clock_ms();
     irq_on();
     log_regs("set up");
-    klog(bad ? KLOG_ERR : KLOG_INFO, "aqc113: [5 set up] %s (%x), %d receive and %d send descriptors, %s, %u ms after the reset; waiting for a link",
+    TELL(bad ? KLOG_ERR : KLOG_INFO, "aqc113: [5 set up] %s (%x), %d receive and %d send descriptors, %s, %u ms after the reset; waiting for a link",
          bad ? "NOT all of it was taken" : "done", bad, NRX, NTX, irq_kind == IRQ_KIND_MSIX ? "MSI-X" : irq_kind ? "MSI" : "polling",
          (uint32_t)(clock_ms() - t_start));
 }
@@ -330,7 +345,7 @@ static void step(void)
         if (b & B_BAD) failed("its firmware did not start");
         else if (r) failed("it has no firmware in its flash");
         else if (b & B_DONE) {
-            klog(KLOG_INFO, "aqc113: [2 reset] the firmware started again (boot code %u ms, firmware %u ms, BOOT %08x)", boot_ms, t, b);
+            TELL(KLOG_INFO, "aqc113: [2 reset] the firmware started again (boot code %u ms, firmware %u ms, BOOT %08x)", boot_ms, t, b);
             fw_hello();
             st = S_ACTIVE;
             t_step = now;
@@ -386,18 +401,30 @@ static void look(const uint8_t *f, int len, int out)
          (uint32_t)(clock_ms() - t_first));
 }
 
-static void no_link(uint64_t now)
+/* no network yet, or no more; 1: the card starts again */
+static int no_net(uint64_t now)
 {
-    uint64_t t = now - t_link;
-    if (!tries && t >= 20000) {
+    if (nif && !nif->admin_up) { t_net = now; return 0; }                           /* turned off by hand */
+    if (mbps && (!nif || nif->i.configured)) {
+        if (again) klog(KLOG_NOTICE, "aqc113: the network works after %d new starts of the card", again);
+        again = 0;
+        t_net = now;
+        return 0;
+    }
+    uint32_t t = (uint32_t)(now - t_net), most = FEW ? (mbps ? 45000 : 30000) : mbps ? 300000 : 120000;
+    if (!mbps && !tries && t >= 15000) {
         tries = 1;
         log_regs("no link");
-        klog(KLOG_WARN, "aqc113: no [6 link] after 20 s: %s", had_link ? "waiting for the cable" : "negotiating again");
+        TELL(KLOG_WARN, "aqc113: no [6 link] after 15 s: %s", had_link ? "waiting for the cable" : "negotiating again");
         if (!had_link) fw_again();
-    } else if (t >= 300000 || (tries == 1 && !had_link && starts < 3 && t >= 60000)) {
-        klog(KLOG_WARN, "aqc113: still no link: starting again");
-        begin();
     }
+    if (t < most) return 0;
+    klog(KLOG_WARN, "aqc113: %s for %u s (sent %u, received %u): starting the card again, for the %d. time", mbps ? "a link but NO ADDRESS" : "NO LINK",
+         t / 1000, n_tx, n_rx, again + 1);
+    log_regs(mbps ? "no address" : "still no link");
+    again++;
+    begin();
+    return 1;
 }
 
 /* the firmware's own view: a fault, too hot */
@@ -452,11 +479,12 @@ static void link_change(uint32_t v, uint64_t now)
         klog(KLOG_WARN, "aqc113: the link is gone (was %d Mbit/s, status %08x, PHY %08x)", was, v, rd(OUT(O_PHY_HEALTH)));
         return;
     }
+    if (!had_link) t_net = now;
     had_link = 1;
     if (!t_first) t_first = t_told = now;
     itr_set(s);
     tx_shares();
-    klog(KLOG_INFO, "aqc113: [6 link] %d Mbit/s %s duplex, %u ms after the reset (status %08x: state %u, pause %s%s, EEE %u; the other side offers %08x)", s,
+    TELL(KLOG_INFO, "aqc113: [6 link] %d Mbit/s %s duplex, %u ms after the reset (status %08x: state %u, pause %s%s, EEE %u; the other side offers %08x)", s,
          v & 1u << 11 ? "full" : "half", (uint32_t)(now - t_start), v, v & 15, v & 1u << 9 ? "in" : "-", v & 1u << 8 ? " out" : "", v >> 10 & 1, rd(OUT(O_PARTNER)));
     log_regs("link");
 }
@@ -473,11 +501,50 @@ static void on_probation(uint64_t now)
     __asm__ volatile ("ud2");
 }
 
+/* out of D3, its registers in place, no wake-up signal waiting; was: its power state before */
+static int wake(const struct pci_dev *d)
+{
+    int pm = pci_find_cap(d, PCI_CAP_PM), was = 0;
+    if (!have_bars) for (int i = 0; i < 6; i++) bars[i] = pci_read32(d, (uint16_t)(0x10 + 4 * i));
+    have_bars = 1;
+    if (pm) {
+        uint16_t v = pci_read16(d, (uint16_t)(pm + 4));
+        was = v & 3;
+        pci_write16(d, (uint16_t)(pm + 4), (uint16_t)((v & ~0x0103u) | 0x8000u));
+        if (was) delay_us(20000);
+    }
+    for (int i = 0; i < 6; i++) if (pci_read32(d, (uint16_t)(0x10 + 4 * i)) != bars[i]) pci_write32(d, (uint16_t)(0x10 + 4 * i), bars[i]);
+    pci_enable(d, PCI_EN_MEM);
+    return was;
+}
+
+/* from nothing: another system's rings off before the card may write to memory */
+static void cold(void)
+{
+    rings_stop(1);
+    pci_enable(pdev, PCI_EN_MASTER);
+    begin();
+}
+
+/* the card did not answer: does it now? */
+static void look_gone(uint64_t now)
+{
+    if (now - t_gone < 10000) return;
+    t_gone = now;
+    if (pci_read16(pdev, 0) != pdev->vendor) return;
+    wake(pdev);
+    if (rd(R_ALIVE) == 0xFFFFFFFFu && rd(R_BOOT) == 0xFFFFFFFFu) return;
+    klog(KLOG_NOTICE, "aqc113: the card answers again: starting it");
+    gone = 0;
+    cold();
+}
+
 /* net_if.c asks twice a second, more often at a start: the place for everything that has to be looked after */
 static int a_link(struct netp_if *n)
 {
     (void)n;
-    if (!mmio || gone) return 0;
+    if (!mmio) return 0;
+    if (gone) { look_gone(clock_ms()); return NETP_LINK_LATER; }
     if (probation) on_probation(clock_ms());
     if (st != S_RUN) { step(); return NETP_LINK_LATER; }
     uint32_t v = rd(OUT(O_LINK));
@@ -485,7 +552,8 @@ static int a_link(struct netp_if *n)
     if (v == 0xFFFFFFFFu && rd(R_ALIVE) == 0xFFFFFFFFu) {
         gone = 1;
         mbps = 0;
-        klog(KLOG_ERR, "aqc113: the card does not answer any more (PCI %04x:%04x, 04 %04x)", pci_read16(pdev, 0), pci_read16(pdev, 2), pci_read16(pdev, 4));
+        t_gone = now;
+        klog(KLOG_ERR, "aqc113: the card does not answer any more, it is looked for every 10 s (PCI %04x:%04x, 04 %04x)", pci_read16(pdev, 0), pci_read16(pdev, 2), pci_read16(pdev, 4));
         return 0;
     }
     if (v != link_raw) link_change(v, now);
@@ -494,8 +562,7 @@ static int a_link(struct netp_if *n)
         t_tick = now;
         if (irq_kind) wr(R_IMSR, 1);                         /* should one have been lost */
         if (now / 10000 != s0) look_health();
-        if (!mbps) no_link(now);
-        else { progress(now); watch(now); }
+        if (!no_net(now) && mbps) { progress(now); watch(now); }
         if (st != S_RUN) return NETP_LINK_LATER;
     }
     return mbps ? NETP_LINK_UP | (link_raw & 1u << 11 ? NETP_LINK_FD : 0) | mbps << 8 : NETP_LINK_LATER;                /* about 8 s after the reset on the first real one */
@@ -652,6 +719,23 @@ int aqc113_mtu(struct netp_if *n, int mtu)
 }
 MOD_EXPORT(aqc113_mtu)
 
+/* net_why.c looks this up by name: how far the card is, in plain English, for ifconfig and Settings */
+int aqc113_state(struct netp_if *n, char *b, int cap)
+{
+    (void)n;
+    uint64_t now = clock_ms();
+    int l;
+    if (!mmio) return 0;
+    if (gone) l = ksnprintf(b, (size_t)cap, "the network card does not answer; it is looked for every 10 s");
+    else if (st == S_FAILED) l = ksnprintf(b, (size_t)cap, "the network card did not start: %s; again in %u s", why, now < t_retry ? (uint32_t)(t_retry - now) / 1000 : 0);
+    else if (st != S_RUN) l = ksnprintf(b, (size_t)cap, "the network card starts");
+    else if (!mbps) l = ksnprintf(b, (size_t)cap, "the network card runs, but has no link for %u s: is the cable in, and the other end on?", (uint32_t)(now - t_net) / 1000);
+    else l = ksnprintf(b, (size_t)cap, "a link of %d Mbit/s, %u frames sent, %u received", mbps, n_tx, n_rx);
+    if (again && l > 0 && l < cap) l += ksnprintf(b + l, (size_t)(cap - l), " (started again %d times)", again);
+    return l;
+}
+MOD_EXPORT(aqc113_state)
+
 /* nothing in or out any more, and what Linux tells the firmware: at an unload (aq_nic_stop, aq_nic_deinit), or before the
  * power goes (aq_pci_shutdown): asleep, a magic packet wakes the computer */
 static void stop(int power_off)
@@ -742,7 +826,7 @@ static int take_over(const struct pci_dev *d)
     link_raw = s->link_raw;
     mbps = speed(link_raw);
     had_link = !!mbps;
-    t_start = t_link = t_hang = t_first = t_told = t_tick = t_heard = clock_ms();
+    t_start = t_link = t_hang = t_first = t_told = t_tick = t_heard = t_net = clock_ms();
     said = ~(SAID_5S | SAID_30S | SAID_IRQ);                 /* it works: the first steps are not told again */
     st = S_RUN;
     return 0;
@@ -759,38 +843,24 @@ static int a_init(struct module *self)
 static int a_probe(struct module *self, const struct pci_dev *d)
 {
     if (mmio) return -EBUSY;                                 /* one card */
-    int pm = pci_find_cap(d, PCI_CAP_PM), was = 0;
-    if (pm) {                                                /* awake, no wake-up signal waiting */
-        uint32_t bar[6];
-        uint16_t v = pci_read16(d, (uint16_t)(pm + 4));
-        was = v & 3;
-        for (int i = 0; i < 6; i++) bar[i] = pci_read32(d, (uint16_t)(0x10 + 4 * i));
-        pci_write16(d, (uint16_t)(pm + 4), (uint16_t)((v & ~0x0103u) | 0x8000u));
-        if (was) {
-            delay_us(20000);
-            for (int i = 0; i < 6; i++) if (pci_read32(d, (uint16_t)(0x10 + 4 * i)) != bar[i]) pci_write32(d, (uint16_t)(0x10 + 4 * i), bar[i]);
-        }
-    }
-    pci_enable(d, PCI_EN_MEM);
+    if (pci_read16(d, 0) != d->vendor) return -ENODEV;
+    have_bars = again = 0;
+    int was = wake(d);
     mmio = (volatile uint8_t *)pci_map_bar(d, 0);
     if (!mmio) return -ENODEV;
     pdev = d;
-    gone = 0;
-    if (rd(R_ALIVE) == 0xFFFFFFFFu && rd(R_BOOT) == 0xFFFFFFFFu) {
-        klog(KLOG_ERR, "aqc113: the card does not answer (PCI 04 %04x, power state %d)", pci_read16(d, 4), was);
-        goto fail;
-    }
-    int warm = adopt && take_over(d) == 0;
+    gone = rd(R_ALIVE) == 0xFFFFFFFFu && rd(R_BOOT) == 0xFFFFFFFFu;
+    t_gone = t_net = clock_ms();
+    int warm = !gone && adopt && take_over(d) == 0;
     if (!warm) {
         if (dma_get()) goto fail;
         klog(KLOG_INFO, "aqc113: [1 found] 1d6a:%04x revision %02x, registers at %llx (%u KiB)%s", d->device, d->revision,
              (unsigned long long)d->bar[0], (uint32_t)(d->bar_size[0] >> 10), was ? ", it was asleep" : "");
         log_pci();
         log_regs("found");
-        rings_stop(1);                                       /* another system's rings, before the card may write to memory */
-        pci_enable(d, PCI_EN_MASTER);
-        begin();
-        for (uint64_t t0 = clock_ms(); st != S_RUN && st != S_FAILED && clock_ms() - t0 < 5000; delay_us(20)) step();
+        if (gone) klog(KLOG_ERR, "aqc113: the card does not answer (PCI 04 %04x, power state %d): it is looked for every 10 s", pci_read16(d, 4), was);
+        else cold();
+        for (uint64_t t0 = clock_ms(); !gone && st != S_RUN && st != S_FAILED && clock_ms() - t0 < 5000; delay_us(20)) step();
         if (!have_mac) {                                     /* it goes on trying: an interface has to be there */
             put_le32(mac + 2, (uint32_t)clock_tsc());
             mac[0] = 0x02;
@@ -824,7 +894,7 @@ static void a_remove(struct module *self, const struct pci_dev *d, int handover)
 }
 
 #define ID(x) { 0x1D6A, x, MOD_ANY_CLASS, MOD_ANY_CLASS, 0 }
-MOD_INFO_BEGIN("aqc113", "1.2", "Aquantia/Marvell AQC113 10 Gbit Ethernet")
+MOD_INFO_BEGIN("aqc113", "1.3", "Aquantia/Marvell AQC113 10 Gbit Ethernet")
     .state_version = A_STATE_VERSION,
 #ifdef AQC113_GUEST
     .npci = 1, .pci = { { 0x8086, 0x10D3, MOD_ANY_CLASS, MOD_ANY_CLASS, 0 } },

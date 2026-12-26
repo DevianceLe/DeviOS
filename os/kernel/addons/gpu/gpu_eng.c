@@ -353,6 +353,7 @@ static void sdma_halt(void)
 /* the module is going: the engine stops; the compositor's copies are the CPU's again */
 void gpu_engines_stop(void)
 {
+    gpu_accel_stop();
     gpu_compose_sdma_stop();
     if (!g.sdma_on) return;
     g.sdma_present = 0;
@@ -611,6 +612,7 @@ int gpu_engines_start(void)
            "compositor's rectangles into the flip buffers" : "off, no GART room", (void *)vga_backbuf(),
            (unsigned long long)scene_mc);
         gpu_compose_sdma_start();
+        gpu_accel_start();                   /* the compositor's fills and copies */
     }
     return 0;
 }
@@ -668,6 +670,7 @@ int gpu_sdma_sync(void)
 #define CW_BASE  (GART_PAGES - CW_PAGES)
 #define CW_MAPS  32
 static int cw_on, cw_q, cw_n;
+static int ra_pool_on;                      /* the pool has the window (below) */
 static uint32_t cw_used;
 static struct { uint64_t pa; uint32_t bytes, page; } cw_map[CW_MAPS];
 uint64_t gpu_cw_maps, gpu_cw_resets;
@@ -703,7 +706,7 @@ static uint64_t cw_mc(const void *p, uint32_t bytes)
 
 static int cs_copy(const struct vga_blit_op *op)
 {
-    if (!cw_on || !g.sdma_present || !op || op->w <= 0 || op->h <= 0 || op->spitch <= 0) return -1;
+    if (!cw_on || ra_pool_on || !g.sdma_present || !op || op->w <= 0 || op->h <= 0 || op->spitch <= 0) return -1;
     if (op->sx < 0 || op->sy < 0 || op->dx < 0 || op->dy < 0 || op->sx + op->w > op->spitch ||
         op->dx + op->w > vga_w || op->dy + op->h > vga_h || op->sx > 16383 || op->sy > 16383) return -1;
     int sh = (int)(op->sbytes / 4u / (uint32_t)op->spitch);
@@ -766,6 +769,145 @@ void gpu_compose_sdma_stop(void)
     if (vga_blitter() == &cs_blt) vga_set_blitter(0, 0);
     cw_on = 0;
 }
+
+/* ------------------------------------------------------------ gfxaccel
+ * dv-compositor's fills and copies (kernel/gfxaccel.h) on the SDMA engine: the scene is the back buffer
+ * the present copies already read through the GART (scene_mc); the pool takes the composition window's
+ * GART pages (CW_*, which the in-kernel compositor used before it left the kernel; its blitter is off
+ * while the pool is mapped).  Fills: CONSTANT_FILL, one packet per row (one for whole rows); copies:
+ * COPY_LINEAR_SUB_WINDOW as the present's.  The GART pages are snooped, so the engine and the CPU see
+ * each other's writes and the CPU composes the other rectangles meanwhile (async).  A batch that does
+ * not finish within 100 ms turns the engine's present copies off too (the engine is stuck). */
+#define RA_BUDGET 3000u                      /* dwords per batch: the ring (RING_DW) is empty at its start */
+static void fill_pkt(uint64_t dst, uint32_t value, uint32_t bytes);
+static uint64_t ra_pool_mc;
+static uint32_t ra_pool_bytes, ra_dw, ra_seq;
+uint64_t gpu_accel_batches, gpu_accel_us;     /* gpuinfo */
+
+static int ra_map_pool(void *pool, uint32_t bytes)
+{
+    if (!g.sdma_present || ((uintptr_t)pool & 4095) || bytes > CW_PAGES * 4096u || gart_used > CW_BASE) return -1;
+    cw_on = 0;                               /* the in-kernel blitter's window is the pool's from now on */
+    cw_n = 0;
+    cw_used = 0;
+    gart_lim = CW_BASE;
+    volatile uint32_t *pt = vp(E_PT);
+    uint64_t pa = (uint64_t)(uintptr_t)pool;
+    for (uint32_t i = 0; i < bytes >> 12; i++) {
+        uint64_t e = (pa + (uint64_t)i * 4096) | 0x01 | 0x02 | 0x04 | 0x10 | 0x20 | 0x40 | (3ull << 57);
+        pt[(CW_BASE + i) * 2] = (uint32_t)e;
+        pt[(CW_BASE + i) * 2 + 1] = (uint32_t)(e >> 32);
+    }
+    __asm__ volatile ("mfence" ::: "memory");
+    if (tlb_flush() < 0) return -1;
+    gpu_gfx_gart_changed();
+    ra_pool_mc = gart_mc + (uint64_t)CW_BASE * 4096;
+    ra_pool_bytes = bytes;
+    ra_pool_on = 1;
+    gi("accel: the pool (%u MiB) at GPU address %llx", bytes >> 20, (unsigned long long)ra_pool_mc);
+    return 0;
+}
+
+static void ra_unmap_pool(void) { ra_pool_on = 0; }
+
+/* a surface's GPU address of its pixel (0, 0), its pitch and its rows */
+static uint64_t ra_base(const struct gxa_surf *s, uint32_t *pitch, uint32_t *rows)
+{
+    if (s->mem == GXA_SCENE) { *pitch = (uint32_t)vga_w; *rows = (uint32_t)vga_h; return scene_mc; }
+    if (!ra_pool_on) return 0;
+    *pitch = s->pitch;
+    *rows = (ra_pool_bytes - s->off) / (s->pitch * 4u);
+    if (*rows > 16384) *rows = 16384;
+    return ra_pool_mc + s->off;
+}
+
+static int ra_fill(const struct gxa_surf *d, int x, int y, int w, int h, uint32_t color)
+{
+    uint32_t pitch, rows;
+    if (!g.sdma_present) return -1;
+    uint64_t b = ra_base(d, &pitch, &rows);
+    if (!b) return -1;
+    int whole = x == 0 && (uint32_t)w == pitch;
+    uint32_t bytes = (uint32_t)w * (uint32_t)h * 4u;
+    uint32_t need = whole ? 5u * ((bytes + 0x3FFFFFu) / 0x400000u) : 5u * (uint32_t)h;
+    if (ra_dw + need > RA_BUDGET) return -1;
+    if (whole) fill_pkt(b + (uint64_t)y * pitch * 4u, color, bytes);
+    else
+        for (int j = 0; j < h; j++) fill_pkt(b + ((uint64_t)(y + j) * pitch + (uint64_t)x) * 4u, color, (uint32_t)w * 4u);
+    ra_dw += need;
+    return 0;
+}
+
+static int ra_copy(const struct gxa_surf *d, int dx, int dy, const struct gxa_surf *s, int sx, int sy, int w, int h)
+{
+    uint32_t dp, dr, sp, sr;
+    if (!g.sdma_present || ra_dw + 13 > RA_BUDGET) return -1;
+    uint64_t db = ra_base(d, &dp, &dr), sb = ra_base(s, &sp, &sr);
+    if (!db || !sb || (uint32_t)(sy + h) > sr || (uint32_t)(dy + h) > dr) return -1;
+    emit(OP_COPY | (4u << 8) | (2u << 29));  /* linear sub-window, 4-byte pixels */
+    emit((uint32_t)sb);
+    emit((uint32_t)(sb >> 32));
+    emit((uint32_t)sx | (uint32_t)sy << 16);
+    emit((sp - 1) << 13);
+    emit(sp * sr - 1);
+    emit((uint32_t)db);
+    emit((uint32_t)(db >> 32));
+    emit((uint32_t)dx | (uint32_t)dy << 16);
+    emit((dp - 1) << 13);
+    emit(dp * dr - 1);
+    emit((uint32_t)(w - 1) | (uint32_t)(h - 1) << 16);
+    emit(0);
+    ra_dw += 13;
+    return 0;
+}
+
+static int ra_kick(void)
+{
+    uint64_t a = gpu_vram_mc(E_SCRATCH);
+    ra_seq = ++r_seq;
+    emit(OP_FENCE);
+    emit((uint32_t)a);
+    emit((uint32_t)(a >> 32));
+    emit(ra_seq);
+    commit();
+    ra_dw = 0;
+    gpu_accel_batches++;
+    return 0;
+}
+
+static int ra_wait(void)
+{
+    volatile uint32_t *f = vp(E_SCRATCH);
+    uint64_t t0 = clock_us();
+    while ((int32_t)(*f - ra_seq) < 0) {
+        if (clock_us() - t0 > 100000) {
+            dump("accel: no fence");
+            g.sdma_present = 0;
+            gi("accel failed: a batch of the compositor's did not finish within 100 ms; the CPU draws and copies frames again");
+            return -1;
+        }
+        __asm__ volatile ("pause");
+    }
+    gpu_accel_us += clock_us() - t0;
+    return 0;
+}
+
+static const struct gxa_engine ra_engine = {
+    "radeon-sdma", GXA_CAP_FILL | GXA_CAP_COPY | GXA_CAP_ASYNC, CW_PAGES * 4096u,
+    ra_map_pool, ra_unmap_pool, ra_fill, ra_copy, ra_kick, ra_wait
+};
+
+/* after the engine's present is on (bring-up, or a reload's adopt); gpu.accel=0 keeps it off */
+void gpu_accel_start(void)
+{
+    if (!g.sdma_present) return;
+    if (!gpu_flag("accel", 1)) { gi("accel: off (gpu.accel=0 on the command line)"); return; }
+    if (gpu_fail_here("accel")) return;
+    ra_dw = 0;
+    gxa_register(&ra_engine, gpu_self);
+}
+
+void gpu_accel_stop(void) { gxa_unregister(&ra_engine); }
 
 /* ------------------------------------------------------------ self-test */
 static void fill_pkt(uint64_t dst, uint32_t value, uint32_t bytes)

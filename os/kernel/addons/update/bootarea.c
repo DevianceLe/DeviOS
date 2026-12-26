@@ -53,7 +53,10 @@ int install_write_boot(blk_dev *d, const uint8_t *mbr, size_t lm, const uint8_t 
     uint8_t sec[512];
     uint32_t ks = (uint32_t)((lk + 511) / 512), p1 = 2048;
     if ((rc = blk_read(d, 0, 1, sec))) { ksnprintf(why, wcap, "reading the MBR: %s", kstrerror(rc)); return rc; }
-    if (get_le32(sec + 446 + 8) > p1) p1 = get_le32(sec + 446 + 8);
+    if (d->parent) {                                    /* our boot partition (bootarea.h): its first sector is the identity */
+        p1 = BOOTSLOT_LBA_B;
+        mbr = 0;
+    } else if (get_le32(sec + 446 + 8) > p1) p1 = get_le32(sec + 446 + 8);
     if (ker && 17 + ks > p1) {
         ksnprintf(why, wcap, "the kernel does not fit this drive's boot area (%u sectors, room for %u)", ks, p1 - 17);
         return -EFBIG;
@@ -87,10 +90,12 @@ int install_write_boot(blk_dev *d, const uint8_t *mbr, size_t lm, const uint8_t 
  * (LBA 17 up to partition 1), or -errno */
 long install_boot_room(void)
 {
-    blk_dev *d = boot_disk();
+    char why[160];
+    blk_dev *d = boot_dev(why, sizeof why);
     uint8_t sec[512];
     int rc = d ? blk_read(d, 0, 1, sec) : -ENODEV;
     if (rc) return rc;
+    if (d->parent) return (long)BOOTSLOT_MAX_SECTORS * 512;
     uint32_t p1 = get_le32(sec + 446 + 8);
     return (long)((p1 > 2048 ? p1 : 2048) - 17) * 512;
 }
@@ -98,8 +103,9 @@ long install_boot_room(void)
 int install_update_boot(const void *mbr, size_t lm, const void *st2, size_t ls,
                         const void *ker, size_t lk, char *why, size_t wcap)
 {
-    blk_dev *d = boot_disk();
-    if (!blk_booted_from_disk() || !d) { ksnprintf(why, wcap, "this system was not started from an installed disk"); return -ENODEV; }
+    blk_dev *d = boot_dev(why, wcap);
+    if (!d) return -ENODEV;
+    if (!blk_booted_from_disk()) { ksnprintf(why, wcap, "this system was not started from an installed disk"); return -ENODEV; }
     int rc = blk_allow_write(d, "root");
     if (rc) { ksnprintf(why, wcap, "the disk is not writable"); return rc; }
     rc = install_write_boot(d, mbr, lm, st2, ls, ker, lk, why, wcap);
@@ -112,13 +118,14 @@ int install_update_boot(const void *mbr, size_t lm, const void *st2, size_t ls,
  * the drive's (the updater with kernel slots: the kernel goes to a slot) */
 int install_update_bootcode(const void *mbr, size_t lm, const void *st2, size_t ls, char *why, size_t wcap)
 {
-    blk_dev *d = boot_disk();
-    if (!blk_booted_from_disk() || !d) { ksnprintf(why, wcap, "this system was not started from an installed disk"); return -ENODEV; }
+    blk_dev *d = boot_dev(why, wcap);
+    if (!d) return -ENODEV;
+    if (!blk_booted_from_disk()) { ksnprintf(why, wcap, "this system was not started from an installed disk"); return -ENODEV; }
     uint8_t *cur = kmalloc(17 * 512);
     if (!cur) return -ENOMEM;
     int rc = blk_read(d, 0, 17, cur);
     if (rc) { ksnprintf(why, wcap, "reading the boot code: %s", kstrerror(rc)); kmfree(cur); return rc; }
-    int mchg = mbr && lm >= 440 && memcmp(cur, mbr, 440);
+    int mchg = mbr && lm >= 440 && !d->parent && memcmp(cur, mbr, 440);
     int schg = st2 && ls == 8192 && memcmp(cur + 512, st2, 8192);
     kmfree(cur);
     if (!mchg && !schg) {
@@ -136,12 +143,13 @@ int install_update_bootcode(const void *mbr, size_t lm, const void *st2, size_t 
 int install_boot_compare(const void *mbr, size_t lm, const void *st2, size_t ls, const void *ker, size_t lk,
                          char *why, size_t wcap)
 {
-    blk_dev *d = boot_disk();
-    if (!blk_booted_from_disk() || !d) { ksnprintf(why, wcap, "this system was not started from an installed disk"); return -ENODEV; }
+    blk_dev *d = boot_dev(why, wcap);
+    if (!d) return -ENODEV;
+    if (!blk_booted_from_disk()) { ksnprintf(why, wcap, "this system was not started from an installed disk"); return -ENODEV; }
     uint32_t ks = (uint32_t)((lk + 511) / 512), n;
     uint8_t *v = kmalloc(256 * 512), *t = kmalloc(256 * 512);
     int rc = v && t ? blk_read(d, 0, 17, v) : -ENOMEM;
-    if (!rc && mbr && lm >= 440 && memcmp(v, mbr, 440)) { ksnprintf(why, wcap, "the MBR's boot code differs"); rc = -EIO; }
+    if (!rc && mbr && lm >= 440 && !d->parent && memcmp(v, mbr, 440)) { ksnprintf(why, wcap, "the MBR's boot code differs"); rc = -EIO; }
     if (!rc && st2 && ls == 8192 && memcmp(v + 512, st2, 8192)) { ksnprintf(why, wcap, "stage 2 differs"); rc = -EIO; }
     for (uint32_t o = 0; !rc && ker && o < ks; o += n) {
         n = ks - o < 256 ? ks - o : 256;

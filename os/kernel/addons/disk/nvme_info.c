@@ -3,6 +3,7 @@
  *   nvmeinfo                     the drives, their health, what this start did with them
  *   nvmeinfo test [DISK] [SECS]  the reading test: for the first try on a real drive.  IT WRITES NOTHING, and shows it
  *                                with the drive's own count of write commands, before and after.
+ *   nvmeinfo fault main|maindead|mainfull|mainstuck|mainbeats  the main loop itself reads: the answer is lost, all are, all are and the queue is full, a wait without an end, one that beats for ever
  *   nvmeinfo fault lose|dead|gone    QEMU's drive only, with blk.faults=1 on the fw_cfg command line */
 
 static uint64_t t_seed = 0x9E3779B97F4A7C15ull;
@@ -40,6 +41,7 @@ static void show(struct nvc *c)
     }
     p_printf("  %u KB a command, %d commands at once, %s, ready in %u ms%s\n", c->maxb / 1024, c->io.depth - 1,
              c->irq ? "interrupts" : "polled", c->start_ms, c->hmpre ? ", no memory of its own" : "");
+    p_printf("  the main loop itself waited for %u reads or writes, %u ms in all\n", c->by_main, c->by_main_ms);
     p_printf("  this start: %llu commands, %llu MB read, %llu MB written, %llu errors, %llu resets\n", (unsigned long long)c->cmds,
              (unsigned long long)(c->rbytes / 1000000), (unsigned long long)(c->wbytes / 1000000), (unsigned long long)c->errors,
              (unsigned long long)c->resets);
@@ -232,6 +234,31 @@ static int fault_ok(struct nvc *c)
     return strstr(cl, "blk.faults=1") != 0;
 }
 
+static void t_fill(void *arg)
+{
+    struct nvc *c = arg;
+    uint8_t *b = kmalloc(64u << 20);
+    if (b) blk_read(&c->ns[0].dev, 0, 64u << 11, b);
+    kmfree(b);
+}
+/* a read by the main loop, with the desktop on the screen (nvme.c, n_poll) */
+static void test_main(struct module *self)
+{
+    struct nvc *c = ctrl[0];
+    int m = t_main;
+    static uint8_t b[512];
+    if (!c) { t_main = 0; return; }
+    if (m == 3) { t_main = 5; c->fault = 2; mod_task_spawn(self, "nvmefill", t_fill, c, 0); return; }
+    if (m == 5 && c->io.nfree) return;                    /* not full yet */
+    t_main = 0;
+    if (m == 4) for (;;) moment(1);
+    if (m == 6) for (;;) { debug_heartbeat(); task_main_disk_halt(); }
+    if (m < 3) c->fault = m;
+    int64_t t0 = now_ms();
+    int rc = blk_read(&c->ns[0].dev, 1, 1, b);
+    klog(KLOG_NOTICE, "nvme: TEST: the main loop's read: %s after %lld ms", rc ? kstrerror(rc) : "right", (long long)(now_ms() - t0));
+}
+
 static int nvmeinfo_main(int argc, char **argv)
 {
     int n = 0;
@@ -242,6 +269,8 @@ static int nvmeinfo_main(int argc, char **argv)
         return test(d, KCLAMP(secs, 1, 600));
     }
     if (argc == 3 && !strcmp(argv[1], "fault")) {
+        int k = !strcmp(argv[2], "main") ? 1 : !strcmp(argv[2], "maindead") ? 2 : !strcmp(argv[2], "mainfull") ? 3 : !strcmp(argv[2], "mainstuck") ? 4 : !strcmp(argv[2], "mainbeats") ? 6 : 0;
+        if (k && ctrl[0] && fault_ok(ctrl[0])) { t_main = k; return 0; }
         int f = !strcmp(argv[2], "lose") ? 1 : !strcmp(argv[2], "dead") ? 2 : !strcmp(argv[2], "gone") ? 3 : 0;
         if (!f || !ctrl[0] || !fault_ok(ctrl[0])) { p_printf("nvmeinfo: only on QEMU's drive, with blk.faults=1\n"); return 1; }
         ctrl[0]->fault = f;

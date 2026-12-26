@@ -31,6 +31,8 @@ static int slot_status(int argc, char **argv)
             p_printf("slots block: %s; active %s, try %s, state %s, generation %s\n", f[1][0] == 'v' ? "valid" : "none yet", f[2],
                      f[3][0] == '-' ? "none" : f[3], g[0], g[1]);
         } else if (!strcmp(f[0], "slot")) p_printf("  slot %s: LBA %s, %s sectors, build %s\n", f[1], f[2], f[3], f[4]);
+        else if (!strcmp(f[0], "area")) p_printf("  in the boot partition %s, counted from its start\n", f[1]);
+        else if (!strcmp(f[0], "extra")) p_printf("  each with its driver %s.ko beside it\n", f[1]);
     }
     return 0;
 }

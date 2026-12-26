@@ -15,6 +15,11 @@
  *   - the write-back cache (below);
  *   - entering the drive with no restart (go_live_now: the root switch,
  *     "install: entered the drive with no restart").
+ *   - the drive that the owner chose on the screen (INSTIO_CHOOSE),
+ *     by model and serial number, with a guard that lets no write out of the
+ *     places the installer named before it began (below).
+ *   - in a DeviOS that runs from memory it can be loaded by hand; `dv-install --hand` then
+ *     asks in the terminal, and only a drive that is chosen there is ever opened (INSTIO_HAND).
  * It cannot be unloaded or replaced while it installs; after that it can.
  * Log: "install: started dv-install pid N", "install: screen up WxH" (kdisp.c). */
 #include "disk_int.h"
@@ -27,9 +32,11 @@
 #include "uproc.h"         /* ucopy_in/out */
 #include "mem.h"           /* mem_arena_free (the write cache) */
 #include "bootslot.h"      /* a kernel written to LBA 17 makes slot A the confirmed slot */
+#include "input.h"
 #include "instdev.h"
 #include "module.h"
 #include "installmod.h"
+#include "bootextra.h"
 
 int  proc_spawn_io(const char *path, char *const argv[], char *const envp[], const struct proc_spawn_opts *opt,
                    const char *const io[3]);
@@ -46,6 +53,109 @@ static blk_dev *target;         /* INSTIO_TARGET's disk */
 
 static void wb_begin(blk_dev *d, int ro);
 static void wb_end(void);
+
+/* ------------------------------------------------ the chosen drive
+ * The core gives the installer the one fixed drive of the computer, when there is one, and all of it.  A drive that the
+ * owner chose (several are there, or it is shared) is opened here instead: found by model and serial number, never
+ * by its letter, and every write to it goes through guard_write. */
+static struct inst_choose chosen;               /* nranges 0: the whole drive */
+static const struct blk_ops *guard_orig;        /* the driver's; not 0: a drive was chosen */
+static int guard_says;
+
+static int guard_read(blk_dev *w, uint64_t lba, uint32_t count, void *buf) { return guard_orig->read(w, lba, count, buf); }
+static int guard_write(blk_dev *w, uint64_t lba, uint32_t count, const void *buf)
+{
+    int ok = !chosen.nranges;
+    for (uint32_t i = 0; i < chosen.nranges && !ok; i++)
+        ok = lba >= chosen.range[i].lba && count <= chosen.range[i].n && lba - chosen.range[i].lba <= chosen.range[i].n - count;
+    if (!ok) {
+        if (guard_says++ < 8) klog(KLOG_ERR, "install: a write to sector %llu (%u) is outside DeviOS's places: refused", (unsigned long long)lba, count);
+        return -EROFS;
+    }
+    return guard_orig->write(w, lba, count, buf);
+}
+static int guard_flush(blk_dev *w) { return guard_orig->flush ? guard_orig->flush(w) : 0; }
+static const struct blk_ops guard_ops = { guard_read, guard_write, guard_flush };
+
+static int hand;                                 /* started in a terminal, not by the kernel */
+static int could_be(blk_dev *d)
+{
+    return !d->parent && ((d->bus == BLK_BUS_AHCI && !hand) || d->bus == BLK_BUS_NVME) && !(d->flags & (BLK_REMOVABLE | BLK_BOOT | BLK_READONLY));
+}
+static uint32_t sector_bytes(blk_dev *d)
+{
+    int (*f)(blk_dev *) = (int (*)(blk_dev *))(uintptr_t)mod_symbol("nvme_sector_bytes");
+    return d->bus != BLK_BUS_NVME ? 512 : f ? (uint32_t)f(d) : 0;
+}
+
+/* nvme.ko shows the file systems of other systems' drives (/media/nvme0n1p2, read-only): on the chosen drive they go first */
+static int let_go(blk_dev *d)
+{
+    static struct vfs_mountinfo mi[48];
+    int n = vfs_mounts(mi, 48), rc = 0;
+    for (int i = 0; i < n && i < 48 && !rc; i++) {
+        blk_dev *b = strncmp(mi[i].source, "/dev/", 5) ? 0 : blk_find(mi[i].source + 5);
+        if (b && (b == d || b->parent == d)) rc = vfs_umount(mi[i].target);
+    }
+    return rc;
+}
+
+static int io_drive(struct vfs_linux_ioctl *li)
+{
+    struct inst_drive q;
+    if (ucopy_in(li->mm, &q, li->arg, sizeof q, 1)) return -EFAULT;
+    uint32_t k = 0, want = q.i;
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *d = blk_get(i);
+        if (!could_be(d) || k++ != want) continue;
+        memset(&q, 0, sizeof q);
+        q.i = want;
+        q.sectors = d->sectors;
+        q.bytes = sector_bytes(d);
+        strlcpy(q.name, d->name, sizeof q.name);
+        strlcpy(q.model, d->model, sizeof q.model);
+        strlcpy(q.serial, d->serial, sizeof q.serial);
+        return ucopy_out(li->mm, li->arg, &q, sizeof q, 1) ? -EFAULT : 0;
+    }
+    return -ENODEV;
+}
+
+static int io_choose(struct vfs_linux_ioctl *li)
+{
+    static struct inst_choose c;
+    blk_dev *t = 0;
+    int n = 0;
+    if (target && !guard_orig) return -EBUSY;
+    if (ucopy_in(li->mm, &c, li->arg, sizeof c, 1)) return -EFAULT;
+    c.model[sizeof c.model - 1] = c.serial[sizeof c.serial - 1] = 0;
+    if (!c.serial[0] || c.nranges > INST_RANGES) return -EINVAL;
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *d = blk_get(i);
+        if (could_be(d) && !strcmp(d->model, c.model) && !strcmp(d->serial, c.serial)) { t = d; n++; }
+    }
+    if (n != 1) return n ? -EEXIST : -ENODEV;
+    for (uint32_t i = 0; i < c.nranges; i++)
+        if (!c.range[i].n || c.range[i].lba >= t->sectors || c.range[i].n > t->sectors - c.range[i].lba) return -EINVAL;
+    if (guard_orig) {                                   /* again: the same drive */
+        if (t != target) return -EBUSY;
+        chosen = c;
+        return 0;
+    }
+    if (!t->ops->write) return -EROFS;
+    if (sector_bytes(t) != 512) return -EOPNOTSUPP;
+    if ((n = let_go(t))) return n;
+    chosen = c;
+    guard_orig = t->ops;
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *d = blk_get(i);
+        if (d != t && d->parent != t) continue;
+        d->ops = &guard_ops;
+        d->flags |= BLK_WRITABLE;
+    }
+    target = t;
+    klog(KLOG_NOTICE, "install: /dev/%s was chosen: writes enabled on %s", t->name, c.nranges ? "DeviOS's own places only" : "the whole drive");
+    return 0;
+}
 
 /* ---------------------------------------------------------- the screen
  * The boot intro's status view (intro.c): what dv-install last sent, drawn by
@@ -75,6 +185,29 @@ static void kfail(const char *why)
     strlcpy(scr.line, "Restart the computer to try again.", sizeof scr.line);
     scr.permille = -1;
     scr_dirty = 1;
+}
+
+/* the keys while dv-install asks for them; at other times they go to the rescue terminal under the screen, as before */
+static volatile int keys[16];
+static volatile uint32_t key_head, key_tail;
+static volatile uint64_t asked;
+static int on_key(const struct input_event *ev, void *arg)
+{
+    (void)arg;
+    if (ev->type != INPUT_KEY || !inst_pid || !asked || clock_ms() - asked > 2000) return 0;
+    if (ev->key.down && !ev->key.repeat && key_tail - key_head < 16) {
+        keys[key_tail % 16] = (int)(ev->key.mods & 0x7FFF) << 16 | (ev->key.code & 0xFFFF);
+        key_tail++;
+    }
+    return 1;
+}
+static int next_key(void)
+{
+    asked = clock_ms();
+    if (key_head == key_tail) return 0;
+    int k = keys[key_head % 16];
+    key_head++;
+    return k;
 }
 
 /* ------------------------------------------------------ /dev/install */
@@ -125,6 +258,7 @@ static int under_mnt(const char *p)
 }
 
 static int same_core(blk_dev *d, char *why, size_t cap);
+static int inst_poll(void *arg);
 static blk_dev *live_disk;      /* the drive install_go_live enters */
 static char live_part[24];      /* its partition 1, the new root */
 static const char *live_fs = "ext4";    /* what it holds: an XFS install that was updated stays XFS */
@@ -194,8 +328,24 @@ static int io_mount(struct vfs_linux_ioctl *li)
             if (!strcmp(mi[i].target, "/") && !strcmp(mi[i].fstype, "media")) strlcpy(m.src, mi[i].source, sizeof m.src);
         if (!m.src[0]) return -ENOENT;
     } else if ((strcmp(m.fstype, "xfs") && strcmp(m.fstype, "ext4")) || !target_part(m.src)) return -EPERM;
+    else if (chosen.nranges > 1 && target_part(m.src)->start_lba != chosen.range[1].lba) return -EPERM;     /* only our own root */
     vfs_mkdir_p(m.dst, 0755);
     return vfs_mount(m.src, m.dst, m.fstype, m.ro ? VFS_MNT_RDONLY : 0);
+}
+
+static uint8_t *extra;
+static size_t extra_n;
+static int io_extra(struct vfs_linux_ioctl *li)
+{
+    struct inst_extra x;
+    if (ucopy_in(li->mm, &x, li->arg, sizeof x, 1)) return -EFAULT;
+    if (!x.n || x.n > BOOTX_MAX) return -EFBIG;
+    kmfree(extra);
+    extra_n = 0;
+    if (!(extra = kmalloc((size_t)x.n))) return -ENOMEM;
+    if (ucopy_in(li->mm, extra, x.p, (size_t)x.n, 1)) return -EFAULT;
+    extra_n = (size_t)x.n;
+    return 0;
 }
 
 static int io_boot(struct vfs_linux_ioctl *li)
@@ -209,7 +359,13 @@ static int io_boot(struct vfs_linux_ioctl *li)
                 ucopy_in(li->mm, k, b.ker, b.lk, 1)))
         rc = -EFAULT;
     char why[160] = "";
-    if (!rc) rc = install_write_boot(target, m, b.lm, s, b.ls, k, b.lk, why, sizeof why);
+    blk_dev *to = target;
+    for (int i = 0; !rc && chosen.nranges && i < blk_count(); i++)         /* a shared drive: into our boot partition */
+        if (blk_get(i)->parent == target && blk_get(i)->start_lba == chosen.range[0].lba) to = blk_get(i);
+    if (chosen.nranges && to == target) rc = -ENODEV;
+    if (!rc && bootslot_wants_extra(to) && to == target) { ksnprintf(why, sizeof why, "an NVMe drive starts from its boot partition only"); rc = -EINVAL; }
+    if (!rc && bootslot_wants_extra(to)) rc = bootslot_put_extra(to, 0, k, b.lk, extra, extra_n, why, sizeof why);
+    if (!rc) rc = install_write_boot(to, m, b.lm, s, b.ls, k, b.lk, why, sizeof why);
     kmfree(m); kmfree(s); kmfree(k);
     if (rc && why[0]) ucopy_out(li->mm, li->arg + offsetof(struct inst_boot, why), why, sizeof why, 1);
     return rc;
@@ -223,7 +379,8 @@ static int io_live(struct vfs_linux_ioctl *li)
     blk_dev *p = target_part(l.part);
     if (!p) return -ENODEV;
     char why[160] = "";
-    if (!same_core(target, why, sizeof why)) {
+    if (chosen.nranges) ksnprintf(why, sizeof why, "the drive starts by the computer's start menu (UEFI)");
+    if (chosen.nranges || !same_core(target, why, sizeof why)) {
         ucopy_out(li->mm, li->arg + offsetof(struct inst_live, why), why, sizeof why, 1);
         return 1;
     }
@@ -234,18 +391,60 @@ static int io_live(struct vfs_linux_ioctl *li)
     return 0;
 }
 
+/* dv-install, started by hand, has ended: the drive is closed again, as it was before */
+static void hand_end(void)
+{
+    static const char *const at[] = { DST, SRC };
+    struct vfs_mountinfo mi[16];
+    wb_end();
+    for (int k = 0; k < 2; k++) {
+        int n = vfs_mounts(mi, 16);
+        for (int i = 0; i < n && i < 16; i++)
+            if (!strcmp(mi[i].target, at[k]) && vfs_umount(at[k])) return;     /* still in use: the guard stays, and install.ko with it */
+    }
+    for (int i = 0; i < blk_count() && guard_orig; i++) {
+        blk_dev *d = blk_get(i);
+        if (d != target && d->parent != target) continue;
+        d->ops = guard_orig;
+        d->flags &= ~(uint32_t)BLK_WRITABLE;
+    }
+    guard_orig = 0;
+    target = 0;
+    memset(&chosen, 0, sizeof chosen);
+    kmfree(extra);
+    extra = 0;
+    extra_n = 0;
+}
+
+/* by hand: only where no drive is the running system's */
+static int io_hand(void)
+{
+    if (install_active() || blk_booted_from_disk() || vfs_root_kind() != VFS_ROOT_MEDIA || inst_pid || guard_orig || target) return -EBUSY;
+    hand = 1;
+    saw_done = saw_fail = 0;
+    inst_pid = proc_self();
+    mod_poller_add(inst_self, inst_poll, 0);
+    klog(KLOG_NOTICE, "install: started by hand, dv-install pid %d", inst_pid);
+    return 0;
+}
+
 static int dev_ioctl(void *ctx, uint32_t req, void *arg)
 {
     (void)ctx;
     if (req != VFS_IOC_LINUX) return -ENOTTY;
     struct vfs_linux_ioctl *li = arg;
-    if (!install_active() || !inst_pid || proc_self() != inst_pid) return -EPERM;
-    if (li->req != INSTIO_TARGET && li->req != INSTIO_STATUS && li->req != INSTIO_RESTART && !target) return -ENODEV;
+    if (li->req == INSTIO_HAND) return io_hand();
+    if ((!install_active() && !hand) || !inst_pid || proc_self() != inst_pid) return -EPERM;
+    if (li->req == INSTIO_DRIVE) return io_drive(li);
+    if (li->req == INSTIO_CHOOSE) return io_choose(li);
+    if (li->req == INSTIO_KEY) return next_key();
+    if (li->req != INSTIO_TARGET && li->req != INSTIO_STATUS && li->req != INSTIO_MOUNT && li->req != INSTIO_RESTART && !target) return -ENODEV;
     char path[64];
     switch (li->req) {
     case INSTIO_TARGET: {
         blk_dev *d;
-        int rc = blk_install_target(&d);
+        int rc = guard_orig ? 0 : blk_install_target(&d);
+        if (guard_orig) d = target;
         if (rc) return rc;
         struct inst_target t;
         memset(&t, 0, sizeof t);
@@ -256,7 +455,7 @@ static int dev_ioctl(void *ctx, uint32_t req, void *arg)
         return ucopy_out(li->mm, li->arg, &t, sizeof t, 1) ? -EFAULT : 0;
     }
     case INSTIO_ALLOW:
-        return blk_allow_write(target, "install");
+        return guard_orig ? 0 : blk_allow_write(target, "install");
     case INSTIO_MOUNT:
         return io_mount(li);
     case INSTIO_UMOUNT:
@@ -281,6 +480,8 @@ static int dev_ioctl(void *ctx, uint32_t req, void *arg)
         return swap_create_file(path, 8ull << 30);      /* an 8 GiB /swapfile */
     case INSTIO_BOOT:
         return io_boot(li);
+    case INSTIO_EXTRA:
+        return io_extra(li);
     case INSTIO_STATUS: {
         struct inst_status s;
         if (ucopy_in(li->mm, &s, li->arg, sizeof s, 1)) return -EFAULT;
@@ -310,8 +511,16 @@ static const struct vfs_node_ops dev_ops = { .write = dev_write, .ioctl = dev_io
 static int inst_poll(void *arg)
 {
     (void)arg;
-    if (scr_dirty && clock_ms() - scr_drawn >= 100) scr_draw();
-    if (inst_pid) {
+    if (scr_dirty && !hand && clock_ms() - scr_drawn >= 100) scr_draw();
+    if (inst_pid && hand) {
+        int st = 0;
+        if (proc_exit_status(inst_pid, &st)) {          /* the shell takes its status */
+            if (lbn) line_out();
+            klog(KLOG_INFO, "install: dv-install pid %d ended", inst_pid);
+            inst_pid = 0;
+            hand_end();
+        }
+    } else if (inst_pid) {
         int st = 0, r = proc_exit_status(inst_pid, &st);
         if (r != 0) {
             if (r == 1) proc_reap(inst_pid);
@@ -344,6 +553,7 @@ static void screen(void)
     scr.permille = 0;
     scr_dirty = 1;
     mod_poller_add(inst_self, inst_poll, 0);
+    input_add_filter_mod(on_key, 0, inst_self);
     int pid = proc_spawn_io(INSTALLER, argv, envp, &o, io);
     if (pid < 0) {
         char why[96];
@@ -653,7 +863,7 @@ static const struct install_ops inst_ops = { screen, go_live_pending, go_live_no
 
 static int inst_init(struct module *self)
 {
-    if (!install_active()) return -ENODEV;      /* only a medium that installs */
+    if (!install_active() && (blk_booted_from_disk() || vfs_root_kind() != VFS_ROOT_MEDIA)) return -ENODEV;     /* a medium that installs, or by hand from memory */
     inst_self = self;
     int rc = vfs_synth_node_mod("/dev/install", S_IFCHR | 0600, (10u << 8) | 240, &dev_ops, 0, self);
     if (!rc) install_ops_set(&inst_ops);
@@ -670,7 +880,7 @@ static void inst_exit(struct module *self, int handover)
 static int inst_busy(struct module *self, int reload, char *msg, int cap)
 {
     (void)self; (void)reload;
-    if (!install_active() && !inst_pid) return 0;
+    if (!install_active() && !inst_pid && !guard_orig) return 0;
     strlcpy(msg, "the installer runs in it", (size_t)cap);
     return -EBUSY;
 }

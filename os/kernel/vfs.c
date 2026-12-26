@@ -20,6 +20,7 @@
 #include "drvmod.h"         /* file systems as modules (vfat) */
 #include "bootmods.h"       /* mod_holds */
 #include "trywd.h"          /* trywd_failed */
+#include "bootarea.h"       /* area_info: a drive shared with other systems */
 #include "modlive.h"        /* a live module's nodes outlast its versions */
 struct vfs_mnt;
 static void mnt_release(struct vfs_mnt *m);
@@ -1354,6 +1355,27 @@ static void read_release(void)
     kmfree(d);
 }
 
+/* the installed system's root: partition 1 of the disk we booted from; on a drive shared with others (bootarea.h) the
+ * partition that devios.efi found, and none when two drives have it (a copy of the whole drive is in the computer) */
+static blk_dev *root_part(blk_dev *boot)
+{
+    const struct area_info *a = area_info();
+    blk_dev *r = 0;
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *d = blk_get(i);
+        if (!a) {
+            if (boot && d->parent == boot && d->part_no == 1) r = d;
+        } else if (d->parent && (d->parent->flags & BLK_BOOT) && d->start_lba == a->root_lba) {
+            if (r) {
+                klog(KLOG_ERR, "vfs: %s and %s both hold this DeviOS: neither is used", r->name, d->name);
+                return 0;
+            }
+            r = d;
+        }
+    }
+    return r;
+}
+
 int vfs_init(void)
 {
     int rc = -ENODEV;
@@ -1363,12 +1385,7 @@ int vfs_init(void)
         if ((d->flags & BLK_BOOT) && !d->parent) { boot = d; break; }
     }
     if (blk_booted_from_disk()) {
-        /* the installed system: partition 1 of the disk we booted from */
-        blk_dev *root = 0;
-        for (int i = 0; i < blk_count(); i++) {
-            blk_dev *d = blk_get(i);
-            if (boot && d->parent == boot && d->part_no == 1) root = d;
-        }
+        blk_dev *root = root_part(boot);
         if (!root) klog(KLOG_ERR, "vfs: booted from disk, but no boot disk with our signature was found");
         else {
             char src[32];

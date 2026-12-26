@@ -3,11 +3,11 @@
 # (user/install/to_ext4.c, package pkg-recovery:  The
 # formatters are kernel/mkfs_ext4.c and kernel/mkfs_xfs.c, -DMKFS_RING3.  `make dv-install` on the PC; build.dv's step `install` in the OS.
 INST_LSRCS = kernel/klib kernel/mkfs_xfs kernel/mkfs_ext4 $(DVSYS_SRCS)
-INST_ALL = user/install/dv_install user/install/xfs_tools user/install/to_ext4 $(INST_LSRCS)
+INST_ALL = user/install/dv_install user/install/beside user/install/fatadd user/install/xfs_tools user/install/to_ext4 $(INST_LSRCS)
 INST_CFLAGS = -Ikernel -Iuser/include -DMKFS_RING3
-INST_HDRS = $(wildcard kernel/*.h user/include/*.h)
+INST_HDRS = $(wildcard kernel/*.h user/include/*.h) user/install/beside.h
 INST_LIB = $(addprefix build/install/,$(addsuffix .o,$(notdir $(INST_LSRCS))))
-INST_OBJS = build/install/dv_install.o $(INST_LIB)
+INST_OBJS = build/install/dv_install.o build/install/beside.o build/install/fatadd.o $(INST_LIB)
 XFST_OBJS = build/install/xfs_tools.o $(INST_LIB)
 TOE4_OBJS = build/install/to_ext4.o $(INST_LIB)
 $(call compile,install,$(INST_ALL),INST)

@@ -24,4 +24,5 @@ void ux_tee(int fd, const char *buf, size_t n);      /* proc.tee=1: program outp
 /* the core's (uxcore.c, uxmod.h): a new thread's K task */
 void ux_thread_task(void *arg);
 
+int ux_wait(struct waitq *q, uint32_t ms);              /* linux.c: proc_block, and a signal for this one thread ends it too */
 #endif /* LINUX_INT_H */

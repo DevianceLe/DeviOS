@@ -37,6 +37,7 @@ static struct module *net_self;
 #include "net_bridge.c"
 #include "netd.c"
 #include "netonce.c"
+#include "net_why.c"
 
 static const struct net_ops net_ko_ops = {
     .version = NETMOD_VERSION, .size = sizeof(struct net_ops),
@@ -61,6 +62,8 @@ static int nm_init(struct module *self)
     net_start(self, how);
     netd_start(self, how);
     netonce_init(self, how);
+    big_start(self, how);
+    why_start(self);
     br_init(self);
     return 0;
 }
@@ -72,6 +75,8 @@ static void nm_exit(struct module *self, int handover)
     net_ops_unregister();
     vfs_synth_remove(NETCTL_PATH);
     vfs_synth_remove("/proc/netonce");
+    vfs_synth_remove("/proc/netmtu");
+    vfs_synth_remove("/proc/netwhy");
     vfs_synth_remove(NETBR_STATUS);
 }
 

@@ -137,9 +137,12 @@ static void layer_extent(struct ui_layer *l, struct ui_rect *e)
     if (l->shadow) gfx_shadow_extent(l->shadow, e);
 }
 
+static void shd_dirty(const struct ui_layer *l, int x, int y, int w, int h);
+
 void wm_layer_damage(struct ui_layer *l)
 {
     struct ui_rect e;
+    if (l) shd_dirty(l, 0, 0, 0, 0);
     if (!l || !l->visible) return;
     layer_extent(l, &e);
     wm_damage(e.x, e.y, e.w, e.h);
@@ -147,6 +150,7 @@ void wm_layer_damage(struct ui_layer *l)
 
 void wm_layer_damage_rect(struct ui_layer *l, int x, int y, int w, int h)
 {
+    if (l) shd_dirty(l, x, y, w, h);
     if (!l || !l->visible) return;
     if (l->anim || l->dr.w != l->w || l->dr.h != l->h) { wm_layer_damage(l); return; }
     wm_damage(l->dr.x + x, l->dr.y + y, w, h);
@@ -168,6 +172,74 @@ static void z_insert_top(struct ui_layer *l)
     nz++;
 }
 
+/* the graphics engine cannot reach the shell's own buffers (dv-shell draws the desktop into a
+ * layer of its own, the whole screen behind every window), so the desktop layer gets a copy in the engine's
+ * pool, brought up to date from the shell's damage (SHQ_DAMAGE -> wm_layer_damage_rect) before the engine
+ * copies from it.  The wallpaper, which that layer hides, leaves the pool to make room. */
+#define SHD_MAX 2
+static struct { const uint32_t *ext; uint32_t *copy; int pw, h; struct ui_rect dirty; int any; } shd[SHD_MAX];
+
+static int shd_find(const uint32_t *ext)
+{
+    for (int i = 0; i < SHD_MAX; i++) if (shd[i].copy && shd[i].ext == ext) return i;
+    return -1;
+}
+
+static void shd_dirty(const struct ui_layer *l, int x, int y, int w, int h)
+{
+    int i;
+    if (!l->ext || (i = shd_find(l->px)) < 0) return;
+    struct ui_rect r = { x, y, w, h }, all = { 0, 0, shd[i].pw, shd[i].h }, c;
+    if (w <= 0 || h <= 0) r = all;
+    if (!ui_rect_isect(&c, &r, &all)) return;
+    if (shd[i].any) ui_rect_union(&shd[i].dirty, &c);
+    else shd[i].dirty = c;
+    shd[i].any = 1;
+}
+
+static void shd_drop(const uint32_t *ext)
+{
+    int i = shd_find(ext);
+    if (i < 0) return;
+    gxa_free(shd[i].copy);
+    memset(&shd[i], 0, sizeof shd[i]);
+}
+
+/* the pool's copy of an opaque shell layer, up to date, or 0 */
+static const uint32_t *shd_src(const struct ui_layer *l)
+{
+    if (!l->ext || l->kind != LK_DESKTOP || !gxa_ready()) return 0;
+    int i = shd_find(l->px);
+    if (i < 0) {
+        for (i = 0; i < SHD_MAX && shd[i].copy; i++) {}
+        if (i == SHD_MAX) return 0;
+        size_t n = (size_t)l->pw * (size_t)l->h * 4;
+        if (gxa_in_pool(wm_wallpaper, 4)) {     /* hidden behind the desktop: room for the copy */
+            uint32_t *wp = kmalloc((size_t)vga_w * (size_t)vga_h * 4);
+            if (wp) {
+                wm_worker_wait();
+                memcpy(wp, wm_wallpaper, (size_t)vga_w * (size_t)vga_h * 4);
+                gxa_free(wm_wallpaper);
+                wm_wallpaper = wp;
+            }
+        }
+        uint32_t *c = gxa_alloc(n);
+        if (!c) return 0;
+        shd[i].ext = l->px; shd[i].copy = c; shd[i].pw = l->pw; shd[i].h = l->h;
+        shd[i].dirty = (struct ui_rect){ 0, 0, l->pw, l->h };
+        shd[i].any = 1;
+        klog(KLOG_INFO, "gxa: the shell's desktop (%dx%d) gets a copy in the engine's pool", l->w, l->h);
+    }
+    if (shd[i].pw != l->pw || shd[i].h < l->h) return 0;
+    if (shd[i].any) {
+        const struct ui_rect *d = &shd[i].dirty;
+        for (int y = d->y; y < d->y + d->h; y++)
+            memcpy(shd[i].copy + (size_t)y * (size_t)shd[i].pw + (size_t)d->x, l->px + (size_t)y * (size_t)l->pw + (size_t)d->x, (size_t)d->w * 4);
+        shd[i].any = 0;
+    }
+    return shd[i].copy;
+}
+
 static struct ui_layer *layer_new(int kind, int x, int y, int w, int h, int argb, uint32_t *ext)
 {
     struct ui_layer *l = 0;
@@ -179,7 +251,8 @@ static struct ui_layer *layer_new(int kind, int x, int y, int w, int h, int argb
         l->px = ext;
         l->ext = 1;
     } else {
-        l->px = kmalloc((size_t)w * (size_t)h * 4);
+        l->px = gxa_alloc((size_t)w * (size_t)h * 4);   /* where the graphics engine reaches it */
+        if (!l->px) l->px = kmalloc((size_t)w * (size_t)h * 4);
         if (!l->px) return 0;
         memset(l->px, 0, (size_t)w * (size_t)h * 4);
     }
@@ -208,7 +281,8 @@ void wm_layer_free(struct ui_layer *l)
     wm_layer_damage(l);
     z_remove(l);
     wm_worker_wait();                        /* its pixels may be in the worker's frame */
-    if (!l->ext) kmfree(l->px);
+    if (l->ext) shd_drop(l->px);
+    if (!l->ext && !gxa_free(l->px)) kmfree(l->px);
     memset(l, 0, sizeof *l);
 }
 
@@ -221,11 +295,12 @@ int wm_layer_resize(struct ui_layer *l, int w, int h)
         int nw = w > l->pw ? (w + 255) & ~255 : l->pw, nh = h > l->ph ? (h + 127) & ~127 : l->ph;
         if (nw > scr_w + 64 && w <= scr_w + 64) nw = scr_w + 64;
         if (nh > scr_h + 64 && h <= scr_h + 64) nh = scr_h + 64;
-        uint32_t *p = kmalloc((size_t)nw * (size_t)nh * 4);
+        uint32_t *p = gxa_alloc((size_t)nw * (size_t)nh * 4);
+        if (!p) p = kmalloc((size_t)nw * (size_t)nh * 4);
         if (!p) return -ENOMEM;
         memset(p, 0, (size_t)nw * (size_t)nh * 4);
         wm_worker_wait();
-        kmfree(l->px);
+        if (!gxa_free(l->px)) kmfree(l->px);
         l->px = p;
         l->pw = nw; l->ph = nh;
     }
@@ -401,12 +476,13 @@ static int cover_index(const struct ui_rect *r)    /* the topmost layer that hid
     return -1;
 }
 
-/* r from layer start up (first: the covering layer, or -1: the wallpaper first) */
+/* r from layer start up (first: the covering layer, or -1: the wallpaper first; -2: the wallpaper is in
+ * the scene already, the graphics engine copied it */
 static void compose_from(const struct ui_rect *r, int first, int start)
 {
     uint32_t *bb = vga_backbuf_rw();
     if (first < 0) {
-        gfx_copy_rect(bb, vga_w, wm_wallpaper, vga_w, r);
+        if (first == -1) gfx_copy_rect(bb, vga_w, wm_wallpaper, vga_w, r);
         wm_stats_paint(bb, vga_w, r);        /* the corner text, under every layer */
     }
     for (int i = start; i < nsnap; i++) {
@@ -431,17 +507,184 @@ static void compose_rect(const struct ui_rect *r)
 
 static struct ui_rect job[DMG_MAX];
 static int njob;
+static struct ui_rect *cjob = job;           /* what the CPU composes (job, or the split's share) */
+static int ncjob;
 
 static void compose_band(int part, int parts, void *arg)
 {
     (void)arg;
-    for (int i = 0; i < njob; i++) {
-        struct ui_rect r = job[i];
+    for (int i = 0; i < ncjob; i++) {
+        struct ui_rect r = cjob[i];
         int y0 = r.y + r.h * part / parts, y1 = r.y + r.h * (part + 1) / parts;
         if (y1 <= y0) continue;
         r.y = y0; r.h = y1 - y0;
         compose_rect(&r);
     }
+}
+
+/* ------------------------------------------------------------------ the graphics engine's share
+ * The frame's damage is split into rectangles whose whole content is one plain copy -- the inside of an
+ * opaque, unscaled window in the engine's pool with nothing above it, or the wallpaper with nothing on it
+ * -- and the rest.  The copies go to the engine (comp_gxa.c) in one batch; the CPU composes the rest
+ * meanwhile (they do not overlap), then waits for the engine.  "Under" rectangles: the wallpaper by the
+ * engine, then the CPU draws what lies on it.  Whatever the engine does not take or fails, the CPU composes
+ * from scratch, so the frame is always the one the CPU alone would have drawn. */
+#define GJ_MAX 128
+#define CJ_MAX 320
+static struct ui_rect gjob[GJ_MAX], cjob_buf[CJ_MAX];
+static struct { const uint32_t *px; int pitch, sx, sy, under; } gsrc[GJ_MAX];
+static int ngj, ncj, split_full;
+static struct ui_rect stats_r;
+static int stats_on;
+
+static void cpu_add(const struct ui_rect *r)
+{
+    if (r->w <= 0 || r->h <= 0) return;
+    if (ncj >= CJ_MAX) { split_full = 1; return; }
+    cjob_buf[ncj++] = *r;
+}
+
+static int gpu_add(const struct ui_rect *r, const uint32_t *px, int pitch, int sx, int sy, int under)
+{
+    if (ngj >= GJ_MAX || (int64_t)r->w * r->h < gxa_min_px) return -1;
+    if (!gxa_in_pool(px + (size_t)sy * (size_t)pitch + (size_t)sx, ((size_t)(r->h - 1) * (size_t)pitch + (size_t)r->w) * 4)) return -1;
+    gjob[ngj] = *r;
+    gsrc[ngj].px = px; gsrc[ngj].pitch = pitch; gsrc[ngj].sx = sx; gsrc[ngj].sy = sy; gsrc[ngj].under = under;
+    ngj++;
+    return 0;
+}
+
+/* the pieces of r outside s (s inside r) */
+static int rect_minus(const struct ui_rect *r, const struct ui_rect *s, struct ui_rect *out)
+{
+    int n = 0;
+    if (s->y > r->y) out[n++] = (struct ui_rect){ r->x, r->y, r->w, s->y - r->y };
+    if (s->y + s->h < r->y + r->h) out[n++] = (struct ui_rect){ r->x, s->y + s->h, r->w, r->y + r->h - s->y - s->h };
+    if (s->x > r->x) out[n++] = (struct ui_rect){ r->x, s->y, s->x - r->x, s->h };
+    if (s->x + s->w < r->x + r->w) out[n++] = (struct ui_rect){ s->x + s->w, s->y, r->x + r->w - s->x - s->w, s->h };
+    return n;
+}
+
+static int stats_hit(const struct ui_rect *r)
+{
+    struct ui_rect t;
+    return stats_on && ui_rect_isect(&t, &stats_r, r);
+}
+
+/* the wallpaper alone under r: the engine copies it, then (under) the CPU draws what lies on it */
+static void wall_or_cpu(const struct ui_rect *r, int under)
+{
+    if (stats_hit(r) || gpu_add(r, wm_wallpaper, vga_w, r->x, r->y, under)) cpu_add(r);
+}
+
+/* r, where only snap[0 .. top) may lie */
+static void split(const struct ui_rect *r, int top)
+{
+    struct ui_rect e, E;
+    int i;
+    if (split_full || r->w <= 0 || r->h <= 0) return;
+    for (i = top - 1; i >= 0; i--) {
+        layer_extent(&snap[i], &e);
+        if (ui_rect_isect(&E, &e, r)) break;
+    }
+    if (i < 0) { wall_or_cpu(r, 0); return; }
+    const struct ui_layer *l = &snap[i];
+    int rad = l->radius > 0 ? l->radius : 0;
+    struct ui_rect in = { l->dr.x, l->dr.y + rad, l->dr.w, l->dr.h - 2 * rad }, I;
+    int copyable = !l->argb && l->da >= 256 && l->kind != LK_TASKBAR && l->px && l->dr.w == l->w && l->dr.h == l->h && in.h > 0;
+    const uint32_t *src = copyable && l->ext ? shd_src(l) : l->px;       /* a shell layer: its copy in the pool */
+    if (copyable && src && ui_rect_isect(&I, &in, &E) && !(l->kind == LK_DESKTOP && stats_hit(&I)) &&
+        gpu_add(&I, src, l->pw, I.x - l->dr.x, I.y - l->dr.y, 0) == 0) {
+        struct ui_rect p[4];
+        int n = rect_minus(&E, &I, p);
+        for (int k = 0; k < n; k++) cpu_add(&p[k]);
+    } else if (cover_index(&E) < 0 && E.w * E.h >= gxa_min_px)
+        wall_or_cpu(&E, 1);                  /* nothing opaque here: the wallpaper by the engine, the rest on it */
+    else cpu_add(&E);
+    struct ui_rect p[4];
+    int n = rect_minus(r, &E, p);
+    for (int k = 0; k < n; k++) split(&p[k], i);
+}
+
+static uint32_t *chk_buf;
+static uint64_t chk_rects, chk_px, chk_bad, gx_log_ms, gx_under;
+
+/* comp.gxa_check=1: what the engine drew against what the CPU draws there; the CPU's stays */
+static void gx_check(const struct ui_rect *r)
+{
+    uint32_t *bb = vga_backbuf_rw();
+    size_t n = (size_t)r->w * (size_t)r->h;
+    if (!chk_buf) chk_buf = kmalloc((size_t)vga_w * (size_t)vga_h * 4);
+    if (!chk_buf) return;
+    for (int y = 0; y < r->h; y++) memcpy(chk_buf + (size_t)y * (size_t)r->w, bb + (size_t)(r->y + y) * (size_t)vga_w + (size_t)r->x, (size_t)r->w * 4);
+    compose_rect(r);
+    uint64_t bad = 0;
+    for (int y = 0; y < r->h; y++) {
+        const uint32_t *a = chk_buf + (size_t)y * (size_t)r->w, *b = bb + (size_t)(r->y + y) * (size_t)vga_w + (size_t)r->x;
+        for (int x = 0; x < r->w; x++) bad += a[x] != b[x];
+    }
+    if (bad && !chk_bad) klog(KLOG_INFO, "gxa: check: first difference in %d,%d %dx%d: %llu pixels", r->x, r->y, r->w, r->h, (unsigned long long)bad);
+    chk_rects++;
+    chk_px += n;
+    chk_bad += bad;
+}
+
+static uint64_t gx_logged;
+static void gx_log(int force)
+{
+    uint64_t now = clock_ms();
+    if (!force && now - gx_log_ms < 10000) return;
+    gx_log_ms = now;
+    if (!force && gxa_frames == gx_logged) return;
+    gx_logged = gxa_frames;
+    klog(KLOG_INFO, "gxa: %llu frames, %llu rectangles (%llu Mpx; %llu of them the wallpaper under other layers) by the engine %s, "
+         "%llu by the CPU, %llu refused, %llu failed batches", (unsigned long long)gxa_frames, (unsigned long long)gxa_rects,
+         (unsigned long long)(gxa_px >> 20), (unsigned long long)gx_under, gxa_engine() ? gxa_engine() : "(off)",
+         (unsigned long long)gxa_cpu_rects, (unsigned long long)gxa_refused, (unsigned long long)gxa_fails);
+    if (gxa_check_on)
+        klog(KLOG_INFO, "gxa: check: %llu rectangles, %llu pixels by the engine, %llu pixels differ", (unsigned long long)chk_rects,
+              (unsigned long long)chk_px, (unsigned long long)chk_bad);
+}
+
+/* the frame's damage (job) composed: 1 when the engine took a share */
+static int compose_accel(int64_t area)
+{
+    ngj = ncj = split_full = 0;
+    stats_on = wm_stats_rect(&stats_r);
+    for (int i = 0; i < njob && !split_full; i++) split(&job[i], nsnap);
+    if (split_full || !ngj) return 0;
+    gxa_begin();
+    int nq = 0;
+    while (nq < ngj && gxa_add_copy(gsrc[nq].px, gsrc[nq].pitch, gsrc[nq].sx, gsrc[nq].sy, gjob[nq].x, gjob[nq].y, gjob[nq].w, gjob[nq].h) == 0) nq++;
+    int q = nq ? gxa_run() : 0;
+    if (q < 0) q = 0;
+    /* what the engine did not take: the CPU composes it from scratch */
+    for (int i = q; i < ngj; i++) cjob_buf[ncj < CJ_MAX ? ncj++ : ncj - 1] = gjob[i];
+    if (ncj >= CJ_MAX && q < ngj) {          /* no room: everything by the CPU (the engine's copies are overwritten) */
+        if (q) gxa_sync();
+        return 0;
+    }
+    cjob = cjob_buf;
+    ncjob = ncj;
+    if (area > 60000) smp_run(compose_band, 0);
+    else compose_band(0, 1, 0);
+    cjob = job;
+    ncjob = njob;
+    if (q && gxa_sync() < 0) {
+        klog(KLOG_INFO, "gxa: the engine failed in a frame: its %d rectangles composed by the CPU before the frame is shown", q);
+        for (int i = 0; i < q; i++) compose_rect(&gjob[i]);
+    } else {
+        for (int i = 0; i < q; i++) {
+            if (gsrc[i].under) { compose_from(&gjob[i], -2, 0); gx_under++; }   /* the wallpaper is there: the layers on it */
+            if (gxa_check_on) gx_check(&gjob[i]);
+            gxa_px += (uint64_t)gjob[i].w * (uint64_t)gjob[i].h;
+        }
+        gxa_rects += (uint64_t)q;
+    }
+    gxa_cpu_rects += (uint64_t)ncj;
+    gxa_frames++;
+    gx_log(0);
+    return 1;
 }
 
 static void paint_windows(void);
@@ -518,12 +761,16 @@ static int compose_frame(void)
     for (int i = 0; i < ndmg; i++) { job[i] = dmg[i]; area += (int64_t)dmg[i].w * dmg[i].h; }
     ndmg = 0;
     snap_take();
+    cjob = job;
+    ncjob = njob;
     if (present_on && !install_active()) {
         if (wm_worker_post()) return 1;      /* the worker CPU composes and presents it */
     }
     dp_run();
-    if (area > 60000) smp_run(compose_band, 0);
-    else compose_band(0, 1, 0);
+    if (!(present_on && gxa_ready() && compose_accel(area))) {   /* the graphics engine's share */
+        if (area > 60000) smp_run(compose_band, 0);
+        else compose_band(0, 1, 0);
+    }
     if (present_on) frame_present();
     wm_compose_us_last = (int)(clock_us() - t0);
     return 1;
@@ -2502,8 +2749,35 @@ void wm_route(const struct input_event *ev)
 }
 
 /* ------------------------------------------------------------------ tick + init */
+/* an engine that came after the compositor started: the wallpaper and the layers move into its pool */
+static void gx_adopt(void)
+{
+    size_t wb = (size_t)vga_w * (size_t)vga_h * 4;
+    int moved = 0;
+    wm_worker_wait();
+    for (int i = 0; i < SHD_MAX; i++) if (shd[i].copy) shd_drop(shd[i].ext);   /* a pool before this one: made again */
+    uint32_t *wp = gxa_alloc(wb);
+    if (wp && wm_wallpaper) { memcpy(wp, wm_wallpaper, wb); if (!gxa_free(wm_wallpaper)) kmfree(wm_wallpaper); wm_wallpaper = wp; moved++; }
+    else if (wp) gxa_free(wp);
+    for (int i = 0; i < LAYER_MAX; i++) {
+        struct ui_layer *l = &layers[i];
+        if (!l->used || l->ext || !l->px || gxa_in_pool(l->px, 4)) continue;
+        size_t n = (size_t)l->pw * (size_t)l->ph * 4;
+        uint32_t *p = gxa_alloc(n);
+        if (!p) continue;
+        memcpy(p, l->px, n);
+        if (!gxa_free(l->px)) kmfree(l->px);  /* an earlier pool's block stays where it is */
+        l->px = p;
+        moved++;
+    }
+    klog(KLOG_INFO, "gxa: an engine came (after the desktop, or its driver again): %d surfaces moved into its pool", moved);
+    wm_damage_all();
+}
+
 void wm_tick(void)
 {
+    if (gxa_tick()) gx_adopt();
+    gx_log(0);                               /* the engine's share, every 10 s while it changes */
     win_reap();
     timers_tick();
     layers_tick();
@@ -2516,7 +2790,9 @@ void wm_tick(void)
 void wm_init(void)
 {
     scr_w = vga_w; scr_h = vga_h;
-    wm_wallpaper = kmalloc((size_t)vga_w * (size_t)vga_h * 4);
+    gxa_init();                              /* the graphics engine's pool first, the wallpaper goes there */
+    wm_wallpaper = gxa_alloc((size_t)vga_w * (size_t)vga_h * 4);
+    if (!wm_wallpaper) wm_wallpaper = kmalloc((size_t)vga_w * (size_t)vga_h * 4);
     gfx_shadow_init();
     for (int r = 1; r <= 18; r++) gfx_corner(r);
     gfx_icons_init();

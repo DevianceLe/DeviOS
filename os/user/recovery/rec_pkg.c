@@ -4,6 +4,7 @@
  * the same checks as an update, in a program that needs nothing else. */
 #include "../../lib/pkg/pkg.c"
 #include "rec.h"
+#include "bootextra.h"
 #include "own.h"
 #include "../software/sw.h"
 #include "dvsys.h"
@@ -143,6 +144,29 @@ static int man_signed(struct uctx *c, const char *mp)
     return 0;
 }
 
+/* 0: DeviOS starts from an NVMe drive here, and the other version is from before it could: update.ko takes no such core, so it is not offered */
+static int other_fits(void)
+{
+    static const char *const what[][2] = { { D_PREV "/core/files/boot/kernel.bin", KNOWS_IM }, { D_PREV "/mod-nvme/files/lib/modules/%s/nvme.ko", KNOWS_KO } };
+    char path[200];
+    void *d = 0;
+    size_t n = 0;
+    int fits = 1;
+    if (vfs_read_all("/proc/bootslot", &d, &n, 65536) || !d) return 1;
+    int nvme = strstr(d, "extra nvme") != 0;
+    kmfree(d);
+    for (size_t i = 0; nvme && fits && i < KARRAY_SIZE(what); i++) {
+        ksnprintf(path, sizeof path, what[i][0], abi_id());
+        d = 0;
+        if (vfs_read_all(path, &d, &n, 32u << 20) || !d) continue;               /* the same in both versions */
+        size_t l = strlen(what[i][1]), k = 0;
+        while (k + l <= n && memcmp((char *)d + k, what[i][1], l)) k++;
+        fits = k + l <= n;
+        kmfree(d);
+    }
+    return fits;
+}
+
 void rec_back_info(struct rec_back *b)
 {
     void *d = 0;
@@ -153,6 +177,7 @@ void rec_back_info(struct rec_back *b)
     if (vfs_read_all(D_REL "/build", &d, &n, 4096) || !d) return;
     b->can = word(d, "to", b->id, sizeof b->id);
     kmfree(d);
+    if (b->can && !other_fits()) b->can = 0;
     b->forward = !vfs_stat(D_UNDO, &sb);
     struct uctx *c = upd_ctx_new(-1);
     if (c && b->can && !man_signed(c, D_REL "/installed.json") && !strcmp(c->m.build, b->id)) {
@@ -402,10 +427,12 @@ static int put_good(struct uctx *c, struct ufile *f)
     if (!rc) {
         uint32_t mode = !strncmp(x, "/bin/", 5) || !strncmp(x, "/sbin/", 6) || !strncmp(x, "/usr/bin/", 9) ? 0755 : 0644;
         if (mode != 0755 && pkg_is_program(tmp)) mode = 0755;
+        struct vfs_stat sb;
+        int there = !vfs_lstat(f->path, &sb);
+        if (mode != 0755 && there && S_ISREG(sb.mode) && (sb.mode & 0777) && !(sb.mode & 077)) mode = 0600;       /* a private file stays private */
         vfs_chmod(tmp, mode);
         ksnprintf(old, VFS_PATH_MAX, REC_DIR "/replaced%s", f->path);
-        struct vfs_stat sb;
-        if (!vfs_lstat(f->path, &sb) && !upd_mkparent(old)) vfs_rename(f->path, old);
+        if (there && !upd_mkparent(old)) vfs_rename(f->path, old);
         rc = vfs_rename(tmp, f->path);
     }
     if (rc && tmp) vfs_unlink(tmp);

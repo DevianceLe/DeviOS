@@ -47,6 +47,7 @@ java-common      lib
 src              data
 sys-linux        module
 mod-amdgpu       module
+mod-intelgfx     module
 mod-net          module
 mod-update       module
 mod-desktop      module

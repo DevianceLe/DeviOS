@@ -1,0 +1,12 @@
+# pkg/mod-intelgfx.pkg -- the Intel Gen9 graphics module (UHD Graphics 630 and its relatives): page flips at vblank, the monitor's
+# EDID, the cursor plane, the blitter for the compositor's copies.  It drives only Intel graphics whose aperture holds the
+# screen's framebuffer, and nothing when /etc/devios/intel.off exists (docs/intel-driver.md).  Without it the core presents into the firmware's framebuffer.
+name     = mod-intelgfx
+kind     = module
+summary  = Intel Gen9 graphics display and blitter driver (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = intelgfx
+files    = /lib/modules/$(KABI_HASH)/intelgfx.ko=kernel/mod/intelgfx.ko

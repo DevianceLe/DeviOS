@@ -31,6 +31,7 @@
 
 /* ------------------------------------------------------------ kicks */
 static struct waitq kq;
+static uint64_t kicks_n;                                /* kernel's lock: changes made the old way (struct ksnap) */
 static uint32_t kgen;
 
 /* waiters that say what they watch (a mask of kpoll_bit) sleep on
@@ -49,15 +50,18 @@ static uint64_t kpoll_bit(const void *obj)
 }
 void kpoll_kick(void)
 {
-    kgen++;
+    __atomic_add_fetch(&kgen, 1, __ATOMIC_SEQ_CST);     /* ux_lane.c moves it too, without the kernel's lock */
+    kicks_n++;
     kpoll_all++;
     waitq_wake_all(&kq);
     for (struct kpw *w = kpw_head; w; w = w->next) { w->hit = 1; waitq_wake_all(&w->q); }
+    ln_wake(0);
 }
 void kpoll_kick_obj(const void *obj)
 {
     uint64_t b = kpoll_bit(obj);
-    kgen++;
+    __atomic_add_fetch(&kgen, 1, __ATOMIC_SEQ_CST);
+    kicks_n++;
     kpoll_targeted++;
     waitq_wake_all(&kq);
     for (struct kpw *w = kpw_head; w; w = w->next) {
@@ -66,7 +70,9 @@ void kpoll_kick_obj(const void *obj)
         for (int i = 0; i < ks->n && !m; i++) m = ks->o[i] == obj;
         if (m) { w->hit = 1; waitq_wake_all(&w->q); }
     }
+    ln_wake(obj);
 }
+static void ln_kq_wake(void) { ln_kq = 0; waitq_wake_all(&kq); }       /* the main loop: a lane moved kgen */
 uint32_t kpoll_gen(void) { return kgen; }
 int kpoll_wait(uint32_t gen, uint32_t ms)
 {
@@ -82,18 +88,46 @@ void kpset_add(struct kpset *s, const void *obj)
     if (s->n < KPSET_N) s->o[s->n++] = obj;
     else s->mask |= kpoll_bit(obj);
 }
-int kpoll_wait_set(uint32_t gen, uint32_t ms, const struct kpset *ks)
+/* What a poll loop takes before it looks at its files.  kgen moves with every change on the computer.  The old way makes a
+ * change only while the waiter does not run (both hold the kernel's lock), a lane at any moment and a million times a
+ * second: whoever compared kgen looked again and again with the kernel's lock held (the compositor for 999 ms).  So the
+ * old way's changes count as before, and those of the lanes only when they are about one of the files waited for. */
+static void ksnap_take(struct ksnap *sn) { sn->kicks = kicks_n; sn->lanes = ln_seq; }
+/* ln_lock is held: has a lane changed something in ks since? */
+static int ksnap_moved(const struct ksnap *sn, const struct kpset *ks)
 {
-    if (kgen != gen) { kpw_early++; return 0; }
-    if (ks->mask == ~0ull) return kpoll_wait(gen, ms);
+    if (ln_seq == sn->lanes) return 0;
+    for (int i = 0; i < ks->n; i++) if (ln_last[ln_hash(ks->o[i])] > sn->lanes) return 1;
+    if (ks->mask) for (unsigned h = 0; h < 256; h++) if ((ks->mask >> (h >> 2) & 1) && ln_last[h] > sn->lanes) return 1;    /* kpoll_bit is ln_hash's upper six bits */
+    return 0;
+}
+/* `at`: the wait ends then (clock_ns, 0 = no limit); ms is the same for the core, whose own look comes with the tick */
+static int ksnap_wait(const struct ksnap *sn, uint32_t ms, uint64_t at, const struct kpset *ks)
+{
+    struct due d;
+    if (kicks_n != sn->kicks) { kpw_early++; return 0; }
+    if (ks->mask == ~0ull) {                            /* any change: the main loop tells of the lanes' (ln_kq), and one it told of too early is seen soon */
+        if (ln_seq != sn->lanes && (!ms || ms > KPOLL_SLOW_MS)) ms = KPOLL_SLOW_MS;
+        if (at) due_add(&d, &kq, at);
+        int r = proc_block(&kq, ms);
+        if (at) due_del(&d);
+        return r == -EINTR ? -EINTR : r == -ETIMEDOUT ? -ETIMEDOUT : 0;
+    }
     struct kpw w;
     memset(&w, 0, sizeof w);
     w.set = ks;
-    w.next = kpw_head;
-    kpw_head = &w;
+    ln_get();                                           /* a lane looks at the list, then changes the object */
+    int early = ksnap_moved(sn, ks);
+    if (!early) { w.next = kpw_head; kpw_head = &w; }
+    ln_put();
+    if (early) { kpw_early++; task_yield(); return 0; }  /* a file that never rests: the others get their turn in between */
+    if (at) due_add(&d, &w.q, at);
     int r = proc_block(&w.q, ms);
+    if (at) due_del(&d);
+    ln_get();
     for (struct kpw **p = &kpw_head; *p; p = &(*p)->next)
         if (*p == &w) { *p = w.next; break; }
+    ln_put();
     if (w.hit) kpw_hit++; else if (r != -ETIMEDOUT) kpw_other++;
     return r == -EINTR ? -EINTR : r == -ETIMEDOUT ? -ETIMEDOUT : 0;
 }
@@ -105,26 +139,22 @@ int ux_wait_interrupted(struct uthread *t)
     return pend || ux_should_stop();
 }
 
-/* wait for a kick after gen, at most until deadline_ms (0 = none); slow: a
+/* wait for a change after sn, at most until deadline (clock_ns, 0 = none); slow: a
  * watched fd cannot kick.  0 go on, -EINTR */
-int ux_poll_sleep_set(struct uthread *t, uint32_t gen, uint64_t deadline_ms, int slow, const struct kpset *ks)
+static int ksnap_sleep(struct uthread *t, const struct ksnap *sn, uint64_t deadline, int slow, const struct kpset *ks)
 {
     uint32_t ms = 0;
-    if (deadline_ms) {
-        uint64_t now = clock_ms();
-        if (now >= deadline_ms) return 0;
-        uint64_t left = deadline_ms - now;
+    if (deadline) {
+        uint64_t now = clock_ns();
+        if (now >= deadline) return 0;
+        uint64_t left = (deadline - now + 999999) / 1000000;
         ms = left > 3600000 ? 3600000 : (uint32_t)left;
     }
     if (slow && (!ms || ms > KPOLL_SLOW_MS)) ms = KPOLL_SLOW_MS;
-    int r = ks ? kpoll_wait_set(gen, ms, ks) : kpoll_wait(gen, ms);
+    if (sig_for_thread(t)) return -EINTR;               /* it came before the wait began: nobody would wake us for it */
+    int r = ksnap_wait(sn, ms, deadline, ks);
     if (r == -EINTR || ux_wait_interrupted(t)) return -EINTR;
     return 0;
-}
-
-int ux_poll_sleep(struct uthread *t, uint32_t gen, uint64_t deadline_ms, int slow)
-{
-    return ux_poll_sleep_set(t, gen, deadline_ms, slow, 0);
 }
 
 /* a signal mask for the duration of a call (ppoll, pselect6, epoll_pwait):
@@ -347,7 +377,7 @@ static long sys_epoll_ctl(struct uthread *t, int epfd, int op, int fd, uint64_t 
     return r;
 }
 
-static long sys_epoll_wait(struct uthread *t, int epfd, uint64_t uev, int max, int64_t timeout_ms)
+static long sys_epoll_wait(struct uthread *t, int epfd, uint64_t uev, int max, int64_t timeout_ns)
 {
     struct epoll *ep = proc_fd_obj(epfd, &epoll_ops);
     if (!ep) return proc_fd_kind(epfd) ? -EINVAL : -EBADF;
@@ -355,18 +385,19 @@ static long sys_epoll_wait(struct uthread *t, int epfd, uint64_t uev, int max, i
     int cap = max > 256 ? 256 : max;
     uint8_t *k = kmalloc((size_t)cap * 12);
     if (!k) return -ENOMEM;
-    uint64_t deadline = timeout_ms > 0 ? clock_ms() + (uint64_t)timeout_ms : 0;
+    uint64_t deadline = until(timeout_ns);
     long res;
     for (;;) {
-        uint32_t gen = kpoll_gen();
+        struct ksnap sn;
+        ksnap_take(&sn);
         int slow = 0;
         int n = ep_scan(ep, k, cap, &slow);
         if (n) { res = n; break; }
-        if (timeout_ms == 0 || (deadline && clock_ms() >= deadline)) { res = 0; break; }
+        if (timeout_ns == 0 || (deadline && clock_ns() >= deadline)) { res = 0; break; }
         struct kpset ks = { 0 };                    /* its items (and epoll_ctl on it) */
         kpset_add(&ks, ep);
         for (struct epitem *it = ep->items; it && ks.mask != ~0ull; it = it->next) kpset_add(&ks, proc_pfile_kobj(it->f));
-        if (ux_poll_sleep_set(t, gen, deadline, slow, &ks)) { res = -EINTR; break; }
+        if (ksnap_sleep(t, &sn, deadline, slow, &ks)) { res = -EINTR; break; }
         if (!proc_fd_obj(epfd, &epoll_ops)) { res = -EBADF; break; }
     }
     if (res > 0 && ucopy_out(t->up->mm, uev, k, (size_t)res * 12, 1)) res = -EFAULT;
@@ -391,19 +422,34 @@ static int (*volatile efd_hook)(void *obj);
 void ux_set_efd_hook(int (*fn)(void *obj));
 void ux_set_efd_hook(int (*fn)(void *obj)) { efd_hook = fn; }
 static void efd_changed(struct eventfd *e) { waitq_wake_all(&e->q); kpoll_kick_obj(e); }
+/* takes the count (0: nothing there); ln_lock */
+static uint64_t efd_take(struct eventfd *e)
+{
+    uint64_t v = e->sem && e->count ? 1 : e->count;
+    e->count -= v;
+    if (v) e->seq_out++;
+    return v;
+}
 static ssize_t efd_read(void *o, void *buf, size_t n, int ff)
 {
     struct eventfd *e = o;
     if (n < 8) return -EINVAL;
-    while (!e->count) {
-        if (ff & O_NONBLOCK) return -EAGAIN;
-        int r = proc_block(&e->q, 0);
-        if (r == -EINTR || r == -EAGAIN) return r;
+    struct lnw w;
+    uint64_t v;
+    int r = 0;
+    lnw_add(&w, e);
+    for (;;) {
+        ln_get();
+        v = efd_take(e);
+        ln_put();
+        if (v) break;
+        if (ff & O_NONBLOCK) { r = -EAGAIN; break; }
+        r = ux_wait(&e->q, 0);
+        if (r == -EINTR || r == -EAGAIN) break;
     }
-    uint64_t v = e->sem ? 1 : e->count;
-    e->count -= v;
+    lnw_del(&w);
+    if (!v) return r;
     memcpy(buf, &v, 8);
-    e->seq_out++;
     efd_changed(e);
     return 8;
 }
@@ -414,15 +460,23 @@ static ssize_t efd_write(void *o, const void *buf, size_t n, int ff)
     uint64_t v;
     memcpy(&v, buf, 8);
     if (v == 0xffffffffffffffffull) return -EINVAL;
-    while (EFD_MAX - e->count < v) {
-        if (ff & O_NONBLOCK) return -EAGAIN;
-        int r = proc_block(&e->q, 0);
-        if (r == -EINTR || r == -EAGAIN) return r;
-    }
     int (*hook)(void *) = efd_hook;
-    if (hook && v && hook(e)) return 8;
-    e->count += v;
-    if (v) e->seq_in++;
+    if (hook && v && EFD_MAX - e->count >= v && hook(e)) return 8;
+    struct lnw w;
+    int r = 0, ok;
+    lnw_add(&w, e);
+    for (;;) {
+        ln_get();
+        ok = EFD_MAX - e->count >= v;
+        if (ok) { e->count += v; if (v) e->seq_in++; }
+        ln_put();
+        if (ok) break;
+        if (ff & O_NONBLOCK) { r = -EAGAIN; break; }
+        r = ux_wait(&e->q, 0);
+        if (r == -EINTR || r == -EAGAIN) break;
+    }
+    lnw_del(&w);
+    if (!ok) return r;
     efd_changed(e);
     return 8;
 }
@@ -432,7 +486,7 @@ static int efd_poll(void *o)
     return (e->count ? KP_IN | KP_RDNORM : 0) | (e->count < EFD_MAX ? KP_OUT | KP_WRNORM : 0);
 }
 static uint32_t efd_seq(void *o, int out) { struct eventfd *e = o; return out ? e->seq_out : e->seq_in; }
-static void efd_release(void *o) { kmfree(o); }
+static void efd_release(void *o) { ln_drop_obj(o); kmfree(o); }
 const struct kobj_ops eventfd_ops = {
     .name = "anon_inode:[eventfd]", .kind = KO_EVENTFD,
     .read = efd_read, .write = efd_write, .poll = efd_poll, .release = efd_release, .seq = efd_seq,
@@ -468,7 +522,7 @@ static ssize_t ino_read(void *o, void *buf, size_t n, int ff)
     if (n < 16) return -EINVAL;
     for (;;) {                                  /* nothing ever arrives: wait until a signal */
         if (ff & O_NONBLOCK) return -EAGAIN;
-        int r = proc_block(&in->q, 0);
+        int r = ux_wait(&in->q, 0);
         if (r == -EINTR || r == -EAGAIN) return r;
     }
 }
@@ -556,7 +610,7 @@ static ssize_t tfd_read(void *o, void *buf, size_t n, int ff)
         tfd_update(tf);
         if (tf->ticks) break;
         if (ff & O_NONBLOCK) return -EAGAIN;
-        int r = proc_block(&tf->q, tfd_slow(tf) ? KPOLL_SLOW_MS : 0);
+        int r = ux_wait(&tf->q, tfd_slow(tf) ? KPOLL_SLOW_MS : 0);
         if (r == -EINTR || r == -EAGAIN) return r;
     }
     memcpy(buf, &tf->ticks, 8);
@@ -742,13 +796,13 @@ static long sys_signalfd(struct uthread *t, int fd, uint64_t umask, uint64_t siz
 }
 
 /* ------------------------------------------------------------ dispatcher */
-static int64_t ts_to_ms(struct uthread *t, uint64_t u)
+static int64_t ts_to_ns(struct uthread *t, uint64_t u)
 {
     if (!u) return -1;
     int64_t v[2];
     if (ucopy_in(t->up->mm, v, u, 16, 1)) return -2;
     if (v[0] < 0 || v[1] < 0 || v[1] >= 1000000000) return -3;
-    return v[0] * 1000 + (v[1] + 999999) / 1000000;
+    return ts_ns(v[0], v[1]);
 }
 
 long ux_sys_event(struct uthread *t, long nr)
@@ -758,18 +812,18 @@ long ux_sys_event(struct uthread *t, long nr)
     case 213: return sys_epoll_create(0, (int)a0);
     case 291: return sys_epoll_create((int)a0, -1);
     case 233: return sys_epoll_ctl(t, (int)a0, (int)a1, (int)a2, a3);
-    case 232: return sys_epoll_wait(t, (int)a0, a1, (int)a2, (int64_t)(int)a3);
+    case 232: return sys_epoll_wait(t, (int)a0, a1, (int)a2, ms_ns((int)a3));
     case 281: {
         int r = ux_temp_sigmask(t, a4, a5);
         if (r) return r;
-        return sys_epoll_wait(t, (int)a0, a1, (int)a2, (int64_t)(int)a3); }
+        return sys_epoll_wait(t, (int)a0, a1, (int)a2, ms_ns((int)a3)); }
     case 441: {
-        int64_t ms = ts_to_ms(t, a3);
-        if (ms == -2) return -EFAULT;
-        if (ms == -3) return -EINVAL;
+        int64_t ns = ts_to_ns(t, a3);
+        if (ns == -2) return -EFAULT;
+        if (ns == -3) return -EINVAL;
         int r = ux_temp_sigmask(t, a4, a5);
         if (r) return r;
-        return sys_epoll_wait(t, (int)a0, a1, (int)a2, ms); }
+        return sys_epoll_wait(t, (int)a0, a1, (int)a2, ns); }
     case 284: return sys_eventfd((uint32_t)a0, 0);
     case 290: return sys_eventfd((uint32_t)a0, (int)a1);
     case 283: return sys_timerfd_create((int)a0, (int)a1);

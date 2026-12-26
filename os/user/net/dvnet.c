@@ -262,6 +262,11 @@ static int ifconfig_main(int argc, char **argv)
         if (argc > 4 && !strcmp(argv[3], "netmask") && parse_ip(argv[4], &mask)) { out("ifconfig: bad netmask\n"); return 1; }
         return if_static(argv[1], ip, mask) ? 1 : 0;
     }
+    char why[1024];
+    int wf = dv_open("/proc/netwhy", O_RDONLY, 0);          /* what an interface that does not work waits for */
+    long wn = wf >= 0 ? dv_read(wf, why, sizeof why - 1) : 0;
+    if (wf >= 0) dv_close(wf);
+    why[wn > 0 ? wn : 0] = 0;
     for (int i = 0; if_get(i, &f) == 0; i++) {
         if (argc == 2 && strcmp(argv[1], f.name) && strcmp(argv[1], "-a")) continue;
         int up = f.admin_up, run = up && f.link_up;
@@ -277,6 +282,11 @@ static int ifconfig_main(int argc, char **argv)
         out("        TX errors %lu  dropped 0 overruns 0  carrier 0  collisions 0\n", (unsigned long)f.tx_errors);
         if (f.link_up) out("        link %d Mb/s %s duplex, driver %s (%04x:%04x)\n", f.mbps, f.full_duplex ? "full" : "half",
                            f.driver, f.pci_vendor, f.pci_device);
+        size_t nl = strlen(f.name);
+        for (char *l = why; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+            char *e = strchr(l, '\n');
+            if (!strncmp(l, f.name, nl) && l[nl] == ':' && strncmp(l + nl, ": works", 7)) out("        NOT WORKING%.*s\n", (int)((e ? e : l + strlen(l)) - l - (long)nl), l + nl);
+        }
         out("\n");
     }
     return 0;

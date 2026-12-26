@@ -15,12 +15,17 @@
  * write here reads the sector and changes only +32..+127, then reads the
  * whole sector back.  A network or MEMDISK start, an older drive (partition 1
  * inside the boot area) and a drive whose stage 2 has no "DVSLOTS1" are
- * refused with a reason; nothing is written. */
+ * refused with a reason; nothing is written.
+ *
+ * on a drive shared with other systems all this is in our boot partition (bootarea.h, bootdev.h): boot_dev
+ * gives that partition as the device, and every sector number counts from its start. */
 #include <stdint.h>
 #include "bootslot.h"
 #include "handover.h"   /* handover_active */
 #include "blk.h"
 #include "bootinfo.h"
+#include "bootdev.h"
+#include "bootextra.h"
 #include "klib.h"
 #include "debug.h"
 #include "task.h"
@@ -78,12 +83,15 @@ int bootslot_running(void)
     return run_slot;
 }
 
-static blk_dev *boot_disk(void)
+/* the device with the boot area: the drive we started from, or our boot partition on a shared one; 0 and why */
+static blk_dev *boot_dev(char *why, size_t cap)
 {
+    if (area_info()) return boot_part(why, cap);
     for (int i = 0; i < blk_count(); i++) {
         blk_dev *b = blk_get(i);
         if ((b->flags & BLK_BOOT) && !b->parent) return b;
     }
+    ksnprintf(why, cap, "this system was not started from an installed disk");
     return 0;
 }
 
@@ -91,7 +99,8 @@ static blk_dev *boot_disk(void)
  * its MBR disk signature; else -errno and why */
 static int usable(blk_dev **out, uint32_t *sig, char *why, size_t cap)
 {
-    blk_dev *d = boot_disk();
+    blk_dev *d = boot_dev(why, cap);
+    if (!d && area_info()) return -ENODEV;
     if (!blk_booted_from_disk() || !d || d->bus == BLK_BUS_RAM) {
         ksnprintf(why, cap, "this system did not start from an installed drive (a network or MEMDISK start)");
         return -ENODEV;
@@ -107,12 +116,12 @@ static int usable(blk_dev **out, uint32_t *sig, char *why, size_t cap)
         ksnprintf(why, cap, "reading the MBR of /dev/%s: %s", d->name, kstrerror(rc));
         goto out;
     }
-    if (get_le16(s + 510) != 0xAA55 || !s[446 + 4]) {
+    if (!d->parent && (get_le16(s + 510) != 0xAA55 || !s[446 + 4])) {
         ksnprintf(why, cap, "/dev/%s has no partition table", d->name);
         rc = -EINVAL;
         goto out;
     }
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 4 && !d->parent; i++) {        /* our boot partition: boot_part has looked at it */
         const uint8_t *e = s + 446 + 16 * i;
         if (e[4] && get_le32(e + 8) < BOOTSLOT_PART_MIN) {
             ksnprintf(why, cap, "/dev/%s has no layout-2 boot area (partition %d starts at LBA %u)", d->name,
@@ -189,6 +198,9 @@ static uint32_t image_sectors(const uint8_t *h)
     if (end <= KADDR || end - KADDR > BOOTSLOT_MAX_SECTORS * 512u) return 0;
     return (end - KADDR + 511) / 512;
 }
+
+/* the bytes of a kernel.bin with the layout-2 header (checked before) */
+static uint32_t image_bytes(const uint8_t *im) { return get_le32(im + 8) - KADDR; }
 
 /* the block a drive without one stands for: slot A (LBA 17) active, alone */
 static int default_block(blk_dev *d, uint8_t *s, struct bootslot_block *b)
@@ -303,6 +315,73 @@ static uint32_t fnv32(const uint8_t *p, size_t n)
     return h;
 }
 
+/* ---- nvme.ko beside the kernel (bootextra.h): on an NVMe drive only */
+int bootslot_wants_extra(blk_dev *d) { return d && (d->parent ? d->parent : d)->bus == BLK_BUS_NVME; }
+
+/* A release from before the start from an NVMe drive has the same KABI, but its nvme.ko opens no drive for writing and its core finds no root there: it must
+ * not get into a slot of such a drive (an old release on a feed, going back to one).  What tells them apart is a message that each of the two has had since
+ * then (bootextra.h). */
+static int holds(const uint8_t *p, size_t n, const char *s)
+{
+    size_t l = strlen(s);
+    for (size_t i = 0; i + l <= n; i++) if (p[i] == (uint8_t)s[0] && !memcmp(p + i, s, l)) return 1;
+    return 0;
+}
+
+static const char *extra_bad(const uint8_t *im, size_t len, const uint8_t *ko, size_t n)
+{
+    char abi[17];
+    size_t i = 0;
+    if (!ko || n < 4096 || n > BOOTX_MAX || memcmp(ko, "\177ELF", 4)) return "it is not an add-on, or too big";
+    if (!bootx_kabi(im, len, abi)) return "the kernel does not say which add-ons are its own";
+    while (i + 16 <= n && memcmp(ko + i, abi, 16)) i++;
+    if (i + 16 > n) return "it was built for another kernel";
+    if (len + n + 8192 > BOOTX_AT * 512u) return "the kernel is too big to have it beside it";
+    if (!holds(ko, n, KNOWS_KO) || !holds(im, len, KNOWS_IM)) return "this release is from before DeviOS could start from an NVMe drive";
+    return 0;
+}
+
+int bootslot_put_extra(blk_dev *d, int slot, const uint8_t *im, size_t len, const uint8_t *ko, size_t n, char *why, size_t cap)
+{
+    const char *bad = extra_bad(im, len, ko, n);
+    if (bad) { ksnprintf(why, cap, "nvme.ko for the kernel's slot: %s", bad); return -EINVAL; }
+    struct bootx *x = kzalloc(sizeof *x);
+    int rc = x ? 0 : -ENOMEM;
+    if (!rc) {
+        memcpy(x->magic, BOOTX_MAGIC, 8);
+        strlcpy(x->name, "nvme", sizeof x->name);
+        x->len = (uint32_t)n;
+        x->crc = bootx_crc(0, ko, n);
+        x->kernel_len = image_bytes(im);
+        x->kernel_crc = bootx_crc(0, im, x->kernel_len);
+        x->check = 0u - bootx_sum(x);
+        rc = write_image(d, slot_lba((uint32_t)slot) + BOOTX_AT + 1, ko, n);
+        if (!rc) rc = write_image(d, slot_lba((uint32_t)slot) + BOOTX_AT, (const uint8_t *)x, sizeof *x);
+    }
+    kmfree(x);
+    if (rc) ksnprintf(why, cap, "writing nvme.ko beside the kernel in slot %c: %s", slot_ch((uint32_t)slot), kstrerror(rc));
+    else klog(KLOG_NOTICE, "bootslot: nvme.ko (%u KB) is beside the kernel in slot %c", (unsigned)(n / 1024), slot_ch((uint32_t)slot));
+    return rc;
+}
+
+/* the installed nvme.ko that belongs to the kernel im */
+static int extra_read(const uint8_t *im, size_t len, void **ko, size_t *n, char *why, size_t cap)
+{
+    char abi[17], p[64];
+    int rc = -EINVAL;
+    *ko = 0;
+    if (bootx_kabi(im, len, abi)) {
+        ksnprintf(p, sizeof p, "/lib/modules/%s/nvme.ko", abi);
+        rc = vfs_read_all(p, ko, n, BOOTX_MAX);
+    }
+    const char *bad = rc ? "it cannot be read" : extra_bad(im, len, *ko, *n);
+    if (!bad) return 0;
+    ksnprintf(why, cap, "this drive starts with nvme.ko beside the kernel, and the new one is not usable: %s", bad);
+    kmfree(*ko);
+    *ko = 0;
+    return rc ? rc : -EINVAL;
+}
+
 int bootslot_write_core_id(const void *image, size_t len, const char *build, char *why, size_t cap)
 {
     const uint8_t *im = (const uint8_t *)image;
@@ -311,6 +390,8 @@ int bootslot_write_core_id(const void *image, size_t len, const char *build, cha
     struct bootslot_block b;
     char id[17];
     uint8_t *s = 0;
+    void *ko = 0;
+    size_t kn = 0;
     int rc;
     if (!im || len < 16 || memcmp(im + 4, "DVKL", 4)) {
         ksnprintf(why, cap, "not a kernel image with the layout-2 header (\"DVKL\" at byte 4)");
@@ -331,6 +412,7 @@ int bootslot_write_core_id(const void *image, size_t len, const char *build, cha
         goto refused;
     }
     if ((rc = usable(&d, &sig, why, cap))) goto out;
+    if (bootslot_wants_extra(d) && (rc = extra_read(im, len, &ko, &kn, why, cap))) goto out;       /* before anything is written */
     if (!(s = kmalloc(512))) { rc = -ENOMEM; goto io; }
     if ((rc = read_block(d, sig, s, &b)) < 0) goto io;
     target = 1 - b.active;
@@ -346,6 +428,7 @@ int bootslot_write_core_id(const void *image, size_t len, const char *build, cha
     if ((rc = put_sector(d, s))) goto io;
     /* 2. the image, read back */
     if ((rc = write_image(d, slot_lba(target), im, len))) goto io;
+    if (ko && (rc = bootslot_put_extra(d, (int)target, im, len, ko, kn, why, cap))) goto out;
     /* 3. armed (the sector again: netonce may have written its block meanwhile) */
     if ((rc = blk_read(d, BOOTSLOT_CTL_LBA, 1, s))) goto io;
     if (!parse(s, sig, &b)) { rc = -EIO; goto io; }
@@ -361,6 +444,7 @@ io:
     if (rc) ksnprintf(why, cap, "writing slot %c of /dev/%s: %s", slot_ch(target), d->name, kstrerror(rc));
 out:
     kmfree(s);
+    kmfree(ko);
     unlock();
     if (!rc) {
         klog(KLOG_NOTICE, "bootslot: wrote slot %c (LBA %u, %u sectors, build %s); armed: the next start tries it "
@@ -413,6 +497,14 @@ int bootslot_check_armed(const void *image, size_t len, char *why, size_t cap)
         }
     }
     if (rc && rc != -EIO) ksnprintf(why, cap, "reading slot %c: %s", slot_ch(b.try_slot), kstrerror(rc));
+    if (!rc && bootslot_wants_extra(d)) {               /* and nvme.ko beside it is this kernel's */
+        const struct bootx *x = (const struct bootx *)v;
+        if ((rc = blk_read(d, slot_lba(b.try_slot) + BOOTX_AT, 1, v)) || memcmp(x->magic, BOOTX_MAGIC, 8) || bootx_sum(x) ||
+            x->kernel_len != image_bytes(image) || x->kernel_crc != bootx_crc(0, image, x->kernel_len)) {
+            ksnprintf(why, cap, "slot %c has no nvme.ko for the new core", slot_ch(b.try_slot));
+            rc = -EIO;
+        }
+    }
     kmfree(v);
     kmfree(t);
 out:
@@ -667,7 +759,8 @@ static const char *bid(const struct bootslot_block *b, uint32_t i)
 }
 
 /* "this SLOT try|plain|confirmed|none", then "why TEXT" when the drive has no slots, else "block valid|none ACTIVE TRY
- * STATE GENERATION" and "slot A|B LBA SECTORS BUILD" for both */
+ * STATE GENERATION" and "slot A|B LBA SECTORS BUILD" for both; on a shared drive "area /dev/PART",
+ * on an NVMe drive "extra nvme" */
 static void bs_text(struct ptext *t)
 {
     struct bootslot_block b;
@@ -680,6 +773,9 @@ static void bs_text(struct ptext *t)
     ptext_printf(t, "block %s %c %c %s %u\n", rc ? "valid" : "none", slot_ch(b.active),
                  b.try_slot == BOOTSLOT_NONE ? '-' : slot_ch(b.try_slot), st_name(b.state), b.generation);
     for (uint32_t i = 0; i < 2; i++) ptext_printf(t, "slot %c %u %u %s\n", slot_ch(i), slot_lba(i), b.sectors[i], bid(&b, i));
+    blk_dev *d = area_info() ? boot_dev(why, sizeof why) : 0;
+    if (d) ptext_printf(t, "area /dev/%s\n", d->name);         /* the sectors above count from its start */
+    if (bootslot_wants_extra(d)) ptext_printf(t, "extra nvme\n");      /* each slot has nvme.ko beside its kernel: pkg.c writes a new one there too */
 }
 
 /* "confirm": the answer is "1 SLOT" (confirmed now), "0 SLOT" (it was), or why not.  "spare": what was just written into the other

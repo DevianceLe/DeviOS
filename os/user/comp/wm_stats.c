@@ -41,6 +41,8 @@ void wm_stats_frame(const struct ui_rect *job, int n)
 }
 
 /* compose_rect, right after the wallpaper (any CPU: reads st_px only) */
+int wm_stats_rect(struct ui_rect *r) { *r = st_r; return st_r.w > 0; }
+
 void wm_stats_paint(uint32_t *bb, int stride, const struct ui_rect *r)
 {
     struct ui_rect c;

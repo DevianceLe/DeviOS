@@ -1323,7 +1323,7 @@ static int fence_net_full(void)
 static long fence_connecting(struct usock *s)
 {
     for (int woken = 0; s->conn_task; ) {
-        int r = proc_block(&s->q, 0);
+        int r = ux_wait(&s->q, 0);
         if (r == -EINTR || r == -EAGAIN) return -EINTR;
         if (s->conn_task && ++woken > 15) return -EINTR;
     }
