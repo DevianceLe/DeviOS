@@ -30,7 +30,7 @@ static struct module *net_self;
 /* TCP listen/accept (listening sockets for programs) */
 #define NETP_LISTEN 1
 
-/* the core has ChaCha20-Poly1305 but does not export it: a copy of our own (net_rcinput.c) */
+/* the core has ChaCha20-Poly1305 but does not export it: names of our own */
 #define crypto_chacha20_block net_chacha20_block
 #define crypto_chacha20_xor net_chacha20_xor
 #define crypto_poly1305_init net_poly1305_init

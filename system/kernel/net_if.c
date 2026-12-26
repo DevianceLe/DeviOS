@@ -4,23 +4,7 @@
  * Drivers: e1000.c (Intel, QEMU's default NIC) and net_rtl.c (Realtek, the
  * net_sock.c (UDP, TCP); netd.c talks to dv-netd (ring 3: the DHCP client,
  * the resolver, NTP; user/netd, netctl.h); what the ring-3 network commands
- * use (user/net, /usr/bin/dvnet) in net_linux.c, self-tests in net_test.c.
- *
- * UDP between this machine's port 6667 and the PC's port (6666), little-endian
- * fields, first byte = type.
- *   here -> PC   'H' heartbeat (1 s)      'L' log bytes at an offset
- *                'T' screen tile rows      'P' pointer position
- *   PC -> here   'A' log acked to offset   'Q' resend the log from offset
- *                'V' a viewer is open      'R' resend the whole screen
- *                'M' pointer x, y, button  'K' desktop key code
- *                'I' keys, buttons, wheel (net_rcinput.c; the answer is 'i')
- *                'C' command: "reboot", "poweroff", or "reboot-net" [" rom" |
- *                    " int18"]: start from the network once (netonce.h)
- * The log is reliable (offsets + acks, go-back-N); screen tiles are not.
- * address by DHCP like any machine; the console sends from the lease to the PC named by
- * its card's start (Recovery, the rescue screen and a start that never reaches the
- * With neither it stays off.  Anywhere else it is off, except that
- * off the lease's subnet. */
+ * use (user/net, /usr/bin/dvnet) in net_linux.c, self-tests in net_test.c. */
 #include <stdint.h>
 #include "io.h"
 #include "klib.h"
@@ -43,7 +27,6 @@ struct netp_if netp_ifs[NET_IF_MAX];
 int netp_nifs, netp_tx_off, netp_rc_mode;
 struct netp_if *netp_rc_if;
 
-#define RC_PORT 6667
 
 /* ------------------------------------------------------------ interfaces */
 static void first_attach(struct netp_if *n);
