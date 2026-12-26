@@ -29,6 +29,9 @@ A 64-bit PC (no AVX needed) with 2 GB of memory or more; 4 GB is better. **It ha
 | Graphics | any screen the firmware sets up; Intel Gen9, such as the UHD Graphics 630 ([no tearing, no 3D](docs/intel-driver.md)); Radeon Vega 8 (Raven) with 3D |
 | Sound | Intel HD Audio, tried with Realtek codecs |
 | USB | xHCI: keyboards, mice, touchscreens, sticks, webcams |
+| Temperature | the processor's, on AMD Zen and Intel |
+| Fans | Dell computers whose firmware answers for them, such as the OptiPlex 7060; boards with a Nuvoton NCT6791D, such as some with the B360M chipset (full speed or the board's own) |
+| Switching off | on Intel through the chipset first, because some firmware hangs there, then through the firmware; a computer that is still on after that restarts |
 | Virtual machines | Intel VT-x and AMD-V |
 
 Other computers may start, may lack the network or the sound, or may not start at all.
@@ -101,6 +104,8 @@ DeviOS writes to the drive it was installed on and to USB sticks; on a drive tha
 - **10-gigabit card (Aquantia AQC113):** it holds arriving data back for a moment, so that the processor is not called for every packet. `aqc113.usecs=N` makes that a fixed time at
   10 Gbit/s, 2 to 510 microseconds, as `ethtool -C rx-usecs N` does on Linux. Less answers faster and costs more work. Without it the driver chooses.
 - **Intel graphics:** `touch /etc/devios/intel.off` goes back to the firmware's picture from the next start on.
+- **Fans:** Settings > Power, or `sensors fan auto|quiet|normal|max|manual` in the Terminal. Automatic leaves them to the BIOS until you choose something else. The OptiPlex 7060's BIOS does not
+  take them back after that: there DeviOS runs them by the processor's temperature until the next restart, and Settings says so. `sensors` shows what was found.
 - **No network?** `ifconfig` and Settings > Network say what each card waits for.
 - **Updates:** there is no update server behind DeviOS, so it looks for none. [Your own feed](docs/update-contract.md) needs a key pair and a small web server.
 - **Chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Put its address into

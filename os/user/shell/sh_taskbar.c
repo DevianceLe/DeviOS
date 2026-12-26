@@ -43,7 +43,7 @@ void tb_dirty(void) { dirty = 1; }
 
 /* ------------------------------------------------------------------ sensors and power plan */
 #define SENS_CONF "/etc/devios/sensors.conf"
-static char sens_txt[48], sens_detail[384], sens_fan[12];
+static char sens_txt[48], sens_detail[384], sens_fan[12], sens_man[8], sens_modes[64], sens_lvls[32];
 static int sens_kbd = -1, sens_kbd_max;
 static uint64_t sens_next;
 static struct ui_menu_item sens_items[16];
@@ -75,17 +75,28 @@ static void sens_poll(uint64_t now)
         if (k >= sizeof t) k = sizeof t - 1;
         memcpy(t, s, k);
         t[k] = 0;
-        sens_fan[0] = 0;
+        sens_fan[0] = sens_man[0] = sens_modes[0] = sens_lvls[0] = 0;
         sens_kbd = -1;
         size_t o = 0;
         for (const char *l = e ? e + 1 : ""; *l; ) {
             const char *le = strchr(l, '\n');
             size_t ll = le ? (size_t)(le - l) + 1 : strlen(l);
             if (*l == '@') {
-                if (!strncmp(l, "@fan ", 5)) {
+                if (!strncmp(l, "@fan ", 5)) {         /* "@fan MODE NOW HOT MANUAL-LEVEL" */
                     size_t j = 0;
-                    for (const char *q = l + 5; *q && *q != ' ' && *q != '\n' && j < sizeof sens_fan - 1; q++) sens_fan[j++] = *q;
+                    const char *q = l + 5;
+                    for (; *q && *q != ' ' && *q != '\n' && j < sizeof sens_fan - 1; q++) sens_fan[j++] = *q;
                     sens_fan[j] = 0;
+                    int w = 0;
+                    for (q = l + 5; *q && *q != '\n' && w < 3; q++) if (*q == ' ') w++;
+                    j = 0;
+                    if (w == 3) for (; *q && *q != ' ' && *q != '\n' && j < sizeof sens_man - 1; q++) sens_man[j++] = *q;
+                    sens_man[j] = 0;
+                } else if (!strncmp(l, "@fanmodes ", 10) || !strncmp(l, "@fanlevels ", 11)) {
+                    char *o = l[4] == 'm' ? sens_modes : sens_lvls;
+                    size_t cap = l[4] == 'm' ? sizeof sens_modes : sizeof sens_lvls, j = 0;
+                    for (const char *q = strchr(l, ' ') + 1; *q && *q != '\n' && j < cap - 1; q++) o[j++] = *q;
+                    o[j] = 0;
                 } else if (!strncmp(l, "@kbd ", 5)) {
                     sens_kbd = (int)kstrtol(l + 5, 0, 10);
                     const char *q = strchr(l + 5, ' ');
@@ -167,12 +178,24 @@ static void pp_paint(ui_gc *g, int x, int y, int w, int h)
     }
 }
 
+static const char *const sens_lvl_nm[3] = { "off", "low", "high" };
+
+static int sens_offered(const char *list, const char *w)   /* a word of the module's list; none (an older module): the four modes */
+{
+    if (!list[0]) return strcmp(w, "manual") != 0 && strcmp(w, "off") != 0;
+    size_t n = strlen(w);
+    for (const char *p = list; (p = strstr(p, w)); p += n)
+        if ((p == list || p[-1] == ' ') && (!p[n] || p[n] == ' ')) return 1;
+    return 0;
+}
+
 static void sens_menu_cb(void *arg, int command, int index)
 {
     (void)arg; (void)index;
     static const char *const modes[4] = { "auto", "quiet", "normal", "max" };
     char c[32];
     if (command >= 1 && command <= 4) ksnprintf(c, sizeof c, "fan %s\n", modes[command - 1]);
+    else if (command >= 5 && command <= 7) ksnprintf(c, sizeof c, "fanlvl %s\n", sens_lvl_nm[command - 5]);
     else if (command >= 10 && command < 30) ksnprintf(c, sizeof c, "kbd %d\n", command - 10);
     else return;
     proc_write("/proc/sensors", c);
@@ -183,14 +206,22 @@ static void sens_menu(int x)
 {
     static const char *const modes[4] = { "auto", "quiet", "normal", "max" };
     static const char *const labels[4] = { "Fans: Auto (BIOS)", "Fans: Quiet", "Fans: Normal", "Fans: Max" };
+    static const char *const ml[3] = { "Fans: Manual, off", "Fans: Manual, low", "Fans: Manual, high" };
     static const char *const kl[3][4] = {
         { "Keyboard light: Off", "Keyboard light: On" },
         { "Keyboard light: Off", "Keyboard light: Low", "Keyboard light: High" },
         { "Keyboard light: Off", "Keyboard light: Low", "Keyboard light: Medium", "Keyboard light: High" } };
     int n = 0;
-    if (sens_fan[0])
+    if (sens_fan[0]) {
         for (int i = 0; i < 4; i++)
-            sens_items[n++] = (struct ui_menu_item){ labels[i], 1 + i, 0, 0, !strcmp(sens_fan, modes[i]) ? UI_MI_CHECKED : 0, 0, 0 };
+            if (sens_offered(sens_modes, modes[i]))
+                sens_items[n++] = (struct ui_menu_item){ labels[i], 1 + i, 0, 0, !strcmp(sens_fan, modes[i]) ? UI_MI_CHECKED : 0, 0, 0 };
+        if (sens_offered(sens_modes, "manual"))
+            for (int l = 0; l < 3; l++)
+                if (sens_offered(sens_lvls, sens_lvl_nm[l]))
+                    sens_items[n++] = (struct ui_menu_item){ ml[l], 5 + l, 0, 0,
+                                                             !strcmp(sens_fan, "manual") && !strcmp(sens_man, sens_lvl_nm[l]) ? UI_MI_CHECKED : 0, 0, 0 };
+    }
     if (sens_kbd >= 0) {
         if (n) sens_items[n++] = (struct ui_menu_item){ 0, 0, 0, 0, 0, 0, 0 };
         int mx = sens_kbd_max < 1 ? 1 : sens_kbd_max > 3 ? 3 : sens_kbd_max;

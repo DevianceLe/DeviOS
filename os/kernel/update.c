@@ -72,6 +72,9 @@
 #include "sw_upd.h"            /* what it offers the window */
 #include "sw_eng.h"
 #endif
+#ifndef UPD_TRUST_ONLY
+#include "buildnum.h"          /* point releases: Build 289.1 */
+#endif
 
 int blk_booted_from_disk(void);              /* blk.c (disk_int.h) */
 
@@ -184,6 +187,7 @@ void upd_get_status(struct upd_status *out)
 #ifdef UPD_RING3
 /* this process's st from the kernel's copy (another process ran
  * since: the daemon, devios-update, Software) */
+static int rel_point(void);
 void upd_pull(void)
 {
     struct upd_status k;
@@ -194,6 +198,10 @@ void upd_pull(void)
     st = k;
     st.gen = g;
     st.auto_on = on;
+    if (!upd_pt_there(&st)) {                       /* from a dv-software before point releases: these bytes were its notes */
+        upd_pt_set(&st, 1, st.number > 0 ? rel_point() : 0);
+        upd_pt_set(&st, 2, 0);
+    }
 }
 #endif
 
@@ -556,20 +564,35 @@ static void inst_read(char *id, size_t cap)
     if (!id[0]) strlcpy(id, debug_build_id(), cap);
 }
 
+/* the release file's point= (Build 289.1: the same kernel as 289), 0 without one */
+static int rel_point(void)
+{
+    void *d;
+    size_t n;
+    char v[16] = "";
+    if (vfs_read_all(P_REL, &d, &n, 4096)) return 0;
+    word_val(d, "point", v, sizeof v);
+    kmfree(d);
+    int p = (int)kstrtol(v, 0, 10);
+    return p > 0 && p < 1000000 ? p : 0;
+}
+
 /* ---- every update is a new build: whatever an update changes (a
  * core, a module, an app or only data), the release file names the release
  * just applied, and the running system shows it at once */
 
-/* build= and number= at the top of /etc/devios-release say this release,
- * whatever the feed's copy said (or none); its other lines (release=, core=)
- * are kept */
-static void release_stamp(const char *build, int number)
+/* build=, number= and point= at the top of /etc/devios-release say this
+ * release, whatever the feed's copy said (or none); its other lines
+ * (release=, core=) are kept.  point=N only for a point release (Build
+ * 289.1: the same kernel as 289); an old point= line goes when there is none */
+static void release_stamp(const char *build, int number, int point)
 {
     void *d = 0;
     size_t n = 0;
-    char head[96];
+    char head[112];
     if (!build || !*build) return;
-    int hl = number > 0 ? ksnprintf(head, sizeof head, "build=%s\nnumber=%d\n", build, number)
+    int hl = number > 0 && point > 0 ? ksnprintf(head, sizeof head, "build=%s\nnumber=%d\npoint=%d\n", build, number, point)
+           : number > 0 ? ksnprintf(head, sizeof head, "build=%s\nnumber=%d\n", build, number)
                         : ksnprintf(head, sizeof head, "build=%s\n", build);
     if (vfs_read_all(P_REL, &d, &n, 4096)) { d = 0; n = 0; }
     char *b = kmalloc((size_t)hl + n + 2);
@@ -579,7 +602,7 @@ static void release_stamp(const char *build, int number)
     for (const char *l = d; l && *l; ) {
         const char *x = strchr(l, '\n');
         size_t ll = x ? (size_t)(x - l) + 1 : strlen(l);
-        if (strncmp(l, "build=", 6) && strncmp(l, "number=", 7)) {
+        if (strncmp(l, "build=", 6) && strncmp(l, "number=", 7) && strncmp(l, "point=", 6)) {
             memcpy(b + k, l, ll);
             k += ll;
             if (!x) b[k++] = '\n';
@@ -596,7 +619,7 @@ static void release_stamp(const char *build, int number)
  * release file (debug.c, core; updater.ko finds it by name, so it still
  * loads on a core from before it: that core's label then changes with its
  * core patch or at its next start) */
-static void build_now(const char *build, int number)
+static void build_now(const char *build, int number, int point)
 {
 #ifdef MODULE
     int (*f)(void) = (int (*)(void))(uintptr_t)mod_symbol("debug_build_reload");
@@ -604,18 +627,22 @@ static void build_now(const char *build, int number)
     int (*f)(void) = debug_build_reload;
 #endif
     if (f) f();
-    else if (number > 0) klog(KLOG_NOTICE, "update: now DeviOS Build %d (%s) on the disk; this core shows it after a restart", number, build);
+    else if (number > 0) {
+        char nb[24];
+        klog(KLOG_NOTICE, "update: now DeviOS Build %s (%s) on the disk; this core shows it after a restart", build_num(nb, sizeof nb, number, point), build);
+    }
     else klog(KLOG_NOTICE, "update: now DeviOS build %s on the disk; this core shows it after a restart", build);
 }
 
-/* "Build 101 (b2b2b2b2b2)", or "build b2b2b2b2b2" without a number */
-static const char *blabel(char *out, size_t cap, const char *id, int number)
+/* "Build 101 (b2b2b2b2b2)", "Build 289.1 (b3b3b3b3b3)" for a point release, or "build b2b2b2b2b2" without a number */
+static const char *blabel(char *out, size_t cap, const char *id, int number, int point)
 {
-    if (number > 0) ksnprintf(out, cap, "Build %d (%s)", number, id);
+    char nb[24];
+    if (number > 0) ksnprintf(out, cap, "Build %s (%s)", build_num(nb, sizeof nb, number, point), id);
     else ksnprintf(out, cap, "build %s", id);
     return out;
 }
-const char *upd_blabel(char *out, size_t cap, const char *id, int number) { return blabel(out, cap, id, number); }
+const char *upd_blabel(char *out, size_t cap, const char *id, int number, int point) { return blabel(out, cap, id, number, point); }
 
 /* ======================================================== configuration */
 /* restart=auto (the default) restarts by itself update.restart_s
@@ -1173,6 +1200,13 @@ static int man_parse(struct uman *m, const char *s, size_t n, char *why, size_t 
                 if (jnum(&j, &x)) goto bad;
                 m->number = x < 1000000000 ? (int)x : 0;
             }
+#ifdef UPD_RING3
+            else if (!strcmp(k, "point")) {             /* Build 289.1: the same kernel as 289 */
+                if (jlit(&j, "null")) continue;
+                if (jnum(&j, &x)) goto bad;
+                m->point = x < 1000000 ? (int)x : 0;
+            }
+#endif
             else if (!strcmp(k, "notes")) {
                 if (!jc(&j, '[')) goto bad;
                 if (!jc(&j, ']')) {
@@ -1655,18 +1689,25 @@ static int older_by_number(struct uctx *c)
 {
     void *d = 0;
     size_t n = 0;
-    char nb[16] = "", why[96];
-    int have = 0;
-    if (!vfs_read_all(P_REL, &d, &n, 4096)) { word_val(d, "number", nb, sizeof nb); have = (int)kstrtol(nb, 0, 10); kmfree(d); }
+    char nb[16] = "", pb[16] = "", why[96], x[24], y[24];
+    int have = 0, hp = 0;                    /* point releases: Build 289.1 is newer than 289, older than 290 */
+    if (!vfs_read_all(P_REL, &d, &n, 4096)) {
+        word_val(d, "number", nb, sizeof nb);
+        word_val(d, "point", pb, sizeof pb);
+        have = (int)kstrtol(nb, 0, 10);
+        hp = have > 0 ? (int)kstrtol(pb, 0, 10) : 0;
+        kmfree(d);
+    }
     struct uman *t = have > 0 ? 0 : kzalloc(sizeof *t);
     if (t && !vfs_read_all(D_ENG "/previous/_release/installed.json", &d, &n, MAN_MAX)) {
-        if (!man_parse(t, d, n, why, sizeof why)) have = t->number;
+        if (!man_parse(t, d, n, why, sizeof why)) { have = t->number; hp = t->point; }
         man_free(t);
         kmfree(d);
     }
     kmfree(t);
-    if (have > 0 ? c->m.number >= have : !c->automatic) return 0;
-    if (have > 0) ksnprintf(c->why, sizeof c->why, "older build %s (Build %d) than the installed %s (Build %d)", c->m.build, c->m.number, c->inst, have);
+    if (have > 0 ? build_cmp(c->m.number, c->m.point, have, hp) >= 0 : !c->automatic) return 0;
+    if (have > 0) ksnprintf(c->why, sizeof c->why, "older build %s (Build %s) than the installed %s (Build %s)", c->m.build,
+                            build_num(x, sizeof x, c->m.number, c->m.point), c->inst, build_num(y, sizeof y, have, hp));
     else ksnprintf(c->why, sizeof c->why, "nothing says whether build %s is older than the installed %s", c->m.build, c->inst);
     return fail(c, -ERANGE);
 }
@@ -1728,9 +1769,10 @@ static int do_check(struct uctx *c)
         st.checked = clock_time();
         strlcpy(st.latest, m->build, sizeof st.latest);
         strlcpy(st.latest_built, m->built, sizeof st.latest_built);
-        strlcpy(st.notes, m->notes, sizeof st.notes);
+        strlcpy(st.notes, m->notes, UPD_NOTES_MAX);          /* the bytes after it say the points (buildnum.h) */
         st.nnotes = m->nnotes;
         st.latest_number = m->number;                        /* "Build 101" in the app, 0: the feed has none */
+        upd_pt_set(&st, 2, m->point);                          /* "Build 289.1" */
     }
     st.error[0] = 0;
     int pkgmode = m->pkg_format == 1 && m->npk > 0;         /* a package-aware feed */
@@ -1740,8 +1782,10 @@ static int do_check(struct uctx *c)
         st.bytes = 0;
         if (!st.built[0]) strlcpy(st.built, m->built, sizeof st.built);
         if (!st.number && m->number) st.number = m->number;
+        if (st.number == m->number) upd_pt_set(&st, 1, m->point);     /* this very build: its manifest says its point */
         st.latest_number = m->number;
-        ksnprintf(line, sizeof line, "DeviOS %s is up to date.", blabel(la, sizeof la, c->inst, st.number));
+        upd_pt_set(&st, 2, m->point);
+        ksnprintf(line, sizeof line, "DeviOS %s is up to date.", blabel(la, sizeof la, c->inst, st.number, UPD_POINT(&st)));
         say(c, line);
         stage(st.restart ? UPD_RESTART : UPD_UPTODATE, 100, "Up to date");
         return 0;
@@ -1777,17 +1821,18 @@ static int do_check(struct uctx *c)
     st.nfiles = n;
     st.bytes = bytes;
     st.latest_number = m->number;
+    upd_pt_set(&st, 2, m->point);
     klog(KLOG_NOTICE, "update: available %s files %d fetch %llu", m->build, n, (unsigned long long)bytes);
     if (m->number)
-        klog(KLOG_NOTICE, "update: %s -> %s", blabel(la, sizeof la, c->inst, st.number), blabel(lb, sizeof lb, m->build, m->number));
+        klog(KLOG_NOTICE, "update: %s -> %s", blabel(la, sizeof la, c->inst, st.number, UPD_POINT(&st)), blabel(lb, sizeof lb, m->build, m->number, m->point));
     mb(bytes, rel, sizeof rel);
-    blabel(lb, sizeof lb, m->build, m->number);
+    blabel(lb, sizeof lb, m->build, m->number, m->point);
     lb[0] = 'B';
     ksnprintf(line, sizeof line, "%s (built %s) is available: %d changed files, %s to download.",
               lb, m->built[0] ? m->built : "?", n, rel);
     say(c, line);
     if (m->number) {
-        ksnprintf(line, sizeof line, "  %s -> %s", blabel(la, sizeof la, c->inst, st.number), blabel(lb, sizeof lb, m->build, m->number));
+        ksnprintf(line, sizeof line, "  %s -> %s", blabel(la, sizeof la, c->inst, st.number, UPD_POINT(&st)), blabel(lb, sizeof lb, m->build, m->number, m->point));
         say(c, line);
     }
     for (char *s = m->notes; s && *s; ) {
@@ -2851,11 +2896,12 @@ static int rollback_run(struct uctx *c, int undo)
         ksnprintf(c->why, sizeof c->why, "there is no earlier build to go back to");
         return undo ? -ENOENT : fail(c, -ENOENT);
     }
-    char nb[16] = "";
+    char nb[16] = "", pb[16] = "";
     word_val(d, "to", to, sizeof to);
     word_val(d, "from", from, sizeof from);
     word_val(d, "boot", bf, sizeof bf);
     word_val(d, "number", nb, sizeof nb);
+    word_val(d, "point", pb, sizeof pb);
     kmfree(d);
     int boot = bf[0] != '0';
     if (!undo) {
@@ -2889,6 +2935,7 @@ static int rollback_run(struct uctx *c, int undo)
     strlcpy(st.skip, from, sizeof st.skip);
     strlcpy(st.build, to, sizeof st.build);
     st.number = (int)kstrtol(nb, 0, 10);
+    upd_pt_set(&st, 1, st.number > 0 ? (int)kstrtol(pb, 0, 10) : 0);
     st.built[0] = 0;
     klog(KLOG_NOTICE, "update: rolled back to %s from %s restart %s", to, from, boot ? "yes" : "no");
     if (boot) {
@@ -2896,7 +2943,7 @@ static int rollback_run(struct uctx *c, int undo)
         strlcpy(st.restart_build, to, sizeof st.restart_build);
         applied_ms = clock_ms();
     }
-    if (!boot) build_now(to, st.number);               /* the desktop shows the earlier build again */
+    if (!boot) build_now(to, st.number, UPD_POINT(&st));     /* the desktop shows the earlier build again */
     ksnprintf(line, sizeof line, "Build %s is back%s", to, boot ? "; restart to finish." : ".");
     say(c, line);
     stage(boot ? UPD_RESTART : UPD_UPTODATE, 100, line);
@@ -2921,7 +2968,7 @@ static int do_apply(struct uctx *c)
     copy_file(P_LIST, P_RB "/update-files.txt");
     copy_file(P_INST, P_RB "/installed.json");
     copy_file(P_INSIG, P_RB "/installed.json.sig");
-    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=1\nnumber=%d\n", c->inst, m->build, st.number);
+    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=1\nnumber=%d\npoint=%d\n", c->inst, m->build, st.number, UPD_POINT(&st));
     if (!rc) rc = vfs_write_all(P_RB "/build", line, strlen(line));
     if (rc) ksnprintf(c->why, sizeof c->why, "cannot keep the old files for a rollback (%s)", kstrerror(rc));
     /* programs and data, then the /boot files */
@@ -2969,15 +3016,16 @@ static int do_apply(struct uctx *c)
             else changed++;
             if (r >= 0) cache_drop_last(m, f);
         } else if (!f) {
-            if (m->number) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\n", m->build, m->number);
+            if (m->number && m->point > 0) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\npoint=%d\n", m->build, m->number, m->point);
+            else if (m->number) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\n", m->build, m->number);
             else ksnprintf(line, sizeof line, "build=%s\n", m->build);
             if ((rc = put_file(P_REL, line, strlen(line), &added))) ksnprintf(c->why, sizeof c->why, "cannot write %s", P_REL);
             else changed++;
         }
-        if (!rc) release_stamp(m->build, m->number);       /* every update is a new build */
+        if (!rc) release_stamp(m->build, m->number, m->point);   /* every update is a new build */
     }
     if (!rc && (rc = list_write(m))) ksnprintf(c->why, sizeof c->why, "cannot write the installed list (%s)", kstrerror(rc));
-    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=%d\nnumber=%d\n", c->inst, m->build, boot, st.number);
+    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=%d\nnumber=%d\npoint=%d\n", c->inst, m->build, boot, st.number, UPD_POINT(&st));
     vfs_write_all(P_RB "/build", line, strlen(line));
     vfs_write_all(P_RB "/added", added.p ? added.p : "", added.n);
     kmfree(added.p);
@@ -3002,6 +3050,7 @@ static int do_apply(struct uctx *c)
     strlcpy(st.build, m->build, sizeof st.build);
     strlcpy(st.built, m->built, sizeof st.built);
     st.number = m->number;
+    upd_pt_set(&st, 1, m->point);
     st.nfiles = 0;
     st.bytes = 0;
     if (boot) {
@@ -3009,12 +3058,12 @@ static int do_apply(struct uctx *c)
         strlcpy(st.restart_build, m->build, sizeof st.restart_build);
         applied_ms = clock_ms();
     }
-    blabel(lb, sizeof lb, m->build, m->number);
+    blabel(lb, sizeof lb, m->build, m->number, m->point);
     lb[0] = 'B';
     ksnprintf(line, sizeof line, "%s is installed: %d files changed, %d removed%s%s.", lb, changed, removed,
               kept ? ", your own settings kept" : "", boot ? "; restart to finish (new kernel or boot code)" : "");
     say(c, line);
-    if (!boot) build_now(m->build, m->number);         /* the desktop shows the new build at once */
+    if (!boot) build_now(m->build, m->number, m->point);   /* the desktop shows the new build at once */
     stage(boot ? UPD_RESTART : UPD_UPTODATE, 100, boot ? "Restart to finish" : "Up to date");
     return 0;
 }
@@ -3283,12 +3332,13 @@ static int try_begin(struct uctx *c)
     }
     if (prev >= 2 && c->automatic) {
         char a[48], b[48], msg[240];
-        blabel(a, sizeof a, c->m.build, c->m.number);
-        blabel(b, sizeof b, st.build, st.number);
+        blabel(a, sizeof a, c->m.build, c->m.number, c->m.point);
+        blabel(b, sizeof b, st.build, st.number, UPD_POINT(&st));
         klog(KLOG_ERR, "update: %s took the system down %d times while it was being installed; skipping it and staying "
              "on %s (the next build clears this; devios-update --to %s tries it by hand)", a, prev, b, c->m.build);
-        if (c->m.number > 0) ksnprintf(a, sizeof a, "Build %d", c->m.number); else strlcpy(a, "The new build", sizeof a);
-        if (st.number > 0) ksnprintf(b, sizeof b, "Build %d", st.number); else strlcpy(b, "the build it has", sizeof b);
+        char x[24];
+        if (c->m.number > 0) ksnprintf(a, sizeof a, "Build %s", build_num(x, sizeof x, c->m.number, c->m.point)); else strlcpy(a, "The new build", sizeof a);
+        if (st.number > 0) ksnprintf(b, sizeof b, "Build %s", build_num(x, sizeof x, st.number, UPD_POINT(&st))); else strlcpy(b, "the build it has", sizeof b);
         ksnprintf(msg, sizeof msg, "%s could not be installed: the computer restarted %d times while installing it. "
                   "DeviOS stays on %s and takes the next one.", a, prev, b);
         ui_notify("Software", msg, UI_ICON_WARNING);
@@ -3337,8 +3387,8 @@ static void history_update(struct uctx *c, const char *from, int from_n, uint64_
     int fresh = sw_hist_add(h);
     sw_offer_drop();
     if (fresh && automatic && !h->restart) {
-        char t[64];
-        if (c->m.number > 0) ksnprintf(t, sizeof t, "Updated to Build %d", c->m.number);
+        char t[64], x[24];
+        if (c->m.number > 0) ksnprintf(t, sizeof t, "Updated to Build %s", build_num(x, sizeof x, c->m.number, c->m.point));
         else ksnprintf(t, sizeof t, "Updated to build %s", c->m.build);
         sw_notify(t, st.restart == 2 ? "No restart needed. The new desktop program takes over when no window is open." :
                   "No restart needed. Software, in the Start menu, tells what is new.", UI_ICON_INSTALLER);
@@ -3405,7 +3455,7 @@ static int core_first(struct uctx *c, int *rc)
     if (c->automatic && ((st.skip[0] && !strcmp(st.skip, c->m.build)) || sw_stay_leaves(&c->m))) return 0;   /* it does not go in at all */
     if (st.core_pending) {
         ksnprintf(line, sizeof line, "DeviOS %s waits for a restart; %s goes in after it.",
-                  blabel(a, sizeof a, c->inst, st.number), blabel(b, sizeof b, c->m.build, c->m.number));
+                  blabel(a, sizeof a, c->inst, st.number, UPD_POINT(&st)), blabel(b, sizeof b, c->m.build, c->m.number, c->m.point));
         say(c, line);
         if (strcmp(told, c->m.build)) klog(KLOG_INFO, "update: %s is held back: the core of %s waits for a restart", c->m.build, c->inst);
         strlcpy(told, c->m.build, sizeof told);
@@ -3803,7 +3853,7 @@ static void finish_waiting(int tries)                          /* tries, a secon
         st.restart_build[0] = 0;
         stage(UPD_UPTODATE, 100, "Up to date");
         sw_hist_set_restart(build, 2);
-        build_now(st.build, st.number);
+        build_now(st.build, st.number, UPD_POINT(&st));
         klog(KLOG_NOTICE, "update: finished %s with no restart", build);
     }
     upd_leave();
@@ -3893,12 +3943,12 @@ static void tell_newer(void)                     /* once for each build, also ov
 {
     void *d = 0;
     size_t n = 0;
-    char t[64];
+    char t[64], x[24];
     if (st.state != UPD_AVAILABLE || !st.latest[0] || !strcmp(st.latest, st.build) || !strcmp(st.latest, st.skip) || sw_went_back()) return;
     int told = !vfs_read_all(D_ENG "/told.txt", &d, &n, 64) && n && !strcmp(d, st.latest);
     kmfree(d);
     if (told || vfs_write_all(D_ENG "/told.txt", st.latest, strlen(st.latest))) return;
-    if (st.latest_number > 0) ksnprintf(t, sizeof t, "Build %d is ready", st.latest_number);
+    if (st.latest_number > 0) ksnprintf(t, sizeof t, "Build %s is ready", build_num(x, sizeof x, st.latest_number, UPD_LPOINT(&st)));
     else strlcpy(t, "A new build is ready", sizeof t);
     sw_notify(t, "It waits for you: Software has Update now.", UI_ICON_INSTALLER);
     klog(KLOG_NOTICE, "software: notice %s, automatic updates are off", t);
@@ -4012,13 +4062,13 @@ static void status_print(void)
     char t[40];
     struct clock_tm tm;
     char lb[48];
-    p_printf("Installed:   DeviOS %s%s%s%s\n", blabel(lb, sizeof lb, st.build, st.number), st.built[0] ? ", built " : "",
+    p_printf("Installed:   DeviOS %s%s%s%s\n", blabel(lb, sizeof lb, st.build, st.number, UPD_POINT(&st)), st.built[0] ? ", built " : "",
              st.built, "");
     p_printf("Update feed: %s\n", st.url[0] ? st.url : "(none: url= in /etc/devios/update.conf names one)");
     if (st.checked) {
         clock_localtime(st.checked, &tm);
         clock_strftime(t, sizeof t, "%Y-%m-%d %H:%M", &tm);
-        p_printf("Last check:  %s: newest %s%s\n", t, blabel(lb, sizeof lb, st.latest, st.latest_number),
+        p_printf("Last check:  %s: newest %s%s\n", t, blabel(lb, sizeof lb, st.latest, st.latest_number, UPD_LPOINT(&st)),
                  !strcmp(st.latest, st.build) ? " (installed)" : "");
     } else p_printf("Last check:  none yet\n");
     p_printf("Automatic:   %s\n", st.auto_on ? "on (checks every 2 minutes)" : "off");
@@ -4192,8 +4242,8 @@ int  upd_mkparent(const char *path) { return mkparent(path); }
 int  upd_rm_tree(const char *p) { return rm_tree(p, 0); }
 int  upd_dir_names(const char *dir, char **out) { return dir_names(dir, out); }
 int  upd_copy_file(const char *from, const char *to) { return copy_file(from, to); }
-void upd_release_stamp(const char *build, int number) { release_stamp(build, number); }
-void upd_build_now(const char *build, int number) { build_now(build, number); }
+void upd_release_stamp(const char *build, int number, int point) { release_stamp(build, number, point); }
+void upd_build_now(const char *build, int number, int point) { build_now(build, number, point); }
 int  upd_copy_hashed(const char *from, const char *to, char *hex, uint64_t *size) { return copy_hashed(from, to, hex, size); }
 #ifdef UPD_MODULE
 /* the module loader asks the core's copy (upd_module_trusted), so it reads again too */
@@ -4269,6 +4319,7 @@ static int state_init(void)
     st.installed = installed();
     inst_read(st.build, sizeof st.build);
     st.number = debug_build_number();
+    upd_pt_set(&st, 1, st.number > 0 ? rel_point() : 0);     /* Build 289.1 */
     if (!st.installed)
         st.state = UPD_NETBOOT;   /* netboot media: still bring the updater up */
     void *d;
@@ -4329,7 +4380,7 @@ int upd_ring3_daemon(int argc, char **argv)
     upd_ring3_init();
     klog(KLOG_NOTICE, "update: ready build %s auto %s (updater %s, dv-software pid %d)", st.build,
          st.auto_on ? "on" : "off", UPD_VERSION, dv_getpid());
-    if (st.number) klog(KLOG_NOTICE, "update: installed is DeviOS Build %d", st.number);
+    if (st.number) { char x[24]; klog(KLOG_NOTICE, "update: installed is DeviOS Build %s", build_num(x, sizeof x, st.number, UPD_POINT(&st))); }
     sw_req(DVU_CHECKIN, UPD_VERSION, sizeof UPD_VERSION, 0, 0);
     pkg_now_clear();                          /* a run the last shutdown ended */
     bump();
@@ -4374,7 +4425,7 @@ void update_init(void)
     state_init();                           /* returns 1 even on netboot media now */
     input_add_filter(idle_filter, 0);
     klog(KLOG_NOTICE, "update: ready build %s auto %s (updater %s)", st.build, st.auto_on ? "on" : "off", UPD_VERSION);
-    if (st.number) klog(KLOG_NOTICE, "update: installed is DeviOS Build %d", st.number);
+    if (st.number) { char x[24]; klog(KLOG_NOTICE, "update: installed is DeviOS Build %s", build_num(x, sizeof x, st.number, UPD_POINT(&st))); }
     if (!auto_spawned) { auto_spawned = 1; task_spawn("update-auto", auto_task, 0, 64 * 1024); }
 }
 #endif

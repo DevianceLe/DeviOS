@@ -1019,8 +1019,12 @@ void sw_when_in(int64_t t, char *out, size_t cap)
 }
 const char *sw_bname(char *out, size_t cap, const char *id, int number)
 {
-    (void)id;                                                   /* its name in the files is not for the screen */
-    if (number > 0) ksnprintf(out, cap, "Build %d", number);
+    char x[24];                                                 /* its name in the files is not for the screen; it says the point: */
+    int point = 0;                                              /* the status knows the installed build's and the newest one's */
+    if (number > 0 && id && id[0])
+        point = !strcmp(id, sw_st.build) && number == sw_st.number ? UPD_POINT(&sw_st)
+              : !strcmp(id, sw_st.latest) && number == sw_st.latest_number ? UPD_LPOINT(&sw_st) : 0;
+    if (number > 0) ksnprintf(out, cap, "Build %s", build_num(x, sizeof x, number, point));
     else strlcpy(out, "a build without a number", cap);
     return out;
 }

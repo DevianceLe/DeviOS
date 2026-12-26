@@ -7,6 +7,7 @@
 #include "debug.h"
 #include "clock.h"
 #include "dvsys.h"
+#include "buildnum.h"                   /* Build 289.1 */
 
 struct module;
 void clock_reload(void);
@@ -97,7 +98,8 @@ int proc_prog_count(void)
 const char *debug_build_label(void)
 {
     static char b[64];
-    if (debug_build_number() > 0) ksnprintf(b, sizeof b, "DeviOS Build %d", debug_build_number());
+    char x[24];
+    if (debug_build_number() > 0) ksnprintf(b, sizeof b, "DeviOS Build %s", build_num(x, sizeof x, debug_build_number(), debug_build_point()));
     else ksnprintf(b, sizeof b, "DeviOS build %s", debug_build_id());
     return b;
 }

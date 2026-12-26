@@ -120,6 +120,17 @@ void rec_installed(char *id, size_t cap, int *number)
     kmfree(d);
 }
 
+int rec_installed_point(void)
+{
+    void *d = 0;
+    size_t n = 0;
+    char v[16] = "";
+    if (vfs_read_all(P_REL, &d, &n, 4096) || !d) return 0;
+    int p = word(d, "number", v, sizeof v) && word(d, "point", v, sizeof v) ? (int)kstrtol(v, 0, 10) : 0;
+    kmfree(d);
+    return p > 0 && p < 1000000 ? p : 0;
+}
+
 /* a signed manifest from the disk into c->m: 0, or -errno and c->why */
 static int man_signed(struct uctx *c, const char *mp)
 {
@@ -182,6 +193,7 @@ void rec_back_info(struct rec_back *b)
     struct uctx *c = upd_ctx_new(-1);
     if (c && b->can && !man_signed(c, D_REL "/installed.json") && !strcmp(c->m.build, b->id)) {
         b->number = c->m.number;
+        b->point = c->m.point;
         strlcpy(b->built, c->m.built, sizeof b->built);
     }
     if (c) upd_ctx_free(c);

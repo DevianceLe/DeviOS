@@ -18,6 +18,7 @@ struct rec_back {
     char id[32];
     int  number;              /* DeviOS Build N, 0: not known */
     char built[24];
+    int  point;               /* Build N.point (the same kernel as N), 0: none */
 };
 #define REC_BROKEN_MAX 200
 struct rec_check {
@@ -34,6 +35,7 @@ struct rec_check {
 
 /* rec_pkg.c */
 void rec_installed(char *id, size_t cap, int *number);
+int  rec_installed_point(void);                                      /* the release file's point=, 0: none */
 void rec_back_info(struct rec_back *b);
 int  rec_go_back(rec_prog p, char *why, size_t cap);
 int  rec_check_run(struct rec_check *r, rec_prog p);                 /* 0, or -errno (r->why) */

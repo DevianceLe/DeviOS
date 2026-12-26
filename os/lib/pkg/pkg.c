@@ -52,6 +52,7 @@
 #include "bootslot.h"
 #include "bootmods.h"         /* an update of the core's boot modules only */
 #include "update_progress.h"   /* the update notification's progress */
+#include "buildnum.h"          /* point releases: Build 289.1 */
 #ifdef UPD_RING3
 #include "sw_ring3.h"          /* dv-software, the updater in ring 3 */
 #include "sw_eng.h"            /* going back, the journal (sw_back.c) */
@@ -1560,7 +1561,7 @@ int pkg_check(struct uctx *c)
         if (p->adopt || p->npchg || p->nghost) adopt_write(c);   /* the database (migration from r4, or manifests only) */
         st->nfiles = 0;
         st->bytes = 0;
-        ksnprintf(line, sizeof line, "DeviOS %s is up to date.", upd_blabel(bl, sizeof bl, c->inst, st->number));
+        ksnprintf(line, sizeof line, "DeviOS %s is up to date.", upd_blabel(bl, sizeof bl, c->inst, st->number, UPD_POINT(st)));
         upd_say(c, line);
         upd_stage(st->restart || st->core_pending ? UPD_RESTART : UPD_UPTODATE, 100, "Up to date");
 #ifdef UPD_RING3
@@ -1581,7 +1582,7 @@ int pkg_check(struct uctx *c)
     klog(KLOG_NOTICE, "update: available %s files %d fetch %llu", c->m.build, p->nfchg, (unsigned long long)p->bytes);
     upd_mb(p->bytes, b, sizeof b);
     ksnprintf(line, sizeof line, "DeviOS %s (built %s) is available: %d package%s change, %d files, %s to download.",
-              upd_blabel(bl, sizeof bl, c->m.build, c->m.number), c->m.built[0] ? c->m.built : "?", p->npchg + p->nprm,
+              upd_blabel(bl, sizeof bl, c->m.build, c->m.number, c->m.point), c->m.built[0] ? c->m.built : "?", p->npchg + p->nprm,
               p->npchg + p->nprm == 1 ? "" : "s", p->nfchg, b);
     upd_say(c, line);
     plan_lines(c);
@@ -2314,16 +2315,20 @@ void pkg_leave_out(struct uctx *c)
 }
 #endif
 
-/* the release file's number= (DeviOS Build N), 0 when it has none */
-static int rel_number(void)
+/* the release file's number= (DeviOS Build N), 0 when it has none; *point its point=, 0 without one */
+static int rel_number_point(int *point)
 {
     void *d;
     size_t n;
-    int k = 0;
+    int k = 0, p = 0;
+    *point = 0;
     if (vfs_read_all(P_REL, &d, &n, 4096)) return 0;
     char *s = strstr(d, "number=");
     if (s && (s == (char *)d || s[-1] == '\n')) k = (int)kstrtol(s + 7, 0, 10);
+    s = strstr(d, "\npoint=");
+    if (s) p = (int)kstrtol(s + 7, 0, 10);
     kmfree(d);
+    if (k > 0 && p > 0 && p < 1000000) *point = p;
     return k > 0 ? k : 0;
 }
 
@@ -3388,12 +3393,13 @@ static int apply_all(struct uctx *c)
             prev_begin(p, "_files", 0);
             if (put_one(c, "_files", f, &kept) >= 0) { f->chg = F_DONE; changed++; }
         } else if (!f) {
-            if (c->m.number > 0) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\n", c->m.build, c->m.number);
+            if (c->m.number > 0 && c->m.point > 0) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\npoint=%d\n", c->m.build, c->m.number, c->m.point);
+            else if (c->m.number > 0) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\n", c->m.build, c->m.number);
             else ksnprintf(line, sizeof line, "build=%s\n", c->m.build);
             if (vfs_write_all(P_REL, line, strlen(line))) klog(KLOG_ERR, "pkg: the release file could not be written");
         }
         release_lines(c);
-        upd_release_stamp(c->m.build, c->m.number);      /* every update is a new build, even a small one */
+        upd_release_stamp(c->m.build, c->m.number, c->m.point);   /* every update is a new build, even a small one */
     }
 #ifdef UPD_RING3
     if (journal) vfs_sync();                 /* first the files, then the lists that name them */
@@ -3496,12 +3502,13 @@ static int apply_all(struct uctx *c)
         strlcpy(st->build, c->m.build, sizeof st->build);
         strlcpy(st->built, c->m.built, sizeof st->built);
         st->number = c->m.number;                     /* DeviOS Build N (the feed's "number") */
+        upd_pt_set(st, 1, c->m.point);                       /* Build N.point (the feed's "point"), 0: none */
         st->release = c->m.release;
         klog(KLOG_NOTICE, "update: applied %s changed %d removed %d restart %s", c->m.build, changed, removed,
              pending || st->restart == 1 ? "pending" : "no");
         if (st->restart == 2) klog(KLOG_NOTICE, "update: only the desktop program still runs in its old version; it is replaced when no window is open");
         ksnprintf(line, sizeof line, "DeviOS %s is installed: %d package%s changed, %d files, %d removed%s%s%s.",
-                  upd_blabel(bl, sizeof bl, c->m.build, c->m.number), p->nchanged + p->nprm, p->nchanged + p->nprm == 1 ? "" : "s",
+                  upd_blabel(bl, sizeof bl, c->m.build, c->m.number, c->m.point), p->nchanged + p->nprm, p->nchanged + p->nprm == 1 ? "" : "s",
                   changed, removed, kept ? ", your own settings kept" : "", p->nfailed ? ", some packages failed (see pkg list)" : "",
                   pending ? "; restart to finish (a new core)" : bootmods ? "; its new boot drivers load at the next restart" : "");
         upd_say(c, line);
@@ -3512,7 +3519,7 @@ static int apply_all(struct uctx *c)
             upd_rm_tree(P_CACHE);
         }
 #endif
-        if (!pending && st->restart != 1) upd_build_now(c->m.build, c->m.number);   /* the desktop shows it at once */
+        if (!pending && st->restart != 1) upd_build_now(c->m.build, c->m.number, c->m.point);   /* the desktop shows it at once */
     }
     upd_stage(st->restart || st->core_pending ? UPD_RESTART : UPD_UPTODATE, 100,
               st->restart == 1 || st->core_pending ? "Restart to finish" :
@@ -3703,7 +3710,9 @@ static int back_all(struct uctx *c)
     strlcpy(st->skip, fwd ? "" : from, sizeof st->skip);
     strlcpy(st->build, to, sizeof st->build);
     st->built[0] = 0;
-    st->number = rel_number();                          /* the restored release file's number= */
+    int pt;
+    st->number = rel_number_point(&pt);                 /* the restored release file's number= and point= */
+    upd_pt_set(st, 1, pt);
     struct db fresh;
     db_load(&fresh);
     for (int j = 0; j < fresh.s.nhidden; j++) ui_app_set_hidden(fresh.s.hidden[j], 1);
@@ -3713,7 +3722,7 @@ static int back_all(struct uctx *c)
     apps_changed();
     if (kernel) { st->core_pending = 1; strlcpy(st->restart_build, to, sizeof st->restart_build); }
     else st->core_pending = 0;
-    if (!kernel) upd_build_now(to, st->number);        /* the desktop shows the earlier build again */
+    if (!kernel) upd_build_now(to, st->number, UPD_POINT(st));        /* the desktop shows the earlier build again */
     klog(KLOG_NOTICE, "update: rolled back to %s from %s restart %s", to, from, kernel ? "pending" : "no");
 #ifdef UPD_RING3
     {   /* nothing of the newer build waits any more */

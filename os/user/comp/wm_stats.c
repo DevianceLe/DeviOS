@@ -13,6 +13,7 @@
  * level: wm.c compose_rect lays it over the wallpaper before any layer.
  *
  * Every 30 s it logs where the frames' time went ("wm: perf ..."). */
+#include "buildnum.h"
 #include "ui.h"
 #include "ui_priv.h"
 #include "klib.h"
@@ -94,6 +95,7 @@ static void wm_stats_lines(const char *lines, int n)
 /* ------------------------------------------------------------ sampling */
 #define ST_CPUS 64
 static long st_num = -1;              /* the build number, -1 unknown */
+static long st_pt;                    /* its point release: Build 289.3 (0: none) */
 static char st_id[16];                /* build=<id> when there is no number */
 static uint64_t st_next_ms, st_rel_ms, st_conf_ms, st_last_us, st_rx, st_tx;
 static uint64_t st_busy[ST_CPUS];     /* each CPU's busy time (/proc/stat, 1/100 s) at the last sample */
@@ -110,11 +112,13 @@ static char *st_file(const char *path, size_t max)
 static void st_read_release(void)
 {
     st_num = -1;
+    st_pt = 0;
     st_id[0] = 0;
     char *d = st_file(NOW_RELEASE, 4096);
     if (!d && NAMES_MOVED) d = st_file(OLD_RELEASE, 4096);
     for (const char *l = d; l && *l; ) {
         if (!strncmp(l, "number=", 7)) st_num = kstrtol(l + 7, 0, 10);
+        else if (!strncmp(l, "point=", 6)) st_pt = kstrtol(l + 6, 0, 10);
         else if (!strncmp(l, "build=", 6)) {
             size_t k = 0;
             for (const char *v = l + 6; *v && *v != '\n' && *v != '\r' && *v != ' ' && k < 10; v++) st_id[k++] = *v;
@@ -194,7 +198,7 @@ static void st_sample(void)
     if (!el) el = 1;
     char ln[ST_LINES][72];
     int nl = 0;
-    if (st_num >= 0) ksnprintf(ln[nl++], 72, "DeviOS Build %ld", st_num);
+    if (st_num >= 0) { char x[24]; ksnprintf(ln[nl++], 72, "DeviOS Build %s", build_num(x, sizeof x, (int)st_num, (int)st_pt)); }
     else if (st_id[0]) ksnprintf(ln[nl++], 72, "DeviOS build %s", st_id);
     else ksnprintf(ln[nl++], 72, "DeviOS");
     int fr = st_frames - st_fr;

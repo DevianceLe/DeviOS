@@ -9,6 +9,7 @@
 #include "mem.h"
 #ifdef UI_BACKEND_WAYLAND
 #include "dvsys.h"              /* ring 3: the state file's fd */
+#include "buildnum.h"           /* Build 289.1 */
 #endif
 
 extern uint32_t boot_tsc_m;
@@ -97,8 +98,9 @@ static int about_event(const struct ui_event *ev)
         uint64_t up = clock_ms() / 1000;
         int sw, sh;
         ui_screen_size(&sw, &sh);
-        if (debug_build_number() > 0)
-            ksnprintf(l[0], sizeof l[0], "Build\t%d (%s)", debug_build_number(), debug_build_id());
+        char nb[24];
+        if (debug_build_number() > 0)                         /* "Build 289.1 (id)" for a point release */
+            ksnprintf(l[0], sizeof l[0], "Build\t%s (%s)", build_num(nb, sizeof nb, debug_build_number(), debug_build_point()), debug_build_id());
         else ksnprintf(l[0], sizeof l[0], "Build\t%s", debug_build_id());
         ksnprintf(l[1], sizeof l[1], "Processors\t%d", smp_cpus());
         ksnprintf(l[2], sizeof l[2], "Memory\t%u MB", mem_total_mb());

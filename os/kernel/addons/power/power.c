@@ -23,6 +23,7 @@
 #include "update.h"
 #include "devhook.h"
 #include "r3apps.h"        /* proc_exit_status, proc_reap */
+#include "pci.h"
 
 static int eq(const volatile uint8_t *p, const char *s, int n)
 {
@@ -78,6 +79,40 @@ static const volatile uint8_t *find_table(const char *sig)
     return 0;
 }
 
+/* Intel's PCH: the BIOS's _PTS (its SPTS) clears SLP_SMI_STS and sets SLP_SMI_EN (SMI_EN at the PM1 event block + 0x30,
+ * bit 4) before every sleep, so that its own SMI handler carries out the transition.  DeviOS runs no AML: without it
+ * a B360M desktop stayed on after SLP_EN, black; Linux goes through _PTS and powers off. */
+static int cpu_intel(void)
+{
+    uint32_t a = 0, b, c, d;
+    __asm__ volatile ("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    return b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu;  /* GenuineIntel */
+}
+
+/* What the chipset says about the power, for a computer that stays on after switching off: PM1 status (bit 15 WAK:
+ * the machine came back from a sleep state such as S5; bit 11 PWRBTNOR: the power button was held 4 s; bit 8 the button),
+ * PM1 enable, and on Intel SMI_EN/SMI_STS at the PM base + 0x30/0x34 and the PMC's GEN_PMCON_A/B (00:1f.2, A0h/A4h). */
+static void pw_state_log(const volatile uint8_t *facp, const char *when)
+{
+    uint32_t evt = rd32(facp + 56), gpe0 = rd32(facp + 80);
+    if (!evt || evt > 0xFF00) return;
+    int glen = facp[92] / 2, gon = 0;
+    if (gpe0 > 0xFFFF) glen = 0;
+    for (int i = 0; i < glen && i < 16; i++) if (inb((uint16_t)(gpe0 + glen + i))) gon++;
+    uint32_t smi_en = 0, smi_sts = 0, pa = 0, pb = 0;
+    int intel = cpu_intel() && !(evt & 0x7F);
+    if (intel) {
+        smi_en = inl((uint16_t)(evt + 0x30));
+        smi_sts = inl((uint16_t)(evt + 0x34));
+        for (int i = 0; pci_get(i); i++) {
+            const struct pci_dev *d = pci_get(i);
+            if (d->bus == 0 && d->dev == 31 && d->fn == 2) { pa = pci_read32(d, 0xA0); pb = pci_read32(d, 0xA4); break; }
+        }
+    }
+    klog(KLOG_NOTICE, "power: %s: PM1 status %04x enable %04x, GPE0 enable bytes on %d of %d%s, SMI_EN %08x SMI_STS %08x, GEN_PMCON_A %08x B %08x",
+         when, inw((uint16_t)evt), inw((uint16_t)(evt + facp[88] / 2)), gon, glen, intel ? "" : " (not Intel)", smi_en, smi_sts, pa, pb);
+}
+
 static int pw_off(void)
 {
     fanguard_restore("power off", 1);
@@ -113,21 +148,63 @@ static int pw_off(void)
         outb((uint16_t)smi_cmd, acpi_on);
         for (int t = 0; t < 300 && !(inw((uint16_t)pm1a) & 1); t++) delay_us(1000);
     }
+
+    /* As Linux (acpi_hw_legacy_sleep): the status bits cleared first, then SLP_TYP alone, then SLP_EN with it, each time
+     * into what the control register holds, so SCI_EN and the BIOS's own bits stay.  Writing SLP_TYP | SLP_EN alone
+     * cleared SCI_EN: a Dell OptiPlex 7060 and a Dell laptop went off all the same, a B360M desktop stayed on, black and
+     * with no programs.  What the register held goes to the log first. */
+    uint32_t pm1a_evt = rd32(facp + 56), pm1b_evt = rd32(facp + 60), gpe0 = rd32(facp + 80), gpe1 = rd32(facp + 84);
+    int gpe0_n = facp[92] / 2, gpe1_n = facp[93] / 2;
+    if (gpe0 > 0xFFFF) gpe0_n = 0;
+    if (gpe1 > 0xFFFF) gpe1_n = 0;
+    char g[2 * 16 + 1];
+    int gn = 0;
+    for (int i = 0; i < gpe0_n && i < 16; i++) {                     /* the wake events that are on: status AND enable */
+        uint8_t on = inb((uint16_t)(gpe0 + i)) & inb((uint16_t)(gpe0 + gpe0_n + i));
+        g[gn++] = "0123456789abcdef"[on >> 4];
+        g[gn++] = "0123456789abcdef"[on & 15];
+    }
+    g[gn] = 0;
+    uint16_t smi = cpu_intel() && pm1a_evt && pm1a_evt <= 0xFF00 && !(pm1a_evt & 0x7F) ? (uint16_t)(pm1a_evt + 0x30) : 0;
+    klog(KLOG_NOTICE, "power: ACPI S5: SLP_TYP %d/%d, PM1a control %04x at %x, status %04x, PM1b %x, GPE0 %d bytes pending %s, SMI_EN %08x%s",
+         typa, typb, inw((uint16_t)pm1a), pm1a, pm1a_evt ? inw((uint16_t)pm1a_evt) : 0, pm1b, gpe0_n, gn ? g : "-",
+         smi ? inl(smi) : 0, smi ? " (try 1 the chipset alone, try 2 the BIOS's sleep handler, then a restart)" : "");
+    pw_state_log(facp, "before S5");
     net_arm_wol();
-    dbg_print("power: ACPI S5 (SLP_TYP ");
-    dbg_dec((uint32_t)typa);
-    dbg_print(")\n");
-    outw((uint16_t)pm1a, (uint16_t)((typa & 7) << 10 | 1 << 13));
-    if (pm1b) outw((uint16_t)pm1b, (uint16_t)((typb & 7) << 10 | 1 << 13));
-    delay_us(500000);
-    dbg_print("power: still on after S5\n");
+    /* As Linux's acpi_power_off: interrupts off; all GPEs off and their status cleared (acpi_hw_disable_all_gpes,
+     * acpi_hw_clear_acpi_status); SLP_TYP, the caches written back (ACPI_FLUSH_CPU_CACHE), SLP_EN.  Try 1 is the chipset
+     * alone (SLP_SMI_EN off, so the BIOS's sleep handler is not called), try 2 the BIOS's handler as it set it at start
+     * (SLP_SMI_EN on, as under Linux).  A B360M desktop stayed on, cold and with no restart, three times with the
+     * BIOS's handler first.  If the machine still runs after both, it restarts instead of hanging black. */
+    __asm__ volatile ("cli" ::: "memory");
+    for (int round = 0; round < (smi ? 2 : 1); round++) {
+        if (smi) {
+            outl(smi + 4, 1u << 4);                                     /* SLP_SMI_STS cleared */
+            outl(smi, round ? inl(smi) | 1u << 4 : inl(smi) & ~(1u << 4));     /* try 1: SLP_SMI_EN off; try 2: on */
+        }
+        for (int i = 0; i < gpe0_n; i++) outb((uint16_t)(gpe0 + gpe0_n + i), 0);
+        for (int i = 0; i < gpe1_n && gpe1 && gpe1 <= 0xFFFF; i++) outb((uint16_t)(gpe1 + gpe1_n + i), 0);
+        for (int i = 0; i < gpe0_n; i++) outb((uint16_t)(gpe0 + i), 0xFF);
+        for (int i = 0; i < gpe1_n && gpe1 && gpe1 <= 0xFFFF; i++) outb((uint16_t)(gpe1 + i), 0xFF);
+        if (pm1a_evt) outw((uint16_t)pm1a_evt, 0xCF31);             /* WAK, PCIEXP_WAKE, PWRBTNOR, RTC, buttons, GBL, BM, TMR */
+        if (pm1b_evt) outw((uint16_t)pm1b_evt, 0xCF31);
+        for (int en = 0; en < 2; en++) {
+            uint16_t a = (uint16_t)((inw((uint16_t)pm1a) & ~(7u << 10 | 1u << 13)) | (unsigned)(typa & 7) << 10);
+            uint16_t b = pm1b ? (uint16_t)((inw((uint16_t)pm1b) & ~(7u << 10 | 1u << 13)) | (unsigned)(typb & 7) << 10) : 0;
+            if (en) { a |= 1u << 13; b |= 1u << 13; __asm__ volatile ("wbinvd" ::: "memory"); }
+            outw((uint16_t)pm1a, a);
+            if (pm1b) outw((uint16_t)pm1b, b);
+        }
+        delay_us(1000000);
+    }
+    dbg_print("power: still on after S5: restarting instead\n");
+    power_reboot();
     return 0;
 }
 
 /* power_request(reboot): the user turned the machine off or restarted it
  * (the Start menu, Software Update, the installer, devios-rebuild, the
- * shell's `reboot` and `poweroff`, the power button, the PC's remote
- * console).  A task shuts down safely, in this order, while the shutdown
+ * shell's `reboot` and `poweroff`, the power button).  A task shuts down safely, in this order, while the shutdown
  * screen (intro.c: the intro's logo and "Powering Off" or "Restarting…")
  * and the shutdown sound run:
  *   a) no new work: no new programs (proc.c asks power_stopping) and no new
@@ -692,6 +769,7 @@ static void button_init(void)
         return;
     }
     uint16_t sts = (uint16_t)evt, en = (uint16_t)(evt + len / 2);
+    pw_state_log(facp, "at start");
     outw(sts, 0x100);
     if (inw(sts) & 0x100) {
         klog(KLOG_INFO, "power: the power button's status will not clear; no button");

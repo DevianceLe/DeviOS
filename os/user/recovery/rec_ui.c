@@ -16,6 +16,7 @@
 #include "dvsys.h"
 #include "../software/sw.h"
 #include "own.h"
+#include "buildnum.h"                   /* Build 289.1 */
 
 void power_request(int reboot);
 
@@ -113,10 +114,10 @@ static void draw(int say)
     int x = ui_text(&g, ft, pad, 20, "Recovery", -1, col(UI_C_TEXT));
     (void)x;
     ui_text(&g, f, pad + 2, 24 + ft->line_h + 2, came, -1, col(UI_C_TEXT_DIM));
-    char b[96], id[32];
+    char b[96], id[32], nb[24];
     int num;
     rec_installed(id, sizeof id, &num);
-    if (num) ksnprintf(b, sizeof b, "DeviOS Build %d", num);
+    if (num) ksnprintf(b, sizeof b, "DeviOS Build %s", build_num(nb, sizeof nb, num, rec_installed_point()));
     else ksnprintf(b, sizeof b, "DeviOS build %s", id);
     ui_text(&g, fb1, W - pad - ui_text_width(fb1, b, -1), 28, b, -1, col(UI_C_TEXT));
     /* the hint bar */
@@ -217,7 +218,8 @@ static void show(void)
 
 static void back_name(char *out, size_t cap)
 {
-    if (back.number) ksnprintf(out, cap, "Build %d", back.number);
+    char x[24];
+    if (back.number) ksnprintf(out, cap, "Build %s", build_num(x, sizeof x, back.number, back.point));
     else ksnprintf(out, cap, "build %s", back.id);
 }
 

@@ -39,6 +39,7 @@ struct sw_build {
     int  restart;                              /* 1: going there needs a restart */
     int  kept;                                 /* 1: this computer still has it (nothing to download) */
     uint64_t bytes;                            /* to download, 0: not known */
+    int  point;                                /* Build N.point (the same kernel as N), 0: none */
 };
 int  sw_builds(struct sw_build *v, int max);   /* BLOCKS (asks the feed what it still has): from a task only */
 int  sw_build_go(const char *id);              /* the daemon does it; progress as with every update; 0 or -errno */

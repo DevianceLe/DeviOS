@@ -24,6 +24,8 @@ the GPL as a whole. ext4 is also part of `kernel.bin` (its start image).
 | `kernel/ext4_int.h` | names of ext4's structures on the disk as in Linux's fs/ext4 | GPL-2.0 |
 | `kernel/addons/sound/hda.c` | `realtek_init`: Linux, patch_realtek.c. (c) 2004 Kailang Yang, PeiSen Hou, Takashi Iwai | GPL-2.0-or-later |
 | `kernel/addons/power/sensors.c` | follows Linux's k10temp and dell-smm-hwmon. (c) 2009 Clemens Ladisch, 2001 Massimo Dal Zotto, 2011 Jean Delvare, 2013-2020 Guenter Roeck, 2014-2015 Pali Rohar | GPL-2.0-or-later |
+| `kernel/addons/power/sensors_coretemp.c` | follows Linux 6.12's coretemp. (c) 2007 Rudolf Marek | GPL-2.0-only |
+| `kernel/addons/power/sensors_nct.c` | follows Linux 6.12's nct6775. (c) 2012 Guenter Roeck; from w83627ehf, (c) 2005-2012 Jean Delvare, 2006 Yuan Mu, Rudolf Marek, David Hubbard, Daniel J Blueman, 2010 Sheng-Yuan Huang; from w83627hf, (c) 2003 Mark Studebaker | GPL-2.0-or-later |
 | `kernel/addons/gpu/` | follows Linux's amdgpu; `gpu_regs.h`, `gpu_gfxregs.h` and `gpu_gfxdata.h` are made from AMD's headers. (c) 2017 Advanced Micro Devices, Inc. | MIT ([text](licenses/MIT-AMD.txt)) |
 | `kernel/addons/gpu/igfx*`, `kernel/addons/gpu/intelgfx.c` | register numbers, bit layouts and command encodings from Linux 6.12's i915. (c) 2003 Tungsten Graphics, Inc., Intel Corporation | MIT ([text](licenses/MIT-Intel.txt)) |
 | `kernel/addons/wifi/ath10k*` | follows Linux's ath10k. (c) 2005-2011 Atheros Communications, 2011-2017 Qualcomm Atheros | ISC ([text](licenses/ISC-ath10k.txt)) |

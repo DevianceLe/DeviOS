@@ -27,6 +27,7 @@ LM_MODULES += intelgfx
 LM_SRC_intelgfx := addons/gpu/intelgfx.c
 LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_fake.c)
 LM_SRC_sensors := addons/power/sensors.c
+LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_nct.c
 LM_SRC_powerplan := addons/power/powerplan.c
 # Wi-Fi (QCA9377)
 LM_SRC_ath10k := addons/wifi/ath10k.c

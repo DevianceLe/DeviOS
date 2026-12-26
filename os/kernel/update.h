@@ -48,7 +48,7 @@ struct upd_status {
     int  auto_on;               /* automatic mode */
     int64_t checked;            /* UNIX time of the last check, 0 = never */
     int  nnotes;
-    char notes[2048];           /* the latest build's notes, '\n' between them */
+    char notes[2048];           /* the latest build's notes, '\n' between them; dv-software keeps them to 2036 bytes: the last 12 carry Build 289.1's point (buildnum.h) */
     /* a package-aware feed */
     int  pkg_mode;              /* the last check found a package feed */
     uint64_t release;           /* its release number (r<N>) */

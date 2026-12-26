@@ -577,6 +577,18 @@ int debug_build_number(void)
     return num;
 }
 
+/* debug_build_point: the release file's "point=<n>" (Build 289.1: the same kernel as Build 289), 0 when there is none */
+int debug_build_point(void)
+{
+    static int pt = -1;
+    if (pt < 0) {
+        char v[16];
+        pt = debug_build_number() > 0 && release_value("point", v, sizeof v) ? (int)kstrtol(v, 0, 10) : 0;
+        if (pt < 0 || pt >= 1000000) pt = 0;
+    }
+    return pt;
+}
+
 /* mem_total_mb: sysinfo's totalram */
 uint32_t mem_total_mb(void)
 {

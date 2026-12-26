@@ -39,7 +39,7 @@ int sw_back_to(void);                                           /* its too */
 static const struct sw_page *const pages[] = { &page_updates, &page_programs, &page_history };
 #define NP ((int)(sizeof pages / sizeof pages[0]))
 static ui_widget *tabs, *tabs_kb;
-static int now, hot = -1, tabs_focus, ticks, last_state = -1, badge[NP], number;    /* number: the build the tabs' line names */
+static int now, hot = -1, tabs_focus, ticks, last_state = -1, badge[NP], number, point;    /* number, point: the build the tabs' line names */
 static struct ui_rect area;                                     /* the page's */
 static struct { int w, h, full, older; uint64_t due; } size;    /* due: write it then; older: it gave way to the older Software */
 static struct pkg_info *pk;                                     /* the parts of DeviOS, for their pictures and names */
@@ -262,7 +262,8 @@ static void tabs_paint(ui_gc *g, int w)
         end = r.x + r.w;
     }
     if (sw_st.number > 0) {
-        ksnprintf(t, sizeof t, "DeviOS Build %d", sw_st.number);
+        char x[24];
+        ksnprintf(t, sizeof t, "DeviOS Build %s", build_num(x, sizeof x, sw_st.number, UPD_POINT(&sw_st)));
         int tw = ui_text_width(s, t, -1), tx = x0 + cw - tw - 4;
         if (tx > end + 20) ui_text(g, s, tx, 6 + (TABS_H - 7 - ui_font_height(n)) / 2 - 1 + ui_font_ascent(n) - ui_font_ascent(s), t, -1, dim);
     }
@@ -282,7 +283,7 @@ void sw_win_badges(void)
         int n = pages[i]->badge ? pages[i]->badge() : 0;
         if (n != badge[i]) { badge[i] = n; d = 1; }
     }
-    if (sw_st.number != number) { number = sw_st.number; d = 1; }
+    if (sw_st.number != number || UPD_POINT(&sw_st) != point) { number = sw_st.number; point = UPD_POINT(&sw_st); d = 1; }
     if (d && tabs) tabs_changed();
 }
 

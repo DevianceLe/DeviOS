@@ -3,6 +3,7 @@
  * back and the check of DeviOS's files are Software's window: one place does them. */
 #include "set.h"
 #include "../software/sw_words.h"
+#include "buildnum.h"                   /* Build 289.1 */
 #define UCONF "/etc/devios/update.conf"
 #define UPDATE "/usr/bin/devios-update"
 /* a display that is not there: an older Software (after "Go back") that does not know --say can't open its window then */
@@ -60,11 +61,11 @@ static uint64_t hard_ms;                                        /* since when th
 static int hard(const char *does) { return !strcmp(does, "restart") || !strcmp(does, "finish"); }
 static void build(void)
 {
-    char t[200], d[560], b[60], what[16], v[24];
+    char t[200], d[560], b[60], what[16], v[24], x[24];
     const char *debug_build_label(void);
     int here = exists("/etc/devios-release"), bar;
     if (clock_ms() - said_ms > (say("left", t, sizeof t) || say_n("checking") ? 1000 : 3000)) ask_software();
-    ksnprintf(t, sizeof t, "DeviOS Build %d", say_n("number"));     /* what is installed, as Software says it; the label is from this program's start */
+    ksnprintf(t, sizeof t, "DeviOS Build %s", build_num(x, sizeof x, say_n("number"), say_n("point")));     /* what is installed, as Software says it; the label is from this program's start */
     f_head(say_n("number") > 0 ? t : debug_build_label());
     if (looking) { strlcpy(t, W_LOOKING, sizeof t); strlcpy(d, W_LOOKING_TEXT, sizeof d); }
     else if (!say("title", t, sizeof t)) { strlcpy(t, "Software", sizeof t); strlcpy(d, mute ? "Shows what is new and installs it." : " ", sizeof d); }

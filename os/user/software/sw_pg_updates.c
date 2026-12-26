@@ -89,7 +89,7 @@ int sw_back_to(void)                            /* the number of the older build
     char n[48];
     if (!going[0] || going_fwd || sw_st.state != UPD_APPLYING) return 0;
     bname(n, sizeof n, going);
-    return strncmp(n, "Build ", 6) ? 0 : (int)kstrtol(n + 6, 0, 10);
+    return strncmp(n, "Build ", 6) ? 0 : build_parse(n + 6, 0);         /* "Build 289.1": 289 */
 }
 static int stands(void) { return sw_st.state == UPD_CHECKING || sw_st.state == UPD_IDLE ? calm : sw_st.state; }
 static const char *news_build(void)             /* the build that the page tells the news of */
@@ -799,7 +799,7 @@ int sw_say_main(void)
     if (sw_st.state == UPD_RESTART && !sw_hold(hold, sizeof hold)) hold[0] = 0;
     if (waits_for('a')) napps = sw_open_apps(apps, 16);
     say(&top);
-    num("state", sw_st.state); num("number", sw_st.number);
+    num("state", sw_st.state); num("number", sw_st.number); num("point", UPD_POINT(&sw_st));     /* Build 289.1 */
     line("title", top.title); line("text", top.text);
     line("button", top.b1 ? top.b1 : ""); line("does", act_name[top.act1]); num("off", top.off1);
     num("bar", top.bar); line("left", top.left); line("right", top.right);

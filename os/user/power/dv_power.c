@@ -10,8 +10,12 @@
  *     its load (P0 when busy 40% of the time, the slowest under 15%);
  *   - the fan mode (the sensors module's /proc/sensors "level ..."): auto
  *     (the BIOS's), quiet (off below 55 C, on again from 60, else low), normal
- *     (low; high from 75, back below 70) and max; any manual mode runs at max
- *     from 90 C (`sensors hot N` lowers it for a test), back 10 degrees lower.
+ *     (low; high from 75, back below 70), max, and manual with its level
+ *     (sensors.conf fanlvl=; off and low lifted to low from 60 C, to high
+ *     from 70 C); any of them runs at max from 90 C (`sensors hot N` lowers
+ *     it for a test), back 10 degrees lower, and without a temperature
+ *     reading the BIOS runs the fans (fanpolicy.h).  Which modes and levels a
+ *     machine offers is the module's (@fanmodes, @fanlevels).
  *     The user's mode (sensors.conf fan=) wins over a plan's;
  *   - the screen: each plan's brightness (one the owner sets while on a plan
  *     becomes the plan's), the idle dim to 30% and the screen-off time (the
@@ -31,6 +35,7 @@
 #include "vfs.h"
 #include "dvsys.h"
 #include "powerd.h"
+#include "fanpolicy.h"
 
 #define CONF      "/etc/devios/power.conf"
 #define SCONF     "/etc/devios/sensors.conf"
@@ -51,7 +56,7 @@ static const struct plan plans[PL_N] = {
     { "balanced",    "Balanced",    "auto",    70, 120, 300, CPU_DEMAND },
     { "performance", "Performance", "normal", 100,   0, 900, CPU_HIGH },
 };
-static const char *const mode_nm[4] = { "auto", "quiet", "normal", "max" };
+static const char *const mode_nm[5] = { "auto", "quiet", "normal", "max", "manual" };
 static const char *const lvl_nm[3] = { "off", "low", "high" };
 
 static int dfd = -1;
@@ -63,7 +68,7 @@ static int bl = -1, bl_saved = -1, dim, therm, temp_mc = -1;
 static int npst, pst_mhz[8], has_cpb, fw_off, has_eff, nthr;
 static int ncpu, c_id[NCPU], c_load[NCPU], c_mhz[NCPU], c_pst[NCPU], c_req[NCPU];
 /* the fans */
-static int has_fan, fan_mode, user_fan, fan_lvl = -1, hot, hot_mc = 90000;
+static int has_fan, fan_mode, user_fan, fan_lvl = -1, hot, hot_mc = 90000, man_lvl = 1, lift;
 /* the screen */
 static int bl_done, last_set = -1, bl_sync;
 
@@ -275,18 +280,11 @@ static void cpu_pass(void)
 }
 
 /* ------------------------------------------------------------ the fans */
-static int lvl_for(int t)
-{
-    if (fan_mode == 1) return fan_lvl == 0 ? (t >= 60000 ? 1 : 0) : (t < 55000 ? 0 : 1);
-    if (fan_mode == 2) return fan_lvl == 2 ? (t < 70000 ? 1 : 2) : (t >= 75000 ? 2 : 1);
-    return 2;
-}
-
 static int read_temp(void)
 {
     char *d = file_read(TEMP, 64);
     if (!d) return -1;
-    int t = (int)kstrtol(d, 0, 10);
+    int t = d[0] >= '0' && d[0] <= '9' ? (int)kstrtol(d, 0, 10) : -1;
     kmfree(d);
     return t;
 }
@@ -296,23 +294,18 @@ static void fan_pass(void)
     char l1[64];
     sensors_line1(l1, sizeof l1);
     if (!has_fan) return;
-    int lvl = -1;
-    if (fan_mode) {
-        int t = read_temp();
-        if (t >= 0) {
-            if (!hot && t >= hot_mc) {
-                hot = 1;
-                plog("%d C: fans at max until below %d C", t / 1000, hot_mc / 1000 - 10);
-            } else if (hot && t < hot_mc - 10000) {
-                hot = 0;
-                plog("%d C: fans back to %s", t / 1000, mode_nm[fan_mode]);
-            }
-            lvl = hot ? 2 : lvl_for(t);
-        } else lvl = fan_lvl >= 0 ? fan_lvl : 1;
-    } else hot = 0;
+    int t = fan_mode ? read_temp() : -1, was_hot = hot, was_lift = lift;
+    int lvl = fan_policy(fan_mode, man_lvl, fan_lvl, t, hot_mc, &hot, &lift);
+    if (hot != was_hot && t >= 0) {
+        if (hot) plog("%d C: fans at max until below %d C", t / 1000, hot_mc / 1000 - 10);
+        else plog("%d C: fans back to %s", t / 1000, mode_nm[fan_mode]);
+    }
+    if (lift != was_lift && t >= 0) plog("%d C: manual %s %s", t / 1000, lvl_nm[man_lvl],
+                                         lift ? (lift == 2 ? "lifted to high until below 60 C" : "lifted to low until below 50 C") : "again");
+    if (fan_mode && t < 0 && fan_lvl >= 0) plog("no CPU temperature reading: the BIOS runs the fans");
     fan_lvl = lvl;
     char c[48];
-    ksnprintf(c, sizeof c, "level %s %s %d\n", lvl >= 0 ? lvl_nm[lvl] : "bios", mode_nm[fan_mode], hot);
+    ksnprintf(c, sizeof c, "level %s %s %d %s\n", lvl >= 0 ? lvl_nm[lvl] : "bios", mode_nm[fan_mode], hot, fan_mode == 4 ? lvl_nm[man_lvl] : "-");
     file_write(SENSORS, c);
 }
 
@@ -325,7 +318,7 @@ static void sconf_save(void)
         if (s) show[5] = s[5];
         kmfree(d);
     }
-    int k = ksnprintf(b, sizeof b, "%s\nfan=%s\n", show, mode_nm[fan_mode]);
+    int k = ksnprintf(b, sizeof b, "%s\nfan=%s\nfanlvl=%s\n", show, mode_nm[fan_mode], lvl_nm[man_lvl]);
     vfs_mkdir_p("/etc/devios", 0755);
     vfs_write_all(SCONF, b, (size_t)k);
 }
@@ -334,13 +327,17 @@ static void sconf_load(void)
 {
     char *d = file_read(SCONF, 256);
     if (!d) return;
-    const char *s = strstr(d, "fan=");
+    const char *s = strstr(d, "fan="), *q = strstr(d, "fanlvl=");
     if (s)
-        for (int i = 1; i < 4; i++)
+        for (int i = 1; i < 5; i++)
             if (!strncmp(s + 4, mode_nm[i], strlen(mode_nm[i]))) fan_mode = i;
+    if (q)
+        for (int i = 0; i < 3; i++)
+            if (!strncmp(q + 7, lvl_nm[i], strlen(lvl_nm[i]))) man_lvl = i;
     user_fan = fan_mode != 0;
     kmfree(d);
-    if (fan_mode) plog("fan mode %s (sensors.conf)", mode_nm[fan_mode]);
+    if (fan_mode) plog("fan mode %s%s%s (sensors.conf); nothing set before a temperature reading", mode_nm[fan_mode],
+                       fan_mode == 4 ? " " : "", fan_mode == 4 ? lvl_nm[man_lvl] : "");
 }
 
 /* a mode the user chose (kept in
@@ -348,7 +345,7 @@ static void sconf_load(void)
 static void fan_set(const char *mode, int persist)
 {
     int m = -1;
-    for (int i = 0; i < 4; i++) if (!strcmp(mode, mode_nm[i])) m = i;
+    for (int i = 0; i < 5; i++) if (!strcmp(mode, mode_nm[i])) m = i;
     if (m < 0) return;
     if (!persist && user_fan) {
         if (m != fan_mode) plog("fan mode %s kept (the user's choice); the power plan's %s is not applied", mode_nm[fan_mode], mode_nm[m]);
@@ -358,7 +355,7 @@ static void fan_set(const char *mode, int persist)
     int was = fan_mode;
     fan_mode = m;
     if (persist) sconf_save();
-    if (was != m || persist) plog("fan mode %s%s", mode_nm[m], persist ? "" : " (a power plan's, not kept)");
+    if (was != m || persist) plog("fan mode %s%s%s%s", mode_nm[m], m == 4 ? " " : "", m == 4 ? lvl_nm[man_lvl] : "", persist ? "" : " (a power plan's, not kept)");
     fan_pass();
 }
 
@@ -494,6 +491,9 @@ static void on_event(const char *e)
         for (e += 4; *e && *e != ' ' && k < 11; e++) m[k++] = *e;
         m[k] = 0;
         fan_set(m, !strcmp(e, " keep"));
+    } else if (!strncmp(e, "fanlvl ", 7)) {
+        for (int i = 0; i < 3; i++)
+            if (!strcmp(e + 7, lvl_nm[i])) { man_lvl = i; fan_set("manual", 1); }
     } else if (!strncmp(e, "hot ", 4)) {
         int c = (int)kstrtol(e + 4, 0, 10);
         if (c >= 50 && c <= 90) {

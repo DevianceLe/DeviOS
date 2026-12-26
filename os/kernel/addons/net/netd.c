@@ -9,8 +9,8 @@
  *                starts neither (tests).  After three ends in ten minutes the
  *                previous version (kept by the updater) runs, if there is one.
  *
- * The kernel keeps every address it was given when dv-netd ends: the remote
- * console and open connections carry on, and the restarted daemon takes the
+ * The kernel keeps every address it was given when dv-netd ends: open
+ * connections carry on, and the restarted daemon takes the
  * lease over (NCI_SYNC).
  *
  * Markers: "netd: dv-netd starts (pid N)", "netd: dv-netd is up (protocol

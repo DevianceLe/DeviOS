@@ -35,6 +35,7 @@
 #include "ui.h"
 #include "proc.h"
 #include "pkg.h"
+#include "buildnum.h"          /* Build 289.1 */
 #include "bootslot.h"
 #include "sw.h"
 #include "sw_upd.h"
@@ -522,7 +523,8 @@ static void newest(struct uctx *c, const char *inst_built)
             strlcpy(st->latest, n->m.build, sizeof st->latest);        /* a look like any other */
             strlcpy(st->latest_built, n->m.built, sizeof st->latest_built);
             st->latest_number = n->m.number;
-            strlcpy(st->notes, n->m.notes ? n->m.notes : "", sizeof st->notes);
+            upd_pt_set(st, 2, n->m.point);
+            strlcpy(st->notes, n->m.notes ? n->m.notes : "", UPD_NOTES_MAX);   /* the bytes after it say the points */
             st->nnotes = n->m.nnotes;
             st->checked = clock_time();
         }
@@ -561,12 +563,12 @@ int sw_back_look(struct uctx *c, const char *inst_built)
 {
     char a[48], b[48], line[160];
     if (c->m.built[0] && inst_built[0]) c->back = strcmp(c->m.built, inst_built) < 0;
-    else c->back = c->here || (c->m.number > 0 && c->m.number < upd_sp()->number);
+    else c->back = c->here || (c->m.number > 0 && build_cmp(c->m.number, c->m.point, upd_sp()->number, UPD_POINT(upd_sp())) < 0);
     newest(c, inst_built);
     if (!c->back) return 0;
     klog(KLOG_NOTICE, "update: going back to %s from %s (the newest is %s)", c->m.build, c->inst, c->nw_id);
-    ksnprintf(line, sizeof line, "Going back to %s from %s.", upd_blabel(a, sizeof a, c->m.build, c->m.number),
-              upd_blabel(b, sizeof b, c->inst, upd_sp()->number));
+    ksnprintf(line, sizeof line, "Going back to %s from %s.", upd_blabel(a, sizeof a, c->m.build, c->m.number, c->m.point),
+              upd_blabel(b, sizeof b, c->inst, upd_sp()->number, UPD_POINT(upd_sp())));
     upd_say(c, line);
     if (upd_core_trial()) {
         ksnprintf(c->why, sizeof c->why, "the new core is in its first minute; try again when it is over");
@@ -577,8 +579,8 @@ int sw_back_look(struct uctx *c, const char *inst_built)
 
 void sw_back_plain(const struct uctx *c, int rc, char *out, size_t cap)
 {
-    char n[48];
-    if (c->m.number > 0) ksnprintf(n, sizeof n, "Build %d", c->m.number);
+    char n[48], x[24];
+    if (c->m.number > 0) ksnprintf(n, sizeof n, "Build %s", build_num(x, sizeof x, c->m.number, c->m.point));
     else strlcpy(n, "This build", sizeof n);
     sw_plain(rc, c->why, out, cap);
     if (strstr(c->why, "waits for its first start"))
@@ -814,6 +816,7 @@ int sw_jr_run(void)
         if (f && !upd_hash_file(SELF, h, &sz) && !strcmp(h, f->sha)) {       /* only the last words were missing */
             strlcpy(st->build, J.to, sizeof st->build);
             st->number = c->m.number;
+            upd_pt_set(st, 1, c->m.point);
             sw_back_done(c);
             goto done;
         }
@@ -860,7 +863,7 @@ done:
 static int newer_first(const struct sw_build *a, const char *ab, const struct sw_build *b, const char *bb)
 {
     int r = strcmp(ab, bb);
-    return r ? r > 0 : a->number > b->number;
+    return r ? r > 0 : build_cmp(a->number, a->point, b->number, b->point) > 0;
 }
 
 /* a build's signed manifest into c->m: this computer's copy (its signature is checked again), else the feed's */
@@ -999,6 +1002,7 @@ int sw_builds(struct sw_build *v, int max)
         struct ufile *k = upd_ufind(c->m.f, c->m.n, KERNEL);
         strlcpy(b.id, id[i], sizeof b.id);
         b.number = c->m.number;
+        b.point = c->m.point;
         b.kept = !strcmp(id[i], kept) && !b.bytes;
         b.restart = (sha[0] && k ? strcmp(k->sha, sha) != 0 : kernel) || patched || (comp && ver < 186);
         for (int q = 0; q < nh && !b.when; q++) if (h[q].kind != 'f' && !strcmp(h[q].to, b.id)) b.when = h[q].when;
@@ -1046,7 +1050,7 @@ int sw_builds_print(void)
         upd_mb(v[i].bytes, z, sizeof z);
         clock_localtime(v[i].when, &tm);
         clock_strftime(t, sizeof t, "%Y-%m-%d %H:%M", &tm);
-        upd_blabel(lb, sizeof lb, v[i].id, v[i].number);
+        upd_blabel(lb, sizeof lb, v[i].id, v[i].number, v[i].point);
         lb[0] = 'B';
         p_printf("%-26s %s, %s%s%s\n", lb, v[i].kept ? "on this computer" : z, v[i].restart ? "needs a restart" : "no restart",
                  v[i].when ? ", was here " : "", v[i].when ? t : "");

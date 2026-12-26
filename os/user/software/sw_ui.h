@@ -23,6 +23,7 @@
 #include "ui.h"
 #include "klib.h"
 #include "debug.h"
+#include "buildnum.h"          /* point releases: Build 289.1 */
 #include "clock.h"
 #include "update.h"
 

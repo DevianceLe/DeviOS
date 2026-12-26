@@ -188,6 +188,10 @@ void        debug_set_build_id(const char *id);
 int         debug_build_number(void);
 void        debug_set_build_number(int n);
 const char *debug_build_label(void);
+/* Programs only (libdvsys; the core keeps the kernel's number): the release
+ * file's "point=<n>", 0 without one.  Build 289.1 = number 289, point 1, the
+ * same kernel as Build 289 (buildnum.h) */
+int         debug_build_point(void);
 /* The release file again, after an update applied with no restart: its
  * build= and number= become the running build (1: changed, 0: same, <0: no
  * file); logs "update: now DeviOS Build N (id)".  An additive export

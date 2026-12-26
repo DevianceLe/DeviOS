@@ -44,6 +44,7 @@
 #include "sw_upd.h"
 #include "sw_eng.h"
 #include "own.h"
+#include "buildnum.h"                   /* Build 289.1 */
 #include "net.h"                        /* power_request */
 
 #define COPY_MB   16
@@ -619,7 +620,8 @@ int sw_restart_tick(int wait, uint64_t offered, uint64_t idle, const char *label
         vfs_write_all(R_FILE, b, strlen(b));
         klog(KLOG_NOTICE, "update: nobody is here and nothing runs: restarting into %s in %d s", label, COUNT_S);
         if (own) { notice(COUNT_S, label); return 0; }
-        if (st->number > 0) ksnprintf(b, sizeof b, "Build %d", st->number);
+        char x[24];
+        if (st->number > 0) ksnprintf(b, sizeof b, "Build %s", build_num(x, sizeof x, st->number, UPD_POINT(st)));
         else b[0] = 0;
         notice(COUNT_S, b);
         sw_offer();                                              /* the window stays on the screen and counts (sw_restart_in) */

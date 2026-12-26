@@ -73,6 +73,9 @@ struct uman {                     /* a manifest (or the installed list: f, n, ra
     char build[32], built[24];
     int number;                   /* "number": the release tool's build number (DeviOS Build 101), 0:
                                    * none */
+#ifdef UPD_RING3
+    int point;                    /* "point": Build 289.1 = number 289, point 1 (the same kernel); 0: none (the core's copy has no point) */
+#endif
     struct ufile *f;
     int n;
     char *pool, *notes;
@@ -189,8 +192,8 @@ int  upd_copy_file(const char *from, const char *to);
 /* every update is a new build: build= and number= on the release file say this
  * release (other lines kept); after an apply with no restart, the running
  * build follows it (debug_build_reload; "update: now DeviOS Build N (id)") */
-void upd_release_stamp(const char *build, int number);
-void upd_build_now(const char *build, int number);
+void upd_release_stamp(const char *build, int number, int point);
+void upd_build_now(const char *build, int number, int point);
 /* streamed copy (1 MiB steps) with the SHA-256 (hex, 65) and size of what was copied */
 int  upd_copy_hashed(const char *from, const char *to, char *hex, uint64_t *size);
 /* P_CACHE/<2 hex>/<sha><suf> (suf may be 0) */
@@ -199,7 +202,7 @@ void upd_trust_reset(void);
 void upd_trust_reset_core(void);     /* the core's copy (the updater package calls it) */
 /* "Build 101 (b2b2b2b2b2)", or "build b2b2b2b2b2" without a number: what the owner reads
  * (release numbers r<N> and package versions stay inside) */
-const char *upd_blabel(char *out, size_t cap, const char *id, int number);         /* the module trust: read installed.json again */
+const char *upd_blabel(char *out, size_t cap, const char *id, int number, int point);         /* the module trust: read installed.json again */
 int  upd_is_home(const char *p);
 int  upd_is_conf(const char *p);
 int  upd_path_ok(const char *p);

@@ -76,6 +76,7 @@ static vfs_file *dev;           /* /dev/install */
 static vfs_file *disk;          /* the target, /dev/sdX */
 static char build[64];
 static int media_number;        /* the media's release file "number=" (DeviOS Build 101), 0: none */
+static int media_point;         /* its "point=" (Build 289.1: the same kernel as 289), 0: none */
 static int choose;              /* the flag's choose=1 */
 static int hand;                /* --hand: in a terminal */
 static const char *also;        /* --also DIR: files that go over the medium's */
@@ -1492,7 +1493,9 @@ static int install_run(void)
     /* settings */
     progress(91, "settings");
     char rel[96];
-    int rl = media_number > 0 ? ksnprintf(rel, sizeof rel, "build=%s\nnumber=%d\n", build, media_number)
+    /* the same bytes as the medium's own file (kernel/update.c): the read-back check compares them */
+    int rl = media_number > 0 && media_point > 0 ? ksnprintf(rel, sizeof rel, "build=%s\nnumber=%d\npoint=%d\n", build, media_number, media_point)
+           : media_number > 0 ? ksnprintf(rel, sizeof rel, "build=%s\nnumber=%d\n", build, media_number)
                               : ksnprintf(rel, sizeof rel, "build=%s\n", build);
     if ((rc = vfs_write_all(DST "/etc/devios-release", rel, (size_t)rl))) return fail("cannot write /etc/devios-release");
     /* the installed-file list (update-contract.md 4.2) */
@@ -1630,10 +1633,12 @@ static int read_number(void)
     if (vfs_read_all(NOW_RELEASE, &d, &n, 4096) && (!NAMES_MOVED || vfs_read_all(OLD_RELEASE, &d, &n, 4096))) return 0;
     for (const char *l = d; l && *l; ) {
         if (!strncmp(l, "number=", 7)) num = (int)kstrtol(l + 7, 0, 10);
+        if (!strncmp(l, "point=", 6)) media_point = (int)kstrtol(l + 6, 0, 10);
         l = strchr(l, '\n');
         if (l) l++;
     }
     kmfree(d);
+    if (media_point < 0) media_point = 0;
     return num < 0 ? 0 : num;
 }
 
@@ -1670,6 +1675,9 @@ static int by_hand(int argc, char **argv)
         for (b = b ? b + 6 : ""; b[k] > ' ' && k < sizeof build - 1; k++) build[k] = b[k];
         build[k] = 0;
         media_number = u ? (int)kstrtol(u + 7, 0, 10) : 0;
+        char *pp = strstr(d, "point=");
+        media_point = pp ? (int)kstrtol(pp + 6, 0, 10) : 0;
+        if (media_point < 0) media_point = 0;
         kmfree(d);
     }
     return install_run() < 0;
