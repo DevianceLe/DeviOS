@@ -27,6 +27,33 @@ Play with it, break it, change it, share it, build your own thing from it.</p>
 
 ---
 
+## Is DeviOS Linux? No.
+
+**DeviOS is its own operating system, written from scratch.** It is not a Linux distribution and it does not use the Linux
+kernel. Everything that makes it an operating system is DeviOS's own code:
+
+- **The kernel:** memory, processes and threads, the scheduler for all processor cores, files and filesystems, networking, USB
+  and the drivers.
+- **The desktop:** its own window manager and compositor, toolkit, start menu, taskbar and apps.
+- **The Terminal:** its own shell and its own commands, with their own manual pages.
+- **The tools that build it:** its own C and C++ compiler, assembler and linker. The full system compiles itself, kernel
+  included, with nothing but its own tools.
+
+**So why do people think it's Linux?**
+
+- **It runs Linux programs.** The full system has a Linux layer: it understands the system calls that Linux programs make,
+  so programs built for Linux run on DeviOS unchanged, Firefox from Alpine Linux's catalog among them. Windows has done
+  the same with its Subsystem for Linux, and FreeBSD with its Linux emulation. The programs think they are on Linux; the
+  kernel underneath is DeviOS.
+- **It feels like Unix.** The Terminal has the commands you know (`ls`, `cd`, `cat`, `grep` …), because they are useful,
+  not because they come from Linux.
+- **Some drivers learned from Linux.** A few hardware drivers are ported from Linux's open-source driver code, under its
+  licence and with its source named in each file, the way many operating systems share driver knowledge. They are
+  rewritten to fit DeviOS's own kernel.
+- **You build the web demo on Linux.** That is only the computer you build it on. The full system builds itself.
+
+In short: **Linux programs run on DeviOS, but DeviOS is not Linux.**
+
 ## Silly things to try
 
 **[Open the demo](https://deviancele.github.io/DeviOS/)**, wait a few seconds for the desktop, and then:
