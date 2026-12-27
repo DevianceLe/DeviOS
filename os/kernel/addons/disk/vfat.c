@@ -541,7 +541,7 @@ static long vf_save(struct module *self, void *buf, size_t cap)
     }
     for (uint32_t i = 0; i < st->n; i++) {
         int rc = vfs_umount(st->m[i].target);
-        if (rc) klog(KLOG_WARN, "vfat: reload: %s stays mounted: %s", st->m[i].target, kstrerror(rc));
+        if (rc) klog(KLOG_WARN, "vfat: reload: %s stays mounted: %s", st->m[i].source, kstrerror(rc));     /* storage: no folder names in the log */
     }
     return (long)sizeof *st;
 }
@@ -553,7 +553,7 @@ static int vf_load(struct module *self, const void *buf, size_t len, uint32_t ve
     if (version != 1 || len < sizeof *st) return -EINVAL;
     for (uint32_t i = 0; i < st->n && i < 8; i++) {
         int rc = vfs_mount(st->m[i].source, st->m[i].target, "vfat", st->m[i].flags);
-        klog(rc ? KLOG_WARN : KLOG_INFO, "vfat: reload: %s on %s %s%s", st->m[i].source, st->m[i].target,
+        klog(rc ? KLOG_WARN : KLOG_INFO, "vfat: reload: %s %s%s", st->m[i].source,
              rc ? "not mounted again: " : "mounted again", rc ? kstrerror(rc) : "");
     }
     return 0;

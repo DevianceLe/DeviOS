@@ -484,7 +484,9 @@ int session_app_restart(const char *app_id, const char *from, const char *to)
     static int comp_waits;
     int comp = app_id && !strcmp(app_id, "dvcomp");
     const char *run = comp ? livepatch_effective() : "";
-    if (comp_waits && app_id && !strcmp(app_id, "dvshell")) return -EBUSY;
+    /* auto-update: with "Restart apps right away" the new dv-shell takes over at once all the same: the old one may be the
+     * reason for the update (a crash), and until the compositor follows the taskbar only knows less */
+    if (comp_waits && app_id && !strcmp(app_id, "dvshell") && !sw_apps_now()) return -EBUSY;
     int r = comp && (run[0] != 'r' || kstrtol(run + 1, 0, 10) < 186) ? -EBUSY :
             (int)req_str(DVU_APP_RESTART, app_id, from ? from : "", to ? to : "", 0, 0);
     if (comp) comp_waits = r == -EBUSY;

@@ -28,6 +28,7 @@ const char *looks_words(int which)
 {
     const struct proj *p = proj_cur();
     int os = proj_os();
+    if (win_chat) return which == WD_HEAD ? "Help chat" : which == WD_HINT ? "Write your message here" : which == WD_HELLO ? "Hello! How can I help?" : 0;
     if (which == WD_HEAD) return os ? "DeviOS itself" : p ? p->name : "The language model on your PC";
     if (which == WD_HINT) return os ? "What should be different in DeviOS?" : p ? "What should change?" : "Write a message";
     if (which == WD_HELLO) return os ? "What should be different in DeviOS?" : !p ? "Hello! What shall we build?" : p->build ? "What should change?" : "What should it do?";

@@ -1,0 +1,10 @@
+# /etc/gitconfig -- DeviOS (package git): git's settings for every account.
+# Your own settings go in ~/.gitconfig (git config --global NAME VALUE) and win over these.
+[core]
+	# The Editor app writes the commit message; git waits until its window is closed.
+	# Without the desktop (the Rescue Terminal) use git commit -m "message".
+	editor = dv-editor
+	# DeviOS's pager (there is no less unless you add it: Software, Programs, less).
+	pager = more
+[init]
+	defaultBranch = main

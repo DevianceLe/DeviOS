@@ -16,6 +16,8 @@ int  act_show(int id, struct act_ticket *t);        /* 0; -EALREADY: it was hand
 int  act_yes(const struct act_ticket *t);
 int  act_go(int id);                                /* Full mode only (act_full): it runs now, without a card: 0, -EBUSY another one runs, -EPERM the mode is off, -errno */
 void act_no(int id);                                /* the other button; needs no ticket */
+int  act_key(int id, uint8_t out[32]);              /* what it would do, as a number: the same for a card that does exactly the same */
+int  act_again(int id);                             /* "Always" was clicked on a card with this key before: it runs now.  -EPERM a strong one, -EBUSY, -errno */
 
 extern int  act_early_ms, act_late_ms;              /* 500, 600000 */
 extern char act_dir[256];                           /* /var/lib/devios/devibuilder; the tests use another */

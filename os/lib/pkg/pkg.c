@@ -1940,7 +1940,8 @@ static void kind_program(struct pman *m, const char *oldver)
         int old = !strcmp(id, "dvcomp") && core_run < CORE_COMP;
         if (old) klog(KLOG_NOTICE, "update: dv-compositor %s -> %s waits for the restart (the core that runs is %s%d)", oldver,
                       m->version, core_run ? "r" : "not known: ", core_run);
-        int r = old ? -EBUSY : session_app_restart(id, oldver, m->version);
+        int r = old ? -EBUSY : sw_apps_now() ? sw_apps_restart(id, oldver, m->version) : session_app_restart(id, oldver, m->version);
+        if (r == 1) continue;                    /* auto-update: it has unsaved work: it restarts once that is saved (sw_apps_tick) */
 #else
         int r = session_app_restart ? session_app_restart(id, oldver, m->version) : 0;
 #endif
@@ -1969,6 +1970,9 @@ static void kind_program(struct pman *m, const char *oldver)
 static void kind_app(struct pman *m, const char *oldver)
 {
     if (!m->app_id[0]) return;
+#ifdef UPD_RING3
+    if (sw_apps_now()) { sw_apps_restart(m->app_id, oldver, m->version); return; }   /* auto-update: not while it has unsaved work */
+#endif
     if (session_app_restart) session_app_restart(m->app_id, oldver, m->version);
     else
         klog(KLOG_NOTICE, "app: restart %s %s -> %s windows 0 restored 0 in 0 ms (stub: no session manager yet; "
@@ -3200,6 +3204,7 @@ static int apply_all(struct uctx *c)
     live_why[0] = 0;
 #ifdef UPD_RING3
     wait_begin();
+    sw_apps_run_begin();
 #endif
     ksnprintf(line, sizeof line, "Going back to build %s", c->m.build);
     upd_stage(UPD_APPLYING, 0, p->first_only ? "Updating Software itself first" : BACK(c) ? line :
@@ -3450,6 +3455,9 @@ static int apply_all(struct uctx *c)
     mods_back = BACK(c);
     mods_reload();                    /* installed.json now lists the new .ko files */
     mods_wait = 0;
+#ifdef UPD_RING3
+    sw_apps_run_end();                /* auto-update: "update: restarted N programs (M waited for unsaved work)" */
+#endif
     int ci = rel_core(c);
     int pending = p->kernel_chg && ci >= 0 && !p->fail[ci] && !p->live && !p->runs;
 #ifdef UPD_RING3

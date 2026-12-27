@@ -1,0 +1,14 @@
+# pkg/app-tasks.pkg -- a package of DeviOS (docs/packages.md): the Task Manager: what runs, how hard
+# the computer works, what starts by itself and the services, and a way to end a program that hangs.
+name     = app-tasks
+kind     = app
+summary  = Task Manager: what runs, how hard the computer works, and a way to end a program that hangs
+section  = Apps
+required = 0
+default  = 1
+depends  = core sys-linux
+app      = tasks
+files    = /usr/bin/dv-tasks=build/apps/dv-tasks \
+           /usr/share/applications/tasks.desktop=data/usr/share/applications/tasks.desktop \
+           /usr/share/icons/hicolor/48x48/apps/tasks.png=data/usr/share/icons/hicolor/48x48/apps/tasks.png \
+           /usr/share/icons/hicolor/128x128/apps/tasks.png=data/usr/share/icons/hicolor/128x128/apps/tasks.png

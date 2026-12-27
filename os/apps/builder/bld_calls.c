@@ -264,6 +264,8 @@ static int only_looked(const struct look *k)
 void calls_end(struct look *k, int row)
 {
     int times, did, kind = kind_of(k->name);
+    struct msg *sm = talk_tool();
+    if (sm && sm->lk == k) steps_end(sm);
     if (kind == LOOK && !k->vain && !k->again) {
         struct look *q = before(k, &times, &did);
         if (q && !q->vain && q->own == k->res.n && q->res.n >= q->own && k->res.n && !memcmp(q->res.p, k->res.p, (size_t)k->res.n)) was_asked(k, q, times);

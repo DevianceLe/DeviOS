@@ -4,8 +4,9 @@
  *   - auto, and every mode without a temperature reading: the BIOS's (nothing set from a saved choice before a reading);
  *   - every other mode: high from hot_mc (90 C; `sensors hot N`) until 10 degrees lower (*hot);
  *   - quiet: off below 55 C, on (low) again from 60; normal: low, high from 75, back below 70; max: high;
+ *     (off is the machine's level: the sensors add-on keeps a CPU fan at low, it never stops one)
  *   - manual: its level; off and low are lifted by the temperature, to low from 60 C and to high from 70 C, each until 10
- *     degrees lower (*lift: 0, 1 low, 2 high) (50 and 60 C). */
+ *     degrees lower (*lift: 0, 1 low, 2 high). */
 #ifndef FANPOLICY_H
 #define FANPOLICY_H
 static inline int fan_policy(int mode, int man, int prev, int t, int hot_mc, int *hot, int *lift)

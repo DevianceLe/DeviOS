@@ -34,6 +34,7 @@ struct act_card {
 };
 
 const char *act_spec(void);                         /* the model's tools, comma separated, without the [ ] */
+extern int act_chat;                                /* 1: the Help chat's few actions only (the keeper's --chat) */
 extern int act_full;                                /* 1: Full mode.  Only the keeper sets it, from the file its own window has written (os_full) */
 int  act_known(const char *name);                   /* 1: act_propose() answers for this name */
 int  plain_text(const char *p, int n, int lines);   /* 1: UTF-8, nothing invisible; lines: \n and \t may be in it */
@@ -46,6 +47,8 @@ int  act_waiting(void);                             /* the oldest card that wait
 int  act_running(void);                             /* the card that runs, 0: none */
 void act_tick(void);                                /* every 200 ms while one waits or runs */
 const struct sb *act_output(int id);                /* what the program has written so far (control characters out) */
+int  act_command(int id, struct sb *o);             /* what it runs, as the window's step shows it; 1: a command line, 0: what is done to a file */
+int  act_ran(int id, int *code, int *ms);           /* 1: it ran, with this exit status, for so long */
 void act_stop(int id);                              /* the Stop button; anybody may stop */
 void act_drop_all(void);                            /* New, Stop of the answer, closing: what waits is not done */
 void act_result(int id, struct sb *o);              /* the model's answer once act_state() is past ACT_RUN */

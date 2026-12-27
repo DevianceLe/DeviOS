@@ -95,6 +95,46 @@ int bootslot_main(int argc, char **argv)
     return 2;
 }
 
+/* ------------------------------------------------------------ restart-to (image-root, kernel/bootonce.h) */
+static int once_status(void)
+{
+    int e;
+    char *t = sys_text(P_SLOT, &e), *l;
+    if (!t) { p_dprintf(2, "restart-to: %s: %s\n", P_SLOT, kstrerror(e)); return 1; }
+    for (char *p = t; (l = sys_line(&p)); ) {
+        if (strncmp(l, "once ", 5)) continue;
+        l += 5;
+        if (!strncmp(l, "asked", 5)) p_printf("asked: the next start of devios.efi goes to Windows Boot Manager, once\n");
+        else if (!strncmp(l, "went", 4)) p_printf("went: the last request started Windows Boot Manager\n");
+        else if (!strncmp(l, "not", 3)) p_printf("not: the last request was not taken: %s\n", l[3] ? l + 4 : "?");
+        else p_printf("none: no request\n");
+        return 0;
+    }
+    p_printf("none: no request (this update.ko does not know them)\n");
+    return 0;
+}
+
+int restart_to_main(int argc, char **argv)
+{
+    char *a = 0;
+    int again = !(argc == 3 && !strcmp(argv[2], "--no-restart"));
+    if (argc == 2 && !strcmp(argv[1], "status")) return once_status();
+    if ((argc == 2 && !strcmp(argv[1], "cancel")) || ((argc == 2 || !again) && !strcmp(argv[1], "windows"))) {
+        int rc = sys_command(P_SLOT, argv[1][0] == 'c' ? "once cancel" : "once windows", &a);
+        if (!a) return sys_missing(argc, argv, P_SLOT, rc);
+        cut(a);
+        if (rc < 0) { p_dprintf(2, "restart-to: %s\n", a[0] ? a : kstrerror(rc)); return 1; }
+        if (argv[1][0] == 'c') { p_printf("restart-to: the request is taken back\n"); return 0; }
+        p_printf("restart-to: the next start goes to Windows Boot Manager, once\n");
+        if (!again) return 0;
+        long r = dv_syscall(169, (long)0xfee1deadu, 672274793L, 0x01234567L, 0, 0, 0);       /* reboot(2): the kernel's safe restart */
+        if (r) { p_dprintf(2, "restart-to: the restart was refused (%s); the request stays\n", kstrerror((int)r)); return 1; }
+        return 0;
+    }
+    p_dprintf(2, "Usage: restart-to windows [--no-restart] | status | cancel\n");
+    return 2;
+}
+
 /* ------------------------------------------------------------ coreswap */
 static int show_dvci(const char *file)
 {

@@ -1,0 +1,13 @@
+# pkg/mod-rtl8127.pkg -- the Realtek RTL8127A driver module (kernel/addons/net/rtl8127.c), 10-gigabit network cards (the test
+# PC). Its hardware side (kernel/addons/net/rtl8127_hw.c) is taken from Linux 7.3's r8169 driver and its Realtek PHY driver:
+# GPL-2.0, Copyright (c) 2002 ShuChen, 2003-2007 Francois Romieu and others; so the module is GPL-2.0.  The PHY's firmware is
+# firmware-rtl8127.  Not required and not default: an update does not put it on a computer without one; an installation names it.
+name     = mod-rtl8127
+kind     = module
+summary  = Realtek RTL8127A 10-gigabit Ethernet driver (module; GPL-2.0, parts from Linux 7.3 r8169, (c) ShuChen, Francois Romieu and others)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core
+module   = rtl8127
+files    = /lib/modules/$(KABI_HASH)/rtl8127.ko=kernel/mod/rtl8127.ko

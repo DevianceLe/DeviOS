@@ -76,6 +76,7 @@ UXI(upd_started) UXI(update_progress_view) UXI(vga_dispi_mode)
 UXI(power_off)
 /* the boot image's modules (bootmods.h) */
 UXI(crashrec_st) UXI(panic_ops_register)                                         /* panic.ko */
+UXI(intro_ops_register)                                                          /* intro.ko */
 UXI(blk_fault_take) UXI(blk_note_trouble) UXI(debug_heartbeat) UXI(task_main_disk_halt) UXI(task_main_waited) /* ata.ko, ahci.ko */
 UXI(ramfs_add_backed_mode) UXI(ramfs_mount)                /* mediafs.ko */
 UXI(devwm_live) UXI(font_glyph) UXI(font_mono) UXI(kcursor_after_present) /* rescue.ko */
@@ -168,6 +169,7 @@ const struct kexport kexports_ux[] = {
     UXE(power_off)
     /* the boot image's modules (bootmods.h) */
     UXE(crashrec_st) UXE(panic_ops_register)                                     /* panic.ko */
+    UXE(intro_ops_register)                                                      /* intro.ko */
     UXE(blk_fault_take) UXE(blk_note_trouble) UXE(debug_heartbeat) UXE(task_main_disk_halt) /* ata.ko, ahci.ko */
     UXE(task_main_waited)
     UXE(ramfs_add_backed_mode) UXE(ramfs_mount)            /* mediafs.ko */

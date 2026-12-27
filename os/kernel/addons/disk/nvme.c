@@ -6,6 +6,8 @@
  * checked here once more.  No command that changes the drive's settings for good is known to this file: no format, no
  * trim, no write zeroes, no firmware, no feature with the "save" bit.
  * One exception, in nvme_own.c: a DeviOS that was started from an NVMe drive.  That file says how the one drive is told from all others.
+ * And one more, in nvme_img.c: DeviOS's drive is one file on Windows' C: (kernel/imgmap.h).  Its pieces are written through a device of
+ * its own, and the drive they lie on is read only for everything else.
  *
  * ONE QUEUE PAIR for reading and writing, 64 deep, and the admin pair.  The kernel gives commands under the big
  * kernel lock, so more pairs would not carry more.  A call is cut into commands of at most 512 KiB (less when the
@@ -591,13 +593,13 @@ static int bounced(struct nvns *ns, uint64_t lba, uint32_t count, uint8_t *b, in
     return rc;
 }
 
-static int rw(blk_dev *d, uint64_t lba, uint32_t count, uint8_t *b, int wrt)
+/* the namespace's sectors, whoever asks: rw() for its own device, nvme_img.c for the image file's pieces on it */
+static int rw_ns(struct nvns *ns, uint64_t lba, uint32_t count, uint8_t *b, int wrt)
 {
-    struct nvns *ns = d->drv;
+    blk_dev *d = &ns->dev;
     struct nvc *c = ns->c;
     uint32_t mask = (1u << ns->shift) - 1;
     int rc = 0;
-    if (wrt && gate_shut(d)) return -EROFS;
     if (c->state == ST_DEAD) return -EIO;
     if (lba > d->sectors || count > d->sectors - lba) return -EINVAL;
     __atomic_add_fetch(&c->calls, 1, __ATOMIC_RELAXED);
@@ -615,13 +617,17 @@ static int rw(blk_dev *d, uint64_t lba, uint32_t count, uint8_t *b, int wrt)
     return rc;
 }
 
+static int rw(blk_dev *d, uint64_t lba, uint32_t count, uint8_t *b, int wrt)
+{
+    if (wrt && gate_shut(d)) return -EROFS;
+    return rw_ns(d->drv, lba, count, b, wrt);
+}
+
 static int n_read(blk_dev *d, uint64_t lba, uint32_t count, void *buf) { return rw(d, lba, count, buf, 0); }
 static int n_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf) { return rw(d, lba, count, (uint8_t *)(uintptr_t)buf, 1); }
-static int n_flush(blk_dev *d)
+static int ns_flush(struct nvns *ns)
 {
-    struct nvns *ns = d->drv;
     struct nvc *c = ns->c;
-    if (gate_shut(d)) return -EROFS;
     if (!c->vwc) return 0;                                /* no cache that could lose anything */
     if (c->state == ST_DEAD) return -EIO;
     __atomic_add_fetch(&c->calls, 1, __ATOMIC_RELAXED);
@@ -629,6 +635,7 @@ static int n_flush(blk_dev *d)
     __atomic_sub_fetch(&c->calls, 1, __ATOMIC_RELAXED);
     return rc;
 }
+static int n_flush(blk_dev *d) { return gate_shut(d) ? -EROFS : ns_flush(d->drv); }
 static int n_panic_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf);      /* nvme_own.c: our own drive only */
 static const struct blk_ops nops = { n_read, n_write, n_flush, n_panic_write };
 
@@ -812,11 +819,15 @@ static int up(struct nvc *c)
 }
 
 /* the start-up's task: the computer goes on meanwhile */
+static void img_attach(struct nvc *c);
+static void img_register(struct nvc *c);
 static void bring_up(void *arg)
 {
     struct nvc *c = arg;
     int n = up(c);
+    if (n > 0) img_attach(c);                             /* nvme_img.c: the drive with DeviOS's image file becomes read only first */
     for (int i = 0; i < n; i++) if (!blk_register(&c->ns[i].dev)) c->ns[i].reg = 1;
+    img_register(c);
     if (n > 0) show_linux(c);
 }
 
@@ -826,6 +837,7 @@ static void show_all(void *arg)
     for (int i = 0; i < MAXC; i++) if (ctrl[i] && ctrl[i]->state == ST_LIVE) show_linux(ctrl[i]);
 }
 
+#include "nvme_img.c"
 #include "nvme_own.c"
 
 /* something is mounted from the disk or one of its partitions (a mount keeps a pointer to its disk) */
@@ -939,6 +951,7 @@ static void n_remove(struct module *self, const struct pci_dev *pd, int handover
     for (int i = 0; i < MAXC; i++) {
         struct nvc *c = ctrl[i];
         if (!c || c->pd != pd) continue;
+        if (img && img->ns->c == c && img->reg) { img->reg = 0; blk_unregister(&img->dev); }
         for (int k = 0; k < MAXNS; k++) if (c->ns[k].reg) { c->ns[k].reg = 0; blk_unregister(&c->ns[k].dev); }
         int was = c->state;
         q_off(&c->io);
@@ -955,6 +968,7 @@ static void n_exit(struct module *self, int handover)
 {
     (void)self; (void)handover;
     for (int i = 0; i < MAXC; i++) if (ctrl[i]) { struct nvc *c = ctrl[i]; ctrl[i] = 0; n_free(c); }
+    img_free();
 }
 
 /* acpi.ko calls it (mod_symbol) when the files are safe and the power goes next: the drive hears of it, as from every
@@ -987,6 +1001,10 @@ static int n_busy(struct module *self, int reload, char *msg, int cap)
     (void)self; (void)reload;
     if (reading(msg, cap)) return -EBUSY;
     if (!task_in_main()) unshow(0);
+    if (img && img->reg && mounted(&img->dev)) {           /* DeviOS's own root in the image file: the new one comes with the next start */
+        ksnprintf(msg, (size_t)cap, "%s is mounted", img->dev.name);
+        return -EBUSY;
+    }
     for (int i = 0; i < MAXC; i++)
         for (int k = 0; ctrl[i] && k < MAXNS; k++)
             if (ctrl[i]->ns[k].reg && mounted(&ctrl[i]->ns[k].dev)) {

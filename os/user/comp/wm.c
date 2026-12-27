@@ -25,6 +25,8 @@
 #include "devshell.h"
 #include "input.h"
 #include "comp.h"
+#include "lock.h"         /* the sign-in screen and the lock */
+#include "comp_sess.h"    /* the sessions of the accounts */
 void smp_run(void (*fn)(int part, int parts, void *arg), void *arg);   /* comp_sys.c: helper threads */
 struct module;                    /* comp_sys.c: no modules in ring 3 (w->mod is never set) */
 long mod_call(struct module *m, const void *fn, long a, long b, long c, long d);
@@ -109,7 +111,7 @@ int wm_work_h(void) { return scr_h - UI_TB_H; }
 void ui_screen_size(int *w, int *h) { if (w) *w = scr_w; if (h) *h = scr_h; }
 
 /* ------------------------------------------------------------------ damage */
-void wm_damage(int x, int y, int w, int h)
+static void damage_add(int x, int y, int w, int h)
 {
     struct ui_rect r = { x, y, w, h }, s = { 0, 0, scr_w, scr_h };
     if (!ui_rect_isect(&r, &r, &s)) return;
@@ -128,7 +130,10 @@ void wm_damage(int x, int y, int w, int h)
     dmg[ndmg++] = r;
 }
 
-void wm_damage_all(void) { ndmg = 0; wm_damage(0, 0, scr_w, scr_h); }
+/* the lock: behind the lock nothing changes on the screen */
+void wm_damage(int x, int y, int w, int h) { if (!lock_is_on) damage_add(x, y, w, h); }
+void wm_lock_damage(int x, int y, int w, int h) { damage_add(x, y, w, h); }
+void wm_damage_all(void) { ndmg = 0; damage_add(0, 0, scr_w, scr_h); }
 
 /* ------------------------------------------------------------------ layers */
 static void layer_extent(struct ui_layer *l, struct ui_rect *e)
@@ -407,6 +412,7 @@ struct ui_layer *wm_layer_at(int x, int y)
         struct ui_layer *l = zl[i];
         if (!l->visible || l->kind == LK_TIP) continue;
         if (fs_cover && l->kind == LK_TASKBAR) continue;
+        if (l->kind == LK_WINDOW && l->owner && csess_hides(l->owner)) continue;   /* another account's */
         if (l->anim == AN_CLOSE || l->anim == AN_MIN || l->anim == AN_FADE_OUT) continue;
         if (x >= l->x && y >= l->y && x < l->x + l->w && y < l->y + l->h) {
             if (l->kind == LK_TASKBAR && !taskbar_hit(x, y)) continue;   /* the gaps show what is below */
@@ -461,10 +467,16 @@ static int nsnap;
 static void snap_take(void)
 {
     nsnap = 0;
+    if (lock_is_on) {                                         /* the lock: the lock's picture and nothing else */
+        struct ui_layer *l = lock_layer();
+        if (l && l->px) snap[nsnap++] = *l;
+        return;
+    }
     for (int i = 0; i < nz; i++) {
         struct ui_layer *l = zl[i];
         if (!l->visible || l->da <= 0 || l->dr.w <= 0 || l->dr.h <= 0 || !l->px) continue;
         if (fs_cover && l->kind == LK_TASKBAR) continue;
+        if (l->kind == LK_WINDOW && l->owner && csess_hides(l->owner)) continue;
         snap[nsnap++] = *l;
     }
 }
@@ -481,7 +493,9 @@ static int cover_index(const struct ui_rect *r)    /* the topmost layer that hid
 static void compose_from(const struct ui_rect *r, int first, int start)
 {
     uint32_t *bb = vga_backbuf_rw();
-    if (first < 0) {
+    if (first < 0 && lock_is_on) {                            /* the lock: no memory for its picture: dark */
+        for (int y = r->y; y < r->y + r->h; y++) memset(bb + (size_t)y * (size_t)vga_w + r->x, 0, (size_t)r->w * 4);
+    } else if (first < 0) {
         if (first == -1) gfx_copy_rect(bb, vga_w, wm_wallpaper, vga_w, r);
         wm_stats_paint(bb, vga_w, r);        /* the corner text, under every layer */
     }
@@ -497,6 +511,7 @@ static void compose_from(const struct ui_rect *r, int first, int start)
         gfx_blit_layer(bb, vga_w, &c, &b);
         if (l->kind == LK_DESKTOP) wm_stats_paint(bb, vga_w, r);   /* the corner text over the shell's desktop */
     }
+    comp_ptr_paint(bb, vga_w, r);                                   /* an account's larger pointer, over everything (comp_ptr.c) */
 }
 
 static void compose_rect(const struct ui_rect *r)
@@ -675,7 +690,9 @@ static int compose_accel(int64_t area)
         for (int i = 0; i < q; i++) compose_rect(&gjob[i]);
     } else {
         for (int i = 0; i < q; i++) {
+            struct ui_rect pt;
             if (gsrc[i].under) { compose_from(&gjob[i], -2, 0); gx_under++; }   /* the wallpaper is there: the layers on it */
+            else if (comp_ptr_hits(&gjob[i], &pt)) compose_rect(&pt);        /* a plain copy under the larger pointer: it again, with it */
             if (gxa_check_on) gx_check(&gjob[i]);
             gxa_px += (uint64_t)gjob[i].w * (uint64_t)gjob[i].h;
         }
@@ -780,7 +797,7 @@ void wm_present_enable(int on)
 {
     wm_worker_wait();
     present_on = on;
-    if (on) { vga_present_rect(0, 0, scr_w, scr_h); wm_cursor_update(); }
+    if (on && lock_ready()) { vga_present_rect(0, 0, scr_w, scr_h); wm_cursor_update(); }   /* the lock: not before the login picture */
 }
 
 /* ------------------------------------------------------------------ wallpaper */
@@ -817,8 +834,7 @@ void wm_wallpaper_gradient(void)
     if (!wm_wallpaper) return;
     wm_worker_wait();
     gfx_gc_init(&g, wm_wallpaper, vga_w, scr_w, scr_h, 0);
-    if (ui_cur_theme.dark) ui_gradient(&g, 0, 0, scr_w, scr_h, UI_HEX(0x0C2624), UI_HEX(0x10423F));
-    else ui_gradient(&g, 0, 0, scr_w, scr_h, UI_HEX(0xE0F5F4), UI_HEX(0xB6E6E3));
+    ui_gradient(&g, 0, 0, scr_w, scr_h, ui_tint(UI_T_DESK0), ui_tint(UI_T_DESK1));   /* appearance: from the accent */
     wp_is_image = 0;
     wm_damage_all();
 }
@@ -1044,6 +1060,7 @@ static void win_raise(struct ui_window *w)
     }
 }
 
+static ui_window *lock_focus;                                 /* the lock: who has the focus when the lock opens */
 static void win_focus(struct ui_window *w)
 {
     if (w && w->modal_count) {
@@ -1051,6 +1068,11 @@ static void win_focus(struct ui_window *w)
             struct ui_window *d = &wins[i];
             if (d->used && !d->closing && (d->flags & UI_WIN_MODAL) && wm_win(d->owner) == w) { w = d; break; }
         }
+    }
+    if (w && csess_hides(w)) return;                          /* another account's window */
+    if (lock_is_on) {                                         /* the lock: it gets the focus after the unlock */
+        if (w) { lock_focus = wm_handle(w); win_raise(w); }
+        return;
     }
     if (w == focus_win) { if (w) win_raise(w); return; }
     struct ui_window *old = focus_win;
@@ -1140,6 +1162,7 @@ ui_window *ui_window_open(const struct ui_window_desc *d)
     memset(w, 0, sizeof *w);
     w->gen = gen;
     w->used = 1;
+    csess_tag(w);                                         /* the session it belongs to (comp_sess.c) */
     strlcpy(w->title, d->title ? d->title : "", sizeof w->title);
     w->flags = d->flags;
     w->icon = d->icon;
@@ -1579,14 +1602,12 @@ int wm_next_timer_ms(void)
 /* ------------------------------------------------------------------ painting */
 ui_color ui_title_c0(int active)
 {
-    if (!active) return ui_cur_theme.dark ? UI_HEX(0x142B29) : UI_HEX(0xDEF2F1);
-    return ui_cur_theme.dark ? UI_HEX(0x084643) : UI_HEX(0x378D89);
+    return ui_tint(active ? UI_T_TITLE_ACT0 : UI_T_TITLE_IN0);       /* appearance: from the accent */
 }
 
 ui_color ui_title_c1(int active)
 {
-    if (!active) return ui_cur_theme.dark ? UI_HEX(0x193433) : UI_HEX(0xE9F7F6);
-    return ui_cur_theme.accent;
+    return ui_tint(active ? UI_T_TITLE_ACT1 : UI_T_TITLE_IN1);
 }
 
 static void title_button_centre(struct ui_window *w, int b, int *cx, int *cy)
@@ -1625,8 +1646,7 @@ static void paint_title(struct ui_window *w, ui_gc *g)
     gfx_hgradient(g, 0, 0, W, UI_TITLE_H, c0, c1);
     if (active) ui_fill(g, 0, 0, W, UI_TITLE_H / 2, UI_ARGB(18, 255, 255, 255));
     ui_fill(g, 0, 0, W, 1, UI_ARGB(active ? 60 : 30, 255, 255, 255));
-    ui_color tc = active ? (ui_cur_theme.dark || 1 ? UI_HEX(0xFFFFFF) : UI_HEX(0xFFFFFF))
-                         : ui_color_of(UI_C_TEXT_DIM);
+    ui_color tc = active ? ui_tint(UI_T_TITLE_TEXT) : ui_color_of(UI_C_TEXT_DIM);
     int x = 14;
     if (w->icon > 0) {
         ui_icon(g, w->icon, 16, x, (UI_TITLE_H - 16) / 2);
@@ -1666,7 +1686,7 @@ static void paint_title(struct ui_window *w, ui_gc *g)
 static void paint_outline(struct ui_window *w, ui_gc *g)
 {
     if ((w->flags & UI_WIN_FULLSCREEN) || w->maximized) return;
-    ui_color c = ui_cur_theme.dark ? UI_ARGB(150, 0x48, 0x80, 0x7C) : UI_ARGB(120, 0x86, 0xBC, 0xB9);
+    ui_color c = UI_TINT_A(UI_T_OUTLINE, ui_cur_theme.dark ? 150 : 120);
     ui_frame_round(g, 0, 0, w->L->w, w->L->h, UI_WIN_RADIUS, 1, c);
 }
 
@@ -1714,7 +1734,7 @@ static void paint_window(struct ui_window *w)
         if (ndp > nd0 && !(w->flags & UI_WIN_FULLSCREEN) && !w->maximized &&
             (op = wm_paint_defer(dp_outline, &og)) != 0) {   /* after the deferred content */
             op->a = L->w; op->b = L->h;
-            op->col = ui_cur_theme.dark ? UI_ARGB(150, 0x48, 0x80, 0x7C) : UI_ARGB(120, 0x86, 0xBC, 0xB9);
+            op->col = UI_TINT_A(UI_T_OUTLINE, ui_cur_theme.dark ? 150 : 120);
         } else {
             if (ndp > nd0) dp_run();         /* no room: the content now, then the outline over it */
             paint_outline(w, &og);
@@ -1833,15 +1853,15 @@ static void ghost_paint(struct ui_window *w, ui_gc *g, const struct ui_rect *d)
                 px[y * stride + x] = sx >= 0 && sx < w->ghost_w ? w->ghost_px[sy * w->ghost_w + sx] : 0x140A24;
             }
         }
-    else ui_fill(g, d->x, d->y, d->w, d->h, UI_HEX(0x081E1C));
+    else ui_fill(g, d->x, d->y, d->w, d->h, ui_tint(UI_T_SHADE));
     struct ui_rect p;
     ghost_pill(w, &p);
-    ui_fill_round(g, p.x, p.y, p.w, p.h, p.h / 2, UI_ARGB(220, 0x0C, 0x26, 0x24));
+    ui_fill_round(g, p.x, p.y, p.w, p.h, p.h / 2, UI_TINT_A(UI_T_PILL, 220));
     ui_frame_round(g, p.x, p.y, p.w, p.h, p.h / 2, 1, gfx_alpha(ui_cur_theme.accent, 170));
-    wm_spinner(g, p.x + 20 + 16, p.y + p.h / 2, 12, UI_HEX(0xE6FAF9));
+    wm_spinner(g, p.x + 20 + 16, p.y + p.h / 2, 12, ui_tint(UI_T_LIGHT));
     const struct font *f = ui_font(UI_FONT_BOLD);
     struct ui_rect tb = { p.x + 20 + 32 + 12, p.y + (p.h - f->line_h) / 2, p.w - 20 - 32 - 12 - 16, f->line_h };
-    ui_text_box(g, f, tb, w->ghost_text, UI_HEX(0xE6FAF9), UI_TEXT_ELLIPSIS);
+    ui_text_box(g, f, tb, w->ghost_text, ui_tint(UI_T_LIGHT), UI_TEXT_ELLIPSIS);
 }
 
 static void ghost_buttons_layout(struct ui_window *w)
@@ -1921,7 +1941,7 @@ int wm_ghost_begin(ui_window *h, int kind)
         for (int y = 0; y < ch; y++) {
             const uint32_t *src = w->L->px + (size_t)(top + y) * (size_t)w->L->pw;
             uint32_t *dst = snap + (size_t)y * (size_t)cw;
-            for (int x = 0; x < cw; x++) dst[x] = gfx_mix(src[x] & 0xFFFFFF, 0x081E1C, 118);
+            for (int x = 0; x < cw; x++) dst[x] = gfx_mix(src[x] & 0xFFFFFF, ui_tint(UI_T_SHADE) & 0xFFFFFF, 118);
         }
         w->ghost_px = snap;
         w->ghost_w = cw;
@@ -2047,6 +2067,7 @@ static int shape_slot(int c)
 
 static int want_shape(void)
 {
+    if (lock_is_on) return 0;
     if (drag_kind == 2) {
         if ((drag_edges & 3) && (drag_edges & 12)) return 2;
         return (drag_edges & 3) ? 3 : 4;
@@ -2072,6 +2093,12 @@ void wm_cursor_update(void)
 {
     if (!present_on || install_active()) return;
     int s = wl_pointer_locked() ? -1 : want_shape();
+    if (!lock_is_on && comp_ptr_wanted()) {          /* the account's larger pointer: ours, the kernel's hidden (comp_ptr.c) */
+        comp_ptr_set(ptr_x, ptr_y, s);
+        comp_cursor(-1);
+        return;
+    }
+    comp_ptr_off();
     if (s >= 0 && comp_ptr_moving()) return;         /* not where the kernel's one went meanwhile */
     comp_cursor(s);                       /* comp_sys.c: FBIO_CURSOR when it changed */
 }
@@ -2090,7 +2117,7 @@ static void alttab_paint(void)
     wm_layer_gc(at_layer, &g);
     int W = at_layer->w, H = at_layer->h;
     gfx_clear(&g, 0, 0, W, H, 0);
-    ui_fill_round(&g, 0, 0, W, H, 18, ui_cur_theme.dark ? UI_ARGB(235, 0x10, 0x27, 0x26) : UI_ARGB(240, 0xFA, 0xF7, 0xFF));
+    ui_fill_round(&g, 0, 0, W, H, 18, UI_TINT_A(UI_T_PANEL, ui_cur_theme.dark ? 235 : 240));
     ui_frame_round(&g, 0, 0, W, H, 18, 1, ui_color_of(UI_C_BORDER));
     const struct font *f = ui_font(UI_FONT_SMALL);
     for (int i = 0; i < at_n; i++) {
@@ -2198,6 +2225,7 @@ static int hit_edges(struct ui_window *w, int x, int y)
 
 static void begin_drag(struct ui_window *w, int kind, int edges)
 {
+    if (lock_is_on) return;
     drag_win = w;
     drag_kind = kind;
     drag_edges = edges;
@@ -2666,6 +2694,14 @@ static void key_event(const struct input_key *k)
     }
     int super = k->code == KEY_LEFTMETA || k->code == KEY_RIGHTMETA;
     if (k->down && !super) super_alone = 0;         /* also for Super+arrows, which key_shell takes */
+    if (k->down && k->code == KEY_ESC && (k->mods & MOD_CTRL) && (k->mods & MOD_SHIFT) && !(k->mods & (MOD_ALT | MOD_GUI))) {
+        if (!k->repeat) ui_app_launch("tasks", 0);  /* the Task Manager, whatever has the keys */
+        return;
+    }
+    if (k->down && !k->repeat && k->code == KEY_L && (k->mods & MOD_GUI) && !(k->mods & (MOD_CTRL | MOD_ALT)) && lock_wanted()) {
+        lock_now("Super+L");                        /* the lock (lock.c) */
+        return;
+    }
     if (devshell_wm() && key_shell(k)) return;      /* Alt+Tab, Alt+F4, Super+arrows, its grabs */
     uint16_t mods = k->mods;
     if (super) {
@@ -2738,8 +2774,55 @@ static void key_event(const struct input_key *k)
 /* declared in ui_priv.h long ago; a popup grab ends the press */
 void wm_set_capture_none(void) { cap_win = 0; }
 
+/* the lock (lock.c): on, everything the user was in the middle of ends and nobody has the focus; off, the
+ * window that had it (or that asked for it meanwhile) gets it */
+void wm_lock(int on)
+{
+    struct ui_window *w = focus_win;
+    if (on) {
+        ui_menu_close_all();
+        start_menu_close();
+        alttab_end(0);
+        if (devshell_grab() & 2) {                   /* the shell's Alt+Tab waits for Alt's release */
+            struct input_key k;
+            memset(&k, 0, sizeof k);
+            k.code = KEY_LEFTALT;
+            devshell_key_fwd(&k);
+        }
+        drag_kind = 0;
+        drag_win = 0;
+        cap_win = 0;
+        fr_grab = 0;
+        super_alone = 0;
+        lock_focus = w ? wm_handle(w) : 0;
+        focus_win = 0;
+        if (w && w->used && !w->closing) {
+            struct ui_event ev = { .type = UI_EV_BLUR };
+            w->frame_dirty = 1;
+            win_set_shadow(w);
+            wm_send(w, &ev);
+            if (w->focus) ui_widget_blur(w->focus);
+        }
+        wl_lock();
+        taskbar_update();
+        return;
+    }
+    w = lock_focus ? wm_win(lock_focus) : 0;
+    lock_focus = 0;
+    if (w && (w->closing || w->minimized || csess_hides(w))) w = 0;
+    for (int i = nz - 1; i >= 0 && !w; i--) {
+        struct ui_window *o = zl[i]->kind == LK_WINDOW ? zl[i]->owner : 0;
+        if (o && o->used && !o->closing && !o->minimized && !csess_hides(o)) w = o;
+    }
+    if (w) win_focus(w);
+    wl_unlock();
+    wm_cursor_update();
+}
+int wm_lock_busy(void) { return wm_win_count(); }
+
 void wm_route(const struct input_event *ev)
 {
+    if (lock_is_on) { lock_input(ev); return; }      /* the lock: no program, menu or shortcut */
     if (ev->type == INPUT_MOUSE) mouse_event(ev);
     else if (ev->type == INPUT_KEY) {
         wl_key_state(&ev->key);                      /* what is held, whoever takes the event */

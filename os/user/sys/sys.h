@@ -26,5 +26,8 @@ int   sys_command(const char *path, const char *line, char **answer);
 /* path could not be opened (err): says so and returns the exit status 1.  (An older core, which has the command built
  * in, never gets here: main.c hands the command back to it.) */
 int   sys_missing(int argc, char **argv, const char *path, int err);
+/* storage.c: what a volume's first sectors say: its type (ext4 xfs ntfs vfat), UUID (NTFS's serial number, FAT's) and label
+ * (label may be 0).  0, or -1 when it is none of these */
+int   vol_probe(const char *dev, char *type, char *uuid, char *label);
 void  sys_flush(void);                  /* p_printf is buffered: out with it (at exit and before p_dprintf it goes by itself) */
 #endif

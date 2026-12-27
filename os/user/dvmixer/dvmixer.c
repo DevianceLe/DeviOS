@@ -198,7 +198,7 @@ static void strip(ui_gc *c, int i)
     ui_frame_round(c, cx - 4, r.y + 8, 8, len + 8, 4, 1, ui_color_of(UI_C_BORDER));
     if (y < r.y + 12 + len) ui_fill(c, cx - 2, y, 4, r.y + 12 + len - y, k);
     ui_fill_round(c, cx - 13, y - 8, 28, 18, 5, UI_ARGB(90, 0, 20, 20));
-    ui_fill_round(c, cx - 14, y - 9, 28, 18, 5, UI_HEX(0xE6FAF9));
+    ui_fill_round(c, cx - 14, y - 9, 28, 18, 5, ui_tint(UI_T_LIGHT));
     ui_frame_round(c, cx - 14, y - 9, 28, 18, 5, 1, k);
     ui_fill(c, cx - 9, y - 1, 18, 2, k);
     meter(c, i);
@@ -211,7 +211,7 @@ static void strip(ui_gc *c, int i)
         ui_text(c, fs, r.x - 9, r.y + 2, bal ? "L" : "", -1, dim);
         ui_text(c, fs, r.x + r.w + 2, r.y + 2, bal ? "R" : "+", -1, dim);
         int p = bal ? (v + 100) * (r.w - 10) / 200 : v * (r.w - 10) / 100;
-        ui_fill_round(c, r.x + p, r.y + 4, 10, 15, 4, UI_HEX(0xE6FAF9));
+        ui_fill_round(c, r.x + p, r.y + 4, 10, 15, 4, ui_tint(UI_T_LIGHT));
         ui_frame_round(c, r.x + p, r.y + 4, 10, 15, 4, 1, acc);
     }
     r = r_use(i);

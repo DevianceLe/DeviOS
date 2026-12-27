@@ -336,21 +336,14 @@ static int put(struct bs_table *t, uint64_t lba, uint32_t n, const uint8_t *b)
     return rc;
 }
 
-/* a drive that is erased whole.  The GPT in front comes last of the two: before it the drive has no table that counts (its first
- * sectors are emptied first), so a cut leaves a drive with nothing on it, and never one with half of the system that was there */
-const char *bs_fresh(bs_rw rw, uint64_t sectors, const uint8_t rnd[36])
+/* the new GPT of an erased drive, entries e (128 of 128 bytes) and disk GUID rnd[0..16): the copy at the end first, then the
+ * one in front, then the protective MBR.  The drive's first sectors must be emptied before: until the last write there
+ * is no table that counts */
+static const char *gpt_whole(struct bs_table *t, uint64_t sectors, const uint8_t *e, const uint8_t rnd[16])
 {
     static const uint8_t none[512];
-    struct bs_table t;
-    uint8_t *e = kzalloc(32 * 512), *z = kzalloc(2048 * 512), h[512];
-    const char *why = e && z ? 0 : "out of memory";
-    memset(&t, 0, sizeof t);
-    t.rw = rw;
-    if (sectors < 2048 + ESP_SECTORS + AREA_SECTORS + 4096) why = "the drive is too small";
-    if (!why && (rw(0, 2048, z, 1) || rw(sectors - 33, 33, z, 1))) why = "the drive cannot be written";
-    if (!why && fa_format(rw, 2048, ESP_SECTORS, get_le32(rnd + 32))) why = "formatting the EFI partition failed";
-    if (!why) gpt_entry(e, t_esp, rnd + 16, 2048, ESP_SECTORS, "EFI system partition");
-    for (int c = 0; c < 2 && !why; c++) {
+    uint8_t h[512];
+    for (int c = 0; c < 2; c++) {
         uint64_t me = c ? 1 : sectors - 1, at = c ? 2 : sectors - 33;
         memset(h, 0, 512);
         memcpy(h, "EFI PART", 8);
@@ -366,16 +359,50 @@ const char *bs_fresh(bs_rw rw, uint64_t sectors, const uint8_t rnd[36])
         put_le32(h + 84, 128);
         put_le32(h + 88, crc32(e, 16384));
         put_le32(h + 16, crc32(h, 92));
-        if (put(&t, at, 32, e) || put(&t, me, 1, h)) why = "writing the partition table failed";
+        if (put(t, at, 32, e) || put(t, me, 1, h)) return "writing the partition table failed";
     }
-    if (!why) {                                         /* the protective MBR */
-        memcpy(h, none, 512);
-        h[446 + 2] = 2; h[446 + 4] = 0xEE; h[446 + 5] = h[446 + 6] = h[446 + 7] = 0xFF;
-        put_le32(h + 454, 1);
-        put_le32(h + 458, sectors - 1 > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)(sectors - 1));
-        h[510] = 0x55; h[511] = 0xAA;
-        if (put(&t, 0, 1, h)) why = "writing the partition table failed";
-    }
+    memcpy(h, none, 512);                               /* the protective MBR */
+    h[446 + 2] = 2; h[446 + 4] = 0xEE; h[446 + 5] = h[446 + 6] = h[446 + 7] = 0xFF;
+    put_le32(h + 454, 1);
+    put_le32(h + 458, sectors - 1 > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)(sectors - 1));
+    h[510] = 0x55; h[511] = 0xAA;
+    return put(t, 0, 1, h) ? "writing the partition table failed" : 0;
+}
+
+/* a drive that is erased whole.  The GPT in front comes last of the two: before it the drive has no table that counts (its first
+ * sectors are emptied first), so a cut leaves a drive with nothing on it, and never one with half of the system that was there */
+const char *bs_fresh(bs_rw rw, uint64_t sectors, const uint8_t rnd[36])
+{
+    struct bs_table t;
+    uint8_t *e = kzalloc(32 * 512), *z = kzalloc(2048 * 512);
+    const char *why = e && z ? 0 : "out of memory";
+    memset(&t, 0, sizeof t);
+    t.rw = rw;
+    if (sectors < 2048 + ESP_SECTORS + AREA_SECTORS + 4096) why = "the drive is too small";
+    if (!why && (rw(0, 2048, z, 1) || rw(sectors - 33, 33, z, 1))) why = "the drive cannot be written";
+    if (!why && fa_format(rw, 2048, ESP_SECTORS, get_le32(rnd + 32))) why = "formatting the EFI partition failed";
+    if (!why) gpt_entry(e, t_esp, rnd + 16, 2048, ESP_SECTORS, "EFI system partition");
+    if (!why) why = gpt_whole(&t, sectors, e, rnd);
+    kmfree(e);
+    kmfree(z);
+    return why;
+}
+
+/* storage (user/sys/storage.c): a drive that is erased whole for data: a new GPT with one Linux file system partition from
+ * 1 MiB to the last whole MiB (its first MiB emptied too, so no old file system shows through).  *lba and *n: where it lies */
+const char *bs_fresh_data(bs_rw rw, uint64_t sectors, const uint8_t rnd[32], const char *name, uint64_t *lba, uint64_t *n)
+{
+    struct bs_table t;
+    uint8_t *e = kzalloc(32 * 512), *z = kzalloc(2048 * 512);
+    const char *why = e && z ? 0 : "out of memory";
+    uint64_t end = sectors > 2048 + 34 ? (sectors - 34) / 2048 * 2048 : 0;
+    memset(&t, 0, sizeof t);
+    t.rw = rw;
+    if (end < 4096 + 2048 * 64) why = "the drive is too small";                 /* at least 64 MiB of room */
+    if (!why && (rw(0, 2048, z, 1) || rw(2048, 2048, z, 1) || rw(sectors - 33, 33, z, 1))) why = "the drive cannot be written";
+    if (!why) gpt_entry(e, t_linux, rnd + 16, 2048, end - 2048, name);
+    if (!why) why = gpt_whole(&t, sectors, e, rnd);
+    if (!why) { *lba = 2048; *n = end - 2048; }
     kmfree(e);
     kmfree(z);
     return why;

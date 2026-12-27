@@ -1,5 +1,6 @@
 /* kp_int.h -- between the files of DeviBuilder's keeper.  What it is and what it says to the window: keeper.h.
- *   kp_main.c    the start, the loop, the window's process: started behind the fence, watched, ended; one DeviBuilder at a time
+ *   kp_main.c    the start, the loop, the window's process: started behind the fence (or outside it, when the owner switched that on), watched, ended; one
+ *   DeviBuilder at a time
  *   kp_ver.c     which DeviBuilder runs: KP_DIR/which, versions/, the copies of the talks, "Keep this DeviBuilder?"
  *   kp_ask.c     what the window asks for: every request, checked here, answered or refused
  *   kp_os.c      changes of DeviOS: the kit's `os` commands, what an offer really touches, putting in, the wait for "Keep it?", the switch
@@ -86,6 +87,7 @@ struct kcard {                                               /* what a card says
     const char *band;                                        /* what stands over a card of that kind, 0: "This changes a part that protects you" */
     int act;                                                 /* a card of apps/actions: all of the above comes from there */
     int keep;                                                /* "Keep it?": seconds to answer; it may stand beside another card */
+    int always;                                              /* req_ask() sets it: the card offers "Always", the same card again goes without one until the keeper ends */
     void (*done)(int how, void *arg);                        /* once */
     void *arg;
 };
@@ -93,6 +95,9 @@ enum { CARD_YES = 1, CARD_NO, CARD_LATE, CARD_GONE };        /* GONE: dropped, o
 int  card_open(const struct kcard *c);                       /* its texts are copied.  0, -EAGAIN: too many of them lately, or one that is hardly read yet */
 int  card_none(int act);                                     /* Full mode: this action runs now, without a card.  0, or -errno: act_result() says why; -EBUSY: another one runs, nothing came of it */
 void card_drop(void *arg);                                   /* the one with this arg; 0: every one that is no "Keep it?" */
+int  card_known(const struct kcard *k);
+int  card_again(int act);                                    /* such an action runs now without a card: 0, -EBUSY another runs (it is ended), -EPERM a card after all, -errno */                      /* 1: "Always" was clicked on a card that does exactly this, in this run */
+int  card_front(void);                                       /* the card that waits once more on top (a new window: a program cannot raise one); 0, -ENOENT none */
 int  card_up(int keep);                                      /* one stands there */
 void card_tick(void);
 int  often(void);                                            /* 1: the window has made us open too many windows lately */
@@ -161,7 +166,7 @@ struct req *req_new(uint32_t id, int type);                  /* 0: too many, and
 void req_end(struct req *r, int rc, uint32_t more, const char *why);         /* K_END, once; the slot is free when its program is gone */
 void req_text(struct req *r, const char *t, int n);
 void req_line(struct req *r, const char *l);
-void req_card(struct req *r, int state, const char *title);
+void req_card(struct req *r, int state, const char *title, int flags);       /* flags: KCF_* */
 int  req_job(struct req *r, char *const *av, int ms, void (*fin)(struct req *r, int rc));       /* its lines go to r->out; 0, or it is ended */
 void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how));             /* a card; no: it is ended, done is not called */
 int  kit_num(const struct sb *o, const char *key);           /* a number of the line "result ok ..", -1 */
@@ -178,7 +183,9 @@ void os_refused(struct req *r);                              /* the owner said n
 int  os_flags(void);                                         /* KH_BEHIND, KH_PROTECT, KH_FULL */
 int  os_file(const char *name, const char **why);            /* 1: a name in DeviOS's source, below the project, nothing that leads elsewhere */
 int  os_protects(void);                                      /* the switch is on, or Full mode */
-int  os_full(void);                                          /* Full mode is on: nothing asks */
+int  os_full(void);                                          /* Full mode is on: nothing asks (never for the Help chat) */
+extern int kp_chat;                                          /* dv-builder --chat: the Help chat of an account with assistant=chat (docs/keeper.md) */
+extern int kp_account;                                       /* its number in the accounts file, for the log ("chat: account N") */
 void os_full_switch(void);                                   /* the keeper's window for it: the only way to turn it on */
 void os_full_off(void);                                      /* at once, no question */
 void look_line(struct job *j, char *l);                      /* a line of the kit's look, with its picture */
@@ -193,6 +200,10 @@ void os_tick(void);
 void os_begin(void);                                         /* at the start: a trial that waits for its answer */
 int  os_busy(void);
 void os_switch(void);                                        /* the keeper's window for the switch */
+int  os_unfenced(void);                                      /* "Run DeviBuilder outside the fence" is on */
+void os_fence_switch(void);                                  /* the keeper's window for it: the only way to turn it on */
 void os_window_kept(int kept);                               /* kp_ver.c: the part of a set that is the window was answered */
 void os_list(void);                                          /* W_SHOW KS_CHANGES */
+void os_undo_all(void);                                      /* "Undo all DeviBuilder changes to DeviOS": the list, one question (dv-builder --undo-all) */
+void os_undo_back(void);                                     /* that undo taken back (dv-builder --undo-back) */
 #endif

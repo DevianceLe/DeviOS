@@ -460,6 +460,20 @@ long ux_shm_unlink(const char *abspath)
     return -ENOENT;
 }
 
+/* the names of a fenced program that is over (ux_fence.c, fence_shm): "~PID~..." */
+static void ux_shm_end(int pid)
+{
+    char w[16];
+    size_t n = (size_t)ksnprintf(w, sizeof w, "~%d~", pid);
+    for (struct memfd **pp = &shm_list, *m; (m = *pp) != 0; ) {
+        if (strncmp(m->name, w, n)) { pp = &m->next_shm; continue; }
+        *pp = m->next_shm;
+        m->shm = 2;
+        mf_put(&m->vf);
+        pp = &shm_list;                                /* it may have given up the CPU */
+    }
+}
+
 /* stat of /dev/shm/NAME: 0 and *st, -ENOENT, or -ENOSYS (not a shm path) */
 long ux_shm_stat(const char *abspath, struct vfs_stat *st)
 {

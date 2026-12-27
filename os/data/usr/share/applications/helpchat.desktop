@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Help chat
+Comment=Ask in plain words for a change on this computer: bigger text, the sound, a program. It asks before it changes anything
+Exec=/usr/bin/dv-builder --chat
+Icon=devibuilder
+Categories=Accessories;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none

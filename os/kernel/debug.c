@@ -38,6 +38,8 @@
 #include "trywd.h"         /* a new core's try before the desktop */
 #include "mem.h"           /* kalloc (debug_ap_reserve) */
 #include "ptext.h"         /* /proc/ksyms */
+#include "bootinfo.h"
+#include "klogmirror.h"    /* image-root: the log where a warm restart keeps it */
 
 volatile int debug_panic_cpu = -1;
 volatile uint32_t debug_wd_fired;
@@ -112,11 +114,40 @@ static uint32_t now_ts(void)
     return t;
 }
 
+/* image-root (klogmirror.h): the same bytes in the area devios.efi reserved, written back to RAM at once, so that the next start
+ * finds them after a warm restart (a panic writes all caches back anyway: crashrec.c) */
+static struct klog_mirror *klm;
+static void klm_put(const char *s, uint32_t n)
+{
+    uint32_t h = klm->head;
+    klm_write(klm, s, n);
+    for (uint32_t o = h & ~63u; o < h + n; o += 64)
+        __asm__ volatile ("clflush (%0)" : : "r"(klm_text(klm) + (o & (KLM_DATA - 1))) : "memory");
+    __asm__ volatile ("clflush (%0)" : : "r"(klm) : "memory");
+    __asm__ volatile ("mfence" : : : "memory");
+}
+
 static void ring_put(const char *s, uint32_t n)
 {
     uint32_t h = ring_head;
     for (uint32_t i = 0; i < n; i++) ring[(h + i) & RING_MASK] = s[i];
+    if (klm) klm_put(s, n);
     __atomic_store_n(&ring_head, h + n, __ATOMIC_RELEASE);
+}
+
+/* the area devios.efi handed over: the log so far into it, then every new byte */
+static void klm_init(void)
+{
+    const volatile struct bootinfo *bi = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+    uint64_t at = *(const volatile uint64_t *)(uintptr_t)KLOG_MIRROR_AT;
+    struct klog_mirror *m;
+    if (klm || bi->magic != BOOTINFO_MAGIC || !(bi->flags & BI_KLOG) || (at & 4095) || !at || at + KLM_BYTES > 0x100000000ull) return;
+    if (!(m = klm_valid((void *)(uintptr_t)at)) || m->writer) return;
+    m->writer = 1;
+    m->head = 0;
+    uint32_t end = ring_head, o = end > KLOG_RING_BYTES ? end - KLOG_RING_BYTES : 0;
+    klm = m;
+    for (; o < end; o++) klm_put(&ring[o & RING_MASK], 1);
 }
 
 static int fmt_prefix(char *p, uint32_t ts)
@@ -624,6 +655,7 @@ static void guard_init(void)
 /* ============================================================ debug_init */
 void debug_init(void)
 {
+    klm_init();
     heap_init();
     debug_cpu_init(0);
     idt_set_ist(8, 1);                      /* #DF */

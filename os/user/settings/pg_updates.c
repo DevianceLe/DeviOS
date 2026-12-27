@@ -8,7 +8,7 @@
 #define UPDATE "/usr/bin/devios-update"
 /* a display that is not there: an older Software (after "Go back") that does not know --say can't open its window then */
 #define SAY "WAYLAND_DISPLAY=none exec /usr/bin/dv-software --say"
-enum { ID_AUTO = 2, ID_RESTART, ID_TOP, ID_PAUSE, ID_FILES, ID_RUN, ID_HIST, ID_HARD };    /* 2, 3 and 4: the search knows them (pg_ext.c) */
+enum { ID_AUTO = 2, ID_RESTART, ID_TOP, ID_PAUSE, ID_FILES, ID_RUN, ID_HIST, ID_HARD, ID_APPS };    /* 2, 3 and 4: the search knows them (pg_ext.c) */
 enum { J_LOOK, J_CONF };
 static char said[4096];                                         /* what Software said last */
 static uint64_t said_ms;
@@ -91,6 +91,8 @@ static void build(void)
     } else { f_item(ID_PAUSE, 0, 0, W_PAUSE, W_PAUSE_TEXT, 0, W_DAY, W_WEEK, 0); f_off(!on); }
     int by_itself = !(conf(UCONF, "restart", v, sizeof v) && !strncmp(v, "offer", 5));
     f_switch(ID_RESTART, 0, W_RESTART, by_itself ? W_RESTART_ON : W_RESTART_OFF, by_itself);
+    int apps = !(conf(UCONF, "apps", v, sizeof v) && !strncmp(v, "wait", 4));      /* auto-update: on by default */
+    f_switch(ID_APPS, 0, W_APPS, apps ? W_APPS_ON : W_APPS_OFF, apps);
 
     f_head(W_FILES);
     if (!say("check", t, sizeof t)) { strlcpy(t, W_FILES_NONE, sizeof t); strlcpy(d, W_FILES_TEXT, sizeof d); }
@@ -125,10 +127,11 @@ static void event(int id, int arg, int v)
         job_run(ended, J_CONF, UPDATE, "--pause", arg ? "off" : v ? "week" : "day", 0, 0);
         break;
     case ID_RESTART: cmd_say(v ? "restart for an update: by itself" : "restart for an update: asks", conf_set(UCONF, "restart", v ? "auto" : "offer")); ask_software(); break;
+    case ID_APPS: cmd_say(v ? "apps restart right away after an update" : "apps take an update when they next start", conf_set(UCONF, "apps", v ? "now" : "wait")); break;
     case ID_FILES: ui_app_launch("update", say_n("broken") ? "do-repair" : "do-check"); break;
     case ID_RUN: ui_app_launch("update", "updates"); break;
     case ID_HIST: ui_app_launch("update", "history"); break;
     }
 }
 static void enter(int on) { if (on) { mute = 0; ask_software(); } }
-const struct page pg_updates = { "updates", "Updates", G_UPDATE, "update upgrade automatic restart pause wait check repair files history build version new go back rollback", build, event, enter };
+const struct page pg_updates = { "updates", "Updates", G_UPDATE, "update upgrade automatic restart apps programs pause wait check repair files history build version new go back rollback", build, event, enter };

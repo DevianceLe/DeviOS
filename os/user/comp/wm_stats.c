@@ -13,6 +13,7 @@
  * level: wm.c compose_rect lays it over the wallpaper before any layer.
  *
  * Every 30 s it logs where the frames' time went ("wm: perf ..."). */
+#include "../login/simple.h"
 #include "buildnum.h"
 #include "ui.h"
 #include "ui_priv.h"
@@ -142,6 +143,9 @@ static int st_shown(uint64_t now)
         if (s && (s == d || s[-1] == '\n')) st_on = s[6] != '0';
         kmfree(d);
     }
+    struct sd_conf c;                                 /* the Simple desktop of the account on the screen: no corner text */
+    sd_load_current(&c, 0, 0);
+    if (c.simple) st_on = 0;
     return st_on;
 }
 

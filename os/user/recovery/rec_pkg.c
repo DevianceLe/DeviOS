@@ -51,6 +51,12 @@ int  sw_builds_print(void) { return 1; }
 int  sw_check_print(int repair) { (void)repair; return 1; }
 void sw_check_daemon(int repair) { (void)repair; }
 int  sw_check_busy(void) { return 0; }
+int  sw_apps_now(void) { return 0; }             /* auto-update: Recovery restarts no programs of a desktop */
+int  sw_restart_auto(void) { return 0; }
+int  sw_apps_restart(const char *id, const char *from, const char *to) { (void)id; (void)from; (void)to; return 0; }
+void sw_apps_run_begin(void) { }
+void sw_apps_run_end(void) { }
+void sw_apps_tick(void) { }
 #endif
 
 static char abi[24];
@@ -64,7 +70,7 @@ static void kept_dir(char *out, size_t cap) { ksnprintf(out, cap, REC_DIR "/kept
 /* what the kept set holds.  Modules (at its top, where the module loader finds them) and
  * programs that let Recovery, the network and the desktop come up again */
 static const char *const kept_mods[] = { "linux", "net", "desktop", "update", "usbcore", "usb-hid", "usb-storage", "e1000", "i219", "aqc113", "rtl81xx",
-                                         "r8152", "ath10k", "acpi" };
+                                         "r8152", "cdc-ncm", "ath10k", "acpi" };
 static const char *const kept_files[] = {
     "/usr/bin/dv-recovery", "/usr/bin/dv-netd", "/usr/bin/dv-wifi", "/usr/bin/dv-session", "/usr/bin/dv-compositor",
     "/usr/bin/dv-shell", "/usr/bin/dv-software", "/usr/bin/dvsh", "/usr/bin/dv-settings", "/usr/share/fonts/devios-ui.dvf",

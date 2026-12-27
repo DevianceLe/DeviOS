@@ -1,0 +1,11 @@
+# pkg/mod-cdc-ncm.pkg -- the cdc-ncm add-on (kernel/addons/net/cdc_ncm.c): USB network adapters that speak CDC-NCM or CDC-ECM.
+# The USB autoload loads it when such an adapter is on the bus.  Default: a USB network adapter works on any computer.
+name     = mod-cdc-ncm
+kind     = module
+summary  = USB network adapters, CDC-NCM and CDC-ECM, Realtek RTL8157/8156/8153 (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core mod-usbcore
+module   = cdc-ncm
+files    = /lib/modules/$(KABI_HASH)/cdc-ncm.ko=kernel/mod/cdc-ncm.ko

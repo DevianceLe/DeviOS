@@ -4,6 +4,8 @@
  * The window: a search field and the pages at the left, the page at the right; a bar above the page while a change
  * waits for "Keep".  Keyboard: Tab goes search -> pages -> page, Ctrl+F searches, Up and Down pick a page. */
 #include "set.h"
+#include "../login/simple.h"
+#include "../login/accounts.h"     /* --text-size */
 #include "input.h"
 
 #define SIDE SET_SIDE
@@ -14,9 +16,7 @@
 enum { C_QUERY = 1, C_KEEP, C_UNDO, T_SEC = 1 };
 
 static const struct page *const own[] = { &pg_look, &pg_display, &pg_sound, &pg_net, &pg_power, &pg_input, &pg_time,
-#ifdef SETTINGS_LOGIN
-                                          &pg_login,                    /* the widgets; the last merge step turns it on */
-#endif
+                                          &pg_accounts,                 /* the accounts and the sign-in screen */
                                           &pg_programs,
                                           &pg_updates, &pg_storage, &pg_devices, &pg_recovery, &pg_dev, &pg_about };
 #define NOWN ((int)(sizeof own / sizeof own[0]))
@@ -33,8 +33,51 @@ static char query[64];
 static int nav_hot = -1, nav_focus, nav_sel;                    /* nav_sel: the hit the keyboard is on */
 static struct { int on, left, theirs; uint64_t end; char what[160]; void (*undo)(void), (*keep)(void); } kp;
 
-static int npages(void) { return NOWN + ext_count(); }
-static const struct page *page_at(int i) { return i < NOWN ? own[i] : ext_page(i - NOWN); }
+/* an account that is no administrator sees no system page, and no page another package brings (pg_accounts.c) */
+int accounts_admin(void);
+static int sys_page(const struct page *p)
+{
+    return p == &pg_updates || p == &pg_storage || p == &pg_devices || p == &pg_recovery || p == &pg_dev;
+}
+static int admin_now(void)                                      /* looked at again every 2 s: Accounts may change it */
+{
+    static int v = 1;
+    static uint64_t t;
+    uint64_t now = clock_ms();
+    if (!t || now - t > 2000) { t = now; v = accounts_admin(); }
+    return v;
+}
+/* the Simple desktop: a short list of pages (text size and wallpaper, volume, brightness, network, their
+ * password); an administrator has "All settings" at its end, which shows every page in this window */
+static void pg_all_build(void);
+static void pg_all_event(int id, int arg, int v);
+static const struct page pg_all = { "allsettings", "All settings", G_INFO, "all settings more advanced", pg_all_build, pg_all_event, 0, 0 };
+static const struct page *const simple_pages[] = { &pg_look, &pg_sound, &pg_display, &pg_net, &pg_accounts };
+#define NSIMPLE ((int)(sizeof simple_pages / sizeof simple_pages[0]))
+static int all_shown;
+static int simple_now(void)                                     /* looked at again every 2 s */
+{
+    static int v;
+    static uint64_t t;
+    uint64_t now = clock_ms();
+    if (!t || now - t > 2000) { struct sd_conf c; t = now; sd_load_current(&c, 0, 0); v = c.simple; }
+    return v && !all_shown;
+}
+static int npages(void)
+{
+    if (simple_now()) return NSIMPLE + (admin_now() ? 1 : 0);
+    if (admin_now()) return NOWN + ext_count();
+    int n = 0;
+    for (int i = 0; i < NOWN; i++) n += !sys_page(own[i]);
+    return n;
+}
+static const struct page *page_at(int i)
+{
+    if (simple_now()) return i >= 0 && i < NSIMPLE ? simple_pages[i] : admin_now() ? &pg_all : simple_pages[0];
+    if (admin_now()) return i < NOWN ? own[i] : ext_page(i - NOWN);
+    for (int k = 0; k < NOWN; k++) if (!sys_page(own[k]) && !i--) return own[k];
+    return own[0];
+}
 
 /* ------------------------------------------------------------ search */
 static int word_in(const char *s, const char *w, size_t n)      /* w starts a word of s */
@@ -108,6 +151,23 @@ static void nav_changed(void)
     ui_canvas_invalidate(nav_w, 0, 0, -1, -1);
     nav_marks();
 }
+static void show(const struct page *p, int id);
+static void pg_all_build(void)
+{
+    f_head("All settings");
+    f_note("This account has the Simple desktop, so Settings shows only a few pages. Every page is here for an administrator.");
+    f_button(1, 0, "Show every page", "Until this window is closed.", "Show");
+}
+static void pg_all_event(int id, int arg, int v)
+{
+    (void)arg; (void)v;
+    if (id != 1) return;
+    all_shown = 1;
+    klog(KLOG_INFO, "settings: all pages (simple desktop)");
+    nav_changed();
+    show(own[0], 0);
+}
+
 static void show(const struct page *p, int id)
 {
     if (!p) return;
@@ -309,8 +369,77 @@ static int on_event(const struct ui_event *ev)
     return 0;
 }
 
+/* dv-settings --text-size PCT: the display size of the account on the screen (else the computer's), as Home's Larger does; no window.  The Help
+ * chat's text_size action (apps/actions) runs it */
+static int text_size(const char *v)
+{
+    int pct = (int)kstrtol(v, 0, 10);
+    if (pct < 100 || pct > 200) return 2;
+    int rc = acct_scale_set_current(pct);
+    if (rc == -ENOENT) rc = ui_scale_write(acct_scale_fix(pct));
+    klog(KLOG_INFO, "settings: text size %d (%d)", acct_scale_fix(pct), rc);
+    return rc ? 1 : 0;
+}
+
+/* dv-settings --icon-add HOME "LABEL|web|https://..." | "LABEL|app|ID", --icon-remove HOME LABEL: an icon on that account's usual desktop (its
+ * desktop.conf icon= lines; dv-shell sees the change within a second).  The Help chat's put_on_desktop and take_off_desktop run it (apps/actions);
+ * HOME must be an account's home.  The first icon of an account takes the six usual ones along, so that they stay.  Logs no name and no address. */
+static void first_icons(struct sd_conf *c)
+{
+    static const char *const ids[] = { "files", "terminal", "browser", "editor", "settings", "update" };
+    for (int i = 0; i < 6 && c->nicons < SD_ICONS; i++) {
+        char f[120], *d = 0;
+        const char *n;
+        size_t len = 0;
+        ksnprintf(f, sizeof f, "/usr/share/applications/%s.desktop", ids[i]);
+        if (vfs_read_all(f, (void **)&d, &len, 16384) || !d) continue;
+        struct sd_tile *t = &c->ic[c->nicons];
+        memset(t, 0, sizeof *t);
+        strlcpy(t->label, ids[i], sizeof t->label);
+        n = !strncmp(d, "Name=", 5) ? d + 5 : strstr(d, "\nName=") ? strstr(d, "\nName=") + 6 : 0;
+        if (n) {
+            size_t k = 0;
+            while (n[k] && n[k] != '\n' && n[k] != '\r' && k < sizeof t->label - 1) k++;
+            if (k) { memcpy(t->label, n, k); t->label[k] = 0; }
+        }
+        kmfree(d);
+        t->kind = SDT_APP;
+        strlcpy(t->target, ids[i], sizeof t->target);
+        c->nicons++;
+    }
+}
+static int desktop_icon(int add, const char *home, const char *v)
+{
+    struct acct all[ACCT_MAX];
+    int n = acct_load(all, ACCT_MAX), mine = 0;
+    for (int i = 0; i < n; i++) mine |= !strcmp(all[i].home, home);
+    if (!mine) return 2;
+    struct sd_conf c;
+    sd_load_home(home, &c);
+    char label[SD_LABEL];
+    struct sd_tile t;
+    if (add) {
+        if (sd_tile_parse(v, &t) || t.kind == SDT_HELP || (t.kind == SDT_WEB && strncasecmp(t.target, "https://", 8))) return 2;
+        strlcpy(label, t.label, sizeof label);
+        if (!c.nicons) first_icons(&c);
+    } else strlcpy(label, v, sizeof label);
+    int k = 0, was = c.nicons;
+    for (int i = 0; i < c.nicons; i++) if (strcasecmp(c.ic[i].label, label)) c.ic[k++] = c.ic[i];      /* one of that name: it goes, or is replaced */
+    c.nicons = k;
+    if (!add && k == was) return 4;
+    if (add) {
+        if (c.nicons >= SD_ICONS) return 3;
+        c.ic[c.nicons++] = t;
+    }
+    int rc = sd_save_home(home, &c);
+    klog(KLOG_INFO, "settings: desktop icon %s, %d icons (%d)", add ? "put on" : "taken off", c.nicons, rc);
+    return rc ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--text-size")) return text_size(argv[2]);
+    if (argc == 4 && (!strcmp(argv[1], "--icon-add") || !strcmp(argv[1], "--icon-remove"))) return desktop_icon(argv[1][7] == 'a', argv[2], argv[3]);
     if (ui_init(argc, argv, "settings")) return 1;
     set_marks = (int)kcmdline_int("settings.marks", 0);
     int sw = 0, sh = 0, w = 1000, h = 660;
@@ -366,6 +495,7 @@ void glyph(ui_gc *g, int ic, int x, int y, ui_color c)
     case G_RECOVER: RING(20, 20, 18); RING(20, 20, 8); break;
     case G_DEV: for (int i = 0; i < 5; i++) { ui_fill(g, x + 6 - i, y + 5 + i, 2, 1, c); ui_fill(g, x + 2 + i, y + 10 + i, 2, 1, c); ui_fill(g, x + 12 + i, y + 5 + i, 2, 1, c); ui_fill(g, x + 16 - i, y + 10 + i, 2, 1, c); } break;
     case G_INFO: RING(20, 20, 18); DOT(20, 11, 3); BAR(9, 8, 2, 7); break;
+    case G_USERS: DOT(20, 11, 9); ui_fill_round(g, x + 3, y + 11, 14, 8, 5, c); break;
     default: BOX(3, 3, 14, 14, 3); DOT(20, 20, 4);
     }
 #undef BOX

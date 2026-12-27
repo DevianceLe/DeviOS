@@ -40,6 +40,8 @@ int  comp_sys_poll_fds(struct dv_pollfd *p, int max);           /* the Wayland s
 void comp_band_init(void);                                       /* the compose helpers (threads) */
 struct ui_theme;
 void comp_theme_request(const struct ui_theme *t);               /* WMQ_THEME: the kernel sets and saves it */
+struct image;
+int  comp_wallgen(uint32_t accent, struct image *img, char *name, size_t cap);   /* machine-color: the built-in picture (comp_wallgen.c) */
 struct usock;
 struct pfile;
 struct memfd;
@@ -82,6 +84,7 @@ void comp_shell_state(uint32_t state, uint32_t proto);           /* WME_SHELL */
 void comp_shell_req(const uint8_t *p, uint32_t len);             /* WME_SHREQ */
 void comp_shell_tick(void);
 uint32_t comp_shell_deco_rev(struct ui_window *w);
+void comp_shell_rescale(void);                                   /* a new display scale: title bars made again, all redrawn */
 
 /* wm.c */
 void wm_set_size(int w, int h);
@@ -110,4 +113,10 @@ const char *gxa_engine(void);
 extern int gxa_check_on, gxa_min_px;
 extern uint64_t gxa_frames, gxa_rects, gxa_px, gxa_cpu_rects, gxa_refused, gxa_fails;
 
+/* comp_ptr.c */
+int  comp_ptr_wanted(void);
+void comp_ptr_set(int x, int y, int shape);
+void comp_ptr_off(void);
+void comp_ptr_paint(uint32_t *bb, int stride, const struct ui_rect *r);
+int  comp_ptr_hits(const struct ui_rect *r, struct ui_rect *t);
 #endif

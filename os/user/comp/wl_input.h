@@ -212,7 +212,7 @@ static struct ui_window *surf_where(struct wsurf *s, int *ox, int *oy)
 /* the desktop lets w's client hold the pointer: w has the focus and nothing is open over it */
 static int con_allowed(struct ui_window *w)
 {
-    return !comp_suspended() && w == wm_focused() && !w->minimized && !w->closing && !w->ghost && !w->modal_count &&
+    return !lock_is_on && !comp_suspended() && w == wm_focused() && !w->minimized && !w->closing && !w->ghost && !w->modal_count &&
            !start_menu_open() && !devshell_grab() && !ui_menu_open_any() && !pop_grabbing();
 }
 
@@ -341,13 +341,18 @@ static void con_region(struct wcon *k, struct wlo *r)
 {
     k->p_set = 1;
     k->p_all = !r;
-    if (r) k->p_g = *(struct wregion *)r->data;
+    if (r) { k->p_g = *(struct wregion *)r->data; region_sp(&k->p_g); }   /* scaling: screen pixels */
 }
 static void d_locked(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     struct wcon *k = o->data;
     if (op == 0) { obj_destroy(o); return; }
-    if (op == 1) { k->p_hint = 1; k->p_hx = (int)a[0].u; k->p_hy = (int)a[1].u; return; }
+    if (op == 1) {                                        /* the hint in 24.8 screen pixels (scaling) */
+        k->p_hint = 1;
+        k->p_hx = wsc == 100 ? (int)a[0].u : (int)((int64_t)(int32_t)a[0].u * wsc / 100);
+        k->p_hy = wsc == 100 ? (int)a[1].u : (int)((int64_t)(int32_t)a[1].u * wsc / 100);
+        return;
+    }
     if (a[0].o && a[0].o->ifc != &I_region) { wl_error(c, 1, 1, "set_region: not a region"); return; }
     con_region(k, a[0].o);
 }
@@ -382,7 +387,7 @@ static void d_conmgr(struct wlc *c, struct wlo *o, int op, struct wla *a)
     k->confine = op == 2;
     k->oneshot = a[4].u == 1;
     k->all = !a[3].o;
-    if (a[3].o) k->g = *(struct wregion *)a[3].o->data;
+    if (a[3].o) { k->g = *(struct wregion *)a[3].o->data; region_sp(&k->g); }
     k->next = cons;
     cons = k;
     con_update();
@@ -455,6 +460,22 @@ void wl_input_suspend(void)
     wl_key_sync();
     btns_release();
     con_update();
+}
+
+/* the lock: the lock came.  Popups close, held keys and buttons are let go, a held pointer is freed, and no client
+ * has the pointer or the keyboard (kbd_enter and ptr_move refuse until it is open again). */
+void wl_lock(void)
+{
+    for (int k = 0; k < WL_POPS; k++) {
+        struct wpop *t = pop_grabbing();
+        if (!t) break;
+        pop_done(t);
+    }
+    swallow_btn = 0;
+    wl_input_suspend();
+    if (con_on) con_free("the lock", 1);
+    ptr_leave();
+    kbd_leave();
 }
 
 /* wm.c: F1 is the desktop's build key, but not in a Linux program (a game has its own use for it) */

@@ -288,24 +288,55 @@ static int ask(const char *fmt, const char *a)
     while (d != '\n' && p_read(0, &d, 1) == 1) { }
     return c == 'y' || c == 'Y';
 }
+static int all_zero(const char *b, size_t n)
+{
+    const uint64_t *q = (const uint64_t *)b;
+    for (size_t i = 0; i < n / 8; i++) if (q[i]) return 0;
+    for (size_t i = n / 8 * 8; i < n; i++) if (b[i]) return 0;
+    return 1;
+}
+static int write_all(int out, const char *b, size_t n)
+{
+    for (size_t k = 0; k < n; ) {                         /* a full disk takes a part, and says so only at the next try */
+        ssize_t w = p_write(out, b + k, n - k);
+        if (w > 0) k += (size_t)w;
+        else return w ? (int)w : -ENOSPC;
+    }
+    return 0;
+}
+/* storage: big files (a virtual machine's 74 GB disk image) between drives: 1 MiB at a time, and a sparse source
+ * (fewer blocks than its size) stays sparse: its zero pieces of 64 KiB are skipped, not written (as GNU cp's --sparse=auto) */
+#define CP_BUF  (1u << 20)
+#define CP_HOLE 65536u
 static int copy_file(const char *src, const char *dst, const struct vfs_stat *st, int preserve)
 {
     int in = p_open(src, O_RDONLY, 0);
     if (in < 0) return in;
     int out = p_open(dst, O_WRONLY | O_CREAT | O_TRUNC, st->mode & 0777);
     if (out < 0) { p_close(in); return out; }
-    char *buf = kmalloc(65536);
-    int e = 0;
-    for (;;) {
-        ssize_t r = p_read(in, buf, 65536);
+    size_t cap = CP_BUF;
+    char *buf = kmalloc(cap);
+    if (!buf) buf = kmalloc(cap = CP_HOLE);
+    int e = buf ? 0 : -ENOMEM, sparse = S_ISREG(st->mode) && st->blocks * 512 < st->size;
+    uint64_t hole = 0;
+    while (!e) {
+        ssize_t r = p_read(in, buf, cap);
         if (r < 0) { e = (int)r; break; }
         if (!r) break;
-        for (ssize_t k = 0; k < r && !e; ) {             /* a full disk takes a part, and says so only at the next try */
-            ssize_t w = p_write(out, buf + k, (size_t)(r - k));
-            if (w > 0) k += w;
-            else e = w ? (int)w : -ENOSPC;
+        for (size_t k = 0; k < (size_t)r && !e; ) {
+            size_t n = (size_t)r - k < CP_HOLE ? (size_t)r - k : CP_HOLE;
+            if (sparse && all_zero(buf + k, n)) { hole += n; k += n; continue; }
+            if (hole) {
+                if (p_lseek(out, (int64_t)hole, 1) < 0) { e = -EIO; break; }      /* SEEK_CUR: a hole in the copy */
+                hole = 0;
+            }
+            e = write_all(out, buf + k, n);
+            k += n;
         }
-        if (e) break;
+    }
+    if (!e && hole) {                                     /* it ends in zeros: its last byte is written, so the size is right */
+        if (p_lseek(out, (int64_t)hole - 1, 1) < 0) e = -EIO;
+        else e = write_all(out, "", 1);
     }
     kmfree(buf);
     p_close(in);

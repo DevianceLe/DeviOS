@@ -35,10 +35,10 @@ struct page {
     int (*raw)(const struct ui_event *ev);      /* a page of widgets made in enter() instead of the form: the window's events first; else 0 */
 };
 enum { G_LOOK, G_SCREEN, G_SOUND, G_NET, G_POWER, G_INPUT, G_CLOCK, G_LOCK, G_PROGS, G_UPDATE, G_DISK, G_CHIP, G_REMOTE,
-       G_RECOVER, G_DEV, G_INFO, G_EXT };
+       G_RECOVER, G_DEV, G_INFO, G_USERS, G_EXT };
 void glyph(ui_gc *g, int icon, int x, int y, ui_color c);      /* 20 x 20 */
 
-extern const struct page pg_look, pg_display, pg_sound, pg_net, pg_power, pg_input, pg_time, pg_login, pg_programs, pg_updates, pg_storage,
+extern const struct page pg_look, pg_display, pg_sound, pg_net, pg_power, pg_input, pg_time, pg_accounts, pg_programs, pg_updates, pg_storage,
                          pg_devices, pg_recovery, pg_dev, pg_about;
 /* what the search finds beside the page's names: "page\0id\0what it is\0more words" */
 struct sfind { const char *page; int id; const char *text, *words; };
@@ -56,6 +56,7 @@ void f_pictures(int id, const char *const *names, const struct image *imgs, int 
 /* a thing of a list: a picture (UI_ICON_* or 0), its name, what is known of it, up to two buttons (v = 0, 1);
  * without a button the row itself can be pressed when press is set (v = 0) */
 void f_item(int id, int arg, int icon, const char *name, const char *note, const char *right, const char *b1, const char *b2, int press);
+void f_pic(const struct image *img);                                            /* the last row: this round picture at its left (40 x 40) */
 void f_bar(const char *label, const char *note, int permille);                  /* how full something is */
 void f_busy(int on);                                                            /* the last row: it is being worked on */
 void f_late(void);                                                              /* the last slider counts when it is let go */
@@ -116,6 +117,9 @@ int  run_wait(struct job *j);                                   /* on a job's th
 void ask(const char *title, const char *text, const char *yes, void (*fn)(int arg), int arg);
 void ask_text(const char *title, const char *prompt, const char *initial, int secret, void (*fn)(const char *text, int arg), int arg);
 void pick(const char *title, const char *const *items, int n, int sel, void (*fn)(int which, int arg), int arg);
+/* a file to open; nothing of its folder or name goes to the log (UI_FD_PRIVATE) */
+void ask_file(const char *title, const char *start, const char *filter, void (*fn)(const char *path, int arg), int arg);
 int  lib_command(const struct ui_event *ev);                    /* settings.c hands COMMANDs here first */
 #define CMD_ASK 5100
+#define CMD_FILE 5101
 #endif

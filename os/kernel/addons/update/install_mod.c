@@ -77,10 +77,10 @@ static int guard_write(blk_dev *w, uint64_t lba, uint32_t count, const void *buf
 static int guard_flush(blk_dev *w) { return guard_orig->flush ? guard_orig->flush(w) : 0; }
 static const struct blk_ops guard_ops = { guard_read, guard_write, guard_flush };
 
-static int hand;                                 /* started in a terminal, not by the kernel */
+static int hand;                                 /* started in a terminal, not by the kernel: 1; 2: --partition, one partition given up (a SATA drive may be taken then) */
 static int could_be(blk_dev *d)
 {
-    return !d->parent && ((d->bus == BLK_BUS_AHCI && !hand) || d->bus == BLK_BUS_NVME) && !(d->flags & (BLK_REMOVABLE | BLK_BOOT | BLK_READONLY));
+    return !d->parent && ((d->bus == BLK_BUS_AHCI && hand != 1) || d->bus == BLK_BUS_NVME) && !(d->flags & (BLK_REMOVABLE | BLK_BOOT | BLK_READONLY));
 }
 static uint32_t sector_bytes(blk_dev *d)
 {
@@ -417,10 +417,10 @@ static void hand_end(void)
 }
 
 /* by hand: only where no drive is the running system's */
-static int io_hand(void)
+static int io_hand(uint64_t part)
 {
     if (install_active() || blk_booted_from_disk() || vfs_root_kind() != VFS_ROOT_MEDIA || inst_pid || guard_orig || target) return -EBUSY;
-    hand = 1;
+    hand = part == 1 ? 2 : 1;
     saw_done = saw_fail = 0;
     inst_pid = proc_self();
     mod_poller_add(inst_self, inst_poll, 0);
@@ -433,7 +433,7 @@ static int dev_ioctl(void *ctx, uint32_t req, void *arg)
     (void)ctx;
     if (req != VFS_IOC_LINUX) return -ENOTTY;
     struct vfs_linux_ioctl *li = arg;
-    if (li->req == INSTIO_HAND) return io_hand();
+    if (li->req == INSTIO_HAND) return io_hand(li->arg);
     if ((!install_active() && !hand) || !inst_pid || proc_self() != inst_pid) return -EPERM;
     if (li->req == INSTIO_DRIVE) return io_drive(li);
     if (li->req == INSTIO_CHOOSE) return io_choose(li);

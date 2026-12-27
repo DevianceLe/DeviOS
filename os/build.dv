@@ -22,8 +22,10 @@
 #            (mk/apps.mk): /usr/bin/dv-gallery, dv-editor, dv-files,
 #            dv-viewer, dv-about, dv-camera (the Editor is the text viewer too)
 #   gltest   the 3D test app on libdvui (mk/gltest.mk): /usr/bin/dv-gltest
-#   chat     ring-3 apps that talk to the language model on the owner's PC (mk/chat.mk):
-#            /usr/bin/dv-chat, the chat bubble next to Start, and /usr/bin/dv-builder, DeviBuilder
+#   tasks    the Task Manager on libdvui (mk/tasks.mk): /usr/bin/dv-tasks
+#   solitaire  the card game on libdvui (mk/solitaire.mk): /usr/bin/dv-solitaire
+#   chat     the ring-3 app that talks to the language model on the owner's PC (mk/chat.mk):
+#            /usr/bin/dv-builder, DeviBuilder
 #   appkit   /usr/bin/appkit and /usr/lib/appkit, the kit that builds apps in the OS
 #            (mk/appkit.mk)
 #   compositor ring-3 compositor and Wayland server on /dev/wm (mk/compositor.mk): /usr/bin/dv-compositor
@@ -88,6 +90,7 @@ SW_CFLAGS += -Icompiler/include
 REC_CFLAGS += -Icompiler/include
 # the browser step builds with its own BROWSER_CFLAGS.
 BROWSER_CFLAGS += -Icompiler/include
+LOGIN_CFLAGS += -Icompiler/include
 # the term step builds with its own DVSH_CFLAGS and TERM_CFLAGS.
 DVSH_CFLAGS += -Icompiler/include
 TERM_CFLAGS += -Icompiler/include
@@ -99,6 +102,8 @@ INST_CFLAGS += -Icompiler/include
 HWT_CFLAGS += -Icompiler/include
 # the discord step builds with its own DISCORD_CFLAGS.
 DISCORD_CFLAGS += -Icompiler/include
+# the chrome step builds with its own CHROME_CFLAGS.
+CHROME_CFLAGS += -Icompiler/include
 # the build step (stage 9, pkg-build) builds with its own DVB_CFLAGS.
 DVB_CFLAGS += -Icompiler/include
 # the net step builds with its own NET_CFLAGS.
@@ -500,6 +505,37 @@ output build/apps/dv-gltest /usr/bin/dv-gltest
 endif
 
 # ======================================================================
+step tasks
+# /usr/bin/dv-tasks, the Task Manager (package app-tasks), on the toolkit's objects of step apps
+# (mk/tasks.mk)
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/tasks
+mkdir build/apps
+for f in $(TASKS_SRCS)
+    uptodate build/tasks/$(notdir $(f)).o $(f).c $(TASKS_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(TASKS_CFLAGS) -c $(f).c -o build/tasks/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(TASKS_OBJS) $(DVUI_OBJS) -o build/apps/dv-tasks
+output build/apps/dv-tasks /usr/bin/dv-tasks
+endif
+
+# ======================================================================
+step solitaire
+# /usr/bin/dv-solitaire, Klondike patience (package app-solitaire), on the toolkit's objects of step apps (mk/solitaire.mk)
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/solitaire
+mkdir build/apps
+for f in $(SOLITAIRE_SRCS)
+    uptodate build/solitaire/$(notdir $(f)).o $(f).c $(SOLITAIRE_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SOLITAIRE_CFLAGS) -c $(f).c -o build/solitaire/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SOLITAIRE_OBJS) $(DVUI_OBJS) -o build/apps/dv-solitaire
+output build/apps/dv-solitaire /usr/bin/dv-solitaire
+endif
+
+# ======================================================================
 step dvmixer
 # /usr/bin/dv-mixer, the mixer (package pkg-sound), on the toolkit's objects of step apps
 # (mk/sound.mk)
@@ -556,9 +592,9 @@ endif
 
 # ======================================================================
 step chat
-# /usr/bin/dv-chat, the chat bubble app (apps/chat), and /usr/bin/dv-builder, DeviBuilder (apps/builder),
-# which shares the conversation with it, on the toolkit's objects of step apps; `devios-rebuild --only chat` (or
-# `dvmake --only chat`) rebuilds both.  The lists are mk/chat.mk's, so `make dv-chat dv-builder` builds the same.
+# /usr/bin/dv-builder, DeviBuilder (apps/builder), with the conversation of apps/chat, on the toolkit's objects
+# of step apps (the chat bubble, dv-chat, is gone); `devios-rebuild --only chat` (or `dvmake --only chat`)
+# rebuilds it.  The lists are mk/chat.mk's, so `make dv-builder` builds the same.
 ifeq ($(PROG_FORMAT),elf)
 need $(TCC) $(TLD)
 mkdir build/chat
@@ -580,10 +616,8 @@ for f in $(KEEPER_SRCS)
     uptodate build/keeper/$(notdir $(f)).o $(f).c $(KP_HDRS)
     run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(KP_CFLAGS) -c $(f).c -o build/keeper/$(notdir $(f)).o
 end
-run $(TLD) $(PROG_LINK) $(CHAT_OBJS) $(DVUI_OBJS) -o build/apps/dv-chat
 run $(TLD) $(PROG_LINK) $(BUILDER_OBJS) $(DVUI_OBJS) -o build/apps/dv-builder
 run $(TLD) $(PROG_LINK) $(KEEPER_OBJS) $(ACT_OBJS) $(DVUI_OBJS) -o build/apps/dv-keeper
-output build/apps/dv-chat /usr/bin/dv-chat
 output build/apps/dv-builder /usr/lib/devibuilder/dv-builder
 output build/apps/dv-keeper /usr/bin/dv-builder
 endif
@@ -800,6 +834,20 @@ output build/apps/dv-discord /usr/bin/dv-discord
 cp build/apps/dv-discord build/discord/xdg-open
 output build/discord/xdg-open /usr/lib/discord/xdg-open
 endif
+step chrome
+# Google Chrome, package app-chrome: /usr/bin/dv-chrome brings Chrome from Google's own repository and starts it behind the fence.
+# The lists are mk/chrome.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/chrome
+mkdir build/apps
+for f in $(CHROME_ALL)
+    uptodate build/chrome/$(notdir $(f)).o $(f).c $(CHROME_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(CHROME_CFLAGS) -c $(f).c -o build/chrome/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(CHROME_OBJS) -o build/apps/dv-chrome
+output build/apps/dv-chrome /usr/bin/dv-chrome
+endif
 step hwtools
 # /usr/bin/hwinfo (the hardware report; it was the kernel's
 # hw_survey), /usr/bin/reboot and /usr/bin/netboot-once (they were netonce.c's
@@ -910,6 +958,21 @@ for c in $(SYS_CMDS)
     output build/sys/bin/$(c) /usr/bin/$(c)
 end
 endif
+step login
+# /usr/bin/dv-login, the sign-in screen's painter, with DeviOS's own browser engine for the web page of login.idle_url
+# (package pkg-login).  The lists are mk/login.mk's, so `make dv-login` and this step build the same.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/login
+mkdir build/apps
+for f in $(LOGIN_ALL)
+    uptodate build/login/$(notdir $(f)).o $(f).c $(LOGIN_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(LOGIN_CFLAGS) -c $(f).c -o build/login/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(LOGIN_OBJS) -o build/apps/dv-login
+output build/apps/dv-login /usr/bin/dv-login
+endif
+
 step session
 # /usr/bin/dv-session, the session manager as a ring-3 daemon on
 # /dev/dvsessctl (kernel/sessctl.h), also the app, dv-open and xdg-open

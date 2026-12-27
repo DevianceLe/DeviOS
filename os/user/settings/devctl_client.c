@@ -197,6 +197,7 @@ int vfs_mounts(struct vfs_mountinfo *out, int max)                   /* /proc/mo
         strlcpy(out[n].source, w[0], sizeof out[n].source);
         strlcpy(out[n].target, w[1], sizeof out[n].target);
         strlcpy(out[n].fstype, w[2], sizeof out[n].fstype);
+        if (!strncmp(s, "ro", 2) && (s[2] == ' ' || s[2] == ',' || s[2] == '\n' || !s[2])) out[n].flags |= VFS_MNT_RDONLY;    /* storage: the options' ro */
         n++;
     }
     kmfree(d);

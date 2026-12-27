@@ -21,7 +21,7 @@ what the core is, which add-on has which hook, and how to make a live patch.
 | The hooks (section 2) | 10 | the names the rest calls |
 | Log, watchdog, panic in plain text, crash reports, the one try of a new core, the choice of Recovery (debug, panic, textscr, crashrec, ksyms, trywd, recovery) | 30 | they work when an add-on is what failed |
 | Clock, input queue, random numbers, library | 17 | everything uses them |
-| Boot intro, the picture memory, the built-in font (intro, vga, font_data) | 27 | the boot animation runs before a drive can be read |
+| Boot intro's player, the picture memory, the built-in font (intro, vga, font_data) | 21 | the boot animation runs before a drive can be read; its look is the boot add-on intro.ko (`boot-intro.md`) |
 
 `--gc-sections` is not used on purpose: a function that is in one core but not in the next would break the next patch.
 
@@ -54,7 +54,7 @@ for linux.ko's, which stops every program (found in dvpower, dvsnd, dvuchr, dvup
 before it back; later crashes start it again, at most 3 times in 10 minutes.
 
 **The boot bundle** (`bootmods.h`, `bundle.c`): what a start needs before the drive can be read, or when it cannot be:
-`panic ata ahci ps2 mediafs xfs ext4 rescue`, and `ksyms`, the symbol table (data). They are add-ons in the file kernel.bin,
+`panic ata ahci ps2 mediafs xfs ext4 rescue intro` (intro: the boot screen's look, `boot-intro.md`), and `ksyms`, the symbol table (data). They are add-ons in the file kernel.bin,
 behind the core. The list is `BOOT_MODULES` (`kernel/mk/lead-modules.mk`) and the same names in `kernel/bootmods.asm`.
 They cannot be reloaded (`MOD_F_STAYS`); a live patch changes them while they run. A release that changes nothing but
 them is no new core.

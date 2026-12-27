@@ -76,6 +76,17 @@ SYS_CMD("bootslot", bootslot_main, "the two kernel slots of this drive",
         "         the start after it is the confirmed slot's again.\n")
 SYS_CMD("coreswap", coreswap_main, "swap to a new core without the BIOS",
         "coreswap [status] | swap [FILE] [ID] | dvci FILE\n")
+/* image-root: the next start in Windows, once (kernel/bootonce.h) */
+SYS_CMD("restart-to", restart_to_main, "restart into Windows Boot Manager once",
+        "Usage: restart-to windows [--no-restart] | status | cancel\n"
+        "windows  devios.efi starts Windows Boot Manager at the next start, once, then this\n"
+        "         computer restarts (files are saved first).  The start after Windows is the\n"
+        "         firmware's own choice again.  devios.efi says no, and DeviOS starts, when\n"
+        "         DeviOS was chosen for that start (BootNext, the firmware's menu), when the\n"
+        "         request is older than 30 minutes, or when there is no Windows Boot Manager.\n"
+        "status   what the last request became.\n"
+        "cancel   take a request back.\n"
+        "Only where devios.efi started DeviOS from a boot partition or an image file.\n")
 
 /* live patches */
 SYS_CMD("livepatch", livepatch_main, "apply, revert or list live patches of the core and of loaded add-ons",
@@ -150,3 +161,34 @@ SYS_CMD("nvmeinfo", nvmeinfo_main, "show the NVMe drives and their health, or tr
 SYS_CMD("lptest", lptest_main, "live-patch test load",
     "lptest start|stop|reset|stats|probe|hold MS\n")
 
+/* netshare: mounts of other computers' shares (smbfs.ko) and of this computer's other volumes by UUID, from /etc/devios/netmounts */
+SYS_CMD("netmount", netmount_main, "mount the shares and volumes of /etc/devios/netmounts",
+    "usage: netmount [list] | mount -a | mount TARGET | umount TARGET | watch\n"
+    "/etc/devios/netmounts, one mount per line:\n"
+    "  //HOST/SHARE           /mnt/NAME  smb   guest,ro   another computer's share (SMB2/3, read only, as guest)\n"
+    "  UUID=0123456789ABCDEF  /mnt/NAME  auto  ro         a volume of this computer by its UUID (rw only where allowed)\n"
+    "HOST: an IPv4 address or a name in /etc/hosts.  A share is mounted at once and reached at the first use;\n"
+    "watch (the boot job) mounts what is missing every 30 seconds.\n")
+
+/* storage: the internal data drives: mounted at /media/<label> at every start, and whole drives given to DeviOS (user/sys/storage.c) */
+SYS_CMD("storage", storage_main, "the internal data drives: list, mount, erase one for storage",
+    "usage: storage [list] | volumes | mount [--boot] | make 'MODEL|SERIAL' LABEL | keep 'MODEL|SERIAL' | forget 'MODEL|SERIAL'\n"
+    "       | at-start UUID on|off\n"
+    "list     every internal drive as MODEL|SERIAL, what is on it and where it is mounted (serial numbers: here only)\n"
+    "mount    mounts each data volume at /media/<label>: ext4, XFS, FAT read-write on a storage drive, else read only;\n"
+    "         NTFS read only unless Settings > Storage allows changes to it.  Never Windows' C:, EFI or recovery partitions\n"
+    "make     ERASES the whole drive: a new partition table with one ext4 volume LABEL (1-16 of A-Z a-z 0-9 - _ .), mounted\n"
+    "         now and at every start.  Asks for the drive's model or ERASE.  Never the system drive or one with Windows\n"
+    "keep     DeviOS may write the drive as it is (its ext4, XFS, FAT volumes); forget takes that back\n"
+    "at-start whether that volume is mounted at the start (/etc/devios/storage.conf)\n")
+
+/* machine-color: this computer's own colour (user/sys/look.c, kernel/machcolor.h, docs/machine-color.md) */
+SYS_CMD("machine-color", machine_color_main, "this computer's own colour: show or set it",
+    "usage: machine-color [--hex] | NAME | #RRGGBB | auto | --list\n"
+    "Every computer has a colour of its own: the accent and the wallpaper of an account that has not chosen\n"
+    "an accent, the boot screen, a band on the sign-in screen.\n"
+    "(none)   the colour, its name and where it comes from; --hex: only #RRGGBB\n"
+    "NAME     teal amber purple blue green crimson lime gold magenta azure indigo, or #RRGGBB: writes\n"
+    "         /etc/devios/machine-color (root); the desktop follows within a second, without a restart\n"
+    "auto     the colour by the computer's name again (/etc/hostname: the table, else picked by the name)\n"
+    "--list   the colours and the computers' names\n")

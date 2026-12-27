@@ -19,6 +19,10 @@ LM_DEPS_i219 := addons/net/i219_hw.c
 LM_SRC_aqc113 := addons/net/aqc113.c
 LM_DEPS_aqc113 := addons/net/aqc113_hw.c
 LM_SRC_rtl81xx := addons/net/net_rtl.c
+# the Realtek RTL8127A, 10 Gbit/s (the test PC); not the test laptop's card, which stays rtl81xx's
+LM_MODULES += rtl8127
+LM_SRC_rtl8127 := addons/net/rtl8127.c
+LM_DEPS_rtl8127 := addons/net/rtl8127_hw.c
 # the Radeon: display, VBIOS and engines, the GFX and compute rings, GPU memory, the Linux DRM interface (/dev/dri)
 LM_SRC_amdgpu := addons/gpu/amdgpu.c
 LM_DEPS_amdgpu := $(addprefix addons/gpu/,gfxaccel.c gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c)
@@ -27,7 +31,7 @@ LM_MODULES += intelgfx
 LM_SRC_intelgfx := addons/gpu/intelgfx.c
 LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_fake.c)
 LM_SRC_sensors := addons/power/sensors.c
-LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_nct.c
+LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_nct.c addons/power/sensors_ite.c
 LM_SRC_powerplan := addons/power/powerplan.c
 # Wi-Fi (QCA9377)
 LM_SRC_ath10k := addons/wifi/ath10k.c
@@ -38,14 +42,22 @@ LM_SRC_usb-storage := addons/usb/usb_msc.c
 LM_SRC_uvcvideo := addons/usb/uvcvideo.c
 LM_DEPS_uvcvideo := addons/usb/usb_uvc.c uvc_parse.c addons/usb/uvc_v4l2.c
 LM_SRC_vfat := addons/disk/vfat.c
+# other computers' SMB2/3 shares, read only (the command netmount)
+LM_MODULES += smbfs
+LM_SRC_smbfs := addons/net/smbfs.c
+LM_DEPS_smbfs := addons/net/smb2.c addons/net/smb2.h
 # NVMe drives; nvme_info.c is its command nvmeinfo (with the reading test)
 LM_SRC_nvme := addons/disk/nvme.c
-LM_DEPS_nvme := addons/disk/nvme_info.c addons/disk/nvme_own.c
+LM_DEPS_nvme := addons/disk/nvme_info.c addons/disk/nvme_own.c addons/disk/nvme_img.c imgmap.h
+# Windows' NTFS volumes: read; written only where the owner allows it in Settings (ntfs_mod.c says the rules)
+LM_MODULES += ntfs
+LM_SRC_ntfs := addons/disk/ntfs_mod.c
+LM_DEPS_ntfs := $(addprefix addons/disk/,ntfs.c ntfs_write.c ntfs_int.h)
 
 # BOOT_MODULES: what a start needs before the drive can be read.  The core's boot image carries them (mk/kernel.mk,
 # kernel/bootmods.asm lists the same names; bootmods.h says when each is loaded); they are not installed in /lib/modules
-BOOT_MODULES := xfs ext4 panic ata ahci ps2 mediafs rescue
-LM_MODULES += xfs ext4 panic ata ahci ps2 mediafs rescue
+BOOT_MODULES := xfs ext4 panic ata ahci ps2 mediafs rescue intro
+LM_MODULES += xfs ext4 panic ata ahci ps2 mediafs rescue intro
 LM_SRC_xfs := addons/disk/xfs_mod.c
 LM_DEPS_xfs := $(addprefix addons/disk/,xfs.c xfs_cache.c xfs_alloc.c xfs_write.c) xfs_int.h
 LM_SRC_ext4 := addons/disk/ext4_mod.c
@@ -57,12 +69,19 @@ LM_SRC_ahci := addons/disk/ahci.c
 LM_SRC_ps2 := addons/boot/ps2.c
 LM_SRC_mediafs := addons/disk/mediafs.c
 LM_SRC_rescue := addons/boot/rescue.c
+# the boot intro's look (intro-universe): the core's intro.c plays it (introops.h)
+LM_SRC_intro := addons/boot/intro_mod.c
+LM_DEPS_intro := addons/boot/universe.c introops.h
 
 # the USB core and the RTL8152 USB network adapter
 LM_MODULES += usbcore r8152
 LM_SRC_usbcore := addons/usb/usbcore.c
 LM_DEPS_usbcore := addons/usb/usb.c addons/usb/xhci.c
 LM_SRC_r8152 := addons/net/r8152.c
+# USB network adapters that speak CDC-NCM or CDC-ECM; RTL8157, 5 Gbit/s).
+LM_MODULES += cdc-ncm
+LM_SRC_cdc-ncm := addons/net/cdc_ncm.c
+LM_DEPS_cdc-ncm := addons/net/cdc_ncm_fmt.c
 # the network: IP, TCP, UDP, sockets, dv-netd's channel, network boot once
 LM_MODULES += net
 LM_SRC_net := addons/net/net_mod.c
@@ -73,7 +92,7 @@ LM_SRC_install := addons/update/install_mod.c
 # writing updates (/dev/dvupdate, the boot area, the kernel slots, the core swap): kernel/updmod.h
 LM_MODULES += update
 LM_SRC_update := addons/update/update_mod.c
-LM_DEPS_update := $(addprefix addons/update/,bootslot.c bootarea.c coreswap.c devupd.c) ../apps/keeper/own.h
+LM_DEPS_update := $(addprefix addons/update/,bootslot.c bootonce.c bootarea.c coreswap.c devupd.c) ../apps/keeper/own.h
 # the desktop's links (deskmod.h): the screen, the pointer, /dev/wm, /dev/shell, the session, the apps
 LM_MODULES += desktop
 LM_SRC_desktop := addons/desk/desk_mod.c
@@ -122,7 +141,7 @@ kernel/panic_art.c: tools/art/panic.png tools/art/mkpanicart.py
 	python3 tools/art/mkpanicart.py tools/art/panic.png $@
 
 # every core symbol these import must be in an export table: a missing one would show at the start only
-LM_CHECKED := $(BOOT_MODULES) net install update desktop livepatch linux hwfacts sound swap acpi kvm
+LM_CHECKED := $(BOOT_MODULES) net install update desktop livepatch linux hwfacts sound swap acpi kvm ntfs
 LM_IMPORTS := $(addprefix kernel/mod/,$(addsuffix .imports,$(LM_CHECKED)))
 $(LM_IMPORTS): kernel/mod/%.imports: kernel/mod/%.ko kernel/kexports.c kernel/kexports_add.c kernel/kexports_ux.c tools/lkimports.py
 	python3 tools/lkimports.py $< $@

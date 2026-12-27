@@ -3,9 +3,9 @@
 # builds them) and the toolkit's drawing, but no windows.  `make dv-recovery` on the PC; build.dv's step `recovery`
 # in the OS.
 # own, own_rec: the owner's own builds go out again (apps/keeper/own.h)
-REC_ALL = $(addprefix user/recovery/,rec_main rec_ui rec_ops rec_pkg rec_drive rec_move rec_keeplog rec_stub) \
+REC_ALL = $(addprefix user/recovery/,rec_main rec_ui rec_ops rec_pkg rec_drive rec_move rec_keeplog rec_stub rec_undo) \
           $(addprefix user/software/,sw_kapi sw_hist sw_live) \
-          apps/keeper/own apps/keeper/own_rec kernel/update kernel/update_notes lib/pkg/apk_want lib/pkg/apk_fmt \
+          apps/keeper/own apps/keeper/own_rec apps/keeper/own_conf kernel/update kernel/update_notes lib/pkg/apk_want lib/pkg/apk_fmt \
           lib/ui/ui_gfx kernel/ui_app kernel/font_data lib/ui/font_pack lib/ui/inflate kernel/klib kernel/clock $(FETCH_SRCS) \
           user/libdvui/ui_ring3 $(DVSYS_SRCS) user/libdvsys/dvsys_net
 REC_CFLAGS = -DUI_BACKEND_WAYLAND -DDV_RING3 -DUPD_RING3 -Ikernel -Iuser/include -Iuser/software -Iuser/recovery -Iapps/keeper

@@ -202,6 +202,10 @@ int sw_live_boot(char *names, size_t cap)
             klog(KLOG_NOTICE, "pkg: boot driver %s: not in use now; the next start has the new one", w);
             continue;
         }
+        if (!strcmp(w, "intro")) {                                  /* the boot screen: only a start shows it, never a restart for it */
+            klog(KLOG_NOTICE, "pkg: boot driver intro: the next start shows the new boot screen");
+            continue;
+        }
         int r = patch(w, LP_FORCE, why, sizeof why);
         if (!r) { klog(KLOG_NOTICE, "pkg: boot driver %s: patched while it runs", w); continue; }
         klog(KLOG_NOTICE, "pkg: boot driver %s: the new one starts at the next start (%s)", w, why[0] ? why : "no patch for it");
@@ -217,7 +221,7 @@ const char *sw_live_boot_words(const char *names, char *out, size_t cap)
 {
     static const struct { const char *id, *word; } w[] = {
         { "xfs", "disk" }, { "ext4", "disk" }, { "ahci", "disk" }, { "ata", "disk" }, { "ps2", "keyboard" }, { "rescue", "rescue screen" },
-        { "panic", "error screen" }, { "mediafs", "installer" } };
+        { "panic", "error screen" }, { "mediafs", "installer" }, { "intro", "boot screen" } };
     const char *say[8];
     int n = 0;
     for (const char *p = names; *p;) {

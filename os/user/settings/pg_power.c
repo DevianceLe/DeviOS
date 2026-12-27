@@ -1,6 +1,7 @@
-/* pg_power.c -- Power: the plans (/proc/powerplan, dv-power), the fan (/proc/sensors). */
+/* pg_power.c -- Power: the plans (/proc/powerplan, dv-power), the fans (/proc/sensors: the mode; hwmon0: each fan's
+ * name and speed). */
 #include "set.h"
-enum { ID_PLAN = 1, ID_NOW, ID_FAN, ID_FANLVL, ID_FANNOW, ID_BUTTON, ID_SCREEN };
+enum { ID_PLAN = 1, ID_NOW, ID_FAN, ID_FANLVL, ID_FANNOW, ID_BUTTON, ID_SCREEN, ID_FANREAD, ID_FANWHO };
 static const char *const pid[3] = { "saver", "balanced", "performance" };
 static const char *const pname[3] = { "Power saver", "Balanced", "Performance" };
 static const char *const fid[5] = { "auto", "quiet", "normal", "max", "manual" };
@@ -8,6 +9,36 @@ static const char *const fname[5] = { "Automatic (BIOS)", "Quiet", "Normal", "Fu
 static const char *const lid[3] = { "off", "low", "high" };
 static const char *const lname[3] = { "Off", "Low", "High" };
 static int fmap[5], lmap[3];             /* the choice shown at i: which mode / level (what the sensors module offers) */
+
+/* "Processor Fan 1004 rpm, Motherboard Fan 808 rpm; the processor 37 °C" from hwmon0 (fanN_input with its fanN_label); 0 no fan */
+static int fans_now(char *b, size_t cap)
+{
+    char p[48], v[32], l[32];
+    size_t n = 0;
+    int k = 0;
+    b[0] = 0;
+    for (int i = 1; i <= 8; i++) {
+        ksnprintf(p, sizeof p, "/sys/class/hwmon/hwmon0/fan%d_input", i);
+        char *t = rd(p, 32);
+        int ok = t && t[0] >= '0' && t[0] <= '9';
+        strlcpy(v, ok ? t : "", sizeof v);
+        kmfree(t);
+        if (!ok) continue;
+        ksnprintf(p, sizeof p, "/sys/class/hwmon/hwmon0/fan%d_label", i);
+        t = rd(p, 32);
+        if (t && t[0] && t[0] != '\n') strlcpy(l, t, sizeof l); else ksnprintf(l, sizeof l, "Fan %d", i);
+        kmfree(t);
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        if ((e = strchr(v, '\n'))) *e = 0;
+        n += (size_t)ksnprintf(b + n, cap > n ? cap - n : 0, "%s%s %s rpm", k++ ? ", " : "", l, v);
+    }
+    char *t = rd("/sys/class/hwmon/hwmon0/temp1_input", 32);
+    if (k && t && t[0] >= '0' && t[0] <= '9')
+        ksnprintf(b + n, cap > n ? cap - n : 0, "; the processor %ld \xC2\xB0" "C", (kstrtol(t, 0, 10) + 500) / 1000);
+    kmfree(t);
+    return k;
+}
 
 static int offered(const char *list, const char *w)   /* w is a word of list; no list (an older module): the four modes */
 {
@@ -41,12 +72,13 @@ static void build(void)
             else if (j < 11) { w[k][j++] = f[i]; w[k][j] = 0; }
         }
         char da[12];
-        int dv = field(s, "@fanauto", da, sizeof da) && !strcmp(da, "devios");   /* this BIOS has not had the fans since a level */
+        field(s, "@fanauto", da, sizeof da);      /* devios: this BIOS has not had the fans since a level; board: the board chip's own */
         for (int i = 0; i < 5; i++)
             if (offered(hm ? ms : 0, fid[i])) {
                 if (!strcmp(w[0], fid[i])) sel = nf;
                 fmap[nf] = i;
-                names[nf++] = !i && dv ? "Automatic (DeviOS, until the next restart)" : fname[i];
+                names[nf++] = i ? fname[i] : !strcmp(da, "devios") ? "Automatic (DeviOS, until the next restart)" :
+                              !strcmp(da, "board") ? "Automatic (the board's)" : fname[i];
             }
         f_head("Fan");
         f_choice(ID_FAN, 0, "Fan", "When the processor is too hot the fan runs at full speed, whatever is set.", names, nf, sel);
@@ -61,6 +93,12 @@ static void build(void)
             ksnprintf(now, sizeof now, "The processor's temperature overrides the choice: the fans run at %s.", w[1]);
             f_state(ID_FANNOW, "Now", now);
         }
+        if (fans_now(v, sizeof v)) f_state(ID_FANREAD, "Speeds", v);
+    } else if (fans_now(v, sizeof v)) {           /* fans DeviOS reads but does not set (an ITE board chip) or a BIOS of its own */
+        f_head("Fan");
+        f_state(ID_FANREAD, "Speeds", v);
+        f_state(ID_FANWHO, "Control", s && strstr(s, "\nFans: the board's own") ? "The board runs the fans; DeviOS only reads them" :
+                                                                               "The BIOS runs the fans; DeviOS only reads them");
     }
     f_head("Screen and power button");
     f_button(ID_SCREEN, 0, "Dimming and switching off the screen", 0, "Display");

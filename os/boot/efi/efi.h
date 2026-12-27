@@ -43,7 +43,9 @@ struct efi_boot_services {
     void *reserved, *register_protocol_notify;
     efi_status (EFIAPI *locate_handle)(uint32_t how, const struct efi_guid *, void *key, uint64_t *size, efi_handle *);
     void *locate_device_path, *install_configuration_table;
-    void *load_image, *start_image, *exit, *unload_image;
+    efi_status (EFIAPI *load_image)(uint8_t boot_policy, efi_handle parent, const void *path, void *src, uint64_t size, efi_handle *out);
+    efi_status (EFIAPI *start_image)(efi_handle, uint64_t *exit_size, char16 **exit_data);
+    void *exit, *unload_image;
     efi_status (EFIAPI *exit_boot_services)(efi_handle, uint64_t key);
     void *get_next_monotonic_count;
     efi_status (EFIAPI *stall)(uint64_t us);
@@ -54,6 +56,14 @@ struct efi_boot_services {
     efi_status (EFIAPI *locate_protocol)(const struct efi_guid *, void *reg, void **);
 };
 
+struct efi_time { uint16_t year; uint8_t month, day, hour, minute, second, pad1; uint32_t nanosecond; int16_t zone; uint8_t daylight, pad2; };
+struct efi_runtime_services {
+    struct efi_table_header hdr;
+    efi_status (EFIAPI *get_time)(struct efi_time *, void *caps);
+    void *set_time, *get_wakeup_time, *set_wakeup_time, *set_virtual_address_map, *convert_pointer;
+    efi_status (EFIAPI *get_variable)(const char16 *name, const struct efi_guid *vendor, uint32_t *attr, uint64_t *size, void *data);
+};
+
 struct efi_config_table { struct efi_guid guid; void *table; };
 struct efi_system_table {
     struct efi_table_header hdr;
@@ -62,7 +72,7 @@ struct efi_system_table {
     efi_handle con_in_h; void *con_in;
     efi_handle con_out_h; struct efi_text_out *con_out;
     efi_handle std_err_h; struct efi_text_out *std_err;
-    void *runtime;
+    struct efi_runtime_services *runtime;
     struct efi_boot_services *bs;
     uint64_t ntables;
     struct efi_config_table *tables;
@@ -113,11 +123,13 @@ struct efi_file {
     uint64_t revision;
     efi_status (EFIAPI *open)(struct efi_file *, struct efi_file **, const char16 *name, uint64_t mode, uint64_t attr);     /* mode 1: reading */
     efi_status (EFIAPI *close)(struct efi_file *);
-    void *del;
+    efi_status (EFIAPI *del)(struct efi_file *);                            /* closes it too */
     efi_status (EFIAPI *read)(struct efi_file *, uint64_t *size, void *);
-    void *write;
+    efi_status (EFIAPI *write)(struct efi_file *, uint64_t *size, const void *);
     efi_status (EFIAPI *get_position)(struct efi_file *, uint64_t *);
     efi_status (EFIAPI *set_position)(struct efi_file *, uint64_t);         /* all ones: the end */
+    void *get_info, *set_info;
+    efi_status (EFIAPI *flush)(struct efi_file *);
 };
 struct efi_simple_fs { uint64_t revision; efi_status (EFIAPI *open_volume)(struct efi_simple_fs *, struct efi_file **); };
 
@@ -128,5 +140,6 @@ struct efi_simple_fs { uint64_t revision; efi_status (EFIAPI *open_volume)(struc
 #define GUID_DEVICE_PATH  { 0x09576E91, 0x6D3F, 0x11D2, { 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B } }
 #define GUID_GOP          { 0x9042A9DE, 0x23DC, 0x4A38, { 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A } }
 #define GUID_ACPI20       { 0x8868E871, 0xE4F1, 0x11D3, { 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81 } }
+#define GUID_GLOBAL_VAR   { 0x8BE4DF61, 0x93CA, 0x11D2, { 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C } }
 #define GUID_ACPI10       { 0xEB9D2D30, 0x2D88, 0x11D3, { 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D } }
 #endif

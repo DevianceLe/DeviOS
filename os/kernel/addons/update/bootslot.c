@@ -37,6 +37,7 @@
 #include "trywd.h"
 #include "devupd.h"
 #include "ptext.h"
+#include "imgmap.h"     /* image-root: IMGMAP_MODEL, KNOWS_IMG */
 
 int blk_booted_from_disk(void);                 /* blk.c (disk_int.h) */
 
@@ -341,9 +342,18 @@ static const char *extra_bad(const uint8_t *im, size_t len, const uint8_t *ko, s
     return 0;
 }
 
+/* image-root (kernel/imgmap.h): DeviOS's drive is an image file, and an nvme.ko from before that would not know it */
+static const char *extra_img_bad(blk_dev *d, const uint8_t *ko, size_t n)
+{
+    blk_dev *w = d && d->parent ? d->parent : d;
+    if (!w || strcmp(w->model, IMGMAP_MODEL) || holds(ko, n, KNOWS_IMG)) return 0;
+    return "this release is from before DeviOS could start from an image file";
+}
+
 int bootslot_put_extra(blk_dev *d, int slot, const uint8_t *im, size_t len, const uint8_t *ko, size_t n, char *why, size_t cap)
 {
     const char *bad = extra_bad(im, len, ko, n);
+    if (!bad) bad = extra_img_bad(d, ko, n);
     if (bad) { ksnprintf(why, cap, "nvme.ko for the kernel's slot: %s", bad); return -EINVAL; }
     struct bootx *x = kzalloc(sizeof *x);
     int rc = x ? 0 : -ENOMEM;
@@ -413,6 +423,11 @@ int bootslot_write_core_id(const void *image, size_t len, const char *build, cha
     }
     if ((rc = usable(&d, &sig, why, cap))) goto out;
     if (bootslot_wants_extra(d) && (rc = extra_read(im, len, &ko, &kn, why, cap))) goto out;       /* before anything is written */
+    if (ko && extra_img_bad(d, ko, kn)) {
+        ksnprintf(why, cap, "nvme.ko for the kernel's slot: %s", extra_img_bad(d, ko, kn));
+        rc = -EINVAL;
+        goto out;
+    }
     if (!(s = kmalloc(512))) { rc = -ENOMEM; goto io; }
     if ((rc = read_block(d, sig, s, &b)) < 0) goto io;
     target = 1 - b.active;
@@ -758,7 +773,9 @@ static const char *bid(const struct bootslot_block *b, uint32_t i)
     return b->build[i][0] ? b->build[i] : "(no id)";
 }
 
-/* "this SLOT try|plain|confirmed|none", then "why TEXT" when the drive has no slots, else "block valid|none ACTIVE TRY
+static int bootonce_cmd(struct ptext *t, const char *what);     /* bootonce.c */
+static void bootonce_text(struct ptext *t);
+/* "this SLOT try|plain|confirmed|none", "once STATE WHY" (bootonce.c), then "why TEXT" when the drive has no slots, else "block valid|none ACTIVE TRY
  * STATE GENERATION" and "slot A|B LBA SECTORS BUILD" for both; on a shared drive "area /dev/PART",
  * on an NVMe drive "extra nvme" */
 static void bs_text(struct ptext *t)
@@ -769,6 +786,7 @@ static void bs_text(struct ptext *t)
     ptext_printf(t, "updater %d\n", devupd_daemon_up());       /* first: dv-recovery --keep waits for it */
     ptext_printf(t, "this %c %s\n", run_slot < 0 ? '-' : slot_ch(run_slot),
                  run_slot < 0 ? "none" : run_how == BOOTSLOT_BOOT_TRY ? "try" : run_how == BOOTSLOT_BOOT_PLAIN ? "plain" : "confirmed");
+    bootonce_text(t);
     if (rc < 0) { ptext_printf(t, "why %s\n", why); return; }
     ptext_printf(t, "block %s %c %c %s %u\n", rc ? "valid" : "none", slot_ch(b.active),
                  b.try_slot == BOOTSLOT_NONE ? '-' : slot_ch(b.try_slot), st_name(b.state), b.generation);
@@ -788,6 +806,7 @@ static int bs_cmd(struct ptext *t, char *line)
         ptext_printf(t, "%s\n", why);
         return r;
     }
+    if (!strncmp(line, "once ", 5)) return bootonce_cmd(t, line + 5);         /* "once windows", "once cancel" */
     if (strcmp(line, "confirm")) return -EINVAL;
     int rc = confirm(why, sizeof why);
     if (rc < 0) ptext_printf(t, "%s\n", why);

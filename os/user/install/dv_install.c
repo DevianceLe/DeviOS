@@ -1028,14 +1028,14 @@ static const char *choice_part(const struct inst_drive *d, int cut)
     return choose_drive(d, 1) ? "the drive's places cannot be opened for writing (something uses it?)" : 0;
 }
 
-/* the same in a terminal (--hand), NVMe drives only.  The drive has to be named by its model and its serial number: a number in a list or a name like
+/* the same in a terminal (--hand), NVMe drives only (with --partition SATA drives too).  The drive has to be named by its model and its serial number: a number in a list or a name like
  * nvme0n1 says nothing about what lies on it, and can be another drive's at the next start */
 static const char *choice_hand(void)
 {
     static struct inst_drive d[8];
     char a[64], l[200];
     int n = drives(d), at = -1, same = 0;
-    if (!n) return "there is no NVMe drive here";
+    if (!n) return own_part ? "there is no drive here that DeviOS can go on" : "there is no NVMe drive here";
     /* serial numbers and UUIDs are said in the terminal only, not in the log */
     for (int i = 0; i < n; i++) {
         ksnprintf(l, sizeof l, "drive %d: %s|%s   %s, /dev/%s\n", i + 1, d[i].model, d[i].serial, gb(d[i].sectors), d[i].name);
@@ -1044,7 +1044,7 @@ static const char *choice_hand(void)
     }
     if (!want_model[0] || !want_serial[0]) return "say which drive: --drive 'MODEL|SERIAL', both as in the list above; nothing was written";
     for (int i = 0; i < n; i++) if (!strcmp(d[i].model, want_model) && !strcmp(d[i].serial, want_serial)) { at = i; same++; }
-    if (!same) return "no NVMe drive here has that model and that serial number; nothing was written";
+    if (!same) return "no drive in the list has that model and that serial number; nothing was written";
     if (same > 1) return "more than one drive has that model and serial number; nothing was written";
     const char *no = whole_nvme(&d[at]);
     if (no) return no;
@@ -1659,7 +1659,7 @@ static int by_hand(int argc, char **argv)
         else argc = 1;
     }
     if (argc < 2 || argc % 2) { klog(KLOG_ERR, "dv-install: usage: dv-install --hand --drive 'MODEL|SERIAL' [--partition PARTUUID] [--also DIR]"); return 2; }
-    int rc = io_n(INSTIO_HAND, 0);
+    int rc = io_n(INSTIO_HAND, own_part);       /* 1: one partition given up, and then a SATA drive can be named too */
     if (rc) {
         klog(KLOG_ERR, "dv-install: %s", rc == -EBUSY ? "only in a DeviOS that runs from memory, and one at a time" : kstrerror(rc));
         return 1;

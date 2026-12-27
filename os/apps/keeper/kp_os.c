@@ -29,8 +29,9 @@ static int is_on(const char *path)                           /* "1": nothing els
     kmfree(d);
     return on;
 }
-int os_full(void) { return is_on(OWN_FULL); }
+int os_full(void) { return !kp_chat && is_on(OWN_FULL); }                     /* the Help chat always asks */
 int os_protects(void) { return is_on(OWN_PROTECT) || os_full(); }
+int os_unfenced(void) { return !kp_chat && is_on(OWN_UNFENCED); }             /* the Help chat never leaves the fence */
 
 /* ------------------------------------------------------------ names in DeviOS's source */
 int os_file(const char *t, const char **why)
@@ -271,6 +272,8 @@ static struct offer {
 } F;
 static struct job pj;                                        /* own.c at work, in a copy of this process */
 static struct sb pout;
+static struct { struct req *r; struct sb list; int model, restart; char names[200]; } U;     /* "Undo all DeviBuilder changes to DeviOS": who asked, what goes */
+#define UNDO_TITLE "Undo all DeviBuilder changes to DeviOS"
 
 static void offer_free(int keep)
 {
@@ -619,6 +622,7 @@ void os_gone(struct req *r)                                  /* kp_ask.c: this r
 {
     static struct job again;
     if (r->type == W_KIT && r->op == KK_BUILD && !strcmp(r->proj, KP_DEVIOS)) building = 0;
+    if (U.r == r) U.r = 0;
     if (F.r != r) return;
     F.r = 0;
     if (pj.pid) return;                                      /* the owner said yes: it goes on */
@@ -941,13 +945,15 @@ static void update_tick(void)
 }
 
 int os_busy(void) { return pj.pid || F.o || (T.g && !(T.restart && !T.asked)); }
-void os_tick(void) { job_tick(&pj); trial_tick(); update_tick(); }
+static uint64_t fence_ask_at;                                /* the switch for the fence was turned: "Restart DeviBuilder now?" when no card stands there */
+static void fence_tick(void);
+void os_tick(void) { job_tick(&pj); trial_tick(); update_tick(); fence_tick(); }
 
 int os_flags(void)
 {
     struct own *o = kzalloc(sizeof *o);
     char w[200];
-    int f = (os_protects() ? KH_PROTECT : 0) | (os_full() ? KH_FULL : 0);
+    int f = (os_protects() ? KH_PROTECT : 0) | (os_full() ? KH_FULL : 0) | (os_unfenced() ? KH_UNFENCED : 0);
     if (o && !own_read(o, w, sizeof w)) for (int i = 0; i < o->nchange; i++) if (o->change[i].state == OWN_BEHIND) f |= KH_BEHIND;
     kmfree(o);
     return f;
@@ -1143,6 +1149,166 @@ static void aside_go(struct req *r)                         /* r->n: the change 
     else src_job(r, "back", n, 0, 0, 0, 60000, back_done);
 }
 
+/* ------------------------------------------------------------ "Undo all DeviBuilder changes to DeviOS" (undo-all).  The list and the doing are dv-recovery's
+ * (user/recovery/rec_undo.c: `dv-recovery own-back --list`, `--yes`): one way for DeviBuilder, Settings (`dv-builder --undo-all`), Recovery and a Terminal.
+ * Here only the question, on our own card: one for all of it, and one more when it ends the owner's model.  Taking the undo back (`--undo-back`) is ours,
+ * because only the keeper may let the kernel take an add-on or a core of the owner's (own.h, the second list): it is put in as a change on trial. */
+static void undo_end(int rc, const char *t)                  /* to the one who asked, or in a window of its own */
+{
+    if (U.r) req_end(U.r, rc, 0, t);
+    else if (t && *t && rc != -ECANCELED) show_text(UNDO_TITLE, t);
+    U.r = 0;
+}
+static void undo_line(struct job *j, char *l) { (void)j; if (U.r && l[0]) { char t[200]; ksnprintf(t, sizeof t, "progress 0 %.150s", l); req_line(U.r, t); } sb_fmt(&pout, "%s\n", l); }
+static void undo_over(struct job *j, int rc)
+{
+    (void)j;
+    const char *o = pout.p ? pout.p : "";
+    char t[1200];
+    int ok = rc == 0 || rc == 3;
+    hist_own(ok ? "done" : "failed", UNDO_TITLE, U.list.p ? U.list.p : "");
+    const char *w = strstr(o, "These add-ons are DeviOS's");
+    const char *e = strstr(o, "Not everything could be put back: ");
+    if (ok) ksnprintf(t, sizeof t, "%s%.*s%s\nApps you made with DeviBuilder stay. A copy of what was undone is kept: \"Take the undo back\" puts it in again (Settings > Recovery, or dv-builder --undo-back).",
+                      rc == 3 ? "Done. Some of it counts from the next start: restart when you like. DeviOS does not restart by itself.\n" : "Done. DeviOS is as it came.\n",
+                      w ? (int)(strchr(w, '\n') ? strchr(w, '\n') - w : (long)strlen(w)) : 0, w ? w : "", w ? "\n" : "");
+    else ksnprintf(t, sizeof t, "Not everything could be put back. %.600s\nRecovery's \"" UNDO_TITLE "\" does the same and goes on where it stopped.", e ? e + 35 : o);
+    klog(ok ? KLOG_NOTICE : KLOG_ERR, TAG ": undo all DeviBuilder changes: %s (dv-recovery says %d)", ok ? "done" : "failed", rc);
+    memset(&T, 0, sizeof T);
+    struct req *r = U.r;
+    U.r = 0;
+    if (r) req_end(r, ok ? 0 : -EIO, 0, ok ? "" : t);
+    if (ok) say("%s", t);
+    show_text(UNDO_TITLE, t);
+    if (ok && V.ver) window_end("DeviOS's own DeviBuilder comes back");
+}
+static void undo_go(int model)
+{
+    char *av[] = { (char *)"/usr/bin/dv-recovery", (char *)"own-back", (char *)"--yes", (char *)(model ? "--end-model" : 0), 0 };
+    if (pj.pid || F.o) { undo_end(-EBUSY, "Wait until what goes on with DeviOS is done."); return; }
+    sb_free(&pout);
+    pj.line = undo_line;
+    pj.end = undo_over;
+    pj.limit_ms = 0;                                         /* never stopped in the middle */
+    klog(KLOG_NOTICE, TAG ": undo all DeviBuilder changes: the owner said yes%s", model ? ", the model ends too" : "");
+    if (job_start(&pj, av)) undo_end(-EIO, "dv-recovery could not be started. Recovery's screen has the same entry.");
+}
+static void undo_model_yes(int how, void *arg) { (void)arg; if (how == CARD_YES) undo_go(1); else undo_end(-ECANCELED, "Nothing was changed."); }
+static void undo_yes(int how, void *arg)
+{
+    (void)arg;
+    if (how != CARD_YES) { undo_end(-ECANCELED, "Nothing was changed."); return; }
+    if (!U.model) { undo_go(0); return; }
+    char what[500];
+    ksnprintf(what, sizeof what, "Among what goes back is %s. Putting it back ends the model if it runs on this computer on the graphics card. Say no, and nothing at all is changed.", U.names);
+    struct kcard k = { .title = "This ends the running model", .what = what, .exact = U.names, .yes = "End the model and undo all", .no = "No, change nothing", .strong = 1, .done = undo_model_yes };
+    if (card_open(&k)) undo_end(-EAGAIN, "The question could not be shown. Try again in a moment.");
+}
+static void undo_back_yes(int how, void *arg);
+static void undo_ask(struct req *r)
+{
+    struct sb o = { 0 };
+    char *av[] = { (char *)"/usr/bin/dv-recovery", (char *)"own-back", (char *)"--list", 0 };
+    if (U.r || pj.pid || F.o || building) { if (r) req_end(r, -EBUSY, 0, "Wait until what goes on with DeviOS is done."); return; }
+    if (T.g) { if (r) req_end(r, -EBUSY, 0, "A change is being tried now. Say first whether it should stay."); else say("A change is being tried now. Say first whether it should stay."); return; }
+    U.r = r;
+    int rc = job_quick(av, &o, 30000);
+    const char *t = o.p ? o.p : "";
+    if (rc || !o.n) { undo_end(-EIO, "dv-recovery could not list DeviBuilder's changes. Recovery's screen has the same entry."); sb_free(&o); return; }
+    if (!strncmp(t, "There is nothing to undo", 24)) {
+        if (strstr(t, "can be taken back")) {
+            struct kcard k = { .title = "There is nothing to undo", .what = "DeviOS has no changes of DeviBuilder's. The last undo can be taken back: what it put back goes in again, as a change you are asked to keep.",
+                               .exact = t, .yes = "Take the undo back", .no = "Leave it", .done = undo_back_yes };
+            if (U.r) { req_end(U.r, 0, 0, "There is nothing to undo: DeviOS has no changes of DeviBuilder's."); U.r = 0; }
+            card_open(&k);
+        } else undo_end(0, "There is nothing to undo: DeviOS has no changes of DeviBuilder's.");
+        sb_free(&o);
+        return;
+    }
+    const char *sum = strstr(t, "\nsummary ");
+    U.model = sum && strstr(sum, " model=1");
+    U.restart = sum && strstr(sum, " restart=1");
+    const char *mn = strstr(t, "(this ends"), *m1 = strstr(t, "if it runs here (");
+    U.names[0] = 0;
+    if (m1) { m1 += 17; const char *m2 = strstr(m1, " is among"); if (m2) ksnprintf(U.names, sizeof U.names, "%.*s", (int)KMIN(m2 - m1, 190L), m1); }
+    (void)mn;
+    sb_free(&U.list);
+    const char *body = strstr(t, "\n\n");                    /* past the title line, before the summary */
+    body = body ? body + 2 : t;
+    sb_put(&U.list, body, sum ? (int)(sum - body + 1) : -1);
+    struct kcard k = { .title = UNDO_TITLE, .strong = 1,
+                       .what = "Everything listed goes back to DeviOS's own: programs, add-ons, the kernel and the settings files these changes wrote. "
+                               "Apps you made with DeviBuilder are not part of DeviOS: they stay. A copy is kept, so this undo can be taken back. DeviOS does not restart by itself.",
+                       .exact = U.list.p ? U.list.p : "", .yes = "Undo all of it", .no = "No, change nothing", .done = undo_yes };
+    if (card_open(&k)) undo_end(-EAGAIN, "The question could not be shown. Try again in a moment.");
+    sb_free(&o);
+}
+void os_undo_all(void) { undo_ask(0); }
+
+/* taking the undo back: the settings and DeviBuilder's window as the undo found them, then the set as a change on trial ("Keep it?") */
+static void undo_back_yes(int how, void *arg)
+{
+    (void)arg;
+    if (how != CARD_YES) return;
+    char why[300] = "", p[200], q[200];
+    struct own *r = kzalloc(sizeof *r), *o = kzalloc(sizeof *o);
+    const char *keep = own_record;
+    int rc = r && o ? 0 : -ENOMEM;
+    struct vfs_stat st;
+    if (pj.pid || F.o || T.g) { say("Wait until what goes on with DeviOS is done."); kmfree(r); kmfree(o); return; }
+    if (!rc && vfs_lstat(OWN_UNDONE "/when", &st)) { rc = -ENOENT; strlcpy(why, "there is no undo to take back", sizeof why); }
+    if (!rc) { own_record = OWN_UNDONE "/record"; rc = own_read(r, why, sizeof why); own_record = keep; }
+    if (!rc) rc = own_read(o, why, sizeof why);
+    if (!rc && (o->now || o->trial)) { rc = -EBUSY; strlcpy(why, "changes of DeviOS are in now: undo those first", sizeof why); }
+    if (rc) { show_text(UNDO_TITLE, why[0] ? why : kstrerror(-rc)); kmfree(r); kmfree(o); return; }
+    int c = own_conf_redo(OWN_UNDONE, 0, why, sizeof why), win = 0;
+    if (c < 0) klog(KLOG_ERR, TAG ": the undo taken back: settings: %s", why);
+    if (!vfs_lstat(OWN_UNDONE "/which", &st)) win = !own_copy_tree(OWN_UNDONE "/which", KP_WHICH);
+    struct own_set *s = own_set_of(r, r->now ? r->now : r->trial);
+    klog(KLOG_NOTICE, TAG ": the undo is taken back: %d settings files, window %d, set %d", KMAX(c, 0), win, s ? s->id : 0);
+    hist_own(c < 0 ? "failed" : "done", "Take the undo of DeviBuilder's changes back", s ? "the parts go in again as a change on trial" : "settings files and DeviBuilder's window");
+    if (!s || !s->nfile) {
+        show_text(UNDO_TITLE, c < 0 ? why : "The undo is taken back: the settings files and DeviBuilder's window are as DeviBuilder's changes left them.");
+        kmfree(r); kmfree(o);
+        return;
+    }
+    int g = s->id;
+    while (own_set_of(o, g)) g++;
+    ksnprintf(p, sizeof p, OWN_UNDONE "/sets/%d", s->id);
+    ksnprintf(q, sizeof q, OWN_SETS "/%d", g);
+    own_rm_tree(q);
+    if ((rc = own_copy_tree(p, q))) { show_text(UNDO_TITLE, "The kept parts could not be copied back. Is the drive full?"); kmfree(r); kmfree(o); return; }
+    for (int i = 0; i < s->nwith; i++) {
+        struct own_change *ch = own_change_of(r, s->with[i]);
+        if (ch && !own_change_of(o, ch->id) && o->nchange < OWN_MAXCHANGE) { o->change[o->nchange] = *ch; o->change[o->nchange++].state = OWN_TAKEN_BACK; }
+    }
+    memset(&F, 0, sizeof F);
+    F.o = o;
+    F.s = *s;
+    F.s.id = g;
+    F.has_window = win;
+    strlcpy(F.title, "Take the undo of DeviBuilder's changes back", sizeof F.title);
+    kmfree(r);
+    if (own_do(1, put_over)) { offer_free(0); show_text(UNDO_TITLE, "It could not be started. Try again in a moment."); }
+}
+void os_undo_back(void)
+{
+    char when[200] = "";
+    void *d = 0;
+    size_t n = 0;
+    if (vfs_read_all(OWN_UNDONE "/when", &d, &n, 64) || !d) { show_text(UNDO_TITLE, "There is no undo to take back."); return; }
+    kmfree(d);
+    struct sb o = { 0 };
+    char *av[] = { (char *)"/usr/bin/dv-recovery", (char *)"own-back", (char *)"--list", 0 };
+    job_quick(av, &o, 30000);
+    ksnprintf(when, sizeof when, "%s", o.p && strncmp(o.p, "There is nothing to undo", 24) ? "DeviOS has changes of DeviBuilder's now: undo those first." : "");
+    sb_free(&o);
+    if (when[0]) { show_text(UNDO_TITLE, when); return; }
+    struct kcard k = { .title = "Take the undo back?", .what = "What \"" UNDO_TITLE "\" put back goes in again: the settings files as they were, DeviBuilder's window, and the parts as a change you are asked to keep.",
+                       .exact = "From the copy in " OWN_UNDONE, .yes = "Take the undo back", .no = "Leave it", .done = undo_back_yes };
+    if (card_open(&k)) say("The question could not be shown. Try again in a moment.");
+}
+
 int os_ask(struct req *r, struct kp_r *f)
 {
     char t[200], n[16];
@@ -1183,12 +1349,7 @@ int os_ask(struct req *r, struct kp_r *f)
         id = number(f, 100000000);
         if (building || F.o || pj.pid) { req_end(r, -EBUSY, 0, "Wait until what goes on with DeviOS is done."); return 1; }
         if (T.g) { req_end(r, -EBUSY, 0, "A change is being tried now. Say first whether it should stay."); return 1; }
-        if (!id) {
-            struct kcard k = { .title = "Take back all changes of DeviOS", .what = "Every part of DeviOS that you changed is DeviOS's own again, DeviBuilder too. The source of your changes stays, so each can be put in again. If the core was changed, a restart is needed for it.",
-                               .exact = "What is replaced: every file that stands in " OWN_RECORD, .yes = "Take all back", .strong = 1 };
-            req_ask(r, &k, all_yes);
-            return 1;
-        }
+        if (!id) { undo_ask(r); return 1; }
         r->n = id;
         aside_go(r);
         return 1;
@@ -1297,4 +1458,39 @@ void os_full_switch(void)
                         .exact = "A change of DeviOS that breaks is still taken back by itself.\nRecovery still has \"Start without my own changes\".\n\"What DeviBuilder did\" lists everything that was done.",
                         .undo = "One click turns it off again, in DeviBuilder or in Settings. What was done until then stays.", .yes = "Turn Full mode on", .no = "Leave it off", .done = full_yes, .arg = &T };
     if (card_open(os_full() ? &off : &on)) klog(KLOG_WARN, TAG ": the switch could not be shown");
+}
+
+/* ------------------------------------------------------------ "Run DeviBuilder outside the fence" (docs/keeper.md).  Off: the window starts behind the fence, as
+ * always.  On: kp_main.c starts it as an ordinary program.  Like the other switches only a click on this card turns it on: Settings and the window
+ * can only open the card (`dv-builder --fence`, W_SHOW KS_FENCE), and the model has no tool for it.  It counts from the window's next start. */
+static void fenced_yes(int how, void *arg)
+{
+    int on = arg != 0;
+    if (how != CARD_YES) return;
+    int e = switch_put(OWN_UNFENCED, on);
+    hist_own(e ? "failed" : "done", on ? "DeviBuilder runs outside the fence" : "DeviBuilder runs behind the fence again", OWN_UNFENCED);
+    klog(KLOG_WARN, TAG ": DeviBuilder's window starts %s the fence from its next start%s", os_unfenced() ? "outside" : "behind", e ? " (it could not be written)" : "");
+    news(os_unfenced() ? 6 : 7);
+    if (e) say("The setting could not be written: %s.", kstrerror(-e));
+    else if (V.pid && V.up) fence_ask_at = clock_ms() + 400;
+}
+static void fence_restart_yes(int how, void *arg) { (void)arg; if (how == CARD_YES && V.pid) window_end("it starts again for the fence setting"); }
+static void fence_tick(void)
+{
+    if (!fence_ask_at || clock_ms() < fence_ask_at || card_up(0)) return;
+    fence_ask_at = 0;
+    struct kcard k = { .title = "Restart DeviBuilder now?", .what = "The new setting counts from DeviBuilder's next start. Your talks and projects stay as they are.",
+                       .exact = "", .yes = "Restart now", .no = "Later", .done = fence_restart_yes, .arg = 0 };
+    if (card_open(&k)) klog(KLOG_WARN, TAG ": the question to restart could not be shown");
+}
+void os_fence_switch(void)
+{
+    struct kcard off = { .title = "DeviBuilder runs outside the fence", .what = "DeviBuilder's window runs like any other program. Turn this off, and from its next start it runs behind the fence again: "
+                                 "then it can do nothing to this computer by itself, and asks for everything.", .exact = "", .yes = "Put the fence back", .no = "Leave it outside", .done = fenced_yes, .arg = 0 };
+    struct kcard on = { .title = "Run DeviBuilder outside the fence?", .strong = 1,
+                        .what = "Off is right for most people. Today DeviBuilder's window runs behind a fence: it can do nothing to this computer by itself, and everything that needs a right goes through the part of it that asks you.\n"
+                                "Outside the fence it is an ordinary program: it can use the network, read and write your files, and use the graphics card like any app, and nothing stands between it and the system.",
+                        .exact = "What changes DeviOS or the computer still asks you on a card, unless Full mode is on.\nApps that DeviBuilder makes still run behind their own fence.\nIt counts from DeviBuilder's next start.",
+                        .undo = "One click puts the fence back, here or in Settings, DeviBuilder.", .yes = "Run it outside", .no = "Leave the fence", .done = fenced_yes, .arg = &fence_ask_at };
+    if (card_open(os_unfenced() ? &off : &on)) klog(KLOG_WARN, TAG ": the switch could not be shown");
 }

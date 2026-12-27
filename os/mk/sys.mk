@@ -6,15 +6,18 @@
 # name here.
 SYS_CMDS = irqstat lspci lsblk blkid blkfault modload modunload modreload modlist modinfo ksym bootinstall
 SYS_CMDS += poweroff swapon swapoff memstat memfg
-SYS_CMDS += bootslot coreswap
+SYS_CMDS += bootslot coreswap restart-to
 SYS_CMDS += livepatch
 # the add-ons' commands:
 SYS_CMDS += gpuinfo intelinfo gfxaccel sensors lights wifi lsusb lptest nvmeinfo
+SYS_CMDS += netmount storage
+SYS_CMDS += machine-color
 SYS_SRCS := $(sort $(patsubst %.c,%,$(wildcard user/sys/*.c)))
 # these have a folder of their own (build/sys/lib): user/sys/irq.c and kernel/irq.c may have the same name
-SYS_LSRCS = kernel/klib $(DVSYS_SRCS)
-SYS_CFLAGS = -Ikernel -Iuser/include -Iuser/sys
-SYS_HDRS = $(wildcard kernel/*.h user/include/*.h user/sys/*.h)
+# storage (user/sys/storage.c) erases a drive with the installer's partition table code and the ext4 formatter
+SYS_LSRCS = kernel/klib kernel/mkfs_ext4 user/install/beside user/install/fatadd $(DVSYS_SRCS)
+SYS_CFLAGS = -Ikernel -Iuser/include -Iuser/sys -Iuser/install -DMKFS_RING3
+SYS_HDRS = $(wildcard kernel/*.h user/include/*.h user/sys/*.h) user/install/beside.h
 SYS_OBJS = $(addprefix build/sys/,$(addsuffix .o,$(notdir $(SYS_SRCS)))) $(addprefix build/sys/lib/,$(addsuffix .o,$(notdir $(SYS_LSRCS))))
 $(call compile,sys,$(SYS_SRCS),SYS)
 $(call compile,sys/lib,$(SYS_LSRCS),SYS)

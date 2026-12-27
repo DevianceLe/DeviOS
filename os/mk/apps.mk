@@ -12,9 +12,10 @@ DVUI_SRC_camera = user/camera/camera
 DVUI_SRC_vm = user/vm/vm
 DVUI_APPSRCS = $(sort $(foreach a,$(DVUI_APPS),$(DVUI_SRC_$(a))))
 # what only one app links: DVUI_XSRCS the sources, DVUI_X_NAME the objects
-DVUI_XSRCS = kernel/uvc_parse user/libdvui/uvc_ring3 user/vm/vm_conf user/vm/vm_run user/vm/vm_off
+DVUI_XSRCS = kernel/uvc_parse user/libdvui/uvc_ring3 user/vm/vm_conf user/vm/vm_run user/vm/vm_off user/files/fcopy
 DVUI_X_camera = build/dvui/uvc_parse.o build/dvui/uvc_ring3.o
 DVUI_X_vm = build/dvui/vm_conf.o build/dvui/vm_run.o build/dvui/vm_off.o
+DVUI_X_files = build/dvui/fcopy.o
 
 $(call compile,dvui,$(DVUI_XSRCS) $(DVUI_APPSRCS),DVUI)
 $(foreach a,$(DVUI_APPS),$(call program,dv-$(a),build/dvui/$(notdir $(DVUI_SRC_$(a))).o $(DVUI_X_$(a)) $(DVUI_OBJS)))

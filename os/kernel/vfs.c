@@ -27,6 +27,7 @@ static void mnt_release(struct vfs_mnt *m);
 
 #define MNT_MAX 16
 static struct vfs_mnt mnts[MNT_MAX];
+static const char *log_path(const char *t, char *buf, size_t cap);      /* storage: what the log says of a mount point */
 static int mnt_ids = 1;
 static int root_kind;
 void devfs_init(void);
@@ -891,7 +892,8 @@ static void fstype_mod_gone(struct module *m, int handover)
         if (mnts[i].used && mnts[i].owner == m) {
             mnts[i].owner = 0;
             mnts[i].dead = 1;
-            klog(KLOG_WARN, "vfs: %s (%s) lost its file system driver: its files give errors", mnts[i].target,
+            char lp[48];
+            klog(KLOG_WARN, "vfs: %s (%s) lost its file system driver: its files give errors", log_path(mnts[i].target, lp, sizeof lp),
                  mnts[i].fstype);
             if (!mnts[i].nopen) mnts[i].used = 0;
         }
@@ -972,6 +974,17 @@ int vfs_fstype_open_files(const char *name)
     return n;
 }
 
+/* storage: the log names no volume.  A folder below /media or /mnt is named after a volume's label or by the
+ * owner (/media/<label>, netmount's /mnt/NAME), so the log gets "/media/(a volume)" for it; a device's own name (the
+ * automount's /media/sdb1) and the installer's /mnt/install-* stay as they are */
+static const char *log_path(const char *t, char *buf, size_t cap)
+{
+    const char *rest = !strncmp(t, "/media/", 7) ? t + 7 : !strncmp(t, "/mnt/", 5) ? t + 5 : 0;
+    if (!rest || !*rest || blk_find(rest) || !strncmp(rest, "install-", 8)) return t;
+    ksnprintf(buf, cap, "%.*s(a volume)", (int)(rest - t), t);
+    return buf;
+}
+
 /* a mount slot is free again: its file system module is not held any more */
 static void mnt_release(struct vfs_mnt *m)
 {
@@ -1019,9 +1032,10 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
     if (rc) goto out;
     m->id = mnt_ids++;
     m->used = 1;
-    klog(KLOG_INFO, "vfs: mounted %s on %s type %s (%s)", m->source, m->target, m->fstype,
+    char lp[48];
+    klog(KLOG_INFO, "vfs: mounted %s on %s type %s (%s)", m->source, log_path(m->target, lp, sizeof lp), m->fstype,
          m->flags & VFS_MNT_RDONLY ? "ro" : "rw");
-    if (fs_is_drive(fstype)) klog(KLOG_INFO, "%s: mounted %s on %s", m->fstype, m->source, m->target);
+    if (fs_is_drive(fstype)) klog(KLOG_INFO, "%s: mounted %s on %s", m->fstype, m->source, log_path(m->target, lp, sizeof lp));
 out:
     kmfree(t);
     return rc;
@@ -1043,7 +1057,8 @@ int vfs_umount(const char *target)
             (mnts[i].target[l] == '/' || l == 1))
             return -EBUSY;
     if (m->ops && m->ops->unmount && (rc = m->ops->unmount(m))) return rc;
-    klog(KLOG_INFO, "vfs: unmounted %s", m->target);
+    char lp[48];
+    klog(KLOG_INFO, "vfs: unmounted %s", log_path(m->target, lp, sizeof lp));
     mnt_release(m);
     return 0;
 }
@@ -1162,13 +1177,15 @@ int vfs_freeze_all(int force)
         if (!m->used || !m->dev || (m->flags & VFS_MNT_RDONLY)) continue;
         int r = m->ops && m->ops->sync ? m->ops->sync(m) : 0;
         if (r) {
-            klog(KLOG_ERR, "vfs: %s: sync before read-only failed: %s", m->target, kstrerror(r));
+            char lp[48];
+            klog(KLOG_ERR, "vfs: %s: sync before read-only failed: %s", log_path(m->target, lp, sizeof lp), kstrerror(r));
             if (!rc) rc = r;
             if (!force) continue;
         }
         m->flags |= VFS_MNT_RDONLY | MNT_FROZEN;
         mnt_tell(m, 1, "frozen");                       /* ext4 empties its journal: clean, as after an unmount */
-        klog(KLOG_INFO, "vfs: %s (%s on %s) is read-only for the shutdown", m->target, m->fstype, m->source);
+        char lq[48];
+        klog(KLOG_INFO, "vfs: %s (%s on %s) is read-only for the shutdown", log_path(m->target, lq, sizeof lq), m->fstype, m->source);
     }
     return rc;
 }
@@ -1179,7 +1196,8 @@ void vfs_thaw_all(void)
         if (mnts[i].used && (mnts[i].flags & MNT_FROZEN)) {
             mnts[i].flags &= ~(VFS_MNT_RDONLY | MNT_FROZEN);
             mnt_tell(&mnts[i], 0, "frozen");
-            klog(KLOG_INFO, "vfs: %s is writable again", mnts[i].target);
+            char lp[48];
+            klog(KLOG_INFO, "vfs: %s is writable again", log_path(mnts[i].target, lp, sizeof lp));
         }
 }
 
@@ -1297,7 +1315,8 @@ void vfs_dev_gone(blk_dev *d)
     for (int i = 0; i < MNT_MAX; i++)
         if (mnts[i].used && mnts[i].dev && (mnts[i].dev == d || mnts[i].dev->parent == d)) {
             mnts[i].dead = 1;
-            klog(KLOG_WARN, "vfs: %s went away; %s is gone", mnts[i].source, mnts[i].target);
+            char lp[48];
+            klog(KLOG_WARN, "vfs: %s went away; %s is gone", mnts[i].source, log_path(mnts[i].target, lp, sizeof lp));
             if (!mnts[i].nopen) mnt_release(&mnts[i]);
         }
 }

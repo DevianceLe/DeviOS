@@ -111,9 +111,9 @@ static void hist_put(struct sb *line)
 void hist(const struct card *c, const char *word)
 {
     struct sb l = { 0 }, x = { 0 };
-    int n = KMIN(c->head ? c->head : c->exact.n, c->full ? 4000 : 600);          /* not the text written, nor a script's.  What nobody saw before it ran stands there whole */
+    int n = KMIN(c->head ? c->head : c->exact.n, c->full == 1 ? 4000 : 600);          /* not the text written, nor a script's.  What nobody saw before it ran stands there whole */
     stamp(&l);
-    sb_fmt(&l, "%-9s%s%s: ", word, c->title.p, c->full ? " (Full mode)" : "");
+    sb_fmt(&l, "%-9s%s%s: ", word, c->title.p, c->full == 2 ? " (Always)" : c->full ? " (Full mode)" : "");
     if (c->p.kind == K_CLEAN) sb_fmt(&x, "%s", c->past.p);
     else redact(&x, c->exact.p, n, 1);
     for (int i = 0; i < x.n; i++) if (x.p[i] == '\n') x.p[i] = ' ';
@@ -241,6 +241,47 @@ int act_go(int id)
     return 0;
 }
 
+/* What would run, without the moment: the same words, the same command, the same files and text.  Two cards with the same key do the same */
+int act_key(int id, uint8_t out[32])
+{
+    struct card *c = card_of(id);
+    struct sha256_ctx h;
+    if (!c) return -ENOENT;
+    const struct plan *p = &c->p;
+    int64_t v[] = { c->strong, c->head, p->kind, p->argc, p->nscript, p->limit_s };
+    sha256_init(&h);
+    feed(&h, v, sizeof v);
+    feeds(&h, &c->title); feeds(&h, &c->what); feeds(&h, &c->exact); feeds(&h, &c->undo); feeds(&h, &c->yes);
+    feeds(&h, &p->argv); feeds(&h, &p->data); feeds(&h, &p->list);
+    feedt(&h, p->dir); feedt(&h, p->path); feedt(&h, p->copy); feedt(&h, p->from);
+    feed(&h, p->from_sha, 32);
+    for (int i = 0; i < p->nscript; i++) { feedt(&h, p->script[i].path); feed(&h, p->script[i].sha, 32); }
+    sha256_final(&h, out);
+    return 0;
+}
+
+/* The owner clicked "Always" on a card that did exactly this (act_key), in this run of the keeper: it runs as after that click.  Never a strong
+ * one: what cannot be undone, or what protects, is asked each time.  The history says "(Always)" */
+int act_again(int id)
+{
+    struct card *c = card_of(id);
+    if (!c || c->state != ACT_WAIT || c->spent) return -ENOENT;
+    if (c->strong) return -EPERM;
+    if (act_running()) return -EBUSY;
+    act_seal(c, c->seal);
+    c->full = 2;
+    end_card(c, ACT_FAILED);
+    int r = run_recheck(c, &c->why);
+    if (!r) {
+        hist(c, "started");
+        r = run_start(c);
+        if (r) sb_fmt(&c->why, "It could not be started: %s.", kstrerror(-r));
+    }
+    if (r) { hist(c, "failed"); return r; }
+    c->state = ACT_RUN;
+    return 0;
+}
+
 void act_no(int id)
 {
     struct card *c = card_of(id);
@@ -263,6 +304,51 @@ void act_tick(void)
 }
 
 const struct sb *act_output(int id) { struct card *c = card_of(id); static const struct sb none; return c ? &c->out : &none; }
+
+/* The step in the talk shows exactly what runs: for a program its command line as the card has it (the shell command as it was written, the
+ * folder it runs in before it), for a file what is done to which path.  Made from the checked plan, never from the model's words */
+int act_command(int id, struct sb *o)
+{
+    struct card *c = card_of(id);
+    if (!c) return 0;
+    const struct plan *p = &c->p;
+    int head = c->head ? c->head : c->exact.n;
+    switch (p->kind) {
+    case K_PROG: case K_START:
+        if (p->argc == 3 && !strcmp(p->argv.p, "/bin/sh") && strcmp(p->dir, "/home/user")) sb_fmt(o, "cd %s && ", p->dir);
+        sb_put(o, c->exact.p ? c->exact.p : "", head);
+        return 1;
+    case K_WRITE: {
+        int l = p->data.n ? 1 : 0;
+        for (int i = 0; i + 1 < p->data.n; i++) l += p->data.p[i] == '\n';
+        sb_fmt(o, "write %s (%d line%s, %d bytes%s)", p->path, l, l == 1 ? "" : "s", p->data.n, p->copy[0] ? ", the old one kept" : "");
+        break; }
+    case K_DELETE: sb_fmt(o, "delete %s%s", p->path, p->copy[0] ? " (a copy is kept)" : ""); break;
+    case K_BACK: sb_fmt(o, "put back %s from the copy %s", p->path, p->from); break;
+    case K_PUT: sb_put(o, c->exact.p ? c->exact.p : "", c->exact.n); break;
+    case K_CLEAN: {
+        sb_put(o, "delete", -1);
+        for (const char *l = p->list.p, *e = l + p->list.n; l && l < e; l += strlen(l) + 1) {
+            const char *q = strchr(l, ' ');
+            q = q ? strchr(q + 1, ' ') : 0;
+            q = q ? strchr(q + 1, ' ') : 0;
+            if (q && o->n < 6000) sb_fmt(o, " %s", q + 1);
+            else if (q && o->n >= 6000) { int left = 0; for (; l < e; l += strlen(l) + 1) left++; sb_fmt(o, " ... and %d more", left); break; }
+        }
+        break; }
+    default: sb_put(o, c->exact.p ? c->exact.p : "", head);
+    }
+    return 0;
+}
+
+int act_ran(int id, int *code, int *ms)
+{
+    struct card *c = card_of(id);
+    if (!c || !c->t0) return 0;
+    *code = c->code;
+    *ms = (int)KMIN((c->t1 ? c->t1 : clock_ms()) - c->t0, (uint64_t)0x7FFFFFFF);
+    return 1;
+}
 
 /* ------------------------------------------------------------ what is said about it */
 void act_line(int id, struct sb *o)

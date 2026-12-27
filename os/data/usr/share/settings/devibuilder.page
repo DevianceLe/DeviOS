@@ -1,9 +1,33 @@
 Name=DeviBuilder
-Words=full mode ask bypass change devios own kernel protect fence keeper original versions
+Words=undo all full mode ask bypass change devios own kernel protect fence unfenced outside keeper original versions look window terminal
 Note=DeviBuilder makes apps with you and changes DeviOS as you like it. It asks before anything is put in, unless Full mode is on.
 [row]
 Type=head
+Label=Look
+[row]
+Type=choice
+Label=DeviBuilder's look
+Note=Window: cards, buttons and the interface font, light or dark as Appearance says. Terminal: one monospace font on a dark ground. DeviBuilder's window takes it the next time you click into it; /look there does the same.
+File=/var/lib/devios/session/devibuilder/look.conf
+Key=look
+Options=Window;Terminal
+Values=window;terminal
+Default=window
+[row]
+Type=head
 Label=What you changed
+[row]
+Type=button
+Label=Undo all DeviBuilder changes to DeviOS
+Note=Programs, add-ons, the kernel and the settings files DeviBuilder's changes wrote go back to DeviOS's own. It lists them and asks first. Apps you made with DeviBuilder stay.
+Button=Undo
+Run=/usr/bin/dv-builder --undo-all
+[row]
+Type=button
+Label=Take the last undo back
+Note=What the last undo put back goes in again, as a change you are asked to keep.
+Button=Take back
+Run=/usr/bin/dv-builder --undo-back
 [row]
 Type=button
 Label=Your changes of DeviOS
@@ -25,6 +49,12 @@ Label=Full mode
 Note=DeviBuilder does everything without asking you. Off is right for most people. Its own window says whether it is on, and what it means.
 Button=Change
 Run=/usr/bin/dv-builder --full
+[row]
+Type=button
+Label=Run DeviBuilder outside the fence
+Note=Off is right for most people. Outside the fence DeviBuilder's window is an ordinary program: network, files and the graphics card like any app, nothing between it and the system. What changes the computer still asks you. It counts from its next start.
+Button=Change
+Run=/usr/bin/dv-builder --fence
 [row]
 Type=head
 Label=The parts that protect this computer

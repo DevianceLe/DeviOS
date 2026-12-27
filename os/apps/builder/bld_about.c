@@ -159,6 +159,7 @@ void about_load(void)                                        /* what is not here
 
 void about(struct sb *o)
 {
+    if (win_chat) { chat_about(o); return; }
     about_load();
     spec_load();
     about_full(o);

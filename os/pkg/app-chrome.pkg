@@ -1,0 +1,33 @@
+# pkg/app-chrome.pkg -- Google Chrome.  The list of files is written by tools/chrome/mkpkg.py: Debian's glibc and libraries come with lib-debian.  Nothing of
+# Google's is in here: dv-chrome fetches Chrome from Google's own repository at the first start, its signature checked, and keeps it new.
+name     = app-chrome
+kind     = app
+summary  = Google Chrome: the web browser from Google itself, for the web, email, videos and photos; sign in to keep bookmarks and passwords
+section  = Apps
+required = 0
+default  = 0
+depends  = core sys-linux pkg-session pkg-compositor lib-debian
+app      = chrome
+exec     = /usr/bin/dv-chrome
+files    = /usr/bin/dv-chrome=build/apps/dv-chrome \
+           /usr/lib/dv-chrome/alsa.conf=data/usr/lib/dv-chrome/alsa.conf \
+           /usr/lib/dv-chrome/fonts.conf=data/usr/lib/dv-chrome/fonts.conf \
+           /usr/share/applications/chrome.desktop=data/usr/share/applications/chrome.desktop \
+           /usr/lib/dv-chrome/fonts/DejaVuSans-Bold.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/DejaVuSans.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/DejaVuSerif-Bold.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/DejaVuSerif.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationMono-Bold.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationMono-BoldItalic.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationMono-Italic.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationMono-Regular.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSans-Bold.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSans-BoldItalic.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSans-Italic.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSans-Regular.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSerif-Bold.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSerif-BoldItalic.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSerif-Italic.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/LiberationSerif-Regular.ttf=@deployer \
+           /usr/lib/dv-chrome/fonts/NotoColorEmoji.ttf=@deployer \
+           /usr/lib/dv-chrome/schemas/gschemas.compiled=@deployer

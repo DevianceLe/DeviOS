@@ -1700,13 +1700,19 @@ static int sha256sum_main(int argc, char **argv)
         if (fd < 0) { rc = 1; continue; }
         struct sha256_ctx ctx;
         sha256_init(&ctx);
-        char buf[8192];
+        size_t cap = 1u << 20;                            /* storage: 1 MiB reads, for disk images of many GB */
+        char small[8192], *buf = kmalloc(cap);
+        if (!buf) { buf = small; cap = sizeof small; }
+        int stop = 0, bad = 0;
         for (;;) {
-            ssize_t r = p_read(fd, buf, sizeof buf);
-            if (r == -EINTR) return 130;
-            if (r <= 0) break;
+            ssize_t r = p_read(fd, buf, cap);
+            if (r == -EINTR) { stop = 1; break; }
+            if (r <= 0) { if (r < 0) { p_dprintf(2, "sha256sum: %s: %s\n", name, kstrerror((int)r)); rc = bad = 1; } break; }
             sha256_update(&ctx, buf, (size_t)r);
         }
+        if (buf != small) kmfree(buf);
+        if (stop) return 130;
+        if (bad) { if (fd) p_close(fd); continue; }       /* a read error: no sum of half a file */
         uint8_t h[32];
         sha256_final(&ctx, h);
         char hex[65];

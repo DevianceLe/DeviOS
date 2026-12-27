@@ -9,10 +9,11 @@
 # core by its kind.  Kinds (core, core-patch, module, app, program, lib, data,
 # meta) are contract words, not package names: a rename leaves them alone.
 alpine-base      lib
+lib-debian       lib
 app-about        app
 app-browser      app
 app-camera       app
-app-chatbubble   app
+app-chrome       app
 app-devibuilder  app
 app-discord      app
 app-discord-web  app
@@ -23,6 +24,8 @@ app-gallery      app
 app-prismlauncher app
 app-settings     app
 app-software     app
+app-solitaire    app
+app-tasks        app
 app-telegram     app
 app-terminal     app
 app-viewer       app
@@ -40,6 +43,7 @@ data-wallpapers  data
 data-www         data
 devtools         program
 firmware-amdgpu  data
+firmware-rtl8127 data
 hw-tools         program
 java-21          lib
 java-25          lib
@@ -61,17 +65,21 @@ mod-e1000        module
 mod-i219         module
 mod-aqc113       module
 mod-rtl81xx      module
+mod-rtl8127      module
 mod-snd-hda      module
 mod-sensors      module
 mod-selfbuild    module
 mod-usbcore      module
 mod-r8152        module
+mod-cdc-ncm      module
 mod-usb-hid      module
 mod-usb-storage  module
 mod-uvcvideo     module
 mod-kvm          module
 mod-vfat         module
 mod-nvme         module
+mod-smbfs        module
+mod-ntfs         module
 mod-ath10k       module
 sys-updater      meta
 musl-dev         lib
@@ -85,6 +93,7 @@ pkg-build        program
 pkg-power        program
 pkg-netd         program
 pkg-recovery     program
+pkg-login        program
 pkg-compositor   program
 pkg-sound        program
 pkg-session      program

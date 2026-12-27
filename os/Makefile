@@ -59,8 +59,8 @@ R3_POSTLINK := true
 include kernel/mk/lead-modules.mk mk/kernel.mk mk/lib.mk
 # by name, not mk/*.mk: an installed system unpacks a new source over the old one in /usr/src, and a fragment
 # that is gone from the tree still lies there
-MK_PROGRAMS = appkit apps bootcheck browser buildtool chat compositor discord gltest hwtools install keeper net netd power recovery session shell \
-              software sound sys term
+MK_PROGRAMS = appkit apps bootcheck browser buildtool chat chrome compositor discord gltest hwtools install keeper login net netd power recovery session shell \
+              software solitaire sound sys tasks term
 include $(addprefix mk/,$(addsuffix .mk,$(MK_PROGRAMS)))
 # (a fragment's rules must not become the goal of a bare `make`)
 .DEFAULT_GOAL := all
@@ -84,7 +84,7 @@ anim-disk.bin: anim.asm
 EFI_CFLAGS = -std=gnu11 -Os -Wall -Wextra -ffreestanding -fpie -fno-plt -mno-red-zone -mgeneral-regs-only -fno-stack-protector \
              -fcf-protection=none -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns
 efi: boot/efi/devios.efi
-boot/efi/devios.efi: boot/efi/main.c boot/efi/ram.c boot/efi/efi.h boot/efi/start.asm boot/efi/efi.ld kernel/bootinfo.h kernel/bootslot.h kernel/bootarea.h kernel/bootextra.h kernel/bootmods.h
+boot/efi/devios.efi: boot/efi/main.c boot/efi/ram.c boot/efi/image.c boot/efi/once.c boot/efi/trace.c boot/efi/efi.h boot/efi/start.asm boot/efi/efi.ld kernel/bootinfo.h kernel/bootslot.h kernel/bootarea.h kernel/bootextra.h kernel/bootmods.h kernel/imgmap.h kernel/bootonce.h kernel/fbinfo.h kernel/klogmirror.h
 	gcc $(EFI_CFLAGS) -c boot/efi/main.c -o boot/efi/main.o
 	@if readelf -rW boot/efi/main.o | grep -E 'R_X86_64_(64|32|32S|GOT[A-Z0-9]*) '; then echo "error: devios.efi would hold an address" >&2; exit 1; fi
 	$(ASM) -f elf64 boot/efi/start.asm -o boot/efi/start.o

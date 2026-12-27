@@ -147,6 +147,20 @@ in dv-software only: the kernel does not know it.
 neither looks nor fetches nor installs; "Update now" works. More than 35 days ahead counts as no pause (a clock that
 jumped). An updater up to Build 255 does not know the line.
 
+`apps=now|wait` in the settings file, `now` when the line is missing;
+Settings > Updates, "Restart apps right away after an update"). With `now`:
+- a program that an update changed restarts right after its files are in, through dv-session (its windows come back where the
+  session can restore them); a new dv-shell takes over even while dv-compositor waits for its open programs;
+- a program with work that is not saved waits: the toolkit's `ui_app_set_unsaved(1)` (a file `/run/dv-unsaved/<pid>` with the
+  app id; the Editor uses it), or a window title that begins with `*` or `●` or has `[modified]`. It is noted in
+  `/var/lib/dvpkg/unsaved-wait.txt` and the daemon restarts it within 3 s of the work being saved or the window closed;
+- dv-compositor under open programs: once nobody has touched the computer for `update.restart_idle_s` (120 s) and none of them
+  has unsaved work, they close (the session's normal quit), the new compositor takes over, and they open again;
+- no notice "Updated to Build N" and no Software window after an update; a whole-computer restart waits quietly for its quiet
+  time, as before (the countdown notice stays). With "Restart by itself" off, the asking window still opens.
+`wait` is the way before it. Markers: `update: restarted <n> programs (<m> waited for unsaved work)`, `update: restarted <n>
+programs after the work was saved (<k> still wait)`; no names of documents.
+
 **The restart by itself** (`restart=auto`). An update that waits for a restart gets it when nobody has touched the
 computer for `update.restart_idle_s` (120 s), nothing runs that it would cut off, and a notice was on the screen for
 60 s after that. Any input, "Not now" or something that begins calls it off until the next quiet time. What counts as

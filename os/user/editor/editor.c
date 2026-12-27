@@ -65,6 +65,7 @@ struct ed {
     int cw, lh, gutter;
     char path[VFS_PATH_MAX];
     int dirty, closing, drag;
+    int counted;                /* auto-update: counted in n_unsaved */
     struct uop *u;              /* undo records [0, nu), redo [nu, nu_all) */
     int nu, nu_all, capu, group, typing_y, typing_x, typing;
     char find[128], repl_from[128];
@@ -259,8 +260,20 @@ static void e_title(struct ed *e)
               e->ro ? " (read-only)" : "");
     ui_window_set_title(e->win, t);
 }
+/* auto-update: how many windows have changes that are not saved; the toolkit tells the updater (ui_app_set_unsaved) */
+static int n_unsaved;
+static void e_count(struct ed *e, int d)
+{
+    if (e->counted == d) return;
+    e->counted = d;
+    n_unsaved += d ? 1 : -1;
+#ifdef UI_BACKEND_WAYLAND
+    ui_app_set_unsaved(n_unsaved > 0);
+#endif
+}
 static void e_set_dirty(struct ed *e, int d)
 {
+    e_count(e, d);
     if (e->dirty == d) return;
     e->dirty = d;
     e_title(e);
@@ -719,11 +732,14 @@ static void e_set_ro(struct ed *e, int why)
     klog(KLOG_INFO, "editor: %s %s%s%s", why ? "read-only" : "editable", e->path[0] ? e->path : "(untitled)", why ? " " : "",
           names[why]);
 }
+static void e_open_failed(struct ed *e, const char *path, int r);
 static int e_load(struct ed *e, const char *path, int ro_asked)
 {
     uint64_t t0 = clock_ms();
     char *b = 0;
     size_t n = 0;
+    struct vfs_stat st;
+    if (!vfs_stat(path, &st) && S_ISREG(st.mode) && st.size > E_MAXFILE) return -EFBIG;     /* not 16 MB read first to find out */
     int r = vfs_read_all(path, (void **)&b, &n, E_MAXFILE);
     if (r == -ENOENT) { b = 0; n = 0; }               /* a new file: save creates it */
     else if (r) return r;
@@ -811,6 +827,7 @@ static int e_replace_all(struct ed *e, const char *from, const char *to)
 static struct ed *e_new_window(void);
 static void e_free(struct ed *e)
 {
+    e_count(e, 0);
     lines_free(e);
     for (int i = 0; i < e->nu_all; i++) kmfree(e->u[i].s);
     kmfree(e->u);
@@ -859,7 +876,11 @@ static void e_command(struct ed *e, int id, int value, const char *text)
     case C_GOTO: ui_input_dialog(e->win, "Go to Line", "Line number:", "", C_GOTO_LINE); break;
     case C_OPEN_PATH:
         if (value < 0 || !text || !*text) break;
-        if (!e->dirty && !e->path[0] && e->nl == 1 && !e->L[0].n) { if (e_load(e, text, 0) == 0) e_update(e); }
+        if (!e->dirty && !e->path[0] && e->nl == 1 && !e->L[0].n) {
+            int r = e_load(e, text, 0);
+            if (r) e_open_failed(e, text, r);
+            else e_update(e);
+        }
         else editor_launch(text);
         break;
     case C_SAVE_PATH:
@@ -1058,6 +1079,25 @@ static struct ed *e_new_window(void)
     return e;
 }
 
+/* a file that can't be opened: one over E_MAXFILE says so plainly with its size (files-copy: Files opened the 8 GB
+ * /swapfile here, and the box said "File too large"); the box's text is logged, so it names no file */
+static void e_open_failed(struct ed *e, const char *path, int r)
+{
+    char m[VFS_PATH_MAX + 64];
+    struct vfs_stat st;
+    if (r == -EFBIG && !vfs_stat(path, &st)) {
+        static const char *const u[] = { "KB", "MB", "GB", "TB" };
+        uint64_t d = 1024, w;
+        int i = 0;
+        while (i < 3 && st.size / d >= 1024) { d *= 1024; i++; }
+        w = st.size / d;
+        if (w < 100) ksnprintf(m, sizeof m, "This file is too big to open in the Editor (%llu.%llu %s).", (unsigned long long)w,
+                               (unsigned long long)(st.size % d * 10 / d), u[i]);
+        else ksnprintf(m, sizeof m, "This file is too big to open in the Editor (%llu %s).", (unsigned long long)w, u[i]);
+    } else ksnprintf(m, sizeof m, "%s can't be opened: %s", path, kstrerror(r));
+    ui_message_box(e->win, "Editor", m, UI_ICON_ERROR, 0, 0, 0);
+}
+
 /* path: a file, 0 for an empty window, or "--read-only=FILE" (E_RO_ARG) */
 void editor_launch(const char *path)
 {
@@ -1066,11 +1106,7 @@ void editor_launch(const char *path)
     struct ed *e = e_new_window();
     if (!e || !path || !*path) return;
     int r = e_load(e, path, ro);
-    if (r) {
-        char m[VFS_PATH_MAX + 64];
-        ksnprintf(m, sizeof m, "%s can't be opened: %s", path, kstrerror(r));
-        ui_message_box(e->win, "Editor", m, UI_ICON_ERROR, 0, 0, 0);
-    }
+    if (r) e_open_failed(e, path, r);
     e_update(e);
 }
 static void editor_app_launch(const char *arg) { editor_launch(arg); }

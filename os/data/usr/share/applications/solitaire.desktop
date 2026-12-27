@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Solitaire
+Comment=The classic card game with big cards: one click moves a card
+Exec=/usr/bin/dv-solitaire
+Icon=solitaire
+Categories=Games;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

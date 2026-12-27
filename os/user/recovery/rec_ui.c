@@ -23,12 +23,14 @@ void power_request(int reboot);
 enum { P_HOME, P_ASK, P_BUSY, P_SAY, P_RESET, P_WRONG, P_LOG, P_MOVED };
 static const char *const page_id[] = { "home", "ask", "busy", "say", "reset", "wrong", "log", "moved" };
 enum { A_NONE, A_NORMAL, A_BACK, A_SAFE, A_CHECK, A_RESETS, A_WRONG, A_TERM, A_RESTART, A_OFF,
-       A_HOME, A_LOG, A_R0, A_R1, A_R2, A_DO_BACK, A_DO_SAFE, A_DO_REPAIR, A_DO_RESET, A_OWN, A_DO_OWN, A_DRIVE, A_DO_DRIVE, A_MOVE };
+       A_HOME, A_LOG, A_R0, A_R1, A_R2, A_DO_BACK, A_DO_SAFE, A_DO_REPAIR, A_DO_RESET, A_OWN, A_DO_OWN, A_DRIVE, A_DO_DRIVE, A_MOVE, A_OWN_MODEL };
 
 struct item { int act, off; char title[80], desc[160]; struct ui_rect r; };
 static struct item items[14];
 static int nitems, sel, page;
 static char head[96], body[6000], hint[160];
+static struct rec_undo undo;                                 /* "Undo all DeviBuilder changes to DeviOS": what goes back */
+static int undo_model;                                       /* the owner said yes to ending the model too */
 static int fb = -1, in = -1, W, H, quit = -1;
 static uint32_t *px;
 static ui_gc g;
@@ -241,7 +243,7 @@ static void home(void)
         add(A_BACK, "Go back to the previous version", "There is no other version on this computer.");
         items[nitems - 1].off = 1;
     }
-    if (rec_own(t, sizeof t)) add(A_OWN, "Start without my own changes", "Everything you changed in DeviOS with DeviBuilder is DeviOS's own again. Your changes are kept.");
+    if (rec_undo_look(&undo) > 0) add(A_OWN, "Undo all DeviBuilder changes to DeviOS", "Programs, add-ons, the kernel and the settings DeviBuilder's changes wrote go back. Your apps stay.");
     add(A_SAFE, "Safe start", "Once: only the parts DeviOS needs, the default look, and no apps opened by themselves.");
     add(A_CHECK, "Check and repair DeviOS", "Compares every system file with the signed list and replaces only the broken ones.");
     if (rec_drive_on(d, sizeof d, t, sizeof t)) add(A_DRIVE, "Check the drive", "Looks for damage in how the files lie on the drive, after a power cut for example.");
@@ -326,7 +328,7 @@ static void step_main(void *a)
     (void)a;
     int f = 0;
     if (step_act == A_DO_BACK) step_rc = rec_go_back(prog, step_why, sizeof step_why);
-    else if (step_act == A_DO_OWN) step_rc = own_all_back(prog, step_why, sizeof step_why);
+    else if (step_act == A_DO_OWN) step_rc = rec_undo_run(undo_model, prog, step_why, sizeof step_why);
     else if (step_act == A_CHECK) step_rc = rec_check_run(&chk, prog);
     else if (step_act == A_MOVE) step_rc = rec_move_run(broken, prog);
     else if (step_act == A_DRIVE || step_act == A_DO_DRIVE) step_rc = rec_drive_run(&drv, step_act == A_DO_DRIVE, prog);
@@ -390,7 +392,13 @@ static void step_end(void)
         if (step_rc < 0) {
             ksnprintf(t, sizeof t, "Not everything could be put back.\n%s\nChoose the same entry again to go on where it stopped, or \"Check and repair DeviOS\".", step_why);
             say("That did not work", t, 0);
-        } else say("DeviOS is as it came", "Nothing of your own changes runs any more after the restart. DeviBuilder still has them, by name: there you can put them in again.", 1);
+        } else if (step_rc == 2) say("Nothing to undo", "DeviOS has no changes of DeviBuilder's.", 1);
+        else {
+            ksnprintf(t, sizeof t, "%s%s%sDeviBuilder still has your changes, by name: there you can put them in again. A copy of what was undone is kept: "
+                      "after the start, dv-builder --undo-back in a Terminal takes this undo back.", step_why, step_why[0] ? "\n" : "",
+                      step_rc == 1 ? "Some of it counts from the next start: restart when you like. " : "");
+            say("DeviOS is as it came", t, 1);
+        }
         return;
     }
     if (step_act == A_DRIVE || step_act == A_DO_DRIVE) {
@@ -464,17 +472,24 @@ static void choose(const struct item *it)
         break;
     case A_DO_BACK: step(A_DO_BACK, "Changing the version", "The files of the other version are being put in place."); break;
     case A_OWN: {
-        char *names = kzalloc(sizeof body), *b = kzalloc(sizeof body);
-        if (!names || !b) break;
-        rec_own(names, 2000);
-        ksnprintf(b, sizeof body, "You changed DeviOS with DeviBuilder:\n%s\nThis puts DeviOS's own files back, the kernel too. Your documents and settings stay, and "
-                  "DeviBuilder keeps your changes, so that you can put them in again.", names);
-        ask("Start without your own changes?", b, A_DO_OWN, "Yes, put DeviOS's own files back", "It needs no network.");
-        kmfree(names);
+        char *b = kzalloc(sizeof body);
+        if (!b) break;
+        undo_model = 0;
+        if (rec_undo_look(&undo) <= 0) { kmfree(b); say("Nothing to undo", "DeviOS has no changes of DeviBuilder's.", 1); break; }
+        rec_undo_words(&undo, b, sizeof body);
+        ask("Undo all DeviBuilder changes to DeviOS?", b, undo.model ? A_OWN_MODEL : A_DO_OWN, "Yes, undo all of it", undo.core ? "It needs no network. The kernel counts from the next start." : "It needs no network.");
         kmfree(b);
         break;
     }
-    case A_DO_OWN: step(A_DO_OWN, "Putting DeviOS's own files back", "Every file that you changed is DeviOS's own again."); break;
+    case A_OWN_MODEL: {
+        char b[600];
+        ksnprintf(b, sizeof b, "Among what goes back is %s. Putting it back ends the model if it runs on this computer on the graphics card. "
+                  "Say no, and nothing at all is changed.", undo.model_names);
+        ask("This ends the running model", b, A_DO_OWN, "Yes, end the model and undo all", "No: Esc goes back without changing anything.");
+        undo_model = 1;
+        break;
+    }
+    case A_DO_OWN: step(A_DO_OWN, "Undoing DeviBuilder's changes to DeviOS", "Programs, add-ons and settings files go back to DeviOS's own. A copy is kept."); break;
     case A_SAFE:
         ask("Start safely, once?", "The computer restarts with only the parts it needs for the drive, the screen, the keyboard and the "
             "network. There is no sound and no 3D graphics, the look is the default one, and no app opens by itself. The restart after "

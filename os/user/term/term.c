@@ -625,13 +625,28 @@ static void t_pump(struct term *t)
 }
 
 /* ------------------------------------------------------------ the shell */
+static const char *env_or(const char *name, const char *dflt)
+{
+#ifdef UI_BACKEND_WAYLAND
+    const char *v = dv_getenv(name);
+    if (v && *v && strlen(v) < 40 + (name[0] == 'H' ? 60 : 0)) return v;
+#else
+    (void)name;
+#endif
+    return dflt;
+}
 static int t_spawn(struct term *t, const char *shell, char *const argv[], const char *home)
 {
     struct t_shx *x = t_x(t);
-    char shenv[112];
+    char shenv[112], e_home[128], e_user[48], e_log[48];
     ksnprintf(shenv, sizeof shenv, "SHELL=%s", shell);
-    char *envp[] = { "TERM=xterm-256color", "COLORTERM=truecolor", "HOME=/home/user", "USER=user",
-                     "LOGNAME=user", shenv, "PATH=/bin:/usr/bin", "LANG=C.UTF-8",
+    /* the account's own (dv-session gives every program its HOME and USER), else as before */
+    const char *h = env_or("HOME", "/home/user"), *u = env_or("USER", "user");
+    ksnprintf(e_home, sizeof e_home, "HOME=%s", h);
+    ksnprintf(e_user, sizeof e_user, "USER=%s", u);
+    ksnprintf(e_log, sizeof e_log, "LOGNAME=%s", u);
+    char *envp[] = { "TERM=xterm-256color", "COLORTERM=truecolor", e_home, e_user,
+                     e_log, shenv, "PATH=/bin:/usr/bin", "LANG=C.UTF-8",
                      "XDG_RUNTIME_DIR=/run/user/1000", "WAYLAND_DISPLAY=wayland-0",
                      "QT_WAYLAND_DISABLE_WINDOWDECORATION=1", 0 };   /* no second title bar from Qt */
     strlcpy(x->shell, shell, sizeof x->shell);
@@ -656,7 +671,7 @@ static void t_fallback(struct term *t, const char *why)
     x->fell_back = 1;
 #ifdef UI_BACKEND_WAYLAND
     static char *const argv[] = { "-dvsh", 0 };
-    t->pid = t_spawn(t, SHELLS_DVSH, argv, "/home/user");
+    t->pid = t_spawn(t, SHELLS_DVSH, argv, env_or("HOME", "/home/user"));
 #else
     /* the Rescue Terminal's dvsh is a ring-3 program now: bash is its fallback */
     static char *const argv[] = { "-bash", 0 };
@@ -790,7 +805,7 @@ static struct term *t_open(int mode, const char *cmd, const char *restored, int 
     t->vt->bell = t_bell;
     t->vt->ctx = t;
     t_set_winsize(t, t->rows, t->cols);
-    const char *home = "/home/user";
+    const char *home = env_or("HOME", "/home/user");
 #ifndef UI_BACKEND_WAYLAND
     /* a Terminal from before a core swap: its text, its directory */
     if (mode != TM_CMD && t_sv_next < t_sv_n) {

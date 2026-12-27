@@ -36,7 +36,7 @@ opt:
     dd 0x1000                       ; the headers
     dd 0
     dw 10                           ; an EFI application
-    dw 0x0100                       ; may be run where data cannot be executed (NX)
+    dw 0x0140                       ; may be run where data cannot be executed (NX), may be put anywhere (its relocations: none needed)
     dq 0x10000, 0x10000, 0, 0
     dd 0
     dd 6                            ; data directories
@@ -57,8 +57,8 @@ opt_end:
     dd 0xC0000040                   ; read, write
 
 section .reloc progbits alloc noexec nowrite align=16
-reloc:
-    dd 0, 12, 0
+reloc:                              ; one block for this section's own page, with two entries that change nothing: a table that is
+    dd reloc, 12, 0                 ; there and valid for loaders that want one, pointing into the image, not at its headers
 
 ; ---------------------------------------------------------------------------
 section .text
@@ -84,8 +84,8 @@ efi_eoi:
     pop rax
     iretq
 
-; void efi_go(struct go *g): never returns.  C copies efi_go..efi_go_end into the hand-over block (below 4 GiB, out of
-; the kernel's way) and calls it there, after ExitBootServices:
+; void efi_go(struct go *g): never returns.  C calls it where it lies (main.c, go_where: the page tables map it there too), after
+; ExitBootServices; only when the firmware put this program below 16 MiB it runs from a copy in the hand-over block:
 ;   +0 page tables   +8 stack top   +16 GDT descriptor (10 bytes)   +32 a register to clear bit 2 of, or 0
 ;   +40 the HPET, or 0   +48 the copies: { to, from, bytes }..., ended by to = -1
 ; The kernel gets what stage 2 (anim.asm) gives it: long mode, the first 4 GiB mapped as they are (and more here),

@@ -12,7 +12,7 @@
 #define DM_INPUT 2
 
 struct dlg {
-    int kind, mode;
+    int kind, mode, priv;                /* priv: UI_FD_PRIVATE, no names in the log */
     ui_window *owner, *win;
     int command;
     int done, value;
@@ -137,7 +137,7 @@ static void dlg_finish(struct dlg *d, int value, const char *text)
             wm_send(o, &ev);
         }
     }
-    ui_mk("ui: dialog result %d \"%s\"", value, text ? text : "");
+    ui_mk("ui: dialog result %d \"%s\"", value, d->priv ? "(private)" : text ? text : "");
     struct ui_window *w = wm_win(d->win);
     if (w) {
         if (d->waiting) w->user = 0;          /* d lives on the waiter's stack */
@@ -345,7 +345,7 @@ static void fd_load(struct dlg *d)
     d->nents = k;
     for (int i = 0; i < k; i++) ui_list_add(d->list, v[i].name, ui_icon_for(v[i].name, v[i].dir));
     ui_widget_set_text(d->path_f, d->dir);
-    ui_mk("ui: filedialog dir \"%s\" %d entries", d->dir, k);
+    ui_mk("ui: filedialog dir \"%s\" %d entries", d->priv ? "(private)" : d->dir, k);
 }
 
 static void fd_go(struct dlg *d, const char *dir)
@@ -420,6 +420,8 @@ static int fd_event(const struct ui_event *ev)
 static void fd_build(struct dlg *d, int mode, const char *title, const char *start, const char *filter)
 {
     int W = 640, H = 470;
+    d->priv = (mode & UI_FD_PRIVATE) != 0;
+    mode &= ~UI_FD_PRIVATE;
     d->mode = mode;
     strlcpy(d->filter, filter ? filter : "", sizeof d->filter);
     const char *t = title ? title : mode == UI_FD_SAVE ? "Save" : mode == UI_FD_DIR ? "Choose a folder" : "Open";
@@ -436,20 +438,27 @@ static void fd_build(struct dlg *d, int mode, const char *title, const char *sta
         if (vfs_stat(d->dir, &st) || !S_ISDIR(st.mode)) strlcpy(d->dir, "/", sizeof d->dir);
     }
     ui_icon_button(w, 16, 16, 32, 32, ICON_X_UP, "Up one folder", 3);
-    d->path_f = ui_textfield(w, 56, 16, W - 72, 32, d->dir, 4);
+    d->path_f = ui_textfield(w, 56, 16, W - 72, 32, d->priv ? "" : d->dir, 4);     /* a new widget is logged with its text */
+    if (d->priv) { ui_widget_set_private(d->path_f, 1); ui_widget_set_text(d->path_f, d->dir); }
     int lh = H - 16 - 32 - 12 - 20 - 32 - 16;
     if (mode == UI_FD_SAVE) lh -= 44;
     d->list = ui_list(w, 16, 60, W - 32, lh, 5);
     if (mode == UI_FD_SAVE) {
         ui_label(w, 16, 60 + lh + 12, 80, 32, "Name:", UI_VALIGN_MIDDLE);
-        d->name_f = ui_textfield(w, 96, 60 + lh + 12, W - 112, 32, init_name, 2);
+        d->name_f = ui_textfield(w, 96, 60 + lh + 12, W - 112, 32, d->priv ? "" : init_name, 2);
+        if (d->priv) { ui_widget_set_private(d->name_f, 1); ui_widget_set_text(d->name_f, init_name); }
     }
     d->ok = ui_button(w, W - 16 - 104, H - 20 - 32, 104, 32, mode == UI_FD_SAVE ? "Save" : mode == UI_FD_DIR ? "Choose" : "Open", 2);
     ui_button_set_style(d->ok, UI_BUTTON_DEFAULT);
     ui_button(w, W - 16 - 104 - 8 - 104, H - 20 - 32, 104, 32, "Cancel", 1);
     fd_load(d);
     ui_widget_focus(d->name_f ? d->name_f : d->list);
-    ui_mk("ui: dialog \"%s\" \"%s\"", t, d->dir);
+    if (d->priv) {
+        ui_widget_set_private(d->path_f, 1);
+        ui_widget_set_private(d->list, 1);
+        if (d->name_f) ui_widget_set_private(d->name_f, 1);
+    }
+    ui_mk("ui: dialog \"%s\" \"%s\"", t, d->priv ? "(private)" : d->dir);
 }
 
 void ui_file_dialog(ui_window *owner, int mode, const char *title, const char *start_path, const char *filter, int command)
@@ -540,7 +549,7 @@ void ui_notify(const char *title, const char *body, int icon)
     t->until = wm_now() + 5000 * (uint64_t)(ui_anim_scale > 0 ? ui_anim_scale : 1);
     ui_gc g;
     wm_layer_gc(L, &g);
-    ui_fill(&g, 0, 0, TOAST_W, h, ui_cur_theme.dark ? UI_HEX(0x193634) : UI_HEX(0xFFFFFF));
+    ui_fill(&g, 0, 0, TOAST_W, h, ui_tint(UI_T_TOAST));
     ui_fill(&g, 0, 0, 4, h, ui_cur_theme.accent);
     ui_frame_round(&g, 0, 0, TOAST_W, h, 12, 1, ui_color_of(UI_C_BORDER));
     if (icon > 0) ui_icon(&g, icon, 32, 20, (h - 32) / 2);

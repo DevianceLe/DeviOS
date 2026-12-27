@@ -130,12 +130,13 @@ void req_line(struct req *r, const char *l)
     kp_t(&w, l, -1);
     kp_send(&K, K_LINE, r->id, &w);
 }
-void req_card(struct req *r, int state, const char *title)
+void req_card(struct req *r, int state, const char *title, int flags)
 {
     struct kp_w w = { 0 };
     if (!r->id) return;
     kp_u(&w, (uint32_t)state);
     kp_t(&w, title, -1);
+    kp_u(&w, (uint32_t)flags);                               /* new at the end: an older window skips it */
     kp_send(&K, K_CARD, r->id, &w);
 }
 
@@ -177,7 +178,7 @@ static char card_title[120];
 static void carded(int how, void *arg)
 {
     struct req *r = arg;
-    if (how == CARD_YES) { req_card(r, 2, card_title); if (card_yes) card_yes(r, how); return; }
+    if (how == CARD_YES) { req_card(r, 2, card_title, 0); if (card_yes) card_yes(r, how); return; }
     if (r->act) return;                                      /* ask_tick() has the action's own words */
     if (how == CARD_NO || how == CARD_LATE) os_refused(r);
     req_end(r, how == CARD_NO ? -EACCES : how == CARD_LATE ? -ETIMEDOUT : -ECANCELED, 0, how == CARD_NO ? "You said no." : how == CARD_LATE ? "Nobody answered, so it was not done." : "Not done.");
@@ -190,10 +191,30 @@ void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how
         if (e == -EBUSY || e == -EPERM) { r->act = 0; req_end(r, e, 0, "Another action is still at work. Wait until it is done, then ask again."); return; }
         klog(KLOG_INFO, TAG ": Full mode: done without a card");
         strlcpy(card_title, k->act && !act_card(k->act, &a) ? a.title : k->title, sizeof card_title);
-        req_card(r, 2, card_title);
+        req_card(r, 2, card_title, 0);
         if (done) done(r, CARD_YES);                         /* an action: ask_tick() says how it ended, also when it did not start */
         return;
     }
+    /* "Always": offered on a card that warns of nothing, needs one click and is no "Keep it?".  Clicked on one before that does exactly the same
+     * (card_known), this one goes as after that click, until the keeper ends */
+    int strong = k->act ? !act_card(k->act, &a) && a.strong : k->strong;
+    k->always = !strong && !k->twice && !k->band && !k->keep && !kp_chat;       /* the Help chat asks each time */
+    if (k->always && card_known(k)) {
+        int e = k->act ? card_again(k->act) : 0;
+        if (e == -EBUSY || e == -EPERM || e == -ENOENT) {
+            if (e != -EBUSY) goto ask_it;                    /* it is a card after all */
+            r->act = 0;
+            req_end(r, e, 0, "Another action is still at work. Wait until it is done, then ask again.");
+            return;
+        }
+        strlcpy(card_title, k->act && !act_card(k->act, &a) ? a.title : k->title, sizeof card_title);
+        klog(KLOG_INFO, TAG ": \"Always\": done without a card");
+        if (!k->act) hist_own("done", card_title, "(Always: the owner clicked it on the same card before)");
+        req_card(r, 2, card_title, KCF_AGAIN);
+        if (done) done(r, CARD_YES);
+        return;
+    }
+ask_it:
     k->done = carded;
     k->arg = r;
     int e = card_open(k);                                    /* the one before it is ended in here: its `done` is still in card_yes */
@@ -204,7 +225,7 @@ void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how
     }
     card_yes = done;
     strlcpy(card_title, k->act && !act_card(k->act, &a) ? a.title : k->title, sizeof card_title);
-    req_card(r, 1, card_title);
+    req_card(r, 1, card_title, k->always ? KCF_ALWAYS : 0);
 }
 
 /* Does a changed window have to ask for this one?  In Full mode not, but it is written down */
@@ -634,6 +655,31 @@ static void card_ask(struct req *r, struct kp_r *f)
 }
 
 /* ------------------------------------------------------------ the administrative actions */
+/* a line to the window's step (bld_steps.c steps_said): "cmd ", "tail ", "ran ".  K_LINE holds 8 KB: a longer text keeps its start (cmd) or its end */
+static void act_say(struct req *r, const char *word, const char *t, int n, int end)
+{
+    char b[7900];
+    int w = (int)strlen(word), most = (int)sizeof b - w - 1, from = 0;
+    if (n > most) {
+        if (end) { from = n - most; while (from < n && ((uint8_t)t[from] & 0xC0) == 0x80) from++; }
+        else { n = most; while (n > 0 && ((uint8_t)t[n] & 0xC0) == 0x80) n--; }
+    }
+    memcpy(b, word, (size_t)w);
+    int k = w;
+    for (int i = from; i < n && k < (int)sizeof b - 1; i++) if (t[i]) b[k++] = t[i];
+    b[k] = 0;
+    req_line(r, b);
+}
+static void act_tail(struct req *r)                          /* while it runs: the end of its output, when it has changed (r->n: its length then) */
+{
+    const struct sb *o = act_output(r->act);
+    int h = o ? o->n : 0;
+    for (int i = KMAX(h - 256, 0); o && i < o->n; i++) h = h * 31 + (uint8_t)o->p[i];
+    if (!o || !o->n || h == r->n || clock_ms() - r->t < 400) return;
+    r->n = h;
+    r->t = clock_ms();
+    act_say(r, "tail ", o->p, o->n, 1);
+}
 static void act_ask(struct req *r, struct kp_r *f)
 {
     char name[80];
@@ -648,7 +694,13 @@ static void act_ask(struct req *r, struct kp_r *f)
         req_end(r, -EPERM, 0, why.p ? why.p : "Refused.");
     } else {
         struct kcard k = { .act = id };
+        struct sb c = { 0 };
+        int line = act_command(id, &c);
+        if (c.n) act_say(r, line ? "cmd " : "did ", c.p, c.n, 0);
+        sb_free(&c);
         r->act = id;
+        r->n = 0;
+        r->t = 0;
         req_ask(r, &k, 0);
     }
     sb_free(&why);
@@ -658,6 +710,8 @@ static void act_over(struct req *r, int st)                  /* it has ended, on
     struct sb t = { 0 }, s = { 0 };
     int id = r->act;
     const struct sb *o = act_output(id);
+    int code, ms;
+    if (act_ran(id, &code, &ms)) { char l[48]; ksnprintf(l, sizeof l, "ran %d %d", code, ms); req_line(r, l); }
     act_line(id, &t);
     act_result(id, &s);
     req_text(r, t.p, t.n);
@@ -1049,7 +1103,7 @@ void ask_tick(void)
         if (!r->busy) continue;
         if (r->j.pid) { job_tick(&r->j); if (r->busy && r->j.pid && r->type == W_KIT && r->op == KK_RUN) run_look(r); continue; }
         if (r->type == W_KIT && r->op == KK_RUN && r->act == -1 && !running()) { run_go(r); continue; }
-        if (r->act > 0) { int st = act_state(r->act); if (st != ACT_WAIT && st != ACT_RUN) act_over(r, st); }
+        if (r->act > 0) { int st = act_state(r->act); if (st == ACT_RUN) act_tail(r); else if (st != ACT_WAIT) act_over(r, st); }
     }
 }
 
@@ -1065,6 +1119,12 @@ void ask(struct kp_msg *m)
     act_full = os_full();                                    /* what the actions refuse, and what they say of themselves to the model */
     if (!m->id || !(r = req_new(m->id, (int)m->type))) return;
     int os = !strcmp(cur, KP_DEVIOS);
+    struct kp_r peek = f;
+    int card_again_ = m->type == W_SHOW && kp_gu(&peek) == KS_CARD && !peek.bad;
+    if (kp_chat && m->type != W_MODEL && m->type != W_ACTS && m->type != W_ACT && m->type != W_FORGET && !card_again_) {   /* the Help chat: the model, its few actions, its question once more on top */
+        req_end(r, -EPERM, 0, "Not from the Help chat.");
+        return;
+    }
     if ((m->type == W_SHOW || m->type == W_PICK || m->type == W_CLIP || m->type == W_SCREEN || m->type == W_NEW) && often()) { req_end(r, -EBUSY, 0, "That was asked too often: wait a moment."); return; }
     switch (m->type) {
     case W_MODEL: model_ask(r, &f); return;
@@ -1139,13 +1199,29 @@ void ask(struct kp_msg *m)
         req_end(r, 0, 0, "");
         return;
     case W_PICK: pick_ask(r); return;
+    case W_DELETE: {                                         /* /undo of a file the model made: only in the open app's folder, as W_WRITE */
+        char name[200];
+        strlcpy(name, kp_gt(&f, 199, 0), sizeof name);
+        if (f.bad || !*name) { req_end(r, -EINVAL, 0, "The name is missing."); return; }
+        if (os) { req_end(r, -EPERM, 0, "Files of DeviOS's source are taken back with their change, not one by one."); return; }
+        if (!proj_file(name, path, sizeof path, &why)) { req_end(r, -EINVAL, 0, why); return; }
+        int e = dv_unlink(path);
+        char b[120];
+        ksnprintf(b, sizeof b, "The file could not be taken away: %s", kstrerror(-e));
+        req_end(r, e == -ENOENT ? 0 : e, 0, e && e != -ENOENT ? b : "");
+        return; }
     case W_CLIP: clip_ask(r); return;
     case W_SHOW:
         l = kp_gu(&f);
         if (l == KS_HISTORY) show_history();
         else if (l == KS_VERSIONS) ver_list();
         else if (l == KS_CHANGES) os_list();
-        req_end(r, l >= KS_HISTORY && l <= KS_CHANGES ? 0 : -EINVAL, 0, "");
+        else if (l == KS_FENCE) { if (often()) { req_end(r, -EBUSY, 0, "That was asked too often: wait a moment."); return; } os_fence_switch(); }
+        else if (l == KS_CARD) {                             /* the window's "Allow once", "Always": the yes stays a click on our card */
+            if (often()) { req_end(r, -EBUSY, 0, "That was asked too often: wait a moment."); return; }
+            if (card_front()) { req_end(r, -ENOENT, 0, "No question waits."); return; }
+        }
+        req_end(r, l >= KS_HISTORY && l <= KS_CARD ? 0 : -EINVAL, 0, "");
         return;
     default: if (!os_ask(r, &f)) req_end(r, -ENOSYS, 0, "This DeviBuilder is newer than the part of it that does things. Update DeviOS.");
     }

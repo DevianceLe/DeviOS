@@ -36,7 +36,12 @@ The .dvf pack (little-endian):
     nglyphs x { u32 off, u8 w, u8 h, i8 bx, i8 by, u8 adv, u8 pad, u16 pad2 }
     abytes coverage bytes, then padding to 4 bytes
 
+Display scaling: devios-ui-<pct>.dvf (pct 125 150 175 200) has the same faces rendered at
+px * pct / 100, same format, same roles and characters.  The toolkit keeps laying out with the 100 % faces
+(logical pixels) and draws each glyph from the larger face (lib/ui/font_pack.c, ui_font_hi).
+
 Usage:  python3 tools/mkfont.py      (writes kernel/font_data.c and the .dvf)
+        python3 tools/mkfont.py --scales [PCT ...]   (only the scaled packs; default 125 150 175 200)
 Needs:  Pillow
 """
 import os
@@ -325,5 +330,20 @@ def main():
           os.path.getsize(os.path.join(d, "devios-ui.dvf")))
 
 
+def scaled(pcts):
+    d = os.path.join(ROOT, "data", "usr", "share", "fonts")
+    for pct in pcts:
+        pack = []
+        for role, cname, path, px, mono in FACES:
+            pack.append(dvf_face(build(role, path, (px * pct + 50) // 100, mono)))
+        name = os.path.join(d, "devios-ui-%d.dvf" % pct)
+        with open(name, "wb") as f:
+            f.write(b"DVFN" + struct.pack("<II", 1, len(pack)) + b"".join(pack))
+        print("wrote %s (%d bytes)" % (os.path.relpath(name, ROOT), os.path.getsize(name)))
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--scales":
+        scaled([int(a) for a in sys.argv[2:]] or [125, 150, 175, 200])
+    else:
+        main()

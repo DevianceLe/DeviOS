@@ -54,7 +54,7 @@ void net_stop(void)
 int  net_fd(short *events) { (void)events; return -1; }      /* the keeper's pipe is watched in bld_link.c */
 void net_run(void) { }
 
-const char *model_name(void) { return win_model; }
+const char *model_name(void) { return talk_model[0] ? talk_model : win_model; }
 
 const char *model_why(int err)                               /* what the owner reads about it; 0: the talk has words of its own */
 {

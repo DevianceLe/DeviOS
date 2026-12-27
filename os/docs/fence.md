@@ -26,6 +26,7 @@ that builds it. It is part of linux.ko (a live module): no change of the core, m
   an ordinary program has mapped (`fence_shares`). A file the app renames keeps its numbers. /tmp and memory files keep what is open.
 - **Refusals** go to whoever started the app, one line for each new one (`report_fd`), and to the system log once for each
   kind, without a name: "fence: pid 57 was refused: open".
+- **Who walks in** has a line in the system log too.
 
 ## The ways out, and what stops each
 | Way out | Stop |
@@ -59,11 +60,11 @@ A program like Discord (Chromium: ten processes that hand each other sockets, fi
 8192 MB of addresses". With `DVFP_BIG` it runs. **Only for a program from a known maker that the owner chose, never for what a model wrote**; without the flag
 nothing is different.
 
-**Who may use it:** `/usr/bin/dv-discord` and nobody else. The name stands in linux.ko (`FENCE_BIG_BY`), and linux.ko looks which file the process that asks was started from; every other
-program gets -EPERM . What DeviBuilder builds is started by the app keeper, which does not ask for it, and it is behind the fence by then: walking in goes once, and
-/usr/bin/dv-discord is not among the programs it may start.
+**Who may use it:** `/usr/bin/dv-discord` and `/usr/bin/dv-chrome` (Google Chrome), and nobody else. The names stand in linux.ko (`FENCE_BIG_BY`,
+`FENCE_BIG_BY2`), and linux.ko looks which file the process that asks was started from; every other program gets -EPERM . What DeviBuilder builds is started by the app keeper, which does not ask for it, and it is behind the fence by then: walking in goes once, and
+/usr/bin/dv-discord and /usr/bin/dv-chrome are not among the programs it may start.
 
-**The starter** (`user/discord/dc_main.c`) starts one program, Discord's own in Discord's folder, with options that stand in the source, and never without the fence. Discord cannot hand
+**The starter** (`user/discord/dc_main.c`; for Chrome `user/chrome/cr_main.c`, which starts Google's `chrome` of the current version, listed in the policy's `exec`) starts one program, Discord's own in Discord's folder, with options that stand in the source, and never without the fence. Discord cannot hand
 it a path, an option or a variable. The process that walks in is the starter's own and only waits: Discord starts itself anew after its installation and after an update, and with the first
 process of a fence all others end. The new Discord is born inside like every other process .
 

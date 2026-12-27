@@ -9,6 +9,11 @@
  * here, as the kernel did. */
 #include "sh.h"
 #include "vfs.h"
+#include "../login/accounts.h"     /* the account on the screen: its name in the footer */
+#include "../login/login_auth.h"   /* la_ask: lock, sign out, switch account */
+#include "../login/login_pic.h"    /* the account's round picture beside its name */
+#include "../login/simple.h"       /* assistant=chat: the Help chat beside Start */
+#include "../login/simple.h"       /* the Simple desktop's tiles (sh_home.c) */
 
 struct ui_layer *tb_layer, *sm_layer;
 
@@ -23,7 +28,8 @@ struct ui_layer *tb_layer, *sm_layer;
 
 struct tbtn {
     int kind;                    /* 1 start, 3 window, 4 network, 5 volume, 6 clock, 7 updates,
-                                    8 sensors, 9 power plan, 10 widget, 11 brightness, 12 microphone */
+                                    8 sensors, 9 power plan, 10 widget, 11 brightness, 12 microphone, 13 DeviBuilder,
+                                    14 Home (the Simple desktop) */
     int x, w;
     int app;                     /* widget index (kind 10) */
     int win;                     /* index in sh_wins (kind 3), -1 none */
@@ -33,17 +39,17 @@ static struct tbtn btns[BTN_MAX];
 static int nbtn, hot = -1, pressed = -1;
 static int dirty = 1;
 static struct ui_rect tb_piece[3];
-static struct ui_layer *date_tip, *sens_tip_l, *mic_tip_l;
+static struct ui_layer *date_tip, *sens_tip_l, *mic_tip_l, *db_tip_l;
 static char clock_was[16];
 
 static const uint32_t TB_TEXT = 0xFFE6FAF9u;
-static ui_color lilac(int a) { return UI_ARGB(a, 0xE6, 0xFA, 0xF9); }
+static ui_color lilac(int a) { return UI_TINT_A(UI_T_LIGHT, a); }    /* appearance: from the accent */
 
 void tb_dirty(void) { dirty = 1; }
 
 /* ------------------------------------------------------------------ sensors and power plan */
 #define SENS_CONF "/etc/devios/sensors.conf"
-static char sens_txt[48], sens_detail[384], sens_fan[12], sens_man[8], sens_modes[64], sens_lvls[32];
+static char sens_txt[48], sens_detail[640], sens_fan[12], sens_man[8], sens_modes[64], sens_lvls[32], sens_auto[12];
 static int sens_kbd = -1, sens_kbd_max;
 static uint64_t sens_next;
 static struct ui_menu_item sens_items[16];
@@ -75,7 +81,7 @@ static void sens_poll(uint64_t now)
         if (k >= sizeof t) k = sizeof t - 1;
         memcpy(t, s, k);
         t[k] = 0;
-        sens_fan[0] = sens_man[0] = sens_modes[0] = sens_lvls[0] = 0;
+        sens_fan[0] = sens_man[0] = sens_modes[0] = sens_lvls[0] = sens_auto[0] = 0;
         sens_kbd = -1;
         size_t o = 0;
         for (const char *l = e ? e + 1 : ""; *l; ) {
@@ -97,6 +103,10 @@ static void sens_poll(uint64_t now)
                     size_t cap = l[4] == 'm' ? sizeof sens_modes : sizeof sens_lvls, j = 0;
                     for (const char *q = strchr(l, ' ') + 1; *q && *q != '\n' && j < cap - 1; q++) o[j++] = *q;
                     o[j] = 0;
+                } else if (!strncmp(l, "@fanauto ", 9)) {   /* who runs the fans on auto: devios (its curve), board */
+                    size_t j = 0;
+                    for (const char *q = l + 9; *q && *q != '\n' && j < sizeof sens_auto - 1; q++) sens_auto[j++] = *q;
+                    sens_auto[j] = 0;
                 } else if (!strncmp(l, "@kbd ", 5)) {
                     sens_kbd = (int)kstrtol(l + 5, 0, 10);
                     const char *q = strchr(l + 5, ' ');
@@ -215,7 +225,9 @@ static void sens_menu(int x)
     if (sens_fan[0]) {
         for (int i = 0; i < 4; i++)
             if (sens_offered(sens_modes, modes[i]))
-                sens_items[n++] = (struct ui_menu_item){ labels[i], 1 + i, 0, 0, !strcmp(sens_fan, modes[i]) ? UI_MI_CHECKED : 0, 0, 0 };
+                sens_items[n++] = (struct ui_menu_item){ i ? labels[i] : !strcmp(sens_auto, "devios") ? "Fans: Auto (DeviOS)" :
+                                                         !strcmp(sens_auto, "board") ? "Fans: Auto (board)" : labels[0],
+                                                         1 + i, 0, 0, !strcmp(sens_fan, modes[i]) ? UI_MI_CHECKED : 0, 0, 0 };
         if (sens_offered(sens_modes, "manual"))
             for (int l = 0; l < 3; l++)
                 if (sens_offered(sens_lvls, sens_lvl_nm[l]))
@@ -240,7 +252,7 @@ static struct ui_layer *tip_new(int x, int w, int h)
     if (!l) return 0;
     ui_gc g;
     wm_layer_gc(l, &g);
-    ui_fill(&g, 0, 0, w, h, UI_HEX(0x193433));
+    ui_fill(&g, 0, 0, w, h, ui_tint(UI_T_BAR_TIP));
     l->radius = 8;
     l->shadow = GFX_SH_SMALL;
     return l;
@@ -316,14 +328,158 @@ static void mic_tip(int on, int bx)
     wm_layer_damage(mic_tip_l);
 }
 
-static void layout(void)
+/* DeviBuilder's button beside Start: there while the app "devibuilder" is installed.  Its window (the resizable one with that title:
+ * the keeper's cards are dialogs) has no button of its own then; a click pops it out above the button, brings it to the front, or minimises it. */
+static uint64_t db_place;                                    /* a click started it: the window that comes is put above the button */
+static uint32_t db_placed;
+/* An account with assistant=chat in its desktop.conf (simple.h) has the Help chat there instead, a button with its words: DeviBuilder's own is hidden. */
+#define HC_W 150                                             /* the Help chat's button: a bubble and the words */
+static int db_chat(void) { return sh_sd.assistant == SDA_CHAT; }
+static const char *db_name(void) { return db_chat() ? "Help chat" : "DeviBuilder"; }
+static int db_app(void)
+{
+    const char *id = db_chat() ? "helpchat" : "devibuilder";
+    for (int i = 0; i < sh_napps; i++) if (!strcmp(sh_apps[i].id, id) && (sh_app_listed(&sh_apps[i]) || db_chat())) return i;
+    return -1;
+}
+static int db_is(const struct sh_win *w)
+{
+    return (w->flags & UI_WIN_RESIZABLE) && !(w->flags & UI_WIN_DIALOG) && !(w->state & SH_WIN_HIDDEN) && !strcmp(w->title, db_name());
+}
+static int db_win(void)
+{
+    for (int i = 0; i < sh_nwins; i++) if (db_is(&sh_wins[i])) return i;
+    return -1;
+}
+static void db_tip(int on, int bx)
+{
+    if (!on) { if (db_tip_l) { wm_layer_free(db_tip_l); db_tip_l = 0; } return; }
+    if (db_tip_l) return;
+    const struct font *f = ui_font(UI_FONT_SMALL);
+    int w = ui_text_width(f, db_name(), -1) + 24, h = f->line_h + 14;
+    if (!(db_tip_l = tip_new(bx, w, h))) return;
+    ui_gc g;
+    wm_layer_gc(db_tip_l, &g);
+    ui_text(&g, f, 12, 7, db_name(), -1, TB_TEXT);
+    db_tip_l->visible = 1;
+    wm_layer_damage(db_tip_l);
+}
+static void db_click(void)
+{
+    int i = db_win();
+    if (i < 0) { db_place = wm_now(); db_placed = 0; sh_launch(db_chat() ? "helpchat" : "devibuilder", 0); return; }     /* it starts, or its keeper shows the window again */
+    sh_activate(sh_wins[i].id, 0);                           /* minimised or behind: to the front; in front: minimised */
+}
+static void db_tick(void)                                    /* the window a click started: above the button, once */
+{
+    int i = db_win();
+    if (!db_place) return;
+    if (wm_now() - db_place > 20000) { db_place = 0; return; }
+    if (i < 0 || sh_wins[i].id == db_placed || !sh_wins[i].ch) return;
+    const struct sh_win *w = &sh_wins[i];
+    db_placed = w->id;
+    db_place = 0;
+    sh_win_move(w->id, 8, KMAX(sh_work_h - (w->top + w->ch) - 8, 0));
+}
+
+/* The Help chat's question (the keeper's window "Help chat asks", apps/keeper/kp_card.c): once, in the middle of the chat (else of the screen),
+ * where nobody can miss it.  The compositor would cascade it like any new window. */
+static uint32_t hc_placed;
+static void hc_tick(void)
+{
+    int c = -1, q = -1;
+    for (int i = 0; i < sh_nwins; i++) {
+        const struct sh_win *w = &sh_wins[i];
+        if (w->state & SH_WIN_HIDDEN) continue;
+        if (!strcmp(w->title, "Help chat asks")) q = i;
+        else if (!strcmp(w->title, "Help chat") && (w->flags & UI_WIN_RESIZABLE) && !(w->state & SH_WIN_MIN)) c = i;
+    }
+    if (q < 0 || sh_wins[q].id == hc_placed || !sh_wins[q].ch) return;
+    const struct sh_win *a = &sh_wins[q];
+    int fh = a->top + a->ch, x, y;
+    hc_placed = a->id;
+    if (c >= 0) { const struct sh_win *b = &sh_wins[c]; x = b->x + (b->cw - a->cw) / 2; y = b->y + (b->top + b->ch - fh) / 2; }
+    else { x = (sh_scr_w - a->cw) / 2; y = (sh_work_h - fh) / 2; }
+    x = KCLAMP(x, 0, KMAX(sh_scr_w - a->cw, 0));
+    y = KCLAMP(y, 0, KMAX(sh_work_h - fh, 0));
+    sh_win_move(a->id, x, y);
+    ui_mk("taskbar: the Help chat's question in the middle (%s)", c >= 0 ? "of the chat" : "of the screen");
+}
+
+/* the Simple desktop (sh_home.c): Start and Home with their words, the windows as big buttons with their names, the volume
+ * (and the brightness where there is a backlight), the clock with the date; nothing technical */
+#define SB_START_W 116
+#define SB_HOME_W  124
+#define SB_WIN_W   250
+static void simple_clock(char *b, size_t cap)
+{
+    static const char *const d3[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+    static const char *const m3[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    struct clock_tm tm;
+    clock_localtime((int64_t)(clock_time_ms() / 1000), &tm);
+    if (tm.year < 2000) { strlcpy(b, sh_tray.clock, cap); return; }
+    ksnprintf(b, cap, "%s   %s %d %s", sh_tray.clock, d3[tm.wday % 7], tm.mday, m3[(tm.mon + 11) % 12]);
+}
+
+static void layout_simple(void)
 {
     int W = sh_scr_w;
     nbtn = 0;
-    int lw = TB_BTN_W + 8 + sh_nwidgets * (TB_BTN_W + TB_PAD);
+    const struct font *fb = ui_font(UI_FONT_BOLD);
+    int hca = db_chat() ? db_app() : -1, hcw = hca >= 0 ? db_win() : -1;          /* the Help chat after Home (assistant=chat) */
+    tb_piece[0] = (struct ui_rect){ 8, TB_PY, 4 + SB_START_W + TB_PAD + SB_HOME_W + 4 + 4 + (hca >= 0 ? HC_W + TB_PAD : 0), TB_PH };
+    btns[nbtn++] = (struct tbtn){ 1, 12, SB_START_W, -1, -1, sm_layer != 0 };
+    btns[nbtn++] = (struct tbtn){ 14, 12 + SB_START_W + TB_PAD, SB_HOME_W, -1, -1, 0 };
+    if (hca >= 0) btns[nbtn++] = (struct tbtn){ 13, 12 + SB_START_W + TB_PAD + SB_HOME_W + TB_PAD, HC_W, hca, hcw,
+                                                hcw >= 0 && (sh_wins[hcw].state & (SH_WIN_FOCUSED | SH_WIN_MIN)) == SH_WIN_FOCUSED };
+    char ck[48];
+    simple_clock(ck, sizeof ck);
+    int cw = ui_text_width(fb, ck, -1) + 28;
+    int bri = qs_has_bright() ? 44 : 0, mic = vp_recording() ? 44 : 0;
+    int rw = mic + 44 + bri + cw + 8, rx = W - 8 - rw, x = rx + 4;
+    tb_piece[2] = (struct ui_rect){ rx, TB_PY, rw, TB_PH };
+    if (mic) { btns[nbtn++] = (struct tbtn){ 12, x, 44, -1, -1, 0 }; x += 44; }
+    btns[nbtn++] = (struct tbtn){ 5, x, 44, -1, -1, 0 }; x += 44;
+    if (bri) { btns[nbtn++] = (struct tbtn){ 11, x, bri, -1, -1, 0 }; x += bri; }
+    btns[nbtn++] = (struct tbtn){ 6, x, cw, -1, -1, 0 };
+    int c0 = nbtn, avail = rx - 12 - (8 + tb_piece[0].w + 12), tw = 8;
+    for (int i = 0; i < sh_nwins && nbtn < BTN_MAX - 1; i++) {
+        const struct sh_win *w = &sh_wins[i];
+        if (!on_taskbar(w) || (hca >= 0 && i == hcw)) continue;        /* the Help chat: its button is beside Home */
+        int bw = SB_WIN_W;
+        if (tw + bw > avail) {                      /* many windows: narrower, but every one has its button */
+            int left = 0;
+            for (int k = i; k < sh_nwins; k++) left += on_taskbar(&sh_wins[k]);
+            bw = (avail - tw) / (left ? left : 1) - TB_PAD;
+            if (bw < 120) break;
+        }
+        btns[nbtn++] = (struct tbtn){ 3, 0, bw, -1, i, (w->state & SH_WIN_FOCUSED) != 0 };
+        tw += bw + TB_PAD;
+    }
+    tb_piece[1].w = 0;
+    if (nbtn > c0) {
+        tw += 8 - TB_PAD;
+        int cx = 8 + tb_piece[0].w + 12;             /* beside Home, where the eye is */
+        tb_piece[1] = (struct ui_rect){ cx, TB_PY, tw, TB_PH };
+        x = cx + 8;
+        for (int i = c0; i < nbtn; i++) { btns[i].x = x; x += btns[i].w + TB_PAD; }
+    }
+}
+
+static void layout(void)
+{
+    int W = sh_scr_w;
+    if (sh_simple_on) { layout_simple(); return; }
+    nbtn = 0;
+    int dba = db_app(), dbw = dba >= 0 ? db_win() : -1, dbb = db_chat() ? HC_W : TB_BTN_W;
+    int lw = TB_BTN_W + 8 + sh_nwidgets * (TB_BTN_W + TB_PAD) + (dba >= 0 ? dbb + TB_PAD : 0);
     tb_piece[0] = (struct ui_rect){ 8, TB_PY, lw, TB_PH };
     btns[nbtn++] = (struct tbtn){ 1, 12, TB_BTN_W, -1, -1, sm_layer != 0 };
     int wx = 12 + TB_BTN_W + TB_PAD;
+    if (dba >= 0) {
+        btns[nbtn++] = (struct tbtn){ 13, wx, dbb, dba, dbw, dbw >= 0 && (sh_wins[dbw].state & (SH_WIN_FOCUSED | SH_WIN_MIN)) == SH_WIN_FOCUSED };
+        wx += dbb + TB_PAD;
+    }
     for (int i = 0; i < sh_nwidgets; i++)
         btns[nbtn++] = (struct tbtn){ 10, wx + i * (TB_BTN_W + TB_PAD), TB_BTN_W, i, -1, 0 };
     int sw = sens_txt[0] ? ui_text_width(ui_font(UI_FONT_BODY), sens_txt, -1) + 20 : 0;
@@ -344,7 +500,7 @@ static void layout(void)
     int c0 = nbtn, avail = rx - 12 - (8 + tb_piece[0].w + 12), tw = 8;
     for (int i = 0; i < sh_nwins && nbtn < BTN_MAX - 1; i++) {       /* a button with its title for every window */
         const struct sh_win *w = &sh_wins[i];
-        if (!on_taskbar(w)) continue;
+        if (!on_taskbar(w) || (dba >= 0 && i == dbw)) continue;        /* DeviBuilder's: its button is beside Start */
         if (tw + TB_WIN_W > avail) break;
         btns[nbtn++] = (struct tbtn){ 3, 0, TB_WIN_W, -1, i, (w->state & SH_WIN_FOCUSED) != 0 };
         tw += TB_WIN_W + TB_PAD;
@@ -369,6 +525,8 @@ static const char *btn_name(const struct tbtn *b)         /* for the log */
     case 7: return "Software Update";
     case 11: return "Brightness";
     case 12: return "Microphone";
+    case 13: return db_name();
+    case 14: return "Home";
     case 8: return "Sensors";
     case 9: return "Power plan";
     case 10: return sh_widgets[b->app].label[0] ? sh_widgets[b->app].label : "Widget";
@@ -383,9 +541,10 @@ static void report(int log)
     for (int i = 0; i < nbtn; i++) {
         const struct tbtn *b = &btns[i];
         if (log) ui_mk("taskbar: button \"%s\" %d,%d,%d,%d", btn_name(b), b->x, sh_work_h + TB_BY, b->w, TB_BH);
-        if (b->kind > 3) continue;
-        uint32_t key = b->kind == 3 ? sh_wins[b->win].id : 0;
-        r[n++] = (struct sh_btnrec){ (uint32_t)b->kind, key, b->x, sh_work_h + TB_BY, b->w, TB_BH };
+        if (b->kind > 3 && b->kind != 13) continue;
+        uint32_t kind = b->kind == 13 ? (b->win >= 0 ? 3 : 2) : (uint32_t)b->kind;            /* DeviBuilder's window minimises into its button */
+        uint32_t key = kind == 3 ? sh_wins[b->win].id : b->kind == 13 ? (uint32_t)b->app : 0;
+        r[n++] = (struct sh_btnrec){ kind, key, b->x, sh_work_h + TB_BY, b->w, TB_BH };
     }
     sh_buttons(r, n);
 }
@@ -409,17 +568,35 @@ static void update_paint(ui_gc *g, int x, int y, int w, int h, int badge)   /* u
     ui_fill_round(g, cx + 5, cy - 12, 9, 9, 4, badge == 2 ? UI_HEX(0xF0506E) : ui_color_of(UI_C_ACCENT));
 }
 
+/* machine-color: the arrival (sh_arrive.c): ms into it, -1 none.  The bar slides up from the bottom edge and fades in
+ * (0..460 ms), the tray and the clock fade in after it (300..650 ms) */
+static int tb_am = -1;
+static void arrive_fade(void)
+{
+    int ka = tb_am >= 300 ? 256 : tb_am * 256 / 300, kt = tb_am < 300 ? 0 : tb_am >= 650 ? 256 : (tb_am - 300) * 256 / 350;
+    int tx0 = gfx_px(tb_piece[2].x), tx1 = gfx_px(tb_piece[2].x + tb_piece[2].w);
+    for (int y = 0; y < tb_layer->ph; y++) {
+        uint32_t *row = tb_layer->px + (size_t)y * (size_t)tb_layer->pw;
+        for (int x = 0; x < tb_layer->pw; x++) {
+            uint32_t a = row[x] >> 24;
+            if (!a) continue;
+            int k = tb_piece[2].w && x >= tx0 && x < tx1 ? ka * kt >> 8 : ka;
+            row[x] = (row[x] & 0xFFFFFFu) | (a * (uint32_t)k >> 8) << 24;
+        }
+    }
+}
+
 static void paint(void)
 {
     if (!tb_layer) return;
     ui_gc g;
     wm_layer_gc(tb_layer, &g);
-    int W = tb_layer->w, H = UI_TB_H;
+    int W = tb_layer->w, H = sh_tb_h;
     gfx_clear(&g, 0, 0, W, H, 0);
     for (int i = 0; i < 3; i++) {
         struct ui_rect *p = &tb_piece[i];
         if (!p->w) continue;
-        ui_fill_round(&g, p->x, p->y, p->w, p->h, 14, UI_ARGB(224, 0x08, 0x1A, 0x19));
+        ui_fill_round(&g, p->x, p->y, p->w, p->h, 14, UI_TINT_A(UI_T_BAR, 224));
         ui_frame_round(&g, p->x, p->y, p->w, p->h, 14, 1, UI_ARGB(46, 255, 255, 255));
     }
     H = TB_BY + TB_BH + 4;
@@ -433,14 +610,30 @@ static void paint(void)
         switch (b->kind) {
         case 1:
             if (b->active) ui_fill_round(&g, x, y, w, h, 10, gfx_alpha(ui_cur_theme.accent, 150));
+            if (sh_simple_on) {                     /* the Simple desktop: the logo and the word */
+                const struct font *fb = ui_font(UI_FONT_BOLD);
+                ui_icon(&g, ICON_X_LOGO, 28, x + 10, y + (h - 28) / 2);
+                ui_text(&g, fb, x + 46, y + (h - fb->line_h) / 2, "Start", -1, TB_TEXT);
+                break;
+            }
             ui_icon(&g, ICON_X_LOGO, 32, x + (w - 32) / 2, y + (h - 32) / 2);
             break;
+        case 14: {                                  /* the Simple desktop's Home: a house and the word */
+            const struct font *fb = ui_font(UI_FONT_BOLD);
+            ui_fill_round(&g, x, y, w, h, 10, gfx_alpha(ui_cur_theme.accent, hv ? 200 : 140));
+            int hx = x + 12, hy = y + (h - 24) / 2;
+            for (int k = 0; k < 11; k++) ui_fill(&g, hx + 11 - k, hy + k, 2 + 2 * k, 1, TB_TEXT);   /* the roof */
+            ui_fill(&g, hx + 3, hy + 11, 18, 12, TB_TEXT);
+            ui_fill(&g, hx + 10, hy + 15, 5, 8, gfx_alpha(ui_cur_theme.accent, 255) | 0xFF000000u);  /* the door */
+            ui_text(&g, fb, x + 46, y + (h - fb->line_h) / 2, "Home", -1, TB_TEXT);
+            break;
+        }
         case 3: {
             const struct sh_win *win = &sh_wins[b->win];
             if (win->state & SH_WIN_GHOST) sh_spinner(&g, x + 22, y + h / 2, 9, TB_TEXT);
             else sh_win_icon(&g, win, 24, x + 10, y + (h - 24) / 2);
             struct ui_rect tr = { x + 42, y, w - 52, h };
-            ui_text_box(&g, f, tr, win->title, (win->state & SH_WIN_MIN) ? lilac(170) : TB_TEXT,
+            ui_text_box(&g, sh_simple_on ? ui_font(UI_FONT_BOLD) : f, tr, win->title, (win->state & SH_WIN_MIN) ? lilac(170) : TB_TEXT,
                         UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
             int uw = b->active ? 40 : 16;
             ui_fill_round(&g, x + (w - uw) / 2, H - 6, uw, 3, 1, b->active ? ui_cur_theme.accent : UI_ARGB(160, 255, 255, 255));
@@ -485,19 +678,53 @@ static void paint(void)
             break;
         }
         case 9: pp_paint(&g, x, y, w, h); break;
+        case 13:
+            if (db_chat()) {                        /* the Help chat: a speech bubble and its words */
+                const struct font *fb = ui_font(UI_FONT_BOLD);
+                int bx = x + 10, by = y + (h - 22) / 2;
+                ui_fill_round(&g, x, y, w, h, 10, gfx_alpha(ui_cur_theme.accent, hv ? 200 : 140));
+                ui_fill_round(&g, bx, by, 26, 17, 6, TB_TEXT);
+                for (int k = 0; k < 6; k++) ui_fill(&g, bx + 6, by + 16 + k, 6 - k, 1, TB_TEXT);
+                ui_text(&g, fb, x + 44, y + (h - fb->line_h) / 2, "Help chat", -1, TB_TEXT);
+            } else sh_app_icon(&g, &sh_apps[b->app], 32, x + (w - 32) / 2, y + (h - 32) / 2);
+            if (b->win >= 0) { int uw = b->active ? 24 : 10; ui_fill_round(&g, x + (w - uw) / 2, H - 6, uw, 3, 1, b->active ? ui_cur_theme.accent : UI_ARGB(160, 255, 255, 255)); }
+            break;
         case 8: {
             int tw = ui_text_width(f, sens_txt, -1);
             ui_text(&g, f, x + (w - tw) / 2, y + (h - f->line_h) / 2, sens_txt, -1, lilac(210));
             break;
         }
         case 6: {
+            if (sh_simple_on) {                     /* with the date */
+                char ck[48];
+                const struct font *fb = ui_font(UI_FONT_BOLD);
+                simple_clock(ck, sizeof ck);
+                int tw = ui_text_width(fb, ck, -1);
+                ui_text(&g, fb, x + (w - tw) / 2, y + (h - fb->line_h) / 2, ck, -1, TB_TEXT);
+                break;
+            }
             int tw = ui_text_width(f, sh_tray.clock, -1);
             ui_text(&g, f, x + (w - tw) / 2, y + (h - f->line_h) / 2, sh_tray.clock, -1, TB_TEXT);
             break;
         }
         }
     }
+    if (tb_am >= 0) arrive_fade();
     wm_layer_damage(tb_layer);
+}
+
+void tb_arrive(int ms)
+{
+    if (!tb_layer) return;
+    int off = 0;
+    tb_am = ms;
+    if (ms >= 0) {                                   /* ease-out from below the screen's edge */
+        int u = 1024 - (ms >= 460 ? 1024 : ms * 1024 / 460);
+        off = (int)((int64_t)(sh_tb_h + 8) * u / 1024 * u / 1024 * u / 1024);
+    }
+    if (!tb_layer->visible) tb_layer->visible = 1;
+    wm_layer_move(tb_layer, 0, sh_work_h + off);
+    paint();
 }
 
 void tb_repaint(void) { dirty = 1; tb_tick(); }
@@ -508,6 +735,8 @@ void tb_tick(void)
     uint64_t now = wm_now();
     sens_poll(now);
     pp_poll(now);
+    db_tick();
+    hc_tick();
     if (strcmp(clock_was, sh_tray.clock)) {
         strlcpy(clock_was, sh_tray.clock, sizeof clock_was);
         if (clock_was[0]) ui_mk("taskbar: clock \"%s\"", clock_was);
@@ -528,16 +757,16 @@ void tb_tick(void)
     int changed = on != nbtn;
     for (int i = 0; i < nbtn && !changed; i++)
         changed = old[i].kind != btns[i].kind || old[i].x != btns[i].x || old[i].win != btns[i].win || old[i].app != btns[i].app
-                  || (btns[i].kind == 3 && old[i].win >= 0 && sh_wins[old[i].win].id != sh_wins[btns[i].win].id);
+                  || ((btns[i].kind == 3 || btns[i].kind == 13) && old[i].win >= 0 && btns[i].win >= 0 && sh_wins[old[i].win].id != sh_wins[btns[i].win].id);
     if (changed) report(1);
     paint();
 }
 
 void tb_init(void)
 {
-    tb_layer = wm_layer_new(LK_TASKBAR, 0, sh_work_h, sh_scr_w, UI_TB_H, 1);
+    tb_layer = wm_layer_new(LK_TASKBAR, 0, sh_work_h, sh_scr_w, sh_tb_h, 1);
     if (!tb_layer) { klog(KLOG_ERR, "dv-shell: no taskbar layer"); return; }
-    tb_layer->visible = 1;
+    tb_layer->visible = !arrive_waiting();           /* machine-color: it slides up when the desktop arrives */
     sens_poll(wm_now());
     pp_poll(wm_now());
     strlcpy(clock_was, sh_tray.clock, sizeof clock_was);
@@ -574,6 +803,8 @@ static void click(struct tbtn *b)
     case 8: if (sens_fan[0] || sens_kbd >= 0) sens_menu(b->x); else sens_tip(!sens_tip_l, b->x); break;
     case 7: sh_request(SHQ_UPDATES, 0, 0); break;
     case 10: sh_request(SHQ_WIDGET, sh_widgets[b->app].app, 48); break;
+    case 13: db_click(); break;
+    case 14: sm_close(); home_show(); break;
     }
 }
 
@@ -585,9 +816,24 @@ static void set_hot(int h)
     tip(h >= 0 && btns[h].kind == 6);
     sens_tip(h >= 0 && btns[h].kind == 8, h >= 0 ? btns[h].x : 0);
     mic_tip(h >= 0 && btns[h].kind == 12, h >= 0 ? btns[h].x : 0);
+    db_tip(h >= 0 && btns[h].kind == 13, h >= 0 ? btns[h].x : 0);
 }
 
 void tb_leave(void) { pressed = -1; set_hot(-1); }
+
+/* a right click on the taskbar: the Task Manager */
+static void tasks_chosen(void *arg, int command, int index)
+{
+    (void)arg; (void)index;
+    if (command == 1) sh_launch("tasks", 0);
+}
+static void tasks_menu(int x)
+{
+    static const struct ui_menu_item it[1] = { { "Task Manager", 1, 0, 0, 0, 0, 0 } };
+    qs_close();
+    sm_close();
+    sh_menu_popup(x, sh_work_h, it, 1, "Taskbar", tasks_chosen, 0, 180);
+}
 
 int tb_mouse(const struct input_event *ev, int x, int y)
 {
@@ -599,6 +845,7 @@ int tb_mouse(const struct input_event *ev, int x, int y)
     if (ev->mouse.wheel && h >= 0 && btns[h].kind == 5) qs_wheel_volume(ev->mouse.wheel);
     if (ev->mouse.wheel && h >= 0 && btns[h].kind == 11) qs_wheel_bright(ev->mouse.wheel);
     if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_MIDDLE) && h >= 0 && btns[h].kind == 5) qs_mute();
+    if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_RIGHT) && y >= sh_work_h && !sh_simple_on) tasks_menu(x);
     uint8_t down = ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_LEFT, up = ev->mouse.changed & ~ev->mouse.buttons & INPUT_BTN_LEFT;
     if (down) { pressed = h; dirty = 1; }
     if (up) {
@@ -613,9 +860,64 @@ int tb_mouse(const struct input_event *ev, int x, int y)
 /* ================================================================== start menu */
 static char query[48];
 static int qlen;
-struct sitem { int kind; int app; struct ui_rect r; };   /* kind 1 app, 2 restart, 3 shut down, 4 more restarts, 5 into Recovery, 6 cancel */
-static int sm_more;                                       /* the footer shows "Restart into Recovery" */
-static const char *sm_kname(int k) { return k == 2 ? "Restart" : k == 3 ? "Shut down" : k == 4 ? "More ways to restart" : k == 5 ? "Restart into Recovery" : "Cancel"; }
+/* kind 1 app, 2 restart, 3 shut down, 4 more restarts, 5 into Recovery, 6 cancel; the accounts: 7 lock, 8 switch account, 9 sign out,
+ * 10 the account's name (its row), 11 restart anyway, 12 shut down anyway */
+struct sitem { int kind; int app; struct ui_rect r; };
+static int sm_more;                                       /* 1 "Restart into Recovery", 2 the account's row, 3 another account is signed in: ask */
+static int sm_ask_n, sm_ask_kind;                         /* 3: how many other accounts are signed in; 2 restart, 3 shut down */
+static char sm_ask_who[ACCT_NAME];
+static const char *sm_kname(int k)
+{
+    static const char *const nm[] = { 0, 0, "Restart", "Shut down", "More ways to restart", "Restart into Recovery", "Cancel", "Lock",
+                                      "Switch account", "Sign out", "Account", "Restart anyway", "Shut down anyway" };
+    return k >= 2 && k <= 12 ? nm[k] : "Cancel";
+}
+/* the account's round picture for the footer, made again only when it changed (its photo's time and size) */
+#define SM_PIC 64
+static uint32_t sm_pic_px[SM_PIC * SM_PIC];
+static struct image sm_pic_im;
+static char sm_pic_key[160];
+static const struct image *sm_pic(const struct acct *a)
+{
+    char pb[128], key[160];
+    struct vfs_stat st;
+    const char *p = acct_picture(a, "letter", pb, sizeof pb);
+    long long mt = 0, sz = 0;
+    if (p[0] == '/' && !vfs_stat(p, &st)) { mt = st.mtime; sz = (long long)st.size; }
+    ksnprintf(key, sizeof key, "%s %s %lld %lld", p, a->name, mt, sz);
+    if (sm_pic_im.px && !strcmp(key, sm_pic_key)) return &sm_pic_im;
+    login_pic_render(sm_pic_px, SM_PIC, p, a->name);
+    strlcpy(sm_pic_key, key, sizeof sm_pic_key);
+    sm_pic_im = (struct image){ .w = SM_PIC, .h = SM_PIC, .stride = SM_PIC, .px = sm_pic_px, .has_alpha = 1 };
+    return &sm_pic_im;
+}
+
+/* the account on the screen, and how many others are signed in (/run/devios/sessions, dv-compositor's) */
+static int sm_account(struct acct *a, char *other, size_t cap)
+{
+    void *d = 0;
+    size_t n = 0;
+    int others = 0, have = !acct_current(a);
+    if (other) other[0] = 0;
+    if (!vfs_read_all(ACCT_RUNDIR "/sessions", &d, &n, 4096) && d) {
+        struct acct all[ACCT_MAX];
+        int na = acct_load(all, ACCT_MAX);
+        for (char *p = d; *p; ) {
+            char *e;
+            long u = kstrtol(p, &e, 10);
+            if (e == p) break;
+            if (!have || u != a->uid) {
+                int i = acct_find_uid(all, na, (int)u);
+                if (i >= 0 && other && !other[0]) strlcpy(other, all[i].name, cap);
+                others++;
+            }
+            p = e;
+            while (*p == '\n' || *p == ' ') p++;
+        }
+        kmfree(d);
+    }
+    return have ? others : -1 - others;
+}
 static struct sitem items[160];
 static int nitems, sm_hot = -1, sm_sel;
 
@@ -634,10 +936,12 @@ static int sm_thumb_h(void)
     return t < 40 ? 40 : t;
 }
 static int sm_thumb_y(void) { return SM_TOP + (sm_max ? (sm_view_h() - sm_thumb_h()) * sm_off / sm_max : 0); }
+static int sm_scrolls(int kind) { return kind == 1 || kind == 13 || kind == 14 || kind == 15; }   /* in the list that scrolls */
 static int sm_in_view(const struct sitem *it, int ly)
 {
-    return it->kind != 1 || (ly >= SM_TOP && ly < SM_TOP + sm_view_h());
+    return !sm_scrolls(it->kind) || (ly >= SM_TOP && ly < SM_TOP + sm_view_h());
 }
+static int sm_progs;                    /* the Simple desktop: "More programs" was pressed (the whole list) */
 
 int sm_is_open(void) { return sm_layer != 0; }
 
@@ -678,14 +982,22 @@ static void sm_paint(void)
         int ex = ui_text(&g, f, 60, ty, query, qlen, text);
         ui_fill(&g, ex + 1, ty + 1, 2, f->line_h - 2, ui_cur_theme.accent);
     } else {
-        ui_text(&g, f, 60, ty, "Type to search apps", -1, dim);
+        ui_text(&g, f, 60, ty, sh_simple_on ? "Type to find a program" : "Type to search apps", -1, dim);
         ui_fill(&g, 60, ty + 1, 2, f->line_h - 2, ui_cur_theme.accent);
     }
     nitems = 0;
     int n = sh_napps;
-    gfx_gc_clip(&g, 0, SM_TOP, W, sm_view_h());
-    if (!qlen) {
-        ui_text(&g, fb, 24, 76 - sm_off, "Pinned", -1, text);
+    gfx_gc_clip_l(&g, 0, SM_TOP, W, sm_view_h());
+    if (!qlen && sh_simple_on && !sm_progs) {           /* the Simple desktop: the account's tiles first, the rest behind one button */
+        int cw = (W - 40 - 12) / 2, y = 80 - sm_off;
+        for (int i = 0; i < sh_sd.ntiles; i++) add_item(13, i, 20 + (i % 2) * (cw + 12), y + (i / 2) * 84, cw, 76);
+        y += (sh_sd.ntiles + 1) / 2 * 84 + 4;
+        add_item(14, -1, 20, y, W - 40, 52);
+        end = y + 52;
+    } else if (!qlen) {
+        int y0 = 76;
+        if (sh_simple_on) { add_item(15, -1, 20, 78 - sm_off, W - 40, 48); y0 = 140; }
+        ui_text(&g, fb, 24, y0 - sm_off, "Pinned", -1, text);
         int k = 0;
         for (int pass = 0; pass < 2 && k < 12; pass++) {
             for (int i = 0; i < n && k < 12; i++) {
@@ -693,11 +1005,12 @@ static void sm_paint(void)
                 int mp = (a->flags & SH_APP_MANIFEST) && !(a->flags & SH_APP_BUILTIN) && (a->flags & SH_APP_SPINNED);
                 if (mp != (pass == 0)) continue;
                 if (!sh_app_listed(a) && !mp) continue;
-                add_item(1, i, 20 + (k % 4) * 120, 102 - sm_off + (k / 4) * 100, 120, 96);
+                if (sh_simple_hides(a)) continue;
+                add_item(1, i, 20 + (k % 4) * 120, y0 + 26 - sm_off + (k / 4) * 100, 120, 96);
                 k++;
             }
         }
-        int y = 112 - sm_off + (k + 3) / 4 * 100;
+        int y = y0 + 36 - sm_off + (k + 3) / 4 * 100;
         ui_text(&g, fb, 24, y, "All apps", -1, text);
         y += 28;
         static const char *const cats[] = { "System", "Accessories", "Internet", "Development", "Settings" };
@@ -705,7 +1018,7 @@ static void sm_paint(void)
             int head = 0;
             for (int i = 0; i < n; i++) {
                 const struct sh_app *a = &sh_apps[i];
-                if (!sh_app_listed(a)) continue;
+                if (!sh_app_listed(a) || sh_simple_hides(a)) continue;
                 const char *cat = a->cat[0] ? a->cat : "Other";
                 int known = 0;
                 for (int q = 0; q < 5; q++) known |= !strcmp(cat, cats[q]);
@@ -720,12 +1033,12 @@ static void sm_paint(void)
         int y = 80 - sm_off, any = 0;
         for (int i = 0; i < n; i++) {
             const struct sh_app *a = &sh_apps[i];
-            if (!sh_app_listed(a) || !app_matches(a)) continue;
+            if (!sh_app_listed(a) || !app_matches(a) || sh_assistant_hides(a)) continue;
             add_item(1, i, 20, y, W - 40, 44);
             y += 48;
             any = 1;
         }
-        if (!any) ui_text(&g, f, 28, 92, "No apps match", -1, dim);
+        if (!any) ui_text(&g, f, 28, 92, sh_simple_on ? "Nothing found" : "No apps match", -1, dim);
         end = y;
     }
     g.clip = whole;
@@ -738,14 +1051,39 @@ static void sm_paint(void)
         ui_fill_round(&g, W - 12, sm_thumb_y(), 6, sm_thumb_h(), 3, on ? ui_cur_theme.accent : gfx_alpha(text, 90));
     }
     ui_fill(&g, 0, H - 64, W, 1, ui_color_of(UI_C_BORDER));
-    ui_icon(&g, ICON_X_LOGO, 24, 22, H - 44);
-    ui_text(&g, fb, 54, H - 32 - fb->line_h / 2, "DeviOS", -1, text);
-    if (sm_more) {
+    struct acct me_a;
+    int signed_in = sm_account(&me_a, 0, 0) >= 0, many = acct_has_file();
+    if (signed_in && many) ui_image_scaled(&g, 18, H - 48, 32, 32, sm_pic(&me_a));    /* its picture, a photo round */
+    else ui_icon(&g, ICON_X_LOGO, 24, 22, H - 44);
+    if (signed_in && many && sm_more != 2 && sm_more != 3 && sm_more != 4) {   /* the account's name: its row (Lock, Switch account, Sign out) */
+        add_item(10, -1, 14, H - 52, 54 + ui_text_width(fb, me_a.name, -1) + 16 - 14, 40);
+        ui_text(&g, fb, 54, H - 32 - fb->line_h / 2, me_a.name, -1, text);
+    } else if (sm_more != 2 && sm_more != 3 && sm_more != 4) ui_text(&g, fb, 54, H - 32 - fb->line_h / 2, "DeviOS", -1, text);
+    if (sm_more == 2) {
+        int bw = 122;
+        add_item(7, -1, W - 20 - 3 * bw - 2 * 8 - 90 - 8, H - 50, bw - 30, 36);
+        add_item(8, -1, W - 20 - 2 * bw - 8 - 90 - 8 - 30, H - 50, bw + 30, 36);
+        add_item(9, -1, W - 20 - bw - 90 - 8, H - 50, bw, 36);
+        add_item(6, -1, W - 20 - 90, H - 50, 90, 36);
+    } else if (sm_more == 4) {                                  /* the Simple desktop: Sign out asks first */
+        struct ui_rect tr = { 20, H - 96, W - 40, fb->line_h + 4 };
+        ui_text_box(&g, f, tr, "Sign out? Your open programs will close.", text, UI_ALIGN_LEFT | UI_TEXT_ELLIPSIS);
+        add_item(16, -1, W - 20 - 150 - 8 - 110, H - 50, 150, 36);
+        add_item(6, -1, W - 20 - 110, H - 50, 110, 36);
+    } else if (sm_more == 3) {
+        char b[96];
+        if (sm_ask_n == 1) ksnprintf(b, sizeof b, "%s is still signed in; their unsaved work may be lost.", sm_ask_who);
+        else ksnprintf(b, sizeof b, "%d accounts are still signed in; their unsaved work may be lost.", sm_ask_n);
+        struct ui_rect tr = { 20, H - 96, W - 40, fb->line_h + 4 };
+        ui_text_box(&g, f, tr, b, text, UI_ALIGN_LEFT | UI_TEXT_ELLIPSIS);
+        add_item(sm_ask_kind == 3 ? 12 : 11, -1, W - 20 - 180 - 8 - 90, H - 50, 180, 36);
+        add_item(6, -1, W - 20 - 90, H - 50, 90, 36);
+    } else if (sm_more) {
         add_item(5, -1, W - 20 - 212 - 8 - 90, H - 50, 212, 36);
         add_item(6, -1, W - 20 - 90, H - 50, 90, 36);
     } else {
         struct vfs_stat st;
-        if (!vfs_stat("/usr/bin/dv-recovery", &st)) add_item(4, -1, W - 20 - 2 * 116 - 8 - 34, H - 50, 30, 36);
+        if (!sh_simple_on && !vfs_stat("/usr/bin/dv-recovery", &st)) add_item(4, -1, W - 20 - 2 * 116 - 8 - 34, H - 50, 30, 36);
         add_item(2, -1, W - 20 - 2 * 116 - 8, H - 50, 116, 36);
         add_item(3, -1, W - 20 - 116, H - 50, 116, 36);
     }
@@ -757,10 +1095,29 @@ static void sm_paint(void)
         struct sitem *it = &items[i];
         struct ui_rect r = it->r;
         int hl = i == sm_hot || (qlen && it->kind == 1 && app_k == sm_sel);
+        if (it->kind == 13 || it->kind == 14 || it->kind == 15) {    /* the Simple desktop's tiles, More programs, Back */
+            if (r.y + r.h <= SM_TOP || r.y >= SM_TOP + sm_view_h()) continue;
+            gfx_gc_clip_l(&g, 0, SM_TOP, W, sm_view_h());
+            ui_fill_round(&g, r.x, r.y, r.w, r.h, 14, hl ? gfx_alpha(ui_cur_theme.accent, 110) : ui_color_of(UI_C_RAISED));
+            if (it->kind == 13) {
+                const struct font *fh = ui_font(UI_FONT_HEADING);
+                ui_frame_round(&g, r.x, r.y, r.w, r.h, 14, 1, ui_color_of(UI_C_BORDER));
+                home_tile_icon(&g, it->app, 48, r.x + 12, r.y + (r.h - 48) / 2);
+                struct ui_rect tr = { r.x + 70, r.y, r.w - 78, r.h };
+                ui_text_box(&g, fh, tr, sh_sd.t[it->app].label, text, UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+            } else {
+                const char *t = it->kind == 14 ? "More programs" : "Back to my things";
+                ui_frame_round(&g, r.x, r.y, r.w, r.h, 14, 2, ui_cur_theme.accent);
+                struct ui_rect tr = r;
+                ui_text_box(&g, fb, tr, t, text, UI_ALIGN_CENTER | UI_VALIGN_MIDDLE);
+            }
+            g.clip = whole;
+            continue;
+        }
         if (it->kind == 1) {
             const struct sh_app *a = &sh_apps[it->app];
             if (r.y + r.h <= SM_TOP || r.y >= SM_TOP + sm_view_h()) { app_k++; continue; }
-            gfx_gc_clip(&g, 0, SM_TOP, W, sm_view_h());
+            gfx_gc_clip_l(&g, 0, SM_TOP, W, sm_view_h());
             if (hl) ui_fill_round(&g, r.x, r.y, r.w, r.h, 10, qlen && app_k == sm_sel ? gfx_alpha(ui_cur_theme.accent, 110) : gfx_alpha(text, 26));
             if (r.h == 96) {
                 sh_app_icon(&g, a, 48, r.x + (r.w - 48) / 2, r.y + 10);
@@ -783,6 +1140,12 @@ static void sm_paint(void)
                 continue;
             }
             if (it->kind == 6) { ui_text(&g, f, r.x + (r.w - ui_text_width(f, "Cancel", -1)) / 2, r.y + (r.h - f->line_h) / 2, "Cancel", -1, text); continue; }
+            if ((it->kind >= 7 && it->kind <= 9) || it->kind == 16) {   /* the account's row; Sign out, asked */
+                const char *t = sm_kname(it->kind == 16 ? 9 : it->kind);
+                ui_text(&g, f, r.x + (r.w - ui_text_width(f, t, -1)) / 2, r.y + (r.h - f->line_h) / 2, t, -1, text);
+                continue;
+            }
+            if (it->kind == 10) continue;                     /* the name, drawn above */
             gfx_icon_tint(&g, it->kind != 3 ? ICON_X_RESTART : ICON_X_POWER, 16, r.x + 12, r.y + 10, it->kind == 3 ? UI_HEX(0xF0506E) : text);
             ui_text(&g, f, r.x + 36, r.y + (r.h - f->line_h) / 2, sm_kname(it->kind), -1, text);
         }
@@ -795,7 +1158,8 @@ static void sm_log(void)
     for (int i = 0; i < nitems; i++) {
         struct sitem *it = &items[i];
         if (!sm_in_view(it, it->r.y + it->r.h / 2)) continue;       /* scrolled out of sight */
-        const char *name = it->kind == 1 ? sh_apps[it->app].name : sm_kname(it->kind);
+        const char *name = it->kind == 1 ? sh_apps[it->app].name : it->kind == 13 ? "tile" : it->kind == 14 ? "More programs" :
+                           it->kind == 15 ? "Back to my things" : sm_kname(it->kind == 16 ? 9 : it->kind);
         ui_mk("ui: menu \"Start\" \"%s\" %d,%d,%d,%d", name, sm_layer->x + it->r.x, sm_layer->y + it->r.y, it->r.w, it->r.h);
     }
 }
@@ -851,7 +1215,7 @@ static void sm_open(void)
     query[0] = 0;
     sm_hot = -1;
     sm_sel = 0;
-    sm_off = sm_press = sm_panned = sm_more = 0;
+    sm_off = sm_press = sm_panned = sm_more = sm_progs = 0;
     sm_paint();
     wm_layer_raise(sm_layer);
     struct ui_rect to = { x, y, UI_START_W, H }, from = { x, y + 16, UI_START_W, H };
@@ -895,7 +1259,40 @@ static void sm_activate(struct sitem *it)
         sh_launch(id, 0);
         return;
     }
+    if (it->kind == 13) { int k = it->app; sm_close(); home_tile_open(k); return; }       /* the Simple desktop */
+    if (it->kind == 14 || it->kind == 15) {
+        sm_progs = it->kind == 14;
+        ui_mk("start: %s", sm_progs ? "more programs" : "back to the tiles");
+        sm_off = 0; sm_hot = -1; sm_paint(); sm_log();
+        return;
+    }
+    if (it->kind == 9 && sh_simple_on) { sm_more = 4; sm_hot = -1; ui_mk("start: sign out asks first"); sm_paint(); sm_log(); return; }
+    if (it->kind == 16) it->kind = 9;
     if (it->kind == 4 || it->kind == 6) { sm_more = it->kind == 4; sm_hot = -1; sm_paint(); sm_log(); return; }
+    if (it->kind == 10) { sm_more = 2; sm_hot = -1; sm_paint(); sm_log(); return; }
+    if (it->kind >= 7 && it->kind <= 9) {                  /* dv-compositor does it (user/comp/lock.c) */
+        static const char *const ask[] = { "lock", "switch", "signout" };
+        sm_close();
+        int e = la_ask(ask[it->kind - 7]);
+        ui_mk("start: %s (%d)", ask[it->kind - 7], e);
+        return;
+    }
+    if (it->kind == 2 || it->kind == 3) {                  /* another account is signed in: ask first (no name in the log) */
+        struct acct a;
+        int o = sm_account(&a, sm_ask_who, sizeof sm_ask_who);
+        if (o < 0) o = -1 - o;
+        if (o > 0) {
+            sm_ask_n = o;
+            sm_ask_kind = it->kind;
+            sm_more = 3;
+            sm_hot = -1;
+            ui_mk("start: power asks first: %d other account%s signed in", o, o == 1 ? "" : "s");
+            sm_paint();
+            sm_log();
+            return;
+        }
+    }
+    if (it->kind == 11 || it->kind == 12) it->kind = it->kind == 11 ? 2 : 3;
     if (it->kind == 5) {                    /* the next start is Recovery (kernel/recovery.c) */
         vfs_mkdir_p("/var/lib/devios/recovery", 0755);
         int e = vfs_write_all("/var/lib/devios/recovery/want", "recovery", 8);
@@ -1001,4 +1398,18 @@ int sm_mouse(const struct input_event *ev, int x, int y)
     if (down) sm_down = h >= 0 ? items[h] : (struct sitem){ 0 };
     if (up && h >= 0 && items[h].kind == sm_down.kind && items[h].app == sm_down.app) sm_activate(&items[h]);
     return 1;
+}
+
+/* scaling: the scale changed (dv_shell.c, after the Start menu was closed): the tips go, the taskbar and the kept Start
+ * menu are made again at their new real sizes */
+void tb_rescale(void)
+{
+    struct ui_layer **tips[4] = { &date_tip, &sens_tip_l, &mic_tip_l, &db_tip_l };
+    for (int i = 0; i < 4; i++) if (*tips[i]) { wm_layer_free(*tips[i]); *tips[i] = 0; }
+    if (sm_kept) { wm_layer_free(sm_kept); sm_kept = 0; }
+    sm_hide_at = 0;
+    hot = pressed = -1;
+    if (tb_layer) { wm_layer_free(tb_layer); tb_layer = 0; }
+    tb_init();
+    sm_prepare();
 }

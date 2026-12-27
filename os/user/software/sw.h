@@ -109,5 +109,13 @@ int  sw_open_apps(struct sw_openapp *v, int max);
 int  sw_unsaved(char *who, size_t cap);                 /* 1: a window has something that is not saved; its program */
 int  sw_app_launch(const char *id);
 int  sw_app_quit(const char *id);
+int  sw_app_unsaved(const char *id);           /* auto-update: 1: that program has work that is not saved (its toolkit, or a title) */
+int  sw_app_running(const char *id);           /* auto-update: 1: a process of it runs */
+/* auto-update (sw_hold.c): an updated program restarts at once, unless it has unsaved work: then right after that is saved */
+int  sw_apps_now(void);                        /* 1: "Restart apps right away after an update" (update.conf apps=now, the default) */
+int  sw_apps_restart(const char *id, const char *from, const char *to);  /* 0 restarted (or not running), 1 waits for unsaved work, < 0 the session's answer */
+void sw_apps_run_begin(void);                  /* a run of the installer: the counts start at 0 */
+void sw_apps_run_end(void);                    /* "update: restarted N programs (M waited for unsaved work)" */
+void sw_apps_tick(void);                       /* the daemon, each second: the ones that waited, once they are saved */
 
 #endif /* SW_H */

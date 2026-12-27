@@ -1,0 +1,12 @@
+# pkg/mod-ntfs.pkg -- ntfs: Windows' NTFS volumes (kernel/addons/disk/ntfs*.c).  Loaded at every start; mounts each NTFS volume
+# of a removable drive at /media/<device> (an internal drive's: `storage mount`, pkg-sys, at /media/<label>), read only;
+# changes only where the owner allows them in Settings (Storage).
+name     = mod-ntfs
+kind     = module
+summary  = Windows NTFS volumes: read, and changes where allowed in Settings (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = ntfs
+files    = /lib/modules/$(KABI_HASH)/ntfs.ko=kernel/mod/ntfs.ko

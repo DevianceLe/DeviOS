@@ -244,8 +244,22 @@ void ask(const char *title, const char *text, const char *yes, void (*fn)(int), 
     ask_arg = arg;
     ui_message_box(set_win, title, text, UI_ICON_QUESTION, b, 2, CMD_ASK);
 }
+static void (*file_fn)(const char *, int);
+static int file_arg;
+void ask_file(const char *title, const char *start, const char *filter, void (*fn)(const char *, int), int arg)
+{
+    file_fn = fn;
+    file_arg = arg;
+    ui_file_dialog(set_win, UI_FD_OPEN | UI_FD_PRIVATE, title, start, filter, CMD_FILE);
+}
 int lib_command(const struct ui_event *ev)
 {
+    if (ev->type == UI_EV_COMMAND && ev->command.id == CMD_FILE) {
+        void (*fn)(const char *, int) = file_fn;
+        file_fn = 0;
+        if (ev->command.value == 0 && ev->command.text && ev->command.text[0] && fn) { fn(ev->command.text, file_arg); form_refresh(); }
+        return 1;
+    }
     if (ev->type != UI_EV_COMMAND || ev->command.id != CMD_ASK) return 0;
     void (*fn)(int) = ask_fn;
     ask_fn = 0;

@@ -101,7 +101,7 @@ static void menu_paint(struct omenu *m)
     wm_layer_gc(m->L, &g);
     const struct font *f = ui_font(UI_FONT_BODY);
     int dark = ui_cur_theme.dark;
-    ui_fill(&g, 0, 0, m->w, m->h, dark ? UI_HEX(0x16312F) : UI_HEX(0xFFFFFF));
+    ui_fill(&g, 0, 0, m->w, m->h, ui_tint(UI_T_MENU));
     ui_frame_round(&g, 0, 0, m->w, m->h, UI_MENU_R, 1, ui_color_of(UI_C_BORDER));
     int y = 6;
     for (int i = 0; i < m->n; i++) {

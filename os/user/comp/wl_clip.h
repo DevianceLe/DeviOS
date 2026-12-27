@@ -22,6 +22,7 @@ static struct wlo *dc_list;                               /* every ext_data_cont
 static const struct wli I_dcsource;
 static void offer_receive(struct wlo *o, struct wla *a)
 {
+    if (lock_is_on) return;                               /* the lock: an empty pipe */
     if (!clip_src || clip_src->uid != (uint32_t)(uintptr_t)o->data) return;
     if (o->c->fenced && clip_src->c != o->c && !fence_paste(o->c)) return;     /* nobody pasted: it reads nothing (wl_fence.h) */
     post(clip_src->c, clip_src->id, clip_src->ifc == &I_dcsource ? 0 : 1, "sh", a[0].s, a[1].f);       /* send */
@@ -54,6 +55,7 @@ static void clip_offer(struct wlo *d, const struct wli *ifc, int ev)      /* the
 {
     struct wlc *c = d->c;
     struct wsrc *s = clip_src ? clip_src->data : 0;
+    if (lock_is_on) return;                               /* the lock: told when the lock opens (wl_unlock) */
     struct wlo *n = s && s->n ? obj_new_srv(c, ifc, d->ver, (void *)(uintptr_t)clip_src->uid) : 0;
     if (n) {
         post(c, d->id, 0, "n", n->id);
@@ -70,6 +72,9 @@ static void clip_changed(void)
     if (kbd_focus) { clip_tell(kbd_focus->o->c); flush(kbd_focus->o->c); }
     for (struct wlo *d = dc_list; d; d = d->next) { clip_offer(d, &I_dcoffer, 1); flush(d->c); }
 }
+/* the lock: the lock is open: who has the clipboard's say hears of what was copied last */
+void wl_unlock(void) { clip_changed(); }
+
 static void clip_set(struct wlo *src)
 {
     struct wlo *old = clip_src;
@@ -145,7 +150,8 @@ static void d_dcdevice(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     if (op == 1) { obj_destroy(o); return; }
     if (a[0].o && a[0].o->ifc != &I_dcsource) { wl_error(c, o->id, 0, "not a data control source"); return; }
-    if (op == 0) clip_set(a[0].o);
+    if (op == 0 && lock_is_on) { if (a[0].o) src_cancel(a[0].o); }      /* the lock */
+    else if (op == 0) clip_set(a[0].o);
     else if (a[0].o) src_cancel(a[0].o);                  /* set_primary_selection: there is none */
 }
 static const char *const r_dcdevice[] = { "?o", "", "?o" };
@@ -201,6 +207,7 @@ static void d_scr(struct wlc *c, struct wlo *o, int op, struct wla *a)
         if (w->minimized || !w->L || !w->L->visible || (t && t->o && t->o->c->pid == c->pid)) continue;
         if (!top || wm_z_index(w) > wm_z_index(top)) top = w;
     }
+    if (lock_is_on) top = 0;                              /* the lock: nobody asks what is behind the lock */
     if (top && !top->ghost) wm_frame_rect(top, &r);
     post(c, o->id, 0, "iiiis", r.x, r.y, r.w, r.h, r.w ? top->title : "");
 }

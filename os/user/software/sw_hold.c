@@ -561,9 +561,42 @@ static int own_waits(uint64_t now)
     return is;
 }
 
+/* the Simple desktop: the account on the screen is never asked about a restart.
+ * Its restart waits for the night (QUIET_FROM..QUIET_TO local time) or for an account without it on the screen, and then
+ * comes with no notice and no window.  Read here without the accounts code: /run/devios/account's home, its desktop.conf */
+#define QUIET_FROM 1
+#define QUIET_TO   5
+static int simple_on_screen(void)
+{
+    char *a = text_of("/run/devios/account", 512), home[128], path[160];
+    int on = 0;
+    if (!a) return 0;
+    const char *s = a;
+    for (int f = 0; f < 2 && *s; f++) { while (*s && *s != ' ') s++; while (*s == ' ') s++; }   /* UID NAME HOME ... */
+    size_t k = 0;
+    while (*s && *s != ' ' && *s != '\n' && k < sizeof home - 1) home[k++] = *s++;
+    home[k] = 0;
+    kmfree(a);
+    if (home[0] != '/') return 0;
+    ksnprintf(path, sizeof path, "%s/.config/devios/desktop.conf", home);
+    char *d = text_of(path, 16384);
+    if (!d) return 0;
+    for (const char *l = d; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0)
+        if (!strncmp(l, "simple=", 7)) on = l[7] == '1';
+    kmfree(d);
+    return on;
+}
+static int quiet_hours(void)
+{
+    struct clock_tm tm;
+    clock_localtime((int64_t)(clock_time_ms() / 1000), &tm);
+    return tm.year > 2000 && tm.hour >= QUIET_FROM && tm.hour < QUIET_TO;
+}
+
 static void notice(int s, const char *label)
 {
     char t[64], b[160];
+    if (simple_on_screen()) return;                              /* the Simple desktop: no notice */
     if (s >= COUNT_S) ksnprintf(t, sizeof t, "DeviOS restarts in one minute");
     else ksnprintf(t, sizeof t, "DeviOS restarts in %d seconds", s);
     if (label == own_core_is) ksnprintf(b, sizeof b, "Then it runs with the core that DeviBuilder changed. Press a key or move the mouse to put it off.");
@@ -599,6 +632,13 @@ int sw_restart_tick(int wait, uint64_t offered, uint64_t idle, const char *label
     }
     if (!cd_end && now < next) return 0;                         /* while something holds: a look every 5 s is enough */
     next = now + 5000;
+    int simple = simple_on_screen();
+    if (simple && !quiet_hours()) {                              /* the Simple desktop: not while its user may be there */
+        call_off("the account on the screen has the Simple desktop: it waits for the night");
+        if (told != -2) klog(KLOG_NOTICE, "update: the restart into %s waits for the night (Simple desktop)", label);
+        told = -2;
+        return 0;
+    }
     if (!sw_restart_auto()) { call_off("restarts are only offered (Settings)"); return 0; }
     char why[96];
     int k = hold_now(why, sizeof why);
@@ -624,7 +664,7 @@ int sw_restart_tick(int wait, uint64_t offered, uint64_t idle, const char *label
         if (st->number > 0) ksnprintf(b, sizeof b, "Build %s", build_num(x, sizeof x, st->number, UPD_POINT(st)));
         else b[0] = 0;
         notice(COUNT_S, b);
-        sw_offer();                                              /* the window stays on the screen and counts (sw_restart_in) */
+        if (!simple) sw_offer();                                 /* the window stays on the screen and counts (sw_restart_in) */
         return 0;
     }
     if (now >= cd_end) {
@@ -727,4 +767,105 @@ int sw_away(int64_t *tried)
     kmfree(b);
     if (tried) *tried = t;
     return !t ? 0 : t - since > 86400 ? 2 : 1;
+}
+
+/* ================================================================ auto-update: programs restart at once */
+/* The owner: "just have the updates push automatically and restart whatever app it needs to".  An update that changes a
+ * running program restarts it right after its files are in (the session brings its windows back, dv-session's restart).
+ * The one exception: a program with work that is not saved (sw_app_unsaved): it is noted in U_FILE and restarted by the
+ * daemon right after that work is saved or its windows are closed.  Settings > Updates, "Restart apps right away after an
+ * update" (update.conf apps=now|wait, now by default) brings back the old way: programs take their new files when they
+ * next start, the desktop program waits for a moment with no window open, and the notices are shown. */
+#define U_FILE D_ENG "/unsaved-wait.txt"  /* "<app id> <from> <to>" for each program that waits for its work to be saved */
+#define U_MAX 16
+int session_app_restart(const char *app_id, const char *from, const char *to);   /* sw_kapi.c */
+
+int sw_apps_now(void)
+{
+    char v[16];
+    return !upd_conf_get("apps", v, sizeof v) || strncmp(v, "wait", 4);
+}
+
+struct u_ent { char id[48], from[24], to[24]; };
+static int u_load(struct u_ent *v, int max)
+{
+    void *d = 0;
+    size_t n = 0;
+    int k = 0;
+    if (vfs_read_all(U_FILE, &d, &n, 8192) || !d) { kmfree(d); return 0; }
+    for (char *l = d; l && *l && k < max; ) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        char *a = strchr(l, ' '), *b = a ? strchr(a + 1, ' ') : 0;
+        if (a && b) {
+            *a = *b = 0;
+            strlcpy(v[k].id, l, sizeof v[k].id);
+            strlcpy(v[k].from, a + 1, sizeof v[k].from);
+            strlcpy(v[k].to, b + 1, sizeof v[k].to);
+            if (v[k].id[0]) k++;
+        }
+        l = e ? e + 1 : 0;
+    }
+    kmfree(d);
+    return k;
+}
+static void u_save(const struct u_ent *v, int n)
+{
+    if (!n) { vfs_unlink(U_FILE); return; }
+    char b[U_MAX * 100];
+    size_t o = 0;
+    for (int i = 0; i < n && o + 100 < sizeof b; i++)
+        o += (size_t)ksnprintf(b + o, sizeof b - o, "%s %s %s\n", v[i].id, v[i].from[0] ? v[i].from : "-", v[i].to[0] ? v[i].to : "-");
+    vfs_mkdir_p(D_ENG, 0755);
+    vfs_write_all(U_FILE, b, o);
+}
+
+static int run_restarted, run_waited;
+void sw_apps_run_begin(void) { run_restarted = run_waited = 0; }
+void sw_apps_run_end(void)
+{
+    if (run_restarted || run_waited)
+        klog(KLOG_NOTICE, "update: restarted %d program%s (%d waited for unsaved work)", run_restarted, run_restarted == 1 ? "" : "s",
+             run_waited);
+    run_restarted = run_waited = 0;
+}
+
+int sw_apps_restart(const char *id, const char *from, const char *to)
+{
+    struct u_ent v[U_MAX];
+    int run = sw_app_running(id);
+    if (run && sw_app_unsaved(id)) {
+        int n = u_load(v, U_MAX), i = 0;
+        while (i < n && strcmp(v[i].id, id)) i++;
+        if (i == n && n < U_MAX) { n++; strlcpy(v[i].id, id, sizeof v[i].id); strlcpy(v[i].from, from ? from : "", sizeof v[i].from); }
+        if (i < n) strlcpy(v[i].to, to ? to : "", sizeof v[i].to);        /* the first "from", the newest "to" */
+        u_save(v, n);
+        run_waited++;
+        return 1;
+    }
+    int r = session_app_restart(id, from, to);
+    if (!r && run) run_restarted++;
+    return r;
+}
+
+/* the daemon, each second (a look at the session every 3 s, and only while something waits) */
+void sw_apps_tick(void)
+{
+    static uint64_t next;
+    struct vfs_stat sb;
+    uint64_t now = clock_ms();
+    if (now < next || vfs_stat(U_FILE, &sb)) return;
+    next = now + 3000;
+    struct u_ent v[U_MAX];
+    int n = u_load(v, U_MAX), k = 0, done = 0;
+    for (int i = 0; i < n; i++) {
+        if (sw_app_running(v[i].id) && sw_app_unsaved(v[i].id)) { v[k++] = v[i]; continue; }
+        int r = session_app_restart(v[i].id, strcmp(v[i].from, "-") ? v[i].from : "", strcmp(v[i].to, "-") ? v[i].to : "");
+        if (r == -EBUSY) { v[k++] = v[i]; continue; }
+        done++;
+    }
+    if (k != n) u_save(v, k);
+    if (done)
+        klog(KLOG_NOTICE, "update: restarted %d program%s after the work was saved (%d still wait%s)", done, done == 1 ? "" : "s", k,
+             k == 1 ? "s" : "");
 }

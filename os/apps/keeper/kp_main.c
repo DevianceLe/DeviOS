@@ -2,7 +2,8 @@
  *
  *   dv-builder               DeviBuilder.  When it runs already: its window comes to the front
  *   dv-builder --original    the one DeviOS came with, this once
- *   dv-builder --protect | --full | --changes | --versions       the windows for the two switches; the lists (Settings starts these: data/usr/share/settings/devibuilder.page)
+ *   dv-builder --protect | --full | --fence | --changes | --versions       the windows for the three switches; the lists (Settings starts these: data/usr/share/settings/devibuilder.page)
+ *   dv-builder --undo-all | --undo-back    "Undo all DeviBuilder changes to DeviOS" with its list and question (kp_os.c); that undo taken back
  *   dv-builder --own-ask     a boot job, and after a change of DeviOS went in: is somebody to be asked "Keep it?"        --largest DIR  kp_find.c
  *
  * There is one keeper: dv-session has one process of the app "devibuilder" and passes every further start on to it; whoever starts this file in another
@@ -89,7 +90,7 @@ static void session_start(void)
     if (!(S = dvwl_connect(0, &err))) return;
     dvwl_set_dispatch(dvwl_send(dvwl_display(S), WL_DISPLAY_GET_REGISTRY), registry, &ses);
     dvwl_roundtrip(S);
-    if (ses) dvwl_send(ses, DV_SESSION_V1_IDENTIFY, "devibuilder");
+    if (ses) dvwl_send(ses, DV_SESSION_V1_IDENTIFY, kp_chat ? "helpchat" : "devibuilder");
     dvwl_flush(S);
     ui_watch_fd(dvwl_fd(S), DV_POLLIN, on_session, 0);
 }
@@ -157,18 +158,59 @@ static void hello(int newer)
     ver_say[0] = 0;
 }
 
+/* ------------------------------------------------------------ the Help chat (dv-builder --chat; desktop.conf assistant=chat, docs/keeper.md) */
+int kp_chat, kp_account;
+static char chat_dir[200];                                   /* HOME/.local/share/devios/helpchat: the talk stays in the account's home */
+static int account_number(void)                              /* the line of the account on the screen in the accounts file, 1 without one */
+{
+    char *d = 0, *l, uid[16] = "";
+    size_t n = 0;
+    int no = 0, k = 0;
+    if (!vfs_read_all("/run/devios/account", (void **)&d, &n, 512) && d) { for (size_t i = 0; i < n && i < sizeof uid - 1 && d[i] > ' '; i++) uid[k++] = d[i]; uid[k] = 0; }
+    kmfree(d);
+    d = 0;
+    if (!uid[0] || vfs_read_all("/etc/devios/accounts", (void **)&d, &n, 65536) || !d) { kmfree(d); return 1; }
+    l = d;
+    for (int i = 0; l && *l; ) {
+        char *nl = strchr(l, '\n'), *c = strchr(l, ':');
+        if (nl) *nl = 0;
+        if (*l && *l != '#' && c) {
+            i++;
+            size_t ul = strlen(uid);
+            if (!strncmp(c + 1, uid, ul) && c[1 + ul] == ':') { no = i; break; }
+        }
+        l = nl ? nl + 1 : 0;
+    }
+    kmfree(d);
+    return no ? no : 1;
+}
+static void chat_begin(void)
+{
+    const char *h = dv_getenv("HOME");
+    kp_chat = act_chat = 1;                                  /* the actions: its few only */
+    kp_account = account_number();
+    ksnprintf(chat_dir, sizeof chat_dir, "%s/" KP_CHAT_DIR, h && h[0] == '/' && strlen(h) < 120 ? h : "/home/user");
+    vfs_mkdir_p(chat_dir, 0700);
+    char w[220];
+    ksnprintf(w, sizeof w, "%s/window", chat_dir);
+    vfs_mkdir_p(w, 0700);
+    klog(KLOG_INFO, "chat: account %d, the Help chat starts", kp_account);
+}
+
 #define EXIT_NOFENCE 120                                     /* the child's ends: the fence is not ready yet, there is none, it would not */
-static int child(char *prog, const char *dir, const char *tmp, int in, int out, int lg)
+static int child(char *prog, const char *dir, const char *tmp, int in, int out, int lg, int unfenced)
 {
     static struct dvf_policy p;
-    static char e1[120], e2[120], e3[200], e4[200];
+    static char e1[120], e2[120], e3[240], e4[240], e5[40];
     const char *d = dv_getenv("WAYLAND_DISPLAY"), *x = dv_getenv("XDG_RUNTIME_DIR");
     ksnprintf(e1, sizeof e1, "WAYLAND_DISPLAY=%s", d ? d : "wayland-0");
     ksnprintf(e2, sizeof e2, "XDG_RUNTIME_DIR=%s", x ? x : "/run/user/0");
-    ksnprintf(e3, sizeof e3, "HOME=%s", KP_TALKS);
-    ksnprintf(e4, sizeof e4, "DV_STATE_DIR=%s/window", KP_TALKS);
+    const char *talks = kp_chat ? chat_dir : KP_TALKS;
+    ksnprintf(e3, sizeof e3, "HOME=%s", talks);
+    ksnprintf(e4, sizeof e4, "DV_STATE_DIR=%s/window", talks);
+    ksnprintf(e5, sizeof e5, "DV_CHAT=%d", kp_chat ? kp_account : 0);       /* the window's plain look and the account's number for its log */
     char *av[] = { prog, 0 };
-    char *ev[] = { e1, e2, e3, e4, (char *)"PATH=/usr/bin:/bin", (char *)"TMPDIR=/tmp", (char *)"DV_KEEPER=1", kcmdline_has("chat.marks") ? (char *)"DV_CMDLINE=chat.marks=1" : 0, 0 };
+    char *ev[] = { e1, e2, e3, e4, (char *)"PATH=/usr/bin:/bin", (char *)"TMPDIR=/tmp", (char *)"DV_KEEPER=1", e5, kcmdline_has("chat.marks") ? (char *)"DV_CMDLINE=chat.marks=1" : 0, 0 };
     in = (int)dv_fcntl(in, 0, 10);                           /* F_DUPFD: out of the way of 0 to 3 */
     out = (int)dv_fcntl(out, 0, 10);
     lg = (int)dv_fcntl(lg, 0, 10);
@@ -179,11 +221,11 @@ static int child(char *prog, const char *dir, const char *tmp, int in, int out, 
     p.size = sizeof p;
     p.flags = DVFP_WAYLAND | DVFP_SOUND | DVFP_RO_PROJECT;
     strlcpy(p.project, dir, sizeof p.project);
-    strlcpy(p.data, KP_TALKS, sizeof p.data);
+    strlcpy(p.data, talks, sizeof p.data);
     strlcpy(p.tmp, tmp, sizeof p.tmp);
     if (!*dir) strlcpy(p.exec[0], prog, sizeof p.exec[0]);
     p.report_fd = lg;
-    long r = dv_fence(DVF_ENTER, &p);
+    long r = unfenced ? 0 : dv_fence(DVF_ENTER, &p);         /* "Run DeviBuilder outside the fence" (OWN_UNFENCED): an ordinary program of the session */
     if (r) { klog(KLOG_WARN, TAG ": no fence around the window (%s)", kstrerror((int)-r)); return EXIT_NOFENCE + (r == -EAGAIN ? 0 : r == -ENOSYS ? 1 : 2); }
     dv_fcntl(KP_FD_OUT, DV_F_SETFD, 0);
     dv_syscall(59, (long)prog, (long)av, (long)ev, 0, 0, 0);
@@ -209,20 +251,22 @@ static int start(void)
     char prog[200], dir[200], tmp[100];
     memset(&V, 0, sizeof V);
     up_at = 0;
-    int n = ver_due(prog, sizeof prog, dir, sizeof dir);
+    int n = kp_chat ? 0 : ver_due(prog, sizeof prog, dir, sizeof dir);      /* the Help chat: always the window DeviOS came with */
+    if (kp_chat) { strlcpy(prog, KP_ORIGINAL, sizeof prog); dir[0] = 0; }
     struct which w;
     which_read(&w);
     struct vfs_stat st;
     if (!n && !vfs_stat(prog, &st) && !(st.mode & 0111)) vfs_chmod(prog, 0755);                /* a system started from the network has modes for /usr/bin only */
-    ksnprintf(tmp, sizeof tmp, "%s/tmp", KP_DIR);
+    ksnprintf(tmp, sizeof tmp, "%s/%s", KP_DIR, kp_chat ? "tmp-chat" : "tmp");
     clean_tmp(tmp);
-    vfs_mkdir_p(KP_TALKS "/window", 0700);
+    if (!kp_chat) vfs_mkdir_p(KP_TALKS "/window", 0700);
     if (dv_pipe2(to, DV_O_CLOEXEC) || dv_pipe2(from, DV_O_CLOEXEC) || dv_pipe2(lg, DV_O_CLOEXEC)) {
         for (int i = 0; i < 2; i++) { if (to[i] >= 0) dv_close(to[i]); if (from[i] >= 0) dv_close(from[i]); if (lg[i] >= 0) dv_close(lg[i]); }
         return -EMFILE;
     }
+    int out = os_unfenced();
     int pid = (int)dv_syscall(57, 0, 0, 0, 0, 0, 0);
-    if (!pid) dv_exit_group(child(prog, dir, tmp, to[0], from[1], lg[1]));
+    if (!pid) dv_exit_group(child(prog, dir, tmp, to[0], from[1], lg[1], out));
     dv_close(to[0]); dv_close(from[1]); dv_close(lg[1]);
     if (pid < 0) { dv_close(to[1]); dv_close(from[0]); dv_close(lg[0]); return pid; }
     V.pid = pid;
@@ -237,7 +281,7 @@ static int start(void)
     log_room = KP_LOG_BURST;
     dv_fcntl(logfd, DV_F_SETFL, DV_O_NONBLOCK);
     ui_watch_fd(logfd, DV_POLLIN, on_log, 0);
-    klog(KLOG_INFO, TAG ": version %d%s starts (pid %d)", n, V.trial ? ", on trial," : "", pid);
+    klog(KLOG_INFO, TAG ": version %d%s starts (pid %d)%s", n, V.trial ? ", on trial," : "", pid, out ? " outside the fence" : "");
     hello(ver_newer(n));
     return 0;
 }
@@ -318,7 +362,7 @@ static void watchdog(void)
     if (V.asked) return;
     if (!V.hello && now - V.t0 > KP_HELLO_MS) { ended("did not start"); return; }
     if (!V.up && now - V.t0 > KP_UP_MS) { ended("showed no window"); return; }
-    if (!V.up) { if (now - V.t0 > 2500) splash("DeviBuilder is starting."); return; }
+    if (!V.up) { if (now - V.t0 > 2500) splash(kp_chat ? "The Help chat is starting." : "DeviBuilder is starting."); return; }
     if (V.bye) { if (now - V.t_bye > KP_BYE_MS) ended("did not end after its window was closed"); return; }
     if (now - V.t_alive >= KP_ALIVE_MS) { V.t_alive = now; kp_send(&K, K_ALIVE, 0, 0); }
     if ((now > V.t_seen && now - V.t_seen > KP_DEAD_MS) || kp_stuck(&K) > KP_DEAD_MS) ended("hung");
@@ -364,15 +408,19 @@ static int word(const char *a)
 {
     if (!strcmp(a, "--protect")) os_switch();
     else if (!strcmp(a, "--full")) os_full_switch();
+    else if (!strcmp(a, "--fence")) os_fence_switch();
     else if (!strcmp(a, "--changes")) os_list();
     else if (!strcmp(a, "--versions")) ver_list();
     else if (!strcmp(a, "--own-ask")) os_begin();
+    else if (!strcmp(a, "--undo-all")) os_undo_all();
+    else if (!strcmp(a, "--undo-back")) os_undo_back();
     else return 0;
     return 1;
 }
 static void started_again(const char *a)
 {
     klog(KLOG_INFO, TAG ": started once more%s%.20s", *a ? " " : "", a);
+    if (kp_chat) a = "";                                     /* the Help chat: only comes to the front */
     if (word(a)) return;
     if (!strcmp(a, "--original")) ver_original();
     else if (no_fence) quit_now = 1;
@@ -477,7 +525,7 @@ static void once_more(char **argv)
 static int pass_on(const char *a)                            /* to dv-session, which knows whether one runs.  0: it took it */
 {
     struct sb o = { 0 };
-    char *av[] = { (char *)"/usr/bin/app", (char *)"launch", (char *)"devibuilder", (char *)(*a ? a : 0), 0 };
+    char *av[] = { (char *)"/usr/bin/app", (char *)"launch", (char *)(kp_chat ? "helpchat" : "devibuilder"), (char *)(*a && !kp_chat ? a : 0), 0 };
     int r = job_quick(av, &o, 5000);
     if (r) klog(KLOG_WARN, TAG ": dv-session did not take the start (%d) %s", r, o.p ? o.p : "");
     sb_free(&o);
@@ -489,26 +537,28 @@ int main(int argc, char **argv)
     const char *a = argc > 1 ? argv[1] : "", *id = dv_getenv("DV_APP_ID");
     if (argc == 3 && !strcmp(a, "--largest")) return find_main(argv[2]);
     if (!strcmp(a, "--own-ask") && !os_begin_needed()) return 0;
-    static const char *const words[] = { "--original", "--protect", "--full", "--changes", "--versions", "--own-ask" };
+    static const char *const words[] = { "--original", "--protect", "--full", "--fence", "--changes", "--versions", "--own-ask", "--undo-all", "--undo-back" };
     int known = 0;
+    if (!strcmp(a, "--chat")) { kp_chat = 1; a = ""; }       /* the Help chat: nothing else of DeviBuilder's with it */
     for (int i = 0; i < (int)KARRAY_SIZE(words); i++) known |= !strcmp(a, words[i]);
     if (!known) a = "";
-    if ((!id || strcmp(id, "devibuilder")) && !dv_getenv("DV_KEEPER_ALONE") && !pass_on(a)) return 0;
+    if ((!id || strcmp(id, kp_chat ? "helpchat" : "devibuilder")) && !dv_getenv("DV_KEEPER_ALONE") && !pass_on(a)) return 0;
     vfs_mkdir_p(KP_DIR, 0700);
-    int lock = dv_open(KP_DIR "/one", O_RDWR | DV_O_CREAT | DV_O_CLOEXEC, 0600);
+    if (kp_chat) chat_begin();
+    int lock = dv_open(kp_chat ? KP_DIR "/one-chat" : KP_DIR "/one", O_RDWR | DV_O_CREAT | DV_O_CLOEXEC, 0600);
     for (int i = 0; lock >= 0 && dv_syscall(73, lock, 2 | 4, 0, 0, 0, 0) == -EAGAIN; i++) {    /* flock: the one before is on its way out, or it runs */
         if (i == 40) { klog(KLOG_WARN, TAG ": another one runs already"); return 0; }
         dv_sleep_ms(100);
     }
-    int r = ui_init(argc, argv, "devibuilder");
+    int r = ui_init(argc, argv, kp_chat ? "helpchat" : "devibuilder");
     if (r) { klog(KLOG_ERR, "dv-builder: no desktop (%s)", kstrerror(-r)); return 1; }
     session_start();
     act_start();
     set_pace(1);
     klog(KLOG_INFO, TAG ": up");
-    os_begin();
+    if (!kp_chat) os_begin();
     if (!word(a)) {
-        if (ui_restore_pending() > 0) splash("DeviBuilder is starting.");      /* after an update: it takes the place of the old window, which would stand there as one that "did not come back" */
+        if (ui_restore_pending() > 0) splash(kp_chat ? "The Help chat is starting." : "DeviBuilder is starting.");      /* after an update: it takes the place of the old window, which would stand there as one that "did not come back" */
         /* no "is starting" yet (watchdog(), after 2.5 s): a window that comes and goes just before the real one makes the shell give the focus, and the
          * place in front, to somebody else */
         if (*a) ver_original();

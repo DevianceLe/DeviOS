@@ -10,15 +10,15 @@
 #define RAM_MANIFEST_LBA 4000000u                        /* where the kernel looks for the manifest (kernel/addons/disk/mediafs.c) */
 #define RAM_MAX          0x40000000ull
 
-static int ram_path(const struct efi_loaded_image *li, const char *key, char16 *to, uint32_t cap)       /* key: "ram=" or "else-ram=" */
+static int ram_path(const char *key, char16 *to, uint32_t cap)       /* key: "ram=", "else-ram=", "image="; the options of opts_init */
 {
-    const char16 *o = li->options;
-    uint32_t n = li->options_size / 2, k = 0, kl = 0;
+    const char16 *o = opts;
+    uint32_t n = opts_n, k = 0, kl = 0;
     while (key[kl]) kl++;
-    for (uint32_t i = 0; o && i + kl < n; i++) {
+    for (uint32_t i = 0; i + kl < n; i++) {
         uint32_t j = 0;
         while (j < kl && o[i + j] == (char16)key[j]) j++;
-        if (j < kl || (i && o[i - 1] != ' ')) continue;
+        if (j < kl || (i && o[i - 1] > ' ')) continue;
         for (i += kl; i < n && o[i] > ' ' && k + 1 < cap; i++) to[k++] = o[i] == '/' ? '\\' : o[i];
         break;
     }

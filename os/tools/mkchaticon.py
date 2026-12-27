@@ -6,7 +6,7 @@ The chat bubble: a rounded chat bubble in the desktop's teal
 gradient (the same V0..V1 stops tools/mkicons.py uses) with a tail and three
 light "message" dots, drawn from vector shapes in a 48-unit design space at 8x
 supersampling and box-filtered down.  Written to
-    data/usr/share/icons/hicolor/<n>x<n>/apps/{chatbubble,gltest,devibuilder,dvmixer,virtual-machines}.png
+    data/usr/share/icons/hicolor/<n>x<n>/apps/{gltest,devibuilder,dvmixer,virtual-machines}.png
 for n in 48 and 128 (the icon lookup takes the smallest size at least the
 drawn size, so 48 carries 16/24/32/48; 128 is the high-DPI copy).
 
@@ -148,7 +148,7 @@ def ic_vm(p):
 
 
 def main():
-    for n, name, draw in [(n, *i) for i in (("chatbubble", ic_chatbubble), ("gltest", ic_gltest), ("devibuilder", ic_devibuilder), ("dvmixer", ic_dvmixer), ("virtual-machines", ic_vm)) for n in SIZES]:
+    for n, name, draw in [(n, *i) for i in (("gltest", ic_gltest), ("devibuilder", ic_devibuilder), ("dvmixer", ic_dvmixer), ("virtual-machines", ic_vm)) for n in SIZES]:
         p = Pen(n)
         draw(p)
         im = p.done()

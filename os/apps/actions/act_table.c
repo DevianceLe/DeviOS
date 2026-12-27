@@ -256,6 +256,106 @@ static int m_volume(struct card *c, struct val *v, struct sb *why)
     return prog(c, "/usr/bin/mixer", "volume", n, 0);
 }
 
+/* the Help chat only: the account's own display size, as Home's Larger and Smaller do (dv-settings --text-size) */
+static int m_text(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const sizes[] = { "normal", "large", "larger", "very_large", "biggest" };
+    static const char *const say[] = { "normal size", "large", "larger", "very large", "the biggest size" };
+    char n[8];
+    int k = 0;
+    while (k < 5 && strcmp(v[0].s.p, sizes[k])) k++;
+    if (k == 5) return no(why, "The size is one of normal, large, larger, very_large, biggest%s.", "");
+    ksnprintf(n, sizeof n, "%d", 100 + 25 * k);
+    set(&c->title, "Change the text size");
+    set(&c->what, "The text and everything on the screen become %s.", say[k]);
+    set(&c->undo, "It can be changed back the same way.");
+    set(&c->yes, "Change it");
+    set(&c->past, "Made the text %s", say[k]);
+    return prog(c, "/usr/bin/dv-settings", "--text-size", n, 0);
+}
+
+/* the Help chat only: an icon on the account's own usual desktop (desktop.conf icon= lines, user/login/simple.h; dv-shell sees the change within a
+ * second).  The home is the keeper's own (the account the Help chat runs for); dv-settings --icon-add|--icon-remove checks it is an account's. */
+static const char *my_home(void)
+{
+    const char *h = dv_getenv("HOME");
+    return h && h[0] == '/' && strlen(h) < 120 && !strstr(h, "/../") && plain_text(h, (int)strlen(h), 0) ? h : 0;
+}
+static int label_ok(const char *s)
+{
+    int n = (int)strlen(s);
+    return n > 0 && n < 32 && plain_text(s, n, 0) && !strchr(s, '|') && !strchr(s, '\n') && s[0] != ' ';
+}
+static int has_icon(const char *home, const char *label)    /* the account's desktop.conf has an icon= line of this name */
+{
+    char f[200], *d = 0;
+    size_t n = 0;
+    int is = 0, l = (int)strlen(label);
+    ksnprintf(f, sizeof f, "%s/.config/devios/desktop.conf", home);
+    if (vfs_read_all(f, (void **)&d, &n, 16384) || !d) return 0;
+    for (char *p = d; p && *p; ) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!strncmp(p, "icon=", 5)) {
+            char *v = p + 5;
+            while (*v == ' ') v++;
+            if (!strncasecmp(v, label, (size_t)l) && (v[l] == '|' || v[l] == ' ')) is = 1;
+        }
+        p = nl ? nl + 1 : 0;
+    }
+    kmfree(d);
+    return is;
+}
+static int m_icon_add(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const never[] = { "recovery", "install", "login", "devibuilder", "devibuilder-original", "my-devibuilder", "terminal", 0 };
+    const char *home = my_home(), *l = v[0].s.p;
+    char t[300], f[200], host[100];
+    if (!home) return no(why, "This account has no home to keep its desktop in%s. Nothing was done.", "");
+    if (!label_ok(l)) return no(why, "The name under the icon is a few plain words, at most 31 letters, like Facebook%s. Nothing was done.", "");
+    if (!v[1].set == !v[2].set) return no(why, "Send either address (a web page) or program%s. Nothing was done.", "");
+    if (v[1].set) {
+        const char *a = v[1].s.p;
+        int n = (int)strlen(a);
+        if (strncasecmp(a, "https://", 8) || n < 12 || n > 190 || !plain_text(a, n, 0) || strchr(a, '|') || strchr(a, ' '))
+            return no(why, "Only a web page whose address begins with https:// can be put on the desktop%s. Nothing was done.", "");
+        int k = 0;
+        for (const char *p = a + 8; *p && *p != '/' && *p != '?' && *p != '#' && k < (int)sizeof host - 1; p++) host[k++] = *p;
+        host[k] = 0;
+        if (!k) return no(why, "That is no web address%s. Nothing was done.", "");
+        ksnprintf(t, sizeof t, "%s|web|%s", l, a);
+        set(&c->what, "An icon \"%s\" is put on your desktop. It opens the web page %s.", l, host);
+    } else {
+        const char *p = v[2].s.p;
+        if (!pkg_name(p)) return no(why, "%.80s is not a program's name. The names are those of the files in /usr/share/applications, without .desktop.", p);
+        if (shut(never, p)) return no(why, "%s is not put on the desktop from here." NEVER, p);
+        ksnprintf(f, sizeof f, "/usr/share/applications/%s.desktop", p);
+        struct was w;
+        if (file_was(f, &w) || !w.there) return no(why, "There is no program %.80s on this computer.", p);
+        ksnprintf(t, sizeof t, "%s|app|%s", l, p);
+        set(&c->what, "An icon \"%s\" is put on your desktop. It opens the program %s.", l, p);
+    }
+    set(&c->title, "Put an icon on the desktop");
+    set(&c->undo, "It can be taken off again the same way.");
+    set(&c->yes, "Put it there");
+    set(&c->past, "Put \"%s\" on the desktop", l);
+    return prog(c, "/usr/bin/dv-settings", "--icon-add", home, t);
+}
+static int m_icon_remove(struct card *c, struct val *v, struct sb *why)
+{
+    const char *home = my_home(), *l = v[0].s.p;
+    if (!home) return no(why, "This account has no home to keep its desktop in%s. Nothing was done.", "");
+    if (!label_ok(l)) return no(why, "Send the name under the icon, as it stands there%s. Nothing was done.", "");
+    if (!has_icon(home, l)) return no(why, "There is no icon called %.40s on this desktop that the Help chat put or that was set for this account. Nothing was done.", l);
+    set(&c->title, "Take an icon off the desktop");
+    set(&c->what, "The icon \"%s\" is taken off your desktop.", l);
+    set(&c->undo, "It can be put back the same way.");
+    set(&c->yes, "Take it off");
+    set(&c->past, "Took \"%s\" off the desktop", l);
+    return prog(c, "/usr/bin/dv-settings", "--icon-remove", home, l);
+}
+
 static int m_restart(struct card *c, struct val *v, struct sb *why)
 {
     int off = !strcmp(v[0].s.p, "shut_down");
@@ -474,6 +574,10 @@ static const struct action table[] = {
     { "power_plan", "Change the power plan.", { { "plan", 's', 1, "which", "saver|balanced|performance" } }, m_plan },
     { "brightness", "Set the screen's brightness.", { { "percent", 'i', 1, "5 to 100", 0 } }, m_bright },
     { "volume", "Set the volume, or mute.", { { "percent", 'i', 0, "0 to 100", 0 }, { "mute", 'b', 0, "sound off or on", 0 } }, m_volume },
+    { "text_size", "Make the text and everything on the screen bigger or smaller, for this account.", { { "size", 's', 1, "which", "normal|large|larger|very_large|biggest" } }, m_text },
+    { "put_on_desktop", "Put a website or a program on this account's desktop, as an icon.", { { "label", 's', 1, "the name under the icon, like Facebook", 0 },
+      { "address", 's', 0, "a web page, beginning with https://", 0 }, { "program", 's', 0, "or a program, like files or chrome", 0 } }, m_icon_add },
+    { "take_off_desktop", "Take an icon off this account's desktop.", { { "label", 's', 1, "the name under the icon, as it stands there", 0 } }, m_icon_remove },
     { "clean_up", "Delete old temporary files, or old copies that DeviBuilder kept.", { { "what", 's', 1, "which", "temporary_files|old_copies" }, { "days", 'i', 0, "not changed for so many days", 0 } }, m_clean },
     { "write_file", "Write a text file outside the project, new or over an old one.", { { "path", 's', 1, "the full path", 0 }, { "text", 's', 1, "the whole new text", 0 } }, m_write },
     { "delete_file", "Delete one file. A copy is kept.", { { "path", 's', 1, "the full path", 0 } }, m_delete },
@@ -483,16 +587,30 @@ static const struct action table[] = {
       { { "command", 's', 1, "the command", 0 }, { "folder", 's', 0, "where it runs; /home/user if left out", 0 } }, m_shell },
 };
 
+/* The Help chat (act_chat): these few, each asked for; anything else is declined with the words below, which the model passes on kindly */
+int act_chat;
+static const char *const chat_ok[] = { "volume", "brightness", "text_size", "put_on_desktop", "take_off_desktop", "start_program", "close_program", 0 };
+static int chat_only(const struct action *a) { return a->make == m_text || a->make == m_icon_add || a->make == m_icon_remove; }
+static int chat_allows(const char *name)
+{
+    for (int i = 0; chat_ok[i]; i++) if (!strcmp(chat_ok[i], name)) return 1;
+    return 0;
+}
+#define CHAT_NO "The Help chat does not do this%s: erasing, installing programs or drivers, accounts and DeviOS's own files are for the owner. Nothing was done. " \
+                "Say kindly in one or two plain sentences that the owner can do it, and look for no way around it."
+
 const char *act_spec(void)
 {
-    static struct sb spec[2];                               /* 1: in Full mode */
-    struct sb o = spec[!!act_full];
+    static struct sb spec[3];                               /* 1: in Full mode, 2: the Help chat's */
+    int which = act_chat ? 2 : !!act_full;
+    struct sb o = spec[which];
     if (o.n) return o.p;
-    for (int i = 0; i < (int)KARRAY_SIZE(table); i++) {
+    for (int i = 0, m = 0; i < (int)KARRAY_SIZE(table); i++) {
         const struct action *a = &table[i];
-        sb_fmt(&o, "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"", i ? "," : "", a->name);
+        if (act_chat ? !chat_allows(a->name) : chat_only(a)) continue;
+        sb_fmt(&o, "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"", m++ ? "," : "", a->name);
         sb_json(&o, act_full && a->make == m_shell ? "Any shell command, run at once as the system's administrator, in one go: variables, loops, scripts and what was made here too. It has an hour at most; what it leaves running in the background ends with it." : a->about, -1);
-        sb_put(&o, act_full ? "\"" : " The owner is asked first.\"", -1);
+        sb_put(&o, act_full ? "\"" : act_chat ? " She is asked first, with Yes and No.\"" : " The owner is asked first.\"", -1);
         sb_put(&o, ",\"parameters\":{\"type\":\"object\",\"properties\":{", -1);
         for (int k = 0; k < NP && a->p[k].key; k++) {
             const struct param *p = &a->p[k];
@@ -510,7 +628,7 @@ const char *act_spec(void)
         for (int k = 0, m = 0; k < NP && a->p[k].key; k++) if (a->p[k].need) sb_fmt(&o, "%s\"%s\"", m++ ? "," : "", a->p[k].key);
         sb_put(&o, "]}}}", -1);
     }
-    spec[!!act_full] = o;
+    spec[which] = o;
     return o.bad ? "" : o.p;
 }
 
@@ -520,7 +638,7 @@ static const struct action *find(const char *name)
     return 0;
 }
 
-int act_known(const char *name) { return find(name) != 0; }
+int act_known(const char *name) { const struct action *a = find(name); return a && (act_chat || !chat_only(a)); }
 
 /* ------------------------------------------------------------ what the model sent */
 static const char *sp(const char *p, const char *e) { while (p < e && k_isspace((uint8_t)*p)) p++; return p; }
@@ -599,6 +717,8 @@ int act_propose(const char *name, const char *args, int n, struct sb *why)
     struct val v[NP];
     memset(v, 0, sizeof v);
     if (!a) return no(why, "There is no such action%s. Nothing was done.", "");
+    if (act_chat && !chat_allows(name)) return no(why, CHAT_NO, "");
+    if (!act_chat && chat_only(a)) return no(why, "There is no such action%s. Nothing was done.", "");
     int r = read_args(a, args ? args : "", args ? args + (n < 0 ? (int)strlen(args) : n) : args, v, why);
     struct card *c = 0;
     if (!r && !(c = card_new())) r = no(why, "Too many cards wait for the owner already%s. Nothing was done.", "");

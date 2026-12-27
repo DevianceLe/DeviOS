@@ -8,6 +8,7 @@ static int kind;                                             /* KC_ADD ..; ACTIO
 enum { ACTION = 100, NEWAPP, OTHER };
 
 int  card_on(void) { return card && card->card == 1; }
+int  card_always(void) { return card_on() && (card->card_flags & KCF_ALWAYS); }
 const char *card_title(void) { return card ? card->title : ""; }
 int  card_runs(char *out, int cap)
 {
@@ -37,7 +38,8 @@ void card_moved(struct answer *a)
     klog(KLOG_INFO, "dv-builder: the card \"%s\" %s", a->title, a->card == 1 ? "waits for the click" : FULL ? "goes on without a click" : "is agreed to");
     view_dirty = 1;
     if (!m || a != card || kind != ACTION) return;
-    set_text(m, "%s: %s", a->card != 2 ? "Asks" : FULL ? "At work" : "You said yes", a->title);
+    if (a->card == 2) m->t0 = clock_ms();                    /* the time it takes counts from the yes */
+    set_text(m, "%s: %s", a->card != 2 ? "Asks" : FULL ? "At work" : a->card_flags & KCF_AGAIN ? "Allowed (Always)" : "You said yes", a->title);
     talk_save(0);
 }
 
@@ -161,9 +163,15 @@ static void act_ended(struct answer *a)
 {
     struct msg *m = talk_tool();
     if (!m) return;
+    if (win_chat) chat_action_ended(a->rc, a->card);
     if (!a->card && a->rc) act_refused(m, a->ntext ? TEXT(a, 0) : a->why);
     else {
-        if (a->text[0].n) set_text(m, "%.390s", TEXT(a, 0));
+        if (a->text[0].n) {                                  /* "Ran: COMMAND": what looks like a password in it as dots, as on the step */
+            struct sb t = { 0 };
+            steps_mask(&t, TEXT(a, 0), KMIN(a->text[0].n, 390));
+            set_text(m, "%s", t.p ? t.p : "");
+            sb_free(&t);
+        }
         sb_put(&m->lk->res, a->ntext > 1 ? TEXT(a, 1) : a->why, -1);
         if (a->text[2].n) show(m->lk, a->rc ? "What it wrote before it ended" : "What it wrote", TEXT(a, 2), a->text[2].n);
     }
@@ -178,6 +186,7 @@ int ask_action(struct msg *m)
     set_text(m, "Asks for %.60s", m->lk->name);
     struct answer *a = ask_tool(W_ACT, &w, act_ended);
     if (!a) return tool_no(m, "Not done", "The keeper takes no more questions now: try again in a moment.");
+    a->line = steps_said;                                    /* the command from the checked card, its output while it runs, its exit */
     is_card(a, ACTION, m->lk->name, 1);
     return 1;
 }

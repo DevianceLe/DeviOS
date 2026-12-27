@@ -50,6 +50,8 @@ const char *bs_write(struct bs_table *t);                       /* the table; th
 const char *bs_back(struct bs_table *t);                        /* the old one again */
 const char *bs_done(struct bs_table *t, struct bs_plan *p, const uint8_t root_uuid[16]);
 const char *bs_fresh(bs_rw rw, uint64_t sectors, const uint8_t rnd[36]);   /* a new GPT on a drive that is erased: one EFI partition, formatted and empty */
+/* storage: a new GPT on a drive that is erased for data: one Linux partition (name: ASCII, up to 36), not formatted; where it lies */
+const char *bs_fresh_data(bs_rw rw, uint64_t sectors, const uint8_t rnd[32], const char *name, uint64_t *lba, uint64_t *n);
 int  bs_cut_off(struct bs_table *t, bs_rw rw, uint64_t sectors);  /* 1: a write of the table was cut off here: bs_back(t) takes it back */
 void bs_free(struct bs_table *t);
 int  bs_esp(const struct bs_table *t);                          /* index of the EFI partition, -1 */

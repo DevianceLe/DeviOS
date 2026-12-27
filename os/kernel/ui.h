@@ -359,6 +359,7 @@ int  ui_message_box_wait(ui_window *owner, const char *title, const char *text, 
 #define UI_FD_OPEN 0
 #define UI_FD_SAVE 1
 #define UI_FD_DIR  2
+#define UI_FD_PRIVATE 0x100     /* | a mode: no folder or file name in the log (an account's photo) */
 /* filter: "*.txt;*.c;*.h" or 0 for everything */
 void ui_file_dialog(ui_window *owner, int mode, const char *title, const char *start_path,
                     const char *filter, int command);
@@ -421,6 +422,30 @@ void     ui_theme_get(struct ui_theme *t);
  * /etc/devios/ui.conf.  0 or -errno (a wallpaper that does not decode). */
 int      ui_theme_set(const struct ui_theme *t);
 ui_color ui_color_of(int role);                      /* UI_C_* in the current theme */
+/* appearance: the tints the desktop draws with, made from the accent like the roles (kernel/ui_palette.h) */
+#define UI_T_TITLE_ACT0  0   /* active title bar, left end of its gradient */
+#define UI_T_TITLE_ACT1  1   /* active title bar, right end (the accent, darkened if white text needs it) */
+#define UI_T_TITLE_IN0   2   /* inactive title bar, left */
+#define UI_T_TITLE_IN1   3   /* inactive title bar, right; the inactive frame */
+#define UI_T_TITLE_TEXT  4   /* text on the active title bar */
+#define UI_T_DESK0       5   /* the desktop's gradient without a picture: top */
+#define UI_T_DESK1       6   /*   bottom */
+#define UI_T_MENU        7   /* menus */
+#define UI_T_TOAST       8   /* notifications */
+#define UI_T_PANEL       9   /* the Start menu and big popups */
+#define UI_T_TIP         10  /* tooltips */
+#define UI_T_TIP_TEXT    11
+#define UI_T_OUTLINE     12  /* the thin outline around a window */
+#define UI_T_DEEP        13  /* a deep background (About's apps page) */
+#define UI_T_BAR         14  /* the taskbar (dark in both modes) */
+#define UI_T_BAR_TIP     15  /* the taskbar's tooltips */
+#define UI_T_LIGHT       16  /* light text and marks on the dark tints (taskbar, ghosts, slider knobs) */
+#define UI_T_SHADE       17  /* the dark veil over a window that restarts */
+#define UI_T_PILL        18  /* the pill on that veil */
+#define UI_T_FB0         19  /* the top of a full-screen dark gradient (to UI_T_BAR) */
+#define UI_T_COUNT       20
+ui_color ui_tint(int t);                             /* UI_T_* in the current theme, opaque */
+#define UI_TINT_A(t, a) ((ui_tint(t) & 0xFFFFFFu) | ((uint32_t)(a) << 24))   /* with alpha a (0..255) */
 /* Wallpapers shipped in /usr/share/wallpapers (paths into names[][128]). */
 int      ui_wallpaper_list(char names[][128], int max);
 /* the desktop's corner text, "DeviOS Build N" and stats;
@@ -432,6 +457,27 @@ void     wm_stats_set_shown(int on);
 int      taskbar_sensors_shown(void);
 void     taskbar_set_sensors_shown(int on);
 void     ui_screen_size(int *w, int *h);
+
+/* ------------------------------------------------------------ display scale
+ * (branch scaling) One scale for the whole session, 100..200 percent (the steps Settings offers:
+ * 100 125 150 175 200).  A ring-3 program reads it at start: $DV_SCALE, then UI_SCALE_FILE (dv-session and
+ * Settings write it), then UI_SCALE_MACHINE, else 100.  Toolkit programs (libdvui's apps, dv-shell, dv-login)
+ * lay out and draw in LOGICAL pixels: every ui_* drawing call multiplies by the scale, text is drawn with the
+ * faces rendered at the larger size (devios-ui-<pct>.dvf), icons from their larger sources.  dv-compositor works
+ * in screen pixels and multiplies its own sizes (UI_SPX).  Only ring-3 programs scale; the kernel draws at 100. */
+#define UI_SCALE_FILE    "/run/devios/scale"
+#define UI_SCALE_MACHINE "/etc/devios/scale"
+int  ui_scale(void);                 /* the session's scale in percent (100 until ui_set_scale or the first read) */
+void ui_set_scale(int pct);          /* clamped to 100..200; programs that draw in logical pixels draw at it */
+int  ui_scale_read(void);            /* what $DV_SCALE and the files say now (changes nothing) */
+int  ui_scale_poll(void);            /* UI_SCALE_FILE read again (at most once a second): 1 when the scale changed
+                                        and ui_set_scale took the new one, else 0 */
+int  ui_scale_write(int pct);        /* Settings: writes UI_SCALE_MACHINE and UI_SCALE_FILE: 0 or -errno */
+#define UI_SPX(v) ((v) * ui_scale() / 100)   /* screen pixels for v logical ones (dv-compositor's own sizes) */
+/* 1 (default): ui_set_scale makes this program draw at the scale.  A program whose painters write pixels
+ * themselves (ui_gc_pixels: the browser's page, the camera) sets 0 before ui_init: it draws at 100 % and the
+ * compositor enlarges its windows (the fallback). */
+extern int ui_scale_draws;
 
 /* ------------------------------------------------------------ boot intro
  * Called from kern_main / desktop_run (shared core hooks). */
@@ -470,6 +516,9 @@ void ui_state_changed(ui_window *w);       /* its state changed: saved (SAVE_STA
 int  ui_restore_pending(void);            /* DV_RESTORE keys no window has taken yet: open that many windows */
 long ui_restore_peek(void *buf, size_t cap); /* the next key's saved state (an app that needs it to open the window) */
 void ui_restore_skip(void);               /* that window can't come back: its key is dropped */
+/* auto-update: the app has work that is not saved (on 1) or none any more (0).  An update then restarts it only once it
+ * is saved or closed (dv-software); /run/dv-unsaved/<pid> holds the app id while it is on.  Ring 3 only */
+void ui_app_set_unsaved(int on);
 /* A worker thread that calls the toolkit holds the UI lock around those calls (the UI thread holds
  * it except while it waits for events); ui_unlock also wakes the UI thread to paint. */
 void ui_lock(void);

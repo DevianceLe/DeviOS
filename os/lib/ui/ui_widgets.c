@@ -803,8 +803,8 @@ int ui_widget_canvas_paint(ui_widget *wd, ui_gc *g, const struct ui_rect *dirty)
     struct ui_rect v = { wd->x, wd->y, vw, vh }, d;
     if (ui_rect_isect(&d, &v, dirty) && wd->on_event) {
         ui_push(g, wd->x - wd->sx, wd->y - wd->sy, vw + wd->sx, vh + wd->sy);
-        gfx_gc_clip(g, g->ox + wd->sx, g->oy + wd->sy, vw, vh);
-        gfx_gc_clip(g, g->ox - wd->x + wd->sx + d.x, g->oy - wd->y + wd->sy + d.y, d.w, d.h);
+        gfx_gc_clip_l(g, wd->sx, wd->sy, vw, vh);
+        gfx_gc_clip_l(g, -wd->x + wd->sx + d.x, -wd->y + wd->sy + d.y, d.w, d.h);
         struct ui_event ev = { .type = UI_EV_PAINT };
         ev.win = H(wd);
         ev.widget = wd;
@@ -1402,8 +1402,8 @@ void ui_widgets_tick(void)
         if (tip_layer) {
             ui_gc g;
             wm_layer_gc(tip_layer, &g);
-            ui_fill(&g, 0, 0, tw, th, ui_cur_theme.dark ? UI_HEX(0x1F3F3D) : UI_HEX(0x193433));
-            ui_text(&g, f, 10, 5, tip_wd->tip, -1, UI_HEX(0xF4F0FA));
+            ui_fill(&g, 0, 0, tw, th, ui_tint(UI_T_TIP));
+            ui_text(&g, f, 10, 5, tip_wd->tip, -1, ui_tint(UI_T_TIP_TEXT));
             tip_layer->radius = 6;
             tip_layer->shadow = GFX_SH_SMALL;
             tip_layer->visible = 1;

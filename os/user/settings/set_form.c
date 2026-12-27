@@ -86,6 +86,7 @@ void f_item(int id, int arg, int icon, const char *name, const char *note, const
     r->icon = icon; r->right = keep(right); r->b1 = keep(b1); r->b2 = keep(b2); r->press = press;
 }
 void f_bar(const char *l, const char *note, int pm) { add(R_BAR, 0, 0, l, note)->v = pm < 0 ? 0 : pm > 1000 ? 1000 : pm; }
+void f_pic(const struct image *img) { if (nxt && nxt->n && img && img->px) { nxt->r[nxt->n - 1].imgs = img; nxt->r[nxt->n - 1].icon = -1; } }
 void f_busy(int on) { if (nxt && nxt->n) nxt->r[nxt->n - 1].busy = !!on; }
 void f_off(int on) { if (nxt && nxt->n) nxt->r[nxt->n - 1].off = !!on; }
 
@@ -144,7 +145,7 @@ static int row_h(const struct row *r)
         return h < fh + 24 ? fh + 24 : h;
     }
     h = fh + 26;
-    if (r->note[0]) h += wrapped(r->note, w - right_w(r) - 24 - (r->icon ? 44 : 0)) + 3;
+    if (r->note[0]) h += wrapped(r->note, w - right_w(r) - 24 - (r->imgs ? 52 : r->icon ? 44 : 0)) + 3;
     return h < 54 ? 54 : h;
 }
 static int in_card(const struct row *r) { return r->kind != R_HEAD && r->kind != R_NOTE; }
@@ -314,7 +315,8 @@ static void paint_row(ui_gc *g, int i)
     if (r->id && r->id == mark_id) ui_fill_round(g, x0 + 5, r->y + 8, 4, r->h - 16, 2, acc);
     int np = parts(r);
     if (r->kind == R_ITEM && !r->b1[0] && r->press && over(i)) ui_fill_round(g, x0 + 4, r->y + 3, w - 8, r->h - 6, 8, gfx_alpha(ui_color_of(UI_C_TEXT), 16));
-    if (r->icon) { if (r->icon >= UI_ICON_DYN || r->icon > 0) ui_icon(g, r->icon, 32, x, cy - 16); x += 44; }
+    if (r->kind != R_PICS && r->imgs) { ui_image_scaled(g, x, cy - 20, 40, 40, r->imgs); x += 52; }   /* f_pic: a round picture */
+    else if (r->icon) { if (r->icon >= UI_ICON_DYN || r->icon > 0) ui_icon(g, r->icon, 32, x, cy - 16); x += 44; }
     /* the words */
     int rw = right_w(r), tw = xr - rw - 24 - x;
     if (r->kind == R_STATE) {

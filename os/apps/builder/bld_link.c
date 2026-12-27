@@ -129,6 +129,7 @@ static void one(struct kp_msg *m)
     } else if (m->type == K_CARD) {
         a->card = (int)kp_gu(&r);
         strlcpy(a->title, kp_gt(&r, 400, 0), sizeof a->title);
+        a->card_flags = (int)kp_gu(&r);                      /* an older keeper has none: 0 */
         card_moved(a);
     } else if (m->type == K_END) {
         take(a->id);

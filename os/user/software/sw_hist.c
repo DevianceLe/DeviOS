@@ -684,6 +684,64 @@ int sw_unsaved(char *who, size_t cap)
     return r;
 }
 
+/* auto-update: does this program have work that is not saved?  Its toolkit says so (/run/dv-unsaved/<pid>, ui_app_set_unsaved;
+ * a file whose process is gone goes), or one of its windows' titles does, as sw_unsaved reads them */
+int sw_app_unsaved(const char *id)
+{
+    char *names = 0, p[64], pp[32];
+    int r = 0, n = upd_dir_names("/run/dv-unsaved", &names);
+    const char *x = names;
+    for (int i = 0; i < n && !r; i++, x += strlen(x) + 1) {
+        void *d = 0;
+        size_t dn = 0;
+        struct vfs_stat sb;
+        ksnprintf(p, sizeof p, "/run/dv-unsaved/%s", x);
+        ksnprintf(pp, sizeof pp, "/proc/%s/stat", x);
+        if (vfs_stat(pp, &sb)) { vfs_unlink(p); continue; }     /* it ended (or crashed) */
+        if (!vfs_read_all(p, &d, &dn, 64) && d) r = dn == strlen(id) && !memcmp(d, id, dn);
+        kmfree(d);
+    }
+    kmfree(names);
+    if (r) return 1;
+    char *b = kmalloc(32768);
+    if (!b) return 0;
+    app_cmd("session", 0, b, 32768);
+    /* {"key":...,"app":"<id>",...,"title":"*x"}: each window's object, its app and its title */
+    char want[64];
+    ksnprintf(want, sizeof want, "\"app\":\"%s\"", id);
+    for (char *q = strstr(b, "\"windows\":["), *a; q && !r && (a = strstr(q, want)); q = a + 1) {
+        char *t = strstr(a, "\"title\":\""), *nx = strstr(a + 1, "\"app\":\"");
+        if (!t || (nx && nx < t)) continue;
+        t += 9;
+        r = t[0] == '*' || !strncmp(t, "\xE2\x97\x8F", 3) || !strncmp(t, "[modified]", 10);
+        char *e = t;
+        while (*e && *e != '"') e += *e == '\\' && e[1] ? 2 : 1;
+        char was = *e;
+        *e = 0;
+        r = r || strstr(t, "[modified]") || strstr(t, "[Modified]");
+        *e = was;
+    }
+    kmfree(b);
+    return r;
+}
+
+/* auto-update: is a process of this program running?  ("running <id> pid N ...", the session's list) */
+int sw_app_running(const char *id)
+{
+    char *b = kmalloc(16384), want[48];
+    int r = 0;
+    if (!b) return 0;
+    app_cmd("list", 0, b, 16384);
+    ksnprintf(want, sizeof want, "running %s ", id);
+    for (char *l = b; l && *l && !r; ) {
+        r = !strncmp(l, want, strlen(want));
+        l = strchr(l, '\n');
+        if (l) l++;
+    }
+    kmfree(b);
+    return r;
+}
+
 /* the session's normal quit: the program's windows are asked to close */
 int sw_app_quit(const char *id)
 {

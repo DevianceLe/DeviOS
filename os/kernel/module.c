@@ -415,6 +415,15 @@ long mod_call(struct module *m, const void *fn, long a, long b, long c, long d)
     if (!m || (!tid && smp_cpu_index() != 0))
         return mod_gcall_plain(fn, a, b, c, d);
     if (m->state == M_DEAD) return -ENODEV;
+    if (tid > 0) {                       /* a module that calls itself round and round through the core: refuse at 16 deep */
+        int deep = 0;                    /* (64+ nested calls filled the table, ran on unguarded and overflowed the task's stack) */
+        for (int i = 0; i < NGUARD; i++)
+            if (__atomic_load_n(&guard_tab[i].g, __ATOMIC_SEQ_CST) && guard_tab[i].tid == tid) deep++;
+        if (deep >= 16) {
+            if (!(guard_full_logged & 2)) { guard_full_logged |= 2; klog(KLOG_WARN, "module: %s: calls nest 16 deep in one task: refused", m->name); }
+            return -ELOOP;
+        }
+    }
     struct mod_guard g;
     g.mod = m;
     g.lr = m->live ? live_find(m->name, 0) : 0;
@@ -426,7 +435,7 @@ long mod_call(struct module *m, const void *fn, long a, long b, long c, long d)
         if (__atomic_compare_exchange_n(&guard_tab[i].g, &none, &g, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) slot = i;
     }
     if (slot < 0) {
-        if (!guard_full_logged) { guard_full_logged = 1; klog(KLOG_WARN, "module: guard table full: calls run unguarded"); }
+        if (!(guard_full_logged & 1)) { guard_full_logged |= 1; klog(KLOG_WARN, "module: guard table full: calls run unguarded"); }
         return mod_gcall_plain(fn, a, b, c, d);
     }
     guard_tab[slot].tid = tid;

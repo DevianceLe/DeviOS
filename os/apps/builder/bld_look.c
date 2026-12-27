@@ -110,7 +110,7 @@ int look_doing(char *o, int cap)                             /* what the owner r
 }
 
 /* ------------------------------------------------------------ what comes back */
-static void line(struct answer *a, const char *l) { (void)a; if (out.n < 48 * 1024) sb_fmt(&out, "%s\n", l); }
+static void line(struct answer *a, const char *l) { (void)a; if (out.n < 48 * 1024) sb_fmt(&out, "%s\n", l); steps_tail(l); }
 
 static void picture(struct answer *a, struct kp_msg *m)      /* K_PIC: the name in its "shot" line, a PNG */
 {
@@ -304,6 +304,12 @@ int tool_look(struct msg *m)
     kp_t(&w, prog.p ? prog.p : "", prog.n);
     kp_u(&w, (uint32_t)nstep);
     for (int i = 0; i < nstep; i++) kp_t(&w, step[i], -1);
+    struct sb c = { 0 };                                     /* what the keeper runs: apps/keeper/kp_ask.c kit_ask, kp_os.c os_kit */
+    if (os) { sb_put(&c, "appkit devios look", -1); steps_arg(&c, prog.p ? prog.p : ""); }
+    else sb_fmt(&c, "appkit look %s%s", p->id, p->net ? " --net" : "");
+    for (int i = 0; i < nstep; i++) { sb_put(&c, " --step", -1); steps_arg(&c, step[i]); }
+    steps_cmd_text(m, c.p, c.n);
+    sb_free(&c);
     sb_free(&prog);
     set_text(m, "Looking at it");
     if (!(going = ask_tool(W_KIT, &w, ended))) return tool_no(m, "Did not look at it", "The keeper takes no more questions now: try again in a moment.");

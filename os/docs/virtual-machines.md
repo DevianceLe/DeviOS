@@ -8,7 +8,7 @@ qemu-ui-gtk qemu-audio-alsa qemu-hw-display-virtio-vga`), nothing of it is compi
 | The app **Virtual Machines**, `/usr/bin/dv-vm` | `user/vm/`: `vm.c` window, `vm_run.c` start, monitor, command, `vm_off.c` DeviOS turns off, `vm_conf.c` a machine's file and QEMU's command line | app-vm (chosen in Software) |
 | `/dev/kvm`: the processor's own speed, Intel and AMD | `kernel/addons/kvm/`, docs/kvm.md. The app loads it (`modload kvm`) | mod-kvm (default) |
 | Locks on images, `/dev/net/tun`, eventfds | `kernel/addons/linux/` (`ux_lock.c`, `net_tun.c`) | sys-linux |
-| A guest's own address on the network | `kernel/addons/net/net_bridge.c` and the card's driver | mod-net, mod-e1000, mod-i219, mod-aqc113, mod-rtl81xx |
+| A guest's own address on the network | `kernel/addons/net/net_bridge.c` and the card's driver | mod-net, mod-e1000, mod-i219, mod-aqc113, mod-rtl8127, mod-rtl81xx |
 | The drive with the images | nvme.ko (docs/nvme.md), ext4.ko: shown read-only at `/media/nvme0n1p2` | mod-nvme (chosen); ext4 is in the start image |
 
 Beside it: `NAME.changes.qcow2`, `NAME.efi`, `NAME.vncpass`.

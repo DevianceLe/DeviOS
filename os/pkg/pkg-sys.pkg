@@ -1,7 +1,8 @@
 # pkg/pkg-sys.pkg -- the system commands that were built into the kernel, as a ring-3
 # program (user/sys; build.dv's step `sys` makes build/apps/dvsys) and a stub "#!/usr/bin/dvsys" for each command
 # (mk/sys.mk's SYS_CMDS).  They read the core's text files in /proc and write to its command files there
-# (kernel/ptext.h); the machine starts and works without them.
+# (kernel/ptext.h); the machine starts and works without them.  The boot job `storage mount --boot` mounts the internal
+# data drives at /media/<label> (user/sys/storage.c).
 name     = pkg-sys
 kind     = program
 summary  = System commands: lsblk, lspci, irqstat, modlist and the others the kernel had built in
@@ -11,4 +12,5 @@ default  = 1
 depends  = core
 files    = /usr/bin/dvsys=build/apps/dvsys \
            /usr/bin/sh=build/apps/sh \
+           /usr/share/devios/boot-jobs.d/storage=data/usr/share/devios/boot-jobs.d/storage \
            $(foreach c,$(SYS_CMDS),/usr/bin/$(c)=build/sys/bin/$(c))

@@ -1,6 +1,7 @@
 /* update_mod.c -- THE MODULE update (update.ko, package mod-update): writing updates, out
  * of the core.  updmod.h has the design; one translation unit:
  *   bootslot.c   the two kernel slots: writing a new core, arming its one try, confirming it
+ *   bootonce.c   "restart into Windows once": the request devios.efi reads at its next start
  *   bootarea.c   the MBR's boot code, stage 2 and the kernel at LBA 17 (also for the installer)
  *   coreswap.c   the old core's half of the quick core swap
  *   devupd.c     /dev/dvupdate, /dev/dvulog, the updater daemon's start and watch
@@ -22,6 +23,7 @@
 static struct module *upd_self;         /* only for what this version starts itself */
 
 #include "bootslot.c"
+#include "bootonce.c"
 #include "bootarea.c"
 #include "coreswap.c"
 #include "devupd.c"

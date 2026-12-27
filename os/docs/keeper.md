@@ -12,7 +12,7 @@ goes in and comes back, an update, Recovery, the kernel's second list. This page
 | Source | `apps/keeper/` (`kp_int.h` says which file does what), `apps/actions/`, `chat_net`, `chat_util` | the rest of `apps/builder/`, `chat_talk`, `chat_view`, `chat_util` |
 | File | **`/usr/bin/dv-builder`** | `/usr/lib/devibuilder/dv-builder`, or `/var/lib/devios/devibuilder/versions/N/dv-builder` |
 | Changed by DeviBuilder | never | yes |
-| Runs | as an ordinary program | behind the fence, always: its window, sound, the folder with the talks |
+| Runs | as an ordinary program | behind the fence (its window, sound, the folder with the talks), unless the owner switched "Run DeviBuilder outside the fence" on |
 | Its own window | cards, "Keep this DeviBuilder?", the file window, the name of a new app, the history | the talk |
 
 **Why the keeper's file keeps the old name:** `dv-compositor` answers "was this card in plain sight?" and "which window is in front?"
@@ -73,7 +73,14 @@ static data out as
   gives other bytes here. So the first own core takes a restart. The way in for a patch (`to.dvlp`, `dvpatch --from` what `/proc/livepatch` says runs,
   `--to own<G>`) works and is tested.
 - **A set where a program breaks after it was kept** goes back by itself only through the session's "Use the previous version"; else Recovery's entry.
-- In a terminal: `dv-recovery own` lists them, `dv-recovery own-back` puts everything back.
+- **Undo all DeviBuilder changes to DeviOS** (undo-all): in DeviBuilder's "DeviOS itself" (side panel), Settings > Recovery and Settings > DeviBuilder
+  (`dv-builder --undo-all`: the keeper's own card), and Recovery's screen. The list and the doing are `user/recovery/rec_undo.c`: programs, add-ons, the core,
+  DeviBuilder's window, and the settings files below /etc/devios that differ from the baseline `own_conf.c` keeps before DeviBuilder's first change (own_put,
+  act_run.c). One question; Never a restart. A copy in `own/undone`; `dv-builder --undo-back` ("Take the last undo back") puts it in again as a change on
+  trial. Apps the owner made stay.
+- In a terminal: `dv-recovery own` lists them, `dv-recovery own-back --list` shows what the undo puts back, `--yes` does it (`--end-model` too when it ends the
+model;
+  no flag: it asks on the terminal). The settings part on the PC.
 - **Protecting sources** are named in own.h by file name without folder (a refactor moves files). While the switch
   is off the object made of each must be DeviOS's, byte for byte, so a changed header does not do it either.
 - **The switch** is turned on in the keeper's window. Settings only opens that: Settings can be changed too.
@@ -109,6 +116,40 @@ not held by it.
 - What a command changed is not undone by turning Full mode off. Only changes of DeviOS can be taken back, and files that `write_file` and `delete_file` kept a
 copy of.
 - To hold the three for hidden commands too, linux.ko would need a fence that leaves everything else open. That is not made.
+
+## Outside the fence, as a switch
+"Run DeviBuilder outside the fence": off by default, so the window starts behind the fence as above.
+- **On:** one click on the keeper's card (`dv-builder --fence`; Settings > DeviBuilder and the window's own link only open it, with `W_SHOW KS_FENCE`). The
+state is
+  `own/unfenced`, written like `own/protect` and as well guarded. The model has no tool for it, and no message of the window writes it. **Off:** the same card,
+  "Put the fence back".
+- **What it does:** `child()` in `kp_main.c` skips `dv_fence(DVF_ENTER)` when it is on; the window is then an ordinary program of the session (network, files,
+the graphics card).
+  Everything else stays: the pipe to the keeper, the cards with their yes (unless Full mode), the fence around the apps it makes, linux.ko's fence code. With
+  it off, the window enters the fence and does not start without it, exactly as before.
+- **When:** from the window's next start. After the click the keeper offers "Restart DeviBuilder now?"; yes ends the window (`window_end`) and starts it again
+with the talk.
+- **What this holds, and what not:** outside the fence the window could write `own/unfenced`, `own/full` or the record itself, as any program of the owner's
+could. The card says that
+  nothing stands between it then and the system.
+
+## Allow once, Always, Reject
+A card asks as a terminal agent does. The window shows the question inline with the same three words; the yes stays a click on the keeper's card.
+- **The keeper's card** (`kp_card.c`): a card that warns of nothing (`strong` 0), needs one click and is no "Keep it?" has the buttons Allow once, Always,
+Reject
+  (`req_ask()` sets `kcard.always`). Others keep their own words. "Always" is a yes with every check of the other one (half a second, in plain sight, read to
+  the end).
+- **What Always holds:** the card's key, a SHA-256 over its words (`act_key()` for an action: the words, the command, its files and text, not the moment), in
+the
+  keeper's memory, 32 at most. A later card with the same key goes without a card (`card_known()`, `card_again()`, `act_again()`), until the keeper ends. Never
+  for a strong card: what cannot be undone or what protects is asked each time. The history writes "(Always)" for such an action. Nothing of it is on the disk,
+  and nothing the window sends puts a key there.
+- **The window:** `K_CARD` has a last field `KCF_*` (`KCF_ALWAYS` the card offers it, `KCF_AGAIN` it went without one). Allow once and Always in the window send
+  `W_SHOW KS_CARD`: the keeper opens the card once more on top (a new window; the half second starts again), and the click there counts. Reject is `W_DROP`
+  (a no needs no click on the card). Enter in an empty input does the same as Allow once.
+- **`W_DELETE`** (for `/undo`): takes a file of the open app's project away, checked as `W_WRITE` (`proj_file()`). In the project DeviOS it is refused: those
+files go
+  back with their change. Overwriting a file was possible before, so it opens nothing new.
 
 - An own core is confirmed by "Keep it", not after 60 s and not at a clean restart. Without an answer nobody is restarted by force: the next start is DeviOS's
 core.

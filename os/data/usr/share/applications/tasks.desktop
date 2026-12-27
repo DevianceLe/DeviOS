@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Task Manager
+Comment=What runs, how hard the computer works, and a way to end a program that hangs
+Exec=/usr/bin/dv-tasks
+Icon=tasks
+Categories=System;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

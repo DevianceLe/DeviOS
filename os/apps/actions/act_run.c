@@ -318,9 +318,16 @@ static void child(const struct card *c, int out)
 /* ------------------------------------------------------------ in DeviBuilder */
 static void running_file(char *f, size_t cap) { ksnprintf(f, cap, "%s/running", act_dir); }
 
+int own_conf_snap(void) __attribute__((weak));               /* apps/keeper/own_conf.c, in the keeper: the settings before DeviBuilder's first change */
+
 int run_start(struct card *c)
 {
     char f[300];
+    /* what can write settings files: the settings as they are now are kept once, so that "Undo all DeviBuilder changes to DeviOS" can put them back */
+    if (own_conf_snap && c->p.kind != K_START && c->p.kind != K_CLEAN) {
+        int e = own_conf_snap();
+        if (e) klog(KLOG_WARN, "dv-builder: the settings could not be kept before an action (%d)", e);
+    }
     ksnprintf(f, sizeof f, "%s/copies", act_dir);
     vfs_mkdir_p(f, 0700);
     ksnprintf(c->file, sizeof c->file, "%s/output-%d-%d", act_dir, dv_getpid(), c->id);
@@ -390,6 +397,7 @@ void run_tick(struct card *c)
     dv_unlink(c->file);
     running_file(f, sizeof f);
     dv_unlink(f);
+    c->t1 = clock_ms();
     c->code = r < 0 ? 0 : st & 127 ? 128 + (st & 127) : st >> 8 & 255;
     c->state = c->stop_ms && c->code ? ACT_STOPPED : c->code ? ACT_FAILED : ACT_DONE;
     if (c->state == ACT_DONE && r < 0) c->lost = 1;

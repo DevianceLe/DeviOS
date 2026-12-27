@@ -22,6 +22,8 @@
 #include "io.h"
 #include "font.h"
 #include "bootinfo.h"
+#include "fbinfo.h"       /* image-root: a picture above 4 GiB */
+#include "mem.h"          /* mem_fb_high */
 #include "debug.h"
 #include "handover.h"     /* a core swap keeps the screen */
 #include "module.h"
@@ -79,12 +81,14 @@ void vga_init(void)
 {
     const volatile struct bootinfo *bi = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
     if (bi->magic == BOOTINFO_MAGIC && (bi->flags & BI_VBE)) {
-        FB = (uint32_t *)(uintptr_t)bi->lfb;
+        const struct fb_info *hi = mem_fb_high() ? fb_info() : 0;          /* image-root: the real picture above 4 GiB, mapped by mem.c */
+        FB = hi ? (uint32_t *)(uintptr_t)hi->base : (uint32_t *)(uintptr_t)bi->lfb;
         vga_w = bi->width > VGA_MAX_W ? VGA_MAX_W : bi->width;
         vga_h = bi->height > VGA_MAX_H ? VGA_MAX_H : bi->height;
-        fb_stride = bi->pitch / 4;
-        klog(KLOG_INFO, "vga: VBE mode 0x%08x %dx%d pitch %u lfb 0x%08x (set by stage 2)", bi->mode, vga_w, vga_h,
-             (unsigned)bi->pitch, (unsigned)bi->lfb);
+        fb_stride = (int)((hi ? hi->pitch : bi->pitch) / 4);
+        klog(KLOG_INFO, "vga: VBE mode 0x%08x %dx%d pitch %u lfb 0x%llx (set by stage 2%s)", bi->mode, vga_w, vga_h,
+             (unsigned)(hi ? hi->pitch : bi->pitch), (unsigned long long)(uintptr_t)FB, hi ? ", above 4 GiB" :
+             (bi->flags & BI_FB64) ? ", a stand-in: the picture above 4 GiB could not be mapped" : "");
         return;
     }
     FB = (uint32_t *)(uintptr_t)find_lfb();

@@ -3304,6 +3304,11 @@ static void offer_restart(int again)
     if (!again) idle_noted = 0;
     klog(KLOG_NOTICE, "update: restart offered%s for %s", again ? " again" : "", st.restart_build);
     upr(UPR_DONE, 0, 1, st.restart_build);  /* the update toast, not a new one each time */
+#ifdef UPD_RING3
+    /* auto-update: no Software window after an update.  The restart by itself waits for its quiet time as before (sw_hold.c);
+     * a restart that only asks (Settings: "Restart by itself" off) still opens it, as that is the asking */
+    if (sw_apps_now() && sw_restart_auto()) { klog(KLOG_INFO, "update: the restart into %s waits quietly", st.restart_build); return; }
+#endif
     ktimer_start(1, offer_open, 0);
 }
 
@@ -3386,7 +3391,7 @@ static void history_update(struct uctx *c, const char *from, int from_n, uint64_
     }
     int fresh = sw_hist_add(h);
     sw_offer_drop();
-    if (fresh && automatic && !h->restart) {
+    if (fresh && automatic && !h->restart && !sw_apps_now()) {     /* auto-update: quiet; Software has the notes when it is opened */
         char t[64], x[24];
         if (c->m.number > 0) ksnprintf(t, sizeof t, "Updated to Build %s", build_num(x, sizeof x, c->m.number, c->m.point));
         else ksnprintf(t, sizeof t, "Updated to build %s", c->m.build);
@@ -3866,11 +3871,27 @@ static void desktop_turn(void)
 {
     static uint64_t next;
     uint64_t now = clock_ms();
-    struct sw_openapp o[4];
+    struct sw_openapp o[16];
     if (st.restart != 2 || st.core_pending || busy || restarting || now < next ||
         now - last_input_ms < (uint64_t)knob("update.desktop_s", 20) * 1000) return;
     next = now + 5000;
-    if (sw_open_apps(o, 4) > 0) return;
+    int no = sw_open_apps(o, 16);
+    if (no > 0 && sw_apps_now() && now - last_input_ms >= (uint64_t)knob("update.restart_idle_s", 120) * 1000) {
+        /* auto-update: nobody is at the computer: the programs with windows close (the session's normal quit), the new desktop
+         * program takes over, and they open again.  Not while one of them has work that is not saved */
+        int i;
+        for (i = 0; i < no && !sw_app_unsaved(o[i].id); i++) ;
+        if (i < no) { next = now + 30000; return; }
+        next = now + 60000;
+        klog(KLOG_NOTICE, "update: nobody is at the computer: %d program%s close for the new desktop program and open again", no,
+             no == 1 ? "" : "s");
+        for (i = 0; i < no; i++) sw_app_quit(o[i].id);
+        finish_waiting(30);
+        for (i = 0; i < no; i++) sw_app_launch(o[i].id);
+        klog(KLOG_NOTICE, "update: restarted %d program%s and the desktop program (0 waited for unsaved work)", no, no == 1 ? "" : "s");
+        return;
+    }
+    if (no > 0) return;
     next = now + 60000;
     klog(KLOG_NOTICE, "update: no window is open and nobody is at the computer: the new desktop program takes over");
     finish_waiting(1);
@@ -3976,6 +3997,7 @@ static void auto_task(void *arg)
 #endif
 #ifdef UPD_RING3
         if (!busy && pkg_queue_run()) continue;      /* what Software asked for, one after the other */
+        if (!busy) sw_apps_tick();                   /* auto-update: programs that waited for their work to be saved */
         desktop_turn();
 #endif
         uint64_t now = clock_ms(), quiet = last_input_ms > applied_ms ? last_input_ms : applied_ms;

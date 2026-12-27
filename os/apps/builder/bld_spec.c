@@ -32,6 +32,9 @@ static const char lookups[] =
 #define STR(n, d) "\"" n "\":{\"type\":\"string\",\"description\":\"" d "\"}"
 #define FN1(n, d, props, req) "{\"type\":\"function\",\"function\":{\"name\":\"" n "\",\"description\":\"" d "\",\"parameters\":{\"type\":\"object\",\"properties\":{" props "},\"required\":[" req "]}}}"
 #define INT(n, d) "\"" n "\":{\"type\":\"integer\",\"description\":\"" d "\"}"
+#define TODO_FN FN1("todo_write", "Keeps the to-do list the owner sees at the side. Give the whole list each time. For work of three steps or more: write it first, " \
+        "mark one in_progress, and completed as soon as it is done.", "\"todos\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" \
+        STR("content", "one step, like Draw the minutes bigger") ",\"status\":{\"type\":\"string\",\"enum\":[\"pending\",\"in_progress\",\"completed\"]}},\"required\":[\"content\",\"status\"]}}", "\"todos\"")
 #define READ_FN(like) FN1("read_source", "Reads a file of the open project. Of a long one it gives the functions with their lines first: then read a part of it.", \
         STR("file", like) "," INT("from", "the first line, for a part of it") "," INT("lines", "how many lines of it, 200 if left out"), "\"file\"")
 
@@ -57,7 +60,8 @@ static const char apps[] =
     FN1("kit_lookup", "Finds functions, types and constants of app.h by a word in their name, or gives a whole example app by its name.", STR("word", "like list or UI_C; an example: weather, calculator, notes, paint, snake, counter"), "\"word\"") ","
     FN("add_to_start", "Puts the open project's app into the Start menu. The owner is asked first.", "") "},"
     FN("ask_internet", "Asks the owner to let the open project's app use the internet. For an app that needs data from there: right after new_project.", "") "},"
-    FN("remove_from_start", "Takes an app that was made here out of the Start menu. The owner is asked first.", STR("name", "the project's name; left out: the open one")) "}";
+    FN("remove_from_start", "Takes an app that was made here out of the Start menu. The owner is asked first.", STR("name", "the project's name; left out: the open one")) "},"
+    TODO_FN;
 
 /* ------------------------------------------------------------ in the project DeviOS (bld_files.c, bld_osbuild.c, bld_changes.c) */
 static const char devios[] =
@@ -78,7 +82,8 @@ static const char devios[] =
         STR("what", "one or two plain sentences: what is different then, and what could go wrong"), "\"what\"") ","
     FN("what_changed", "Shows line by line what a change has changed in the source so far.", INT("change", "its number, 0: all of them; left out: the open one")) "},"
     FN1("take_back", "Takes a change out of DeviOS again. The owner is asked first.", INT("change", "its number"), "\"change\"") ","
-    FN1("bring_over", "After an update of DeviOS: brings a change over to the new source.", INT("change", "its number; 0: all that are behind"), "\"change\"");
+    FN1("bring_over", "After an update of DeviOS: brings a change over to the new source.", INT("change", "its number; 0: all that are behind"), "\"change\"") ","
+    TODO_FN;
 
 /* ------------------------------------------------------------ the administrative actions: known to the keeper only, asked for once */
 static struct sb acts;                                       /* entries like those above, with commas between them */
@@ -118,6 +123,8 @@ static void piece(struct sb *s, const char *t)
     }
 }
 
+const char *spec_acts(void) { return acts.n ? acts.p : ""; }
+
 int act_known(const char *name)
 {
     char k[80];
@@ -145,6 +152,7 @@ static const char *without(const struct sb *all)        /* the list, but for tho
 
 const char *tools_spec(void)
 {
+    if (win_chat) return chat_tools();
     int os = proj_os();
     struct sb *s = &list[os];
     if (s->n) return calls_barred() ? without(s) : s->p;

@@ -43,6 +43,9 @@ blk_dev *blk_find(const char *name)
 }
 
 static blk_dev *whole(blk_dev *d) { return d->parent ? d->parent : d; }
+static void ntfs_rw_forget(const blk_dev *d);         /* rule 6 of the write gate (blk_allow_write) */
+static const char *storage_never(blk_dev *w);         /* rule 7 */
+static int storage_listed(const blk_dev *w);
 
 /* the drive we started from is shared with others (bootarea.h), and d is not one of our two partitions on it: never
  * written, whatever the gate says.  The one place that decides this; the drive as a whole is foreign too. */
@@ -197,6 +200,7 @@ static void drop_partitions(blk_dev *disk)
             char path[32];
             ksnprintf(path, sizeof path, "/dev/%s", devs[i]->name);
             if (vfs_up) vfs_synth_remove(path);
+            ntfs_rw_forget(devs[i]);
             kmfree(devs[i]);
             for (int j = i; j < ndev - 1; j++) devs[j] = devs[j + 1];
             ndev--;
@@ -366,7 +370,10 @@ static void disks_text(struct ptext *t)
     ptext_printf(t, "trouble %u %d\n", trouble, flt.mode);
 }
 
-/* "probe NAME": what is on it;  "fault NAME reset|lose|off N MIN": the update check's test fault */
+/* "probe NAME": what is on it;  "fault NAME reset|lose|off N MIN": the update check's test fault;
+ * "info NAME" (storage, user/sys/storage.c), one line split by tabs, to the reader only (the serial number never goes to the log):
+ *   disk  BUS MODEL SERIAL SECTORS yes|can|<why never>     yes: a storage drive, open to the write gate's rule 7; can: it may become one
+ *   part  DISK NUMBER START SECTORS GPT-TYPE|- MBR-TYPE    GPT-TYPE: the 16 bytes as they lie on the drive, in hex */
 static int disks_cmd(struct ptext *t, char *line)
 {
     char *w[5], info[160];
@@ -377,6 +384,20 @@ static int disks_cmd(struct ptext *t, char *line)
     if (!strcmp(w[0], "probe")) {
         rc = vfs_probe_describe(d, info, sizeof info);
         if (!rc) ptext_printf(t, "%s\n", info);
+    } else if (!strcmp(w[0], "info")) {
+        if (d->parent) {
+            char g[40] = "-";
+            static const uint8_t none[16];
+            if (memcmp(d->gpt_type, none, 16))
+                for (int i = 0; i < 16; i++) ksnprintf(g + 2 * i, 3, "%02x", d->gpt_type[i]);
+            ptext_printf(t, "part\t%s\t%d\t%llu\t%llu\t%s\t%02x\n", d->parent->name, d->part_no, (unsigned long long)d->start_lba,
+                         (unsigned long long)d->sectors, g, d->mbr_type);
+        } else {
+            const char *no = storage_never(d);
+            ptext_printf(t, "disk\t%s\t%s\t%s\t%llu\t%s\n", bus_name(d->bus), d->model, d->serial, (unsigned long long)d->sectors,
+                         no ? no : storage_listed(d) ? "yes" : "can");
+        }
+        rc = 0;
     } else if (!strcmp(w[0], "fault")) {
         if (!faults_allowed(d)) return -EPERM;
         flt.d = whole(d);
@@ -400,13 +421,145 @@ int blk_read(blk_dev *d, uint64_t lba, uint32_t count, void *buf)
     return io_rc(d, d->ops->read(w, lba + d->start_lba, count, buf), "a read failed");
 }
 
+/* RULE 6 OF THE WRITE GATE (ntfs): ONE NTFS partition, never its whole disk, opened for ntfs.ko while it has
+ * the volume mounted for changes.  blk_allow_write(part, "ntfs") opens it only when
+ *   - it is a partition (an NTFS volume without a partition table stays read only), on a disk that is not the one
+ *     DeviOS started from (rule 2's disks never get here) and not one shared with it (foreign());
+ *   - it is not an EFI system partition (GPT type, or MBR type 0xEF);
+ *   - it holds an NTFS volume whose serial number the owner allowed in Settings ("allow <16 hex digits>" in
+ *     /etc/devios/ntfs-write): the switch is checked here too, not only in the add-on.
+ * The add-on adds its own blocks before it asks (a volume with a top-level cachyos folder; dirty, hibernated, an
+ * unclean log) and closes the partition again with blk_allow_write(part, "ntfs-off") when it unmounts.  Only that
+ * partition is open: its disk and the disk's other partitions stay as they were (no BLK_WRITABLE is set). */
+#define NTFS_RW_MAX 8
+static blk_dev *ntfs_rw[NTFS_RW_MAX];
+
+static int ntfs_rw_open(const blk_dev *d)
+{
+    for (int i = 0; i < NTFS_RW_MAX; i++) if (ntfs_rw[i] && ntfs_rw[i] == d) return 1;
+    return 0;
+}
+
+static void ntfs_rw_forget(const blk_dev *d)
+{
+    for (int i = 0; i < NTFS_RW_MAX; i++) if (ntfs_rw[i] == d) ntfs_rw[i] = 0;
+}
+
+static const uint8_t esp_type[16] = { 0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B };
+
+/* rule 6's checks: 0, or -EPERM */
+static int ntfs_rw_ok(blk_dev *d)
+{
+    if (!d->parent || !memcmp(d->gpt_type, esp_type, 16) || d->mbr_type == 0xEF) return -EPERM;
+    uint8_t *s = kmalloc(512);
+    if (!s) return -ENOMEM;
+    int rc = blk_read(d, 0, 1, s);
+    if (!rc && (memcmp(s + 3, "NTFS    ", 8) || get_le16(s + 510) != 0xAA55)) rc = -EPERM;
+    char want[20];
+    ksnprintf(want, sizeof want, "%016llx", (unsigned long long)get_le64(s + 72));
+    kmfree(s);
+    if (rc) return rc;
+    char *b = 0;
+    size_t n = 0;
+    if (vfs_read_all("/etc/devios/ntfs-write", (void **)&b, &n, 16384) < 0 || !b) return -EPERM;
+    rc = -EPERM;
+    for (char *l = b; l && *l && rc;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        if (!strncmp(l, "allow", 5)) {
+            char *v = l + 5;
+            while (*v == ' ' || *v == '\t') v++;
+            int i = 0;
+            for (; i < 16 && v[i]; i++) if ((v[i] >= 'A' && v[i] <= 'F' ? v[i] + 32 : v[i]) != want[i]) break;
+            if (i == 16 && (!v[16] || v[16] == ' ' || v[16] == '\t' || v[16] == '\r')) rc = 0;
+        }
+        l = e ? e + 1 : 0;
+    }
+    kmfree(b);
+    return rc;
+}
+
+/* RULE 7 OF THE WRITE GATE (storage): a whole internal data drive that the owner gave to DeviOS for storage
+ * (Settings > Storage "Use this drive for storage", or `storage make` / `storage keep` in a terminal), which writes the
+ * line "drive MODEL|SERIAL" to /etc/devios/storage.conf.  blk_allow_write opens such a drive, as a whole, for any caller
+ * but the installer and ntfs.ko (those have their own rules), only when
+ *   - it is a SATA (AHCI) or NVMe drive, not removable, not read only, with a serial number, and its model and serial
+ *     number stand on such a line (a drive put into the same place later is another one);
+ *   - it is not the drive DeviOS started from (BLK_BOOT, shared or not) and the running root is not on it;
+ *   - none of its partitions is an EFI system partition or Windows' recovery partition (GPT types; MBR 0xEF, 0x27),
+ *     and no MBR partition on it is marked active: a drive that starts a computer, Windows' above all, never opens;
+ *     nor one that DeviOS is installed on (a boot area, or the installer's partition 1 at 32 MiB), started from or not.
+ * Windows' C: itself is found in ring 3 (user/sys/storage.c looks for its folders), and the add-on's NTFS switch
+ * (rule 6) still decides about every NTFS volume's files.  The serial number never goes to the log. */
+static const uint8_t area_type[16] = AREA_TYPE_GUID;
+static const uint8_t winre_type[16] = { 0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC };
+
+/* why the whole drive w can never be a storage drive; 0 when it can */
+static const char *storage_never(blk_dev *w)
+{
+    if (w->parent) return "a partition, not a drive";
+    if (w->bus != BLK_BUS_AHCI && w->bus != BLK_BUS_NVME) return "not an internal drive";
+    if (w->flags & BLK_REMOVABLE) return "a removable drive";
+    if ((w->flags & BLK_READONLY) || !w->ops || !w->ops->write) return "it cannot be written";
+    if ((w->flags & BLK_BOOT) || foreign(w)) return "DeviOS starts from it";
+    if (!w->serial[0]) return "it reports no serial number";
+    const char *why = 0;
+    struct vfs_mountinfo *m = kmalloc(sizeof *m * 16);
+    int n = m ? vfs_mounts(m, 16) : 0;
+    for (int i = 0; i < n && i < 16 && !why; i++) {
+        blk_dev *r = strcmp(m[i].target, "/") ? 0 : blk_find(m[i].source);
+        if (r && whole(r) == w) why = "the running system is on it";
+    }
+    kmfree(m);
+    for (int i = 0; i < ndev && !why; i++) {
+        blk_dev *p = devs[i];
+        if (p->parent != w) continue;
+        if (!memcmp(p->gpt_type, esp_type, 16) || p->mbr_type == 0xEF) why = "it has an EFI system partition (a computer starts from it)";
+        else if (!memcmp(p->gpt_type, winre_type, 16) || p->mbr_type == 0x27) why = "it has Windows' recovery partition";
+        else if (!memcmp(p->gpt_type, area_type, 16) || p->mbr_type == AREA_TYPE_MBR || (p->part_no == 1 && p->mbr_type == 0x83 && p->start_lba == 65536))
+            why = "DeviOS is installed on it";      /* its boot area (bootarea.h), or an installer's drive of before (partition 1 at 32 MiB) */
+    }
+    uint8_t *s = why ? 0 : kmalloc(512);
+    if (s && !blk_read(w, 0, 1, s) && get_le16(s + 510) == 0xAA55)
+        for (int i = 0; i < 4 && !why; i++)
+            if (s[446 + 16 * i] == 0x80 && s[446 + 16 * i + 4] != 0xEE) why = "a partition on it is marked to start a computer";
+    kmfree(s);
+    return why;
+}
+
+/* its "drive MODEL|SERIAL" line stands in /etc/devios/storage.conf */
+static int storage_listed(const blk_dev *w)
+{
+    char *b = 0, want[72];
+    size_t n = 0;
+    if (!w->serial[0] || vfs_read_all("/etc/devios/storage.conf", (void **)&b, &n, 65536) < 0 || !b) return 0;
+    ksnprintf(want, sizeof want, "%s|%s", w->model, w->serial);
+    int yes = 0;
+    for (char *l = b; l && *l && !yes;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        if (!strncmp(l, "drive", 5) && (l[5] == ' ' || l[5] == '\t')) {
+            char *v = l + 6;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t k = strlen(v);
+            while (k && (v[k - 1] == ' ' || v[k - 1] == '\t' || v[k - 1] == '\r')) v[--k] = 0;
+            yes = k && !strcmp(v, want);
+        }
+        l = e ? e + 1 : 0;
+    }
+    kmfree(b);
+    return yes;
+}
+
 static int refusals;
 DV_INUSE_OK(blk_write, "on a drive shared with others only our own partitions; elsewhere nothing changes");
 int blk_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf)
 {
     if (!d || !d->ops) return -ENODEV;
     blk_dev *w = whole(d);
-    if (!(w->flags & BLK_WRITABLE) || !d->ops->write || (w->flags & BLK_READONLY) || foreign(d)) {
+    if (!((w->flags & BLK_WRITABLE) || ntfs_rw_open(d)) || !d->ops->write || (w->flags & BLK_READONLY) || foreign(d)) {
         if (refusals++ < 32)
             klog(KLOG_WARN, "blk: write refused on %s (not write-enabled)", d->name);
         return -EROFS;
@@ -420,7 +573,7 @@ int blk_flush(blk_dev *d)
 {
     if (!d) return -ENODEV;
     blk_dev *w = whole(d);
-    if (!(w->flags & BLK_WRITABLE) || !w->ops->flush) return 0;
+    if (!((w->flags & BLK_WRITABLE) || ntfs_rw_open(d)) || !w->ops->flush) return 0;
     return io_rc(d, w->ops->flush(w), "a cache flush failed");
 }
 
@@ -507,6 +660,7 @@ int blk_allow_write(blk_dev *d, const char *who)
     const char *why = 0;
     struct vfs_stat st;
     boot_info();
+    if (who && !strcmp(who, "ntfs-off")) { ntfs_rw_forget(d); return 0; }      /* 6: ntfs.ko unmounted it */
     if ((w->flags & BLK_WRITABLE) && !foreign(d)) return 0;
     if ((w->flags & BLK_READONLY) || !w->ops->write || foreign(d)) why = 0;
     else if (w->flags & BLK_BOOT) {
@@ -518,11 +672,23 @@ int blk_allow_write(blk_dev *d, const char *who)
         if ((vfs_stat("/etc/devios/autoinstall", &st) == 0 || vfs_stat(OLD_ETC_DIR "/autoinstall", &st) == 0) &&
             blk_install_target(&t) == 0 && t == w)
             why = "install";
+    } else if (who && !strcmp(who, "ntfs")) {
+        /* 6: one NTFS partition the owner allowed (above), not its disk */
+        if (ntfs_rw_ok(d) == 0) {
+            int slot = -1;
+            for (int i = 0; i < NTFS_RW_MAX && slot < 0; i++) if (!ntfs_rw[i] || ntfs_rw[i] == d) slot = i;
+            if (slot >= 0) {
+                ntfs_rw[slot] = d;
+                klog(KLOG_NOTICE, "blk: writes enabled on %s by ntfs (this partition only)", d->name);
+                return 0;
+            }
+        }
     } else if (w->flags & BLK_REMOVABLE) why = who ? who : "removable";      /* 3 */
     else if (scratch_named(w->name) && !strncmp(w->model, "QEMU", 4)) why = "scratch";   /* 4 */
     else if (who && !strcmp(who, "selfbuild") && selfbuild_fwcfg() && !strncmp(w->model, "QEMU", 4) &&
              !w->parent)
         why = "selfbuild";      /* 5: the self-build's OUT disk, QEMU's fw_cfg only */
+    else if (!storage_never(w) && storage_listed(w)) why = "storage";      /* 7: a data drive given to DeviOS (above) */
     if (!why) {
         klog(KLOG_WARN, "blk: write refused on %s (%s)", d->name, who ? who : "?");
         return -EPERM;

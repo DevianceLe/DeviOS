@@ -1,0 +1,14 @@
+# pkg/app-solitaire.pkg -- a package of DeviOS (docs/packages.md): Solitaire, Klondike patience made easy to see and to
+# play: big cards with big plain suit symbols, one click moves a card where it can go, Undo, New game.
+name     = app-solitaire
+kind     = app
+summary  = Solitaire: the classic card game with big cards; one click moves a card
+section  = Apps
+required = 0
+default  = 1
+depends  = core sys-linux
+app      = solitaire
+files    = /usr/bin/dv-solitaire=build/apps/dv-solitaire \
+           /usr/share/applications/solitaire.desktop=data/usr/share/applications/solitaire.desktop \
+           /usr/share/icons/hicolor/48x48/apps/solitaire.png=data/usr/share/icons/hicolor/48x48/apps/solitaire.png \
+           /usr/share/icons/hicolor/128x128/apps/solitaire.png=data/usr/share/icons/hicolor/128x128/apps/solitaire.png

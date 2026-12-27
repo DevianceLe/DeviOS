@@ -47,9 +47,9 @@
  *   chat_net.c    keeper, as it is.  Window: net_start, net_stop, net_run, net_fd with the same arguments on W_MODEL and W_DROP
  *   chat_talk.c   window, state files too; conf_load: keeper.     chat_view.c, chat_util.c   window
  *   Ctrl+C, X, V  window: the toolkit's own clipboard works behind the fence (what others copied: only after Ctrl+V)
- *   chat_clip.c   only dv-chat, as today.   dv-actions.c   the actions' test program, as today
+ *   dv-actions.c  the actions' test program, as today
  *   apps/actions  keeper, all of it.   Sounds: none today, dvsnd is open to the window.   Dictation: none today; no microphone in the fence
- *   Chat (dv-chat) keeps apps/chat as it is: what the window needs instead of chat_net.c is a file of apps/builder.
+ *   Chat (dv-chat) is gone; what the window needs instead of chat_net.c is a file of apps/builder.
  *
  * HOW A REQUEST GOES: the window gives each a number (kp_ask), always higher than the last.  The keeper answers with that number: any
  *   K_TEXT, K_LINE, K_PIC, K_ATTACH, K_PROJECTS, K_CARD, K_DATA, K_PARTS, K_CHANGES, and always one K_END, the last one.  -ENOSYS: this keeper
@@ -86,6 +86,8 @@
  *               the model mends them (W_READ, W_WRITE), then 4 to 7 as for any change.  KK_BUILD refuses a file with marks
  *   the switch  "DeviBuilder may change the parts that protect this computer": Settings starts `dv-builder --protect`, the keeper's window asks.  The
  *               window only hears of it: KH_PROTECT, K_NEWS.  There is no message that turns it on, and there must never be one
+ *   unfenced    "Run DeviBuilder outside the fence" (off by default): the same kind of switch, OWN_UNFENCED.  `dv-builder --fence` and W_SHOW KS_FENCE open
+ *               the keeper's card; only a click there writes it.  On: the window's next start skips dv_fence(DVF_ENTER).  K_NEWS 6 on, 7 off; KH_UNFENCED
  *
  * FULL MODE (docs/keeper.md): the owner has clicked once in the keeper's window that nothing asks them any more.  What is marked C and c above goes on at
  *   once then: K_CARD 2 comes without a K_CARD 1, "Keep it?" is not asked, a trial that runs is kept by itself.  W_FULL 1 only opens that window, as
@@ -119,6 +121,7 @@
 #define KP_WHICH    KP_DIR "/which"
 #define KP_VERSIONS KP_DIR "/versions"
 #define KP_TALKS    "/var/lib/devios/session/devibuilder"
+#define KP_CHAT_DIR ".local/share/devios/helpchat"         /* the Help chat's talk, below the account's own home: it stays hers */
 #define KP_ORIGINAL "/usr/lib/devibuilder/dv-builder"
 #define KP_DEVIOS   "devios"             /* the project's id, below /home/user/Projects */
 #define KP_FD_IN    0
@@ -174,7 +177,8 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     R(W_BACK,    37,       64)  /* C  devios: u change, 0 all -> K_TEXT as W_BRING, K_LINE, K_CARD */ \
     R(W_BRING,   38,       64)  /* devios: u change, 0 all that are behind -> K_TEXT "FILE same|merged|clash" lines; more: how many clash */ \
     R(W_SEARCH,  39,  1 * KP_KB)  /* the open project: u KG_*, t word, t below this folder ("" all), u lines at most -> K_TEXT "FILE:LINE: text" */ \
-    R(W_FULL,    40,       64)  /* u 0 turn Full mode off, 1 show the keeper's window for it */
+    R(W_FULL,    40,       64)  /* u 0 turn Full mode off, 1 show the keeper's window for it */ \
+    R(W_DELETE,  41,  1 * KP_KB)  /* t file of the open app's project: it is taken away (/undo of a file the model made); not in the project DeviOS */
 /* Keeper to window; id 0: not an answer */
 #define KP_FROM_KEEPER(X, R) \
     X(K_HELLO,   64,  8 * KP_KB)  /* u KP_CONTRACT, u KP_OLDEST, u KH_*, u its version, t DeviOS's release, t the model's name or "", t say */ \
@@ -191,19 +195,20 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     X(K_PIC,     83,  6 * KP_MB)  /* t name (the file's, of the line "shot PATH WxH" before it), t PNG: a picture of a look, checked and packed anew */ \
     X(K_ATTACH,  84, 12 * KP_MB)  /* u 1 text 2 PNG 3 JPEG, u screen (struct att), t name, t about, t the bytes, t the front window's title or "" */ \
     X(K_PROJECTS,85, 64 * KP_KB)  /* u n, n times: t id, t name, u python, u build, u in Start, u internet */ \
-    X(K_CARD,    86,  1 * KP_KB)  /* u 1 waits for the click, 2 the owner said yes and it runs, t title */ \
+    X(K_CARD,    86,  1 * KP_KB)  /* u 1 waits for the click, 2 the owner said yes and it runs, t title, u KCF_* */ \
     X(K_DATA,    87,  4 * KP_MB)  /* t */ \
     X(K_PARTS,   88, 64 * KP_KB)  /* u n, n times: t PATH ("core"), t plain words ("the taskbar and Start"), u OWN_PROGRAM.., u OWN_F_*, u KB_* */ \
     X(K_CHANGES, 89, 64 * KP_KB)  /* u the open one, u n, n times: u change, t name, u OWN_MADE.., u its parts' kinds (bits 1 << OWN_*), u their OWN_F_*, u DeviOS build */ \
     X(K_STATE,   90,  1 * KP_KB)  /* u change, u OWN_*, t a sentence for the owner */
 #define KP_ENUM(n, v, m) n = v,
 enum { KP_FROM_WINDOW(KP_ENUM, KP_ENUM) KP_FROM_KEEPER(KP_ENUM, KP_ENUM) };
-enum { KH_CHANGED = 1, KH_TRIAL = 2, KH_NEWER = 4, KH_BEHIND = 8, KH_PROTECT = 16, KH_FULL = 32 };     /* .., .., .., changes wait for W_BRING, the switch is on, Full mode is on */
+enum { KH_CHANGED = 1, KH_TRIAL = 2, KH_NEWER = 4, KH_BEHIND = 8, KH_PROTECT = 16, KH_FULL = 32, KH_UNFENCED = 64 };     /* .., .., .., changes wait for W_BRING, the switch is on, Full mode is on, the window runs outside the fence */
 enum { KM_PROPS = 1, KM_MODELS, KM_CHAT };
 enum { KK_BUILD = 1, KK_LOOK, KK_RUN, KK_LOOKUP, KK_BACK, KK_TRY, KK_GUIDE };      /* KK_GUIDE: K_TEXT, the word "" how apps are written, "devios" the guide to DeviOS's source */
 enum { KC_ADD = 1, KC_REMOVE, KC_NET };
 enum { KF_COMPUTER = 1, KF_LOG, KF_NUMBERS, KF_PROGRAMS, KF_DISKS, KF_FILE, KF_FOLDER, KF_PACKAGES, KF_FIND, KF_LARGEST };
-enum { KS_HISTORY = 1, KS_VERSIONS, KS_CHANGES };
+enum { KS_HISTORY = 1, KS_VERSIONS, KS_CHANGES, KS_FENCE, KS_CARD };     /* KS_FENCE: the card for "Run DeviBuilder outside the fence"; it only opens it.  KS_CARD: the card that waits, once more on top */
+enum { KCF_ALWAYS = 1, KCF_AGAIN = 2 };         /* K_CARD: the card offers "Always"; it went without a card, "Always" was clicked on the same one before */
 enum { KG_TEXT = 1, KG_NAME, KG_DEFINED, KG_USED, KG_DIFF };  /* W_SEARCH: in the text, in file names, where it is defined, who uses it; devios: what a change did, the word is its number, "0" all */
 enum { KB_NOT, KB_SAME, KB_NEW, KB_FAILED };                 /* K_PARTS: not built yet, byte for byte DeviOS's, another one, it does not build */
 

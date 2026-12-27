@@ -62,9 +62,11 @@ static void file_is_there(const char *file)                  /* it may be new: t
 static void write_ended(struct answer *a)
 {
     struct msg *m = talk_tool();
+    undo_after(!a->rc);
     if (!m) return;
     if (a->rc) tool_no(m, a->rc == -EPERM ? a->why : "", a->why[0] ? a->why : "The file could not be written.");
     if (a->rc && a->rc != -EPERM) set_text(m, "Did not write %.60s", a->name);
+    if (a->rc) m->lk->add = m->lk->del = 0;
     if (!a->rc) {
         int l = lines_of(a->keep.p, a->keep.n);
         sb_fmt(&m->lk->res, "Written, %d lines.", l);
@@ -99,7 +101,12 @@ static void write_was(struct answer *a)                      /* what stands ther
         talk_tool_done();
     } else {
         struct answer *q = ask_write(a->name, &text, write_ended);
-        if (q) { q->keep = text; return; }
+        if (q) {
+            steps_count(m->lk, a->rc ? "" : TEXT(a, 0), a->rc ? 0 : a->text[0].n, text.p, text.n);
+            undo_before(a->name, a->rc ? 0 : TEXT(a, 0), a->rc ? 0 : a->text[0].n, !a->rc, text.p, text.n);
+            q->keep = text;
+            return;
+        }
         tool_no(m, "Not written", busy);
         talk_tool_done();
     }
@@ -129,6 +136,7 @@ int tool_write(struct msg *m)
 static void edit_ended(struct answer *a)
 {
     struct msg *m = talk_tool();
+    undo_after(!a->rc);
     if (!m) return;
     if (a->rc) {
         tool_no(m, "", a->why[0] ? a->why : "The file could not be written.");
@@ -136,9 +144,13 @@ static void edit_ended(struct answer *a)
     } else {
         struct sb was = { 0 }, is = { 0 };
         sb_fmt(&m->lk->res, "Changed, in line %ld.", a->n);
-        set_text(m, "Changed %.60s, line %ld", a->name, a->n);
         arg_text(m->lk, "old", &was);
         arg_text(m->lk, "new", &is);
+        steps_count(m->lk, was.p, was.n, is.p, is.n);
+        int nl = 1;                                          /* the lines it stands in now: the path and where, on the step itself */
+        for (int i = 0; i + 1 < is.n; i++) nl += is.p[i] == '\n';
+        if (nl > 1) set_text(m, "Changed %.60s, lines %ld to %ld", a->name, a->n, a->n + nl - 1);
+        else set_text(m, "Changed %.60s, line %ld", a->name, a->n);
         sb_fmt(&a->keep, "Before, in line %ld:\n\n%s\n\nNow:\n\n%s\n", a->n, was.p ? was.p : "", is.n ? is.p : "(nothing)");
         show(m->lk, a->name, a->keep.p, a->keep.n);
         sb_free(&was);
@@ -181,7 +193,7 @@ static void edit_was(struct answer *a)
         sb_put(&o, neu.p ? neu.p : "", neu.n);
         sb_put(&o, at + old.n, -1);
         struct answer *q = o.bad ? 0 : ask_write(a->name, &o, edit_ended);
-        if (q) q->n = line_at(t, at);
+        if (q) { q->n = line_at(t, at); undo_before(a->name, t, a->text[0].n, 1, o.p, o.n); }
         else sb_put(&why, busy, -1);
     }
     if (why.n) {

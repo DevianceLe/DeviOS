@@ -189,7 +189,7 @@ static void paint(void)
     char b[96];
     qs_frame(&g, H, "Volume");
     struct ui_rect all = g.clip;
-    gfx_gc_clip(&g, 0, HEAD, QS_W, view_h);
+    gfx_gc_clip_l(&g, 0, HEAD, QS_W, view_h);
     int first_app = 1;
     for (int i = 0; i < npt; i++) {
         const struct part *p = &pt[i];

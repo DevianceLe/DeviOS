@@ -548,6 +548,17 @@ extern const struct dvwl_interface dvwl_iface_wp_cursor_shape_manager_v1;
 #define WP_CURSOR_SHAPE_MANAGER_V1_GET_POINTER 1
 #define WP_CURSOR_SHAPE_MANAGER_V1_GET_TABLET_TOOL_V2 2
 
+/* wp_viewporter v1 (stable/viewporter; added by hand in the generated form) */
+extern const struct dvwl_interface dvwl_iface_wp_viewporter;
+#define WP_VIEWPORTER_DESTROY 0   /* destructor */
+#define WP_VIEWPORTER_GET_VIEWPORT 1
+
+/* wp_viewport v1 */
+extern const struct dvwl_interface dvwl_iface_wp_viewport;
+#define WP_VIEWPORT_DESTROY 0   /* destructor */
+#define WP_VIEWPORT_SET_SOURCE 1
+#define WP_VIEWPORT_SET_DESTINATION 2
+
 /* wp_cursor_shape_device_v1 v1 */
 extern const struct dvwl_interface dvwl_iface_wp_cursor_shape_device_v1;
 #define WP_CURSOR_SHAPE_DEVICE_V1_DESTROY 0   /* destructor */

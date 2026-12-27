@@ -981,6 +981,7 @@ static void r3_test(void *arg)
 
 int main(int argc, char **argv)
 {
+    ui_scale_draws = 0;                       /* the picture is painted pixel by pixel: the compositor enlarges it */
     if (ui_init(argc, argv, "camera")) return 1;
     int ai = 1;
     if (argc > 2 && !strcmp(argv[1], "--test")) { r3_test_s = (int)kstrtol(argv[2], 0, 10); ai = 3; }

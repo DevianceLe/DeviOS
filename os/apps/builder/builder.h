@@ -1,14 +1,20 @@
 /* builder.h -- DeviBuilder's window: which file does what.
  *
  * DeviBuilder is two programs (docs/keeper.md).  This one is the WINDOW: the talk, the projects at the left, what the model is told and which
- * tools it has.  It runs behind the fence and can do nothing to the computer by itself.  Everything that needs a right it asks of the other
+ * tools it has.  It runs behind the fence (unless the owner switched "Run DeviBuilder outside the fence" on, docs/keeper.md) and does nothing to the computer by itself.  Everything that needs a right it asks of the other
  * program, the KEEPER, with a message (apps/keeper/keeper.h): files of a project, building, starting, looking things up, the cards with Yes and No.
  * Nothing here waits: ask_keeper() sends the question and names the function that gets the answer later.
  *
  *   the window       dv-builder.c    the window itself, mouse and keys, the timer; hides and ends when the keeper says so
  *                    bld_looks.c     HOW IT LOOKS AND WHAT IT SAYS: the colours of the buttons, the greeting, the words in the empty window
  *                    bld_view.c      what stands above the input: the buttons, the chips, "waiting for your click"; the ideas of the empty window
- *                    bld_side.c      the panel at the left, and the row of buttons over the talk
+ *                    bld_side.c      the Terminal look's sidebar at the right (title, context, files, sessions), and the row of buttons over the talk
+ *                    bld_gui.c       the Window look's: the sidebar at the left (projects, sessions, Full mode, fence), the bar at the top (title,
+ *                                    model, Build|Plan), the panel at the right (context, to-do, changes with their diffs, files)
+ *                    bld_steps.c     how a call's one line looks: "-> Read main.c", "<- Changed main.c +3 -1"
+ *                    bld_cmds.c      the commands of "/" and Ctrl+P, the sessions, the models, help
+ *                    bld_undo.c      /undo and /redo: the last request and the files it wrote
+ *                    bld_todo.c      the model's to-do list (the tool todo_write), shown in the sidebar
  *                    bld_chview.c    the same two for the project DeviOS: the owner's changes and their states
  *   the keeper       bld_link.c      questions to the keeper and their answers
  *                    bld_model.c     the language model, through the keeper
@@ -59,6 +65,7 @@ struct answer {
     char why[500];                              /* a sentence for the owner */
     int card;                                   /* 0 no card, 1 it waits for the click, 2 the owner said yes */
     char title[100];                            /* the card's */
+    int card_flags;                             /* KCF_*: it offers "Always"; it went without a card ("Always" before) */
     /* the asker's own */
     long n;
     char name[200];
@@ -98,14 +105,15 @@ void attach_forget(void);
 int  attach_pic(struct att *a, const char *d, uint32_t n);       /* a PNG or JPEG: its data URL, and its pixels for the window */
 
 /* ------------------------------------------------------------ bld_looks.c */
-#define LOOKS_W 1060                            /* the window, the first time it is opened */
-#define LOOKS_H 760
+#define LOOKS_W 1200                            /* the window, the first time it is opened */
+#define LOOKS_H 800
 uint32_t looks_colour(int id);                  /* a button's own colour, 0: the desktop's */
 const char *looks_words(int which);             /* WD_* (apps/chat/chat.h) */
 struct idea { const char *t, *say; };
 extern const struct idea idea[];                /* the last one has no t */
 
 /* ------------------------------------------------------------ bld_view.c */
+int  attach_list(int i);                        /* chatprog.attach: the composer's attach buttons */
 int  tools_draw(int bottom);
 int  tools_press(int id, int arg);
 int  ideas(int y, int w, int draw);
@@ -118,6 +126,7 @@ int  ask_action(struct msg *m);                 /* the administrative actions (a
 void ask_change(struct answer *a, const char *title);               /* this answer has a card too (bld_changes.c) */
 void new_owner(void);                           /* "New app": the keeper asks for the name */
 int  card_on(void);                             /* one waits for the click */
+int  card_always(void);                         /* the card that waits offers "Always" */
 const char *card_title(void);
 int  card_runs(char *out, int cap);             /* 1: the owner said yes, and it is at work */
 void card_moved(struct answer *a);              /* K_CARD came */
@@ -133,6 +142,16 @@ void about_load(void);                          /* asks for the guides once */
 const char *tools_spec(void);                   /* the request's "tools" */
 int  act_known(const char *name);               /* one of the administrative actions */
 void spec_load(void);
+const char *spec_acts(void);                    /* the keeper's list of actions as it came, "" not yet */
+/* bld_chat.c: the Help chat (dv-builder --chat, an account with assistant=chat): its words, its log, its plain look */
+extern int win_chat;                            /* the account's number, 0: DeviBuilder as always */
+void chat_about(struct sb *o);
+const char *chat_tools(void);
+void chat_sent(void);
+void chat_action_ended(int rc, int asked);
+void chat_draw(ui_gc *g);
+void chat_mouse(int kind, int x, int y);
+void chat_wheel(int dy);
 void spec_again(void);                          /* Full mode was turned on or off: the list says other things now */
 int  tools_run(struct msg *m);
 int  tools_most(void);
@@ -206,6 +225,47 @@ void fence_none_words(struct sb *o);            /* the same for the model */
 void fence_words(struct sb *o, const char *t, int build);        /* what the refusals in t mean, for the model */
 void kit_lines(struct sb *o, const char *t);    /* the kit's lines as the model gets them */
 
+/* ------------------------------------------------------------ bld_cmds.c, bld_undo.c, bld_todo.c */
+int  cmds_list(struct pick *out, int max);      /* chatprog.cmds */
+void cmds_run(int id, int arg);                 /* chatprog.cmd, and what the lists it opens give back */
+int  cmds_enter(void);                          /* chatprog.enter */
+void cmds_new(void);                            /* /new and "+ new session": the talk goes into the list of sessions */
+void cmds_do(const char *key);                  /* the command /key, as if picked */
+int  sess_count(void);                          /* the sessions put aside of the talk that is open, newest first (the sidebar) */
+const char *sess_title(int i);
+const char *sess_when(int i);
+void sess_open(int i);
+void sess_refresh(void);                        /* the folder again: after /new, a resume, another project */
+void ask_show(int what);                        /* W_SHOW KS_*: the keeper shows it in its own window */
+void undo_before(const char *file, const char *was, int wn, int there, const char *is, int in);      /* a write is asked for; there: the file was there */
+void undo_after(int ok);                        /* ... and has ended */
+void undo_last(void);                           /* /undo */
+void undo_redo(void);                           /* /redo */
+void undo_forget(void);                         /* another talk: nothing of this one can be undone any more */
+void undo_new_question(void);                   /* what /undo took is gone for good once something new is asked */
+#define TODO_MAX 24
+struct todo { char text[160]; int st; };        /* st: 0 to do, 1 at work, 2 done */
+extern struct todo todos[TODO_MAX];
+extern int ntodo;
+int  tool_todo(struct msg *m);
+void todo_clear(void);
+void todo_save(struct sb *o);                   /* chatprog.save */
+int  todo_load(const char *l, int n);           /* chatprog.load */
+
+/* ------------------------------------------------------------ bld_steps.c */
+int  steps_look(const struct msg *m, struct steplook *o);       /* chatprog.step */
+int  steps_readonly(const char *tool);                          /* 1: Plan may call it: it only reads */
+void steps_count(struct look *k, const char *was, int wn, const char *is, int in);       /* lines in and out of a file it wrote */
+/* what a step runs, shown whole on it (struct msg's cmd, tail, t0, ms, code); the log never gets it */
+void steps_cmd(struct msg *m, const char *fmt, ...);            /* passwords and tokens in it as dots */
+void steps_cmd_text(struct msg *m, const char *p, int n);
+void steps_mask(struct sb *o, const char *p, int n);           /* the same dots in any text: the line of an action that names its command */
+void steps_arg(struct sb *o, const char *a);                    /* " ARG", in '...' when a shell needs it */
+void steps_compose(struct msg *m);                              /* a tool of the window's own, before it runs: its command from its arguments */
+void steps_tail(const char *l);                                 /* a line of what the step that goes on writes */
+void steps_said(struct answer *a, const char *l);               /* an action's lines from the keeper: cmd, tail, ran */
+void steps_end(struct msg *m);                                  /* it has its answer: its time; the log hears its kind, exit and time */
+
 /* ------------------------------------------------------------ bld_proj.c */
 #define DEVIOS KP_DEVIOS                        /* the project that is DeviOS's own source */
 struct proj { char id[40], name[64]; int python, build, start, net; };
@@ -225,8 +285,26 @@ void proj_open(const char *id, int take);       /* take: this conversation goes 
 void proj_start(void);                          /* at the start: the one that was open */
 const char *proj_loading(void);                 /* what it waits for, in words; 0 nothing */
 
-/* ------------------------------------------------------------ bld_side.c, bld_chview.c */
-#define SIDE_W 216
+/* ------------------------------------------------------------ bld_side.c, bld_chview.c, bld_gui.c */
+#define SIDE_W 308                              /* the Terminal look's sidebar at the right */
+#define SIDE_MIN 940                            /* a window narrower than this has none */
+#define LEFT_W 264                              /* the Window look's sidebar at the left, */
+#define LEFT_MIN 860                            /* from this width of the window on */
+#define RIGHT_W 300                             /* its panel at the right, when the talk keeps this much: */
+#define TALK_MIN 600
+extern int side_on;                             /* it is shown now */
+void side_layout(int w);                        /* the window is w wide: where the talk and the sidebars go (win_w, view_left, view_right) */
+struct tal { char name[120]; int add, del; };   /* the files this talk wrote: lines in and out, from the calls still in memory */
+extern struct tal tal[48];
+extern int ntal;
+void tally(void);
+void thousands(char *o, int cap, int n);        /* 12345 -> "12,345" */
+void gui_side(void);                            /* the Window look's sidebars */
+int  gui_top(int y);                            /* ... its bar at the top and the rows under it; returns their bottom */
+int  todo_words(ui_gc *g, const struct font *f, int x, int y, int w, const char *s, ui_color c, int strike);   /* a to-do's lines; returns their height */
+int  gui_wheel(int dy);
+int  gui_press(int id, int arg);
+void gui_diff(const char *file);                /* what this talk did to the file, as a diff */
 void side_draw(void);
 int  side_bar(int y);                           /* the open project's buttons, over its talk; returns their bottom */
 int  side_press(int id, int arg);
@@ -234,8 +312,11 @@ int  side_wheel(int dy);
 int  side_row(int y, const char *t, int id, int arg, int on);
 int  side_link(int y, const char *t, int id, int arg);
 int  side_text(int y, const char *t, int font, int color);
+int  side_note(int y, const char *t, int font, int color);   /* the same, under the words of the row above it */
 int  os_side(int y);                           /* the changes, below "DeviOS" */
 int  os_bar(int y);
+struct tbtn { const char *t; int id, arg, style; };     /* a button of the bar at the top (the Window look) */
+int  os_buttons(struct tbtn *b);                /* DeviOS's: Bring my changes over, Build it, Put it in; at most 3 */
 int  os_press(int id, int arg);
 void view_source(const char *file);             /* shows a file of the open project */
 
@@ -261,5 +342,7 @@ void os_now(struct sb *o);
 
 /* the buttons (B_OWN and before: apps/chat/chat.h).  New ones at the end: the tests know the numbers */
 enum { B_PROJ = B_OWN, B_TALK, B_NEWAPP, B_START, B_STOPAPP, B_BUILD, B_BACKTO, B_ADD, B_REMOVE, B_NET, B_SRC, B_YES, B_NO, B_EXACT, B_MEND, B_HIST, B_IDEA,
-       B_CARDNO, B_CHANGE, B_TAKEBACK, B_ALLBACK, B_BRING, B_BRINGALL, B_OFFER, B_VERSIONS, B_WHAT, B_WISH, B_FULL, B_FULLOFF };
+       B_CARDNO, B_CHANGE, B_TAKEBACK, B_ALLBACK, B_BRING, B_BRINGALL, B_OFFER, B_VERSIONS, B_WHAT, B_WISH, B_FULL, B_FULLOFF, B_FENCE,
+       B_ALLOW, B_ALWAYS,                       /* the inline question: its card on top (the click there is the yes) */
+       B_OLD, B_DIFF, B_SIDEBG };               /* the Window look: a session put aside, a changed file's diff, the ground of a sidebar */
 #endif

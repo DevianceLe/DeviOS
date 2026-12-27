@@ -35,7 +35,7 @@ static int viewer_event(const struct ui_event *ev)
 #endif
     if (ev->type == UI_EV_KEY && ev->key.down && ev->key.code == KEY_ESC) { ui_window_close(ev->win); return 1; }
     if (ev->type == UI_EV_PAINT) {
-        ui_fill(ev->paint.gc, ev->paint.x, ev->paint.y, ev->paint.w, ev->paint.h, ui_cur_theme.dark ? UI_HEX(0x081A19) : UI_HEX(0xDEF2F1));
+        ui_fill(ev->paint.gc, ev->paint.x, ev->paint.y, ev->paint.w, ev->paint.h, ui_tint(UI_T_DEEP));
         return 1;
     }
     return 0;

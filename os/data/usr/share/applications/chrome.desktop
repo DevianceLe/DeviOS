@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Google Chrome
+Comment=Browse the web with Google Chrome: Google's own browser, fetched from Google
+Exec=/usr/bin/dv-chrome %U
+Icon=/var/lib/devios/chrome/chrome.png
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+X-DeviOS-Fence=1
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=relaunch

@@ -178,14 +178,34 @@ static int hostname_main(int argc, char **argv)
     return 0;
 }
 static int whoami_main(int argc, char **argv) { (void)argc; (void)argv; const char *u = p_getenv("USER"); p_printf("%s\n", u ? u : "user"); return 0; }
+/* USER's line in /etc/passwd (with accounts: theirs): its uid; -1 when it has none */
+static int passwd_uid(const char *u)
+{
+    void *d = 0;
+    size_t n = 0, ul = strlen(u);
+    int id = -1;
+    if (vfs_read_all("/etc/passwd", &d, &n, 65536) || !d) return -1;
+    for (char *l = d, *end = (char *)d + n; l < end && id < 0; ) {
+        char *e = memchr(l, '\n', (size_t)(end - l));
+        if ((size_t)((e ? e : end) - l) > ul + 3 && !strncmp(l, u, ul) && l[ul] == ':') {
+            char *f = memchr(l + ul + 1, ':', (size_t)((e ? e : end) - (l + ul + 1)));
+            if (f) id = (int)kstrtol(f + 1, 0, 10);
+        }
+        l = e ? e + 1 : end;
+    }
+    kmfree(d);
+    return id;
+}
 static int id_main(int argc, char **argv)
 {
     const char *u = p_getenv("USER");
     int root = u && !strcmp(u, "root");
-    int id = root ? 0 : 1000;
+    const char *name = root ? "root" : u && *u ? u : "user";
+    int id = root ? 0 : passwd_uid(name);
+    if (id < 0) id = 1000;
     if (argc > 1 && (!strcmp(argv[1], "-u") || !strcmp(argv[1], "-g"))) { p_printf("%d\n", id); return 0; }
-    if (argc > 1 && !strcmp(argv[1], "-un")) { p_printf("%s\n", root ? "root" : "user"); return 0; }
-    p_printf("uid=%d(%s) gid=%d(%s) groups=%d(%s)\n", id, root ? "root" : "user", id, root ? "root" : "user", id, root ? "root" : "user");
+    if (argc > 1 && !strcmp(argv[1], "-un")) { p_printf("%s\n", name); return 0; }
+    p_printf("uid=%d(%s) gid=%d(%s) groups=%d(%s)\n", id, name, id, name, id, name);
     return 0;
 }
 static int env_main(int argc, char **argv)

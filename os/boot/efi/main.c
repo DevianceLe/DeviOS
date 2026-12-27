@@ -25,6 +25,11 @@
  *
  * With "options ram=FILE" it takes everything from one file into memory instead, and no drive is touched (ram.c).
  *
+ * With "image=\EFI\DeviOS\devios.map" DeviOS's drive is one file on Windows' C: (image.c, kernel/imgmap.h): the map says where
+ * its pieces lie on the drive, is checked against NTFS's own records first, and no sector outside them is ever touched.
+ *
+ * Before the kernel: a request of DeviOS's to start Windows once (once.c, kernel/bootonce.h).
+ *
  * Each reason it cannot start is one line on the screen; then the firmware's menu comes back. */
 #include "efi.h"
 #include "../../kernel/bootinfo.h"
@@ -32,13 +37,19 @@
 #include "../../kernel/bootarea.h"
 #include "../../kernel/bootextra.h"
 #include "../../kernel/bootmods.h"
+#include "../../kernel/imgmap.h"
+#include "../../kernel/bootonce.h"
+#include "../../kernel/fbinfo.h"
+#include "../../kernel/klogmirror.h"
 
 #define KERNEL_ADDR     0x100000u
 #define KERNEL_MAGIC    0x4C4B5644u             /* "DVKL" (kernel/pm.asm) */
 #define KERNEL_MAX      (BOOTSLOT_MAX_SECTORS * 512u)
 #define KERNEL_BSS      0x2000000u              /* kernel/linker.ld: .bss, the stacks, then the low arena */
 #define KERNEL_BSS_ROOM 0x4000000u              /* what must be free there: .bss (10 MiB) and some arena */
+#ifndef HIGH_MIN
 #define HIGH_MIN        0x10000000u             /* our own memory: far from everything the kernel writes first */
+#endif
 #define E820_AT         0xA000u                 /* kernel/mem.h */
 #define E820_MAGIC      0x30323845u
 #define E820_KEEP       120                     /* the kernel holds 128 and splits a few itself */
@@ -57,14 +68,15 @@ struct go {
     uint64_t cr3, stack;
     uint16_t gdt_limit; uint8_t gdt_base[8], pad[6];
     uint64_t ungate, hpet;
-    struct copy copy[8];
+    struct copy copy[12];
 };
 _Static_assert(offsetof(struct go, ungate) == 32 && offsetof(struct go, copy) == 48, "start.asm's offsets");
 
 /* our memory, below 4 GiB: what is still needed once the firmware is gone */
 struct block {
     uint64_t pml4[512], pdpt[512], pd[4][512];
-    uint8_t  code[4096];
+    uint8_t  code[4096];                        /* efi_go's copy, only when the firmware put this program where the kernel goes */
+    uint64_t pd_hi[2][512];                     /* efi_go where it lies, when that is above 4 GiB */
     uint8_t  stack[8192];
     uint8_t  ebda[4096];                        /* the RSDP's copy, and an RSDT when there is none */
     uint8_t  e820[4096];
@@ -73,6 +85,9 @@ struct block {
     struct go go;
     struct bootinfo bi;
     struct area_info ai;
+    struct img_info ii;
+    struct fb_info fi;
+    uint64_t klm;                               /* klogmirror.h: the kernel log's area, for KLOG_MIRROR_AT */
     uint8_t  one;
     uint16_t ebda_seg;
     struct e820 work[2048];
@@ -115,12 +130,18 @@ static uint32_t inl(uint16_t p) { uint32_t v; __asm__ volatile ("inl %1, %0" : "
 static uint64_t rdtsc(void) { uint32_t l, h; __asm__ volatile ("rdtsc" : "=a"(l), "=d"(h)); return (uint64_t)h << 32 | l; }
 static uint64_t rdmsr(uint32_t m) { uint32_t l, h; __asm__ volatile ("rdmsr" : "=a"(l), "=d"(h) : "c"(m)); return (uint64_t)h << 32 | l; }
 
-/* text on the firmware's console: %s, %u, %x (8 digits), %c */
+/* what goes to start.log next (trace.c) */
+static char tr_buf[16384];
+static uint32_t tr_n, tr_quiet;
+static void tr_flush(void);
+
+/* text on the firmware's console, and into start.log: %s, %u, %x (8 digits), %q (16), %c */
 static void put(char c)
 {
     char16 w[3] = { (char16)c, 0, 0 };
     if (c == '\n') { w[0] = '\r'; w[1] = '\n'; }
-    if (st->con_out) st->con_out->output_string(st->con_out, w);
+    if (tr_n + 1 < sizeof tr_buf) { if (c == '\n') tr_buf[tr_n++] = '\r'; tr_buf[tr_n++] = c; }
+    if (!tr_quiet && st->con_out) st->con_out->output_string(st->con_out, w);
 }
 static void vsay(const char *f, __builtin_va_list ap)
 {
@@ -129,6 +150,7 @@ static void vsay(const char *f, __builtin_va_list ap)
         f++;
         if (*f == 's') { for (const char *s = __builtin_va_arg(ap, const char *); *s; s++) put(*s); }
         else if (*f == 'c') put((char)__builtin_va_arg(ap, int));
+        else if (*f == 'q') { uint64_t v = __builtin_va_arg(ap, uint64_t); for (int k = 60; k >= 0; k -= 4) put("0123456789abcdef"[v >> k & 15]); }
         else {
             uint32_t v = __builtin_va_arg(ap, uint32_t), base = *f == 'x' ? 16 : 10;
             char t[12];
@@ -143,19 +165,31 @@ static void say(const char *f, ...)
     __builtin_va_list ap;
     __builtin_va_start(ap, f); vsay(f, ap); __builtin_va_end(ap);
 }
+/* a line for start.log only (trace.c) */
+static void trace(const char *f, ...)
+{
+    __builtin_va_list ap;
+    tr_quiet = 1;
+    __builtin_va_start(ap, f); vsay(f, ap); __builtin_va_end(ap);
+    tr_quiet = 0;
+}
 /* the reason it cannot, long enough to be read; the caller returns to the menu */
 static int way_back;                            /* else-ram=: what stops the start from a drive is said, and the start from memory follows (ram.c) */
+static void screen_back(void);
 static efi_status stop(const char *f, ...)
 {
     __builtin_va_list ap;
+    screen_back();
     say(way_back ? "\nDeviOS cannot start from its drive: " : "\nDeviOS cannot start: ");
     __builtin_va_start(ap, f); vsay(f, ap); __builtin_va_end(ap);
     if (way_back) {
         say("\nIt starts from memory instead.\n");
+        tr_flush();
         bs->stall(3 * 1000000ull);
         return EFI_LOAD_ERROR;
     }
     say("\nBack to the start menu in 30 seconds.\n");
+    tr_flush();
     bs->stall(30 * 1000000ull);
     return EFI_LOAD_ERROR;
 }
@@ -168,36 +202,98 @@ static uint8_t *pages_low(uint64_t bytes)       /* between 256 MiB and 4 GiB, ze
     return (uint8_t *)a;
 }
 
-/* ---------------------------------------------------------------- the screen */
-static const char *screen(void)
+/* ---------------------------------------------------------------- the screen
+ * The mode is chosen at once and SET ONLY AT THE END, when everything else holds and the kernel is in memory: a start that gives
+ * up leaves the screen as the firmware had it (a laptop whose panel stayed dark after a start that failed).  Should
+ * anything fail after that, stop() puts the firmware's mode back before it says why. */
+static struct efi_gop *gop;
+static uint32_t gop_best = 0xFFFFFFFFu, gop_was, gop_set;
+/* no picture to be had (no GOP: the test PC through systemd-boot; no mode the kernel can draw on): the kernel gets the stand-in
+ * and runs without one, as with a picture above 4 GB */
+static const char *screen_none(const char *why)
+{
+    say("%s: DeviOS starts without a picture (its network and the installer work)\n", why);
+    b->bi.width = 1024;
+    b->bi.height = 768;
+    return 0;
+}
+static const char *screen_pick(void)
 {
     static const struct efi_guid gg = GUID_GOP;
-    struct efi_gop *g = 0;
-    if (bs->locate_protocol(&gg, 0, (void **)&g) || !g || !g->mode) return "the firmware offers no picture (no GOP)";
-    uint32_t best = 0xFFFFFFFFu, area = 0;
-    for (uint32_t m = 0; m < g->mode->max; m++) {
+    uint32_t area = 0;
+    if (bs->locate_protocol(&gg, 0, (void **)&gop) || !gop || !gop->mode) { gop = 0; return screen_none("the firmware offers no picture (no GOP)"); }
+    gop_was = gop->mode->mode;
+    trace("picture: %u modes, now mode %u, %ux%u format %u, its memory at %q\n", gop->mode->max, gop_was, gop->mode->info ? gop->mode->info->width : 0,
+          gop->mode->info ? gop->mode->info->height : 0, gop->mode->info ? gop->mode->info->format : 9, gop->mode->fb_base);
+    for (uint32_t m = 0; m < gop->mode->max; m++) {
         struct efi_gop_info *i;
         uint64_t n;
-        if (g->query(g, m, &n, &i) || i->format != 1 || i->width > 1920 || i->height > 1080) continue;
+        if (gop->query(gop, m, &n, &i)) continue;
+        if (m < 24) trace("  mode %u: %ux%u format %u\n", m, i->width, i->height, i->format);
+        if (i->format != 1 || i->width > 1920 || i->height > 1080) continue;
         uint32_t a = i->width * i->height;
-        if (a > area || (a == area && m == g->mode->mode)) { area = a; best = m; }
+        if (a > area || (a == area && m == gop_was)) { area = a; gop_best = m; b->bi.width = (uint16_t)i->width; b->bi.height = (uint16_t)i->height; }
     }
-    if (best == 0xFFFFFFFFu) return "the firmware has no 32-bit picture up to 1920x1080";
-    if (best != g->mode->mode && g->set(g, best)) return "the firmware cannot switch the screen's mode";
-    struct efi_gop_info *i = g->mode->info;
-    if (g->mode->fb_base >= 0x100000000ull || i->scan_line * 4 > 0xFFFF) return "the picture's memory is above 4 GB";
-    b->bi.lfb = (uint32_t)g->mode->fb_base;
+    if (gop_best == 0xFFFFFFFFu) { gop = 0; return screen_none("the firmware has no 32-bit picture up to 1920x1080"); }
+    trace("picture: mode %u is the one\n", gop_best);
+    return 0;
+}
+static void screen_back(void)
+{
+    if (gop_set && gop && gop_best != gop_was) gop->set(gop, gop_was);
+    gop_set = 0;
+}
+/* The picture's memory above 4 GiB (a hybrid laptop, a card with a resizable BAR; 0x7fa10000000): kernel/fbinfo.h.  The
+ * kernel gets a stand-in below 4 GiB in bootinfo, so one that knows nothing else runs without a picture, and the real one in
+ * struct fb_info, for one that knows it */
+static uint64_t fb_real;
+static const char *standin(uint32_t w)
+{
+    uint64_t a = 0xFFFFFFFFu;
+    if (bs->allocate_pages(EFI_ALLOC_MAX_ADDRESS, EFI_MT_RESERVED, (FB_STANDIN + 0x200000u) / 4096, &a) || a < HIGH_MIN) return "no memory for a stand-in picture";
+    b->bi.lfb = (uint32_t)((a + 0x1FFFFF) & ~0x1FFFFFull);
+    b->bi.pitch = (uint16_t)(w * 4);
+    b->bi.flags |= BI_VBE;
+    memset((void *)(uint64_t)b->bi.lfb, 0, FB_STANDIN);
+    return 0;
+}
+static const char *screen_set(void)
+{
+    if (!gop) return standin(b->bi.width);
+    if (gop_best != gop_was && gop->set(gop, gop_best)) return "the firmware cannot switch the screen's mode";
+    gop_set = 1;
+    struct efi_gop_info *i = gop->mode->info;
+    if (i->scan_line * 4 > 0xFFFF || i->scan_line < i->width) { screen_back(); return "the picture's rows have a length that cannot be right"; }
     b->bi.width = (uint16_t)i->width;
     b->bi.height = (uint16_t)i->height;
     b->bi.pitch = (uint16_t)(i->scan_line * 4);
-    b->bi.mode = (uint16_t)best;
+    b->bi.mode = (uint16_t)gop_best;
     b->bi.flags |= BI_VBE;
+    if (gop->mode->fb_base < 0x100000000ull) {
+        b->bi.lfb = (uint32_t)gop->mode->fb_base;
+        return 0;
+    }
+    if (standin(i->width)) {
+        screen_back();
+        return "the picture's memory is above 4 GB, and there is no memory for a stand-in";
+    }
+    fb_real = gop->mode->fb_base;
+    b->fi.magic = FB_INFO_MAGIC;
+    b->fi.bytes = sizeof b->fi;
+    b->fi.base = fb_real;
+    b->fi.pitch = i->scan_line * 4;
+    b->fi.zero = 0;
+    b->bi.flags |= BI_FB64;
+    say("The picture's memory lies above 4 GB (at %q): a kernel that cannot take that runs without a picture\n", fb_real);
     return 0;
 }
 static void teal(void)
 {
     for (uint32_t y = 0; y < b->bi.height; y++) {
         volatile uint32_t *p = (volatile uint32_t *)((uint64_t)b->bi.lfb + (uint64_t)y * b->bi.pitch);
+        for (uint32_t x = 0; x < b->bi.width; x++) p[x] = TEAL;
+        if (!fb_real) continue;
+        p = (volatile uint32_t *)(fb_real + (uint64_t)y * b->fi.pitch);                 /* the real one too: the firmware maps it */
         for (uint32_t x = 0; x < b->bi.width; x++) p[x] = TEAL;
     }
 }
@@ -314,13 +410,33 @@ static uint32_t shared_area(struct efi_block_io *d, struct area_info *ai)
     }
     return sig;
 }
-/* "disk=1a2b3c4d" in the menu entry's options, or 0 */
-static uint32_t wanted_disk(const struct efi_loaded_image *li)
+/* the entry's options, as the firmware hands them over: UTF-16 (efibootmgr --unicode, systemd-boot) or plain bytes (efibootmgr
+ * without it), with or without an end, any length.  Up to the first 0, at most 511 characters; nothing when there are none */
+static char16 opts[512];
+static uint32_t opts_n;
+static void opts_init(const struct efi_loaded_image *li)
 {
-    const char16 *o = li->options;
-    uint32_t n = li->options_size / 2, v = 0;
-    for (uint32_t i = 0; o && i + 5 < n; i++) {
-        if (o[i] != 'd' || o[i + 1] != 'i' || o[i + 2] != 's' || o[i + 3] != 'k' || o[i + 4] != '=') continue;
+    const uint8_t *p = li ? (const uint8_t *)li->options : 0;
+    uint32_t bytes = li && p ? li->options_size : 0, wide;
+    opts_n = 0;
+    if (bytes > 65536) bytes = 65536;
+    wide = bytes >= 2 && !(p[0] >= ' ' && p[0] < 127 && p[1] >= ' ' && p[1] < 127);       /* "im" as bytes: two letters; as UTF-16: 'i', 0 */
+    for (uint32_t i = 0; opts_n + 1 < sizeof opts / sizeof *opts; i++) {
+        uint32_t c;
+        if (wide) { if (2 * i + 1 >= bytes) break; c = p[2 * i] | (uint32_t)p[2 * i + 1] << 8; }
+        else { if (i >= bytes) break; c = p[i]; }
+        if (!c) break;
+        if (c != 0xFEFF) opts[opts_n++] = (char16)c;                                       /* a byte order mark: not a character */
+    }
+    opts[opts_n] = 0;
+}
+/* "disk=1a2b3c4d" in the menu entry's options, or 0 */
+static uint32_t wanted_disk(void)
+{
+    const char16 *o = opts;
+    uint32_t n = opts_n, v = 0;
+    for (uint32_t i = 0; i + 5 < n; i++) {
+        if (o[i] != 'd' || o[i + 1] != 'i' || o[i + 2] != 's' || o[i + 3] != 'k' || o[i + 4] != '=' || (i && o[i - 1] > ' ')) continue;
         for (i += 5; i < n; i++) {
             uint32_t c = o[i] | 0x20;
             if (c >= '0' && c <= '9') v = v << 4 | (c - '0');
@@ -541,6 +657,8 @@ plain:;
 }
 
 #include "ram.c"
+#include "image.c"
+#include "once.c"
 
 /* ---------------------------------------------------------------- memory */
 static uint32_t e820_type(const struct efi_mem_desc *d)
@@ -617,6 +735,8 @@ static efi_status memory_map(uint64_t *size, uint64_t *key, uint64_t *dsize)
     *size = sizeof b->map;
     return bs->get_memory_map(size, b->map, key, dsize, &ver);
 }
+
+#include "trace.c"
 
 /* ---------------------------------------------------------------- ACPI */
 static uint8_t sum(const uint8_t *p, uint32_t n) { uint8_t s = 0; while (n--) s = (uint8_t)(s + *p++); return s; }
@@ -869,9 +989,45 @@ static void prepare(void)
     b->go.gdt_limit = sizeof b->gdt - 1;
     uint64_t g = (uint64_t)b->gdt;
     memcpy(b->go.gdt_base, &g, 8);
-    memcpy(b->code, (const void *)efi_go, (size_t)((char *)efi_go_end - (char *)efi_go));
     b->bi.magic = BOOTINFO_MAGIC;
     b->one = 1;
+}
+/* What runs efi_go.  Where it lies in this program: the firmware made that memory executable (it may well not do so for memory it
+ * gives out: newer firmware hands out EfiLoaderCode pages that cannot be executed, until EFI_MEMORY_ATTRIBUTE_PROTOCOL says
+ * otherwise, and efi_go ran from a copy there).  Its page tables map it there too.  Only when the firmware put
+ * this program below 16 MiB, where the copies go, a copy in b->code runs, made executable through that protocol when there is one. */
+#define GUID_MEM_ATTR { 0xF4560CF6, 0x40EC, 0x4B4A, { 0xA1, 0x92, 0xBF, 0x1D, 0x57, 0xD0, 0xB1, 0x89 } }
+struct efi_mem_attr {
+    efi_status (EFIAPI *get)(struct efi_mem_attr *, uint64_t base, uint64_t len, uint64_t *attr);
+    efi_status (EFIAPI *set)(struct efi_mem_attr *, uint64_t base, uint64_t len, uint64_t attr);
+    efi_status (EFIAPI *clear)(struct efi_mem_attr *, uint64_t base, uint64_t len, uint64_t attr);
+};
+static void (*go_at)(void *);
+static const char *go_where(const struct efi_loaded_image *li)
+{
+    static const struct efi_guid mg = GUID_MEM_ATTR;
+    uint64_t go = (uint64_t)efi_go, end = (uint64_t)efi_go_end, me = li ? (uint64_t)li->base : go;
+    if (me >= KERNEL_ADDR + KERNEL_MAX) {                                  /* this program, and efi_go in it, out of the copies' way */
+        for (int k = 0; k < 2; k++) {
+            uint64_t gib = (k ? end : go) >> 30;
+            if (gib >= 512) return "devios.efi lies above 512 GB";
+            if (gib < 4 || b->pdpt[gib]) continue;                           /* below 4 GiB the tables have it already */
+            for (uint64_t i = 0; i < 512; i++) b->pd_hi[k][i] = (gib << 30 | i << 21) | 0x83;
+            b->pdpt[gib] = (uint64_t)b->pd_hi[k] | 3;
+        }
+        go_at = efi_go;
+        trace("hand-over: efi_go where it lies, at %q\n", go);
+        return 0;
+    }
+    struct efi_mem_attr *ma = 0;
+    if (end - go > sizeof b->code) return "efi_go does not fit its page";
+    memcpy(b->code, (const void *)efi_go, (size_t)(end - go));
+    if (!bs->locate_protocol(&mg, 0, (void **)&ma) && ma) {
+        efi_status e1 = ma->clear(ma, (uint64_t)b->code, sizeof b->code, 0x4000), e2 = ma->set(ma, (uint64_t)b->code, sizeof b->code, 0x20000);   /* XP off, RO */
+        trace("hand-over: efi_go copied to %q (this program at %q); memory attributes: %x %x\n", (uint64_t)b->code, me, (uint32_t)e1, (uint32_t)e2);
+    } else trace("hand-over: efi_go copied to %q (this program at %q); no memory attribute protocol\n", (uint64_t)b->code, me);
+    go_at = (void (*)(void *))(uint64_t)b->code;
+    return 0;
 }
 static void copies(void)
 {
@@ -881,6 +1037,9 @@ static void copies(void)
     *c++ = (struct copy){ 0x510, (uint64_t)&b->one, 1 };
     *c++ = (struct copy){ BOOTINFO_ADDR, (uint64_t)&b->bi, sizeof b->bi };
     if (base) *c++ = (struct copy){ AREA_INFO_ADDR, (uint64_t)&b->ai, sizeof b->ai };
+    if (b->bi.flags & BI_IMAGE) *c++ = (struct copy){ IMG_INFO_ADDR, (uint64_t)&b->ii, sizeof b->ii };
+    if (b->bi.flags & BI_FB64) *c++ = (struct copy){ FB_INFO_ADDR, (uint64_t)&b->fi, sizeof b->fi };
+    if (b->bi.flags & BI_KLOG) *c++ = (struct copy){ KLOG_MIRROR_AT, (uint64_t)&b->klm, sizeof b->klm };
     *c++ = (struct copy){ E820_AT, (uint64_t)b->e820, sizeof b->e820 };
     *c++ = (struct copy){ (uint64_t)b->ebda_seg << 4, (uint64_t)b->ebda, sizeof b->ebda };
     c->to = ~0ull;
@@ -891,7 +1050,8 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table);
 static efi_status from_memory(const struct efi_loaded_image *li, char16 *path)
 {
     way_back = 0;                                         /* a second failure ends as ever */
-    b->bi.flags &= ~(uint32_t)(BI_DISKBOOT | BI_AREA | BI_SLOT);
+    b->bi.flags &= ~(uint32_t)(BI_DISKBOOT | BI_AREA | BI_SLOT);         /* BI_IMAGE stays: a map that fits goes along, for the installer */
+    b->ii.flags &= ~IMG_F_START;
     b->bi.disk_sig = b->bi.slot = b->bi.slot_boot = 0;
     memset(&b->ai, 0, sizeof b->ai);
     base = 0;
@@ -904,8 +1064,9 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
 {
     static const struct efi_guid lg = GUID_LOADED_IMAGE;
     struct efi_loaded_image *li = 0;
-    char16 path[128] = { 0 }, back[128] = { 0 };
+    char16 path[128] = { 0 }, back[128] = { 0 }, map[128] = { 0 };
     int ram = 0;                                          /* all from one file, no drive (ram.c) */
+    const char *img = 0;                                  /* image=: why its map cannot be used, or 0 (image.c) */
     uint64_t size, key, dsize;
     const char *why;
     efi_status e;
@@ -913,18 +1074,27 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
     st = table;
     bs = table->bs;
     bs->set_watchdog_timer(0, 0, 0, 0);
+    if (bs->handle_protocol(image, &lg, (void **)&li)) li = 0;
+    tr_begin(li);                                         /* start.log's first lines, before anything else happens */
+    say("\nDeviOS\n");
     b = (struct block *)pages_low(sizeof *b);
     kbuf = pages_low(KERNEL_MAX);
     if (!b || !kbuf) return stop("no free memory between 256 MB and 4 GB");
-    if ((why = screen())) return stop("%s", why);
-    say("\nDeviOS\n%ux%u\n", (uint32_t)b->bi.width, (uint32_t)b->bi.height);
+    tr_crash();
+    if (klm_at) { b->klm = klm_at; b->bi.flags |= BI_KLOG; }
+    if ((why = screen_pick())) return stop("%s", why);
     if ((why = cpu()) || (why = acpi())) return stop("%s", why);
-    if (bs->handle_protocol(image, &lg, (void **)&li)) li = 0;
-    ram = li && ram_path(li, "ram=", path, 128);
-    way_back = !ram && li && ram_path(li, "else-ram=", back, 128);
-    e = ram ? ram_start(li, path) : find_disk(li ? wanted_disk(li) : 0, li ? li->device : 0);
+    ram = ram_path("ram=", path, 128);
+    way_back = !ram && ram_path("else-ram=", back, 128);
+    if (ram_path("image=", map, 128) && (img = image_load(li, map)) && ram) say("The map of DeviOS's image file is not used: %s\n", img);
+    trace("decided: %s%s\n", ram ? "from memory (ram=)" : map[0] ? (img ? "the image cannot be used" : "the image file") : "a drive",
+          way_back ? ", from memory when that fails (else-ram=)" : "");
+    tr_flush();
+    e = ram ? ram_start(li, path) : map[0] ? (img ? stop("its image file cannot be used: %s", img) : image_find()) :
+        find_disk(wanted_disk(), li ? li->device : 0);
     if (e && way_back) { ram = 1; e = from_memory(li, back); }
     if (e) return e;
+    if (!ram) once(image, li);
     if (memory_map(&size, &key, &dsize)) return stop("the firmware gives no memory map");
     if ((why = memory(size, dsize))) return stop("%s", why);
     timer();
@@ -940,6 +1110,13 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
         ram = 1;
         if ((e = from_memory(li, back))) return e;
     }
+    if ((why = go_where(li))) return stop("%s", why);
+    if ((why = screen_set())) return stop("%s", why);
+    trace("handing over: kernel %u KB%s, picture %ux%u at %x%s, flags %x%s\n", ksize / 1024, ram ? " from memory" : " from the drive", (uint32_t)b->bi.width,
+          (uint32_t)b->bi.height, b->bi.lfb, fb_real ? " (a stand-in; the real one in struct fb_info)" : "", b->bi.flags,
+          b->bi.flags & BI_IMAGE ? ", with the image's map" : "");
+    trace("ExitBootServices next: nothing is written here after this line\n");
+    tr_flush();
     teal();
     for (int i = 0; ; i++) {
         if (memory_map(&size, &key, &dsize)) return stop("the firmware gives no memory map");
@@ -957,6 +1134,6 @@ efi_status EFIAPI efi_main(efi_handle image, struct efi_system_table *table)
     acpi_place();
     copies();
     lapic();
-    ((void (*)(void *))(uint64_t)b->code)(&b->go);
+    go_at(&b->go);
     for (;;) { }
 }

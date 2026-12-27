@@ -3,6 +3,127 @@
  * Pure functions over the buffers they are given: the compositor calls the
  * blit/shadow helpers from every CPU at once (smp_run), each on its own rows. */
 #include "ui_priv.h"
+#ifdef UI_BACKEND_WAYLAND
+#include "dvsys.h"
+#endif
+
+/* ------------------------------------------------------------------ display scale The ui_* calls take
+ * logical coordinates; with gfx_draw_pct != 100 each public call maps its rectangle to target pixels (edges
+ * with gfx_px, so neighbours still meet; thicknesses and radii with gfx_pw) and runs again on target pixels
+ * (gfx_raw), so calls inside it are not scaled twice.  Only toolkit programs draw scaled, from their UI
+ * thread; at 100 every path is the one from before. */
+int gfx_draw_pct = 100;
+int ui_scale_draws = 1;
+static int gfx_raw;
+static int sess_pct = 100, sess_read;
+#define SC() (gfx_draw_pct != 100 && !gfx_raw)
+#define RAW(call) do { gfx_raw++; call; gfx_raw--; } while (0)
+
+int gfx_px(int v)
+{
+    if (gfx_draw_pct == 100) return v;
+    long p = (long)v * gfx_draw_pct;
+    return (int)(p >= 0 ? p / 100 : -((-p + 99) / 100));
+}
+
+int gfx_lx(int p)
+{
+    if (gfx_draw_pct == 100) return p;
+    long v = (long)p * 100;
+    return (int)(v >= 0 ? v / gfx_draw_pct : -((-v + gfx_draw_pct - 1) / gfx_draw_pct));
+}
+
+int gfx_pw(int v)
+{
+    if (gfx_draw_pct == 100 || v <= 0) return v;
+    int p = (v * gfx_draw_pct + 50) / 100;
+    return p < 1 ? 1 : p;
+}
+
+static void sc_rect(int *x, int *y, int *w, int *h)
+{
+    int x0 = gfx_px(*x), y0 = gfx_px(*y);
+    *w = gfx_px(*x + *w) - x0;
+    *h = gfx_px(*y + *h) - y0;
+    *x = x0;
+    *y = y0;
+}
+
+static int scale_clamp(int pct)
+{
+    if (pct < 100) return 100;
+    if (pct > 200) return 200;
+    return pct;
+}
+
+static int scale_parse(const char *b)
+{
+    int v = 0, n = 0;
+    while (*b == ' ' || *b == '\t') b++;
+    while (*b >= '0' && *b <= '9' && n < 4) { v = v * 10 + (*b++ - '0'); n++; }
+    return n ? v : 0;
+}
+
+static int scale_file(const char *path)
+{
+    void *data = 0;
+    size_t len = 0;
+    if (vfs_read_all(path, &data, &len, 64) || !data) return 0;
+    char b[16];
+    size_t k = len < sizeof b - 1 ? len : sizeof b - 1;
+    memcpy(b, data, k);
+    b[k] = 0;
+    kmfree(data);
+    return scale_parse(b);
+}
+
+int ui_scale_read(void)
+{
+    int v = 0;
+#ifdef UI_BACKEND_WAYLAND
+    const char *e = dv_getenv("DV_SCALE");
+    if (e) v = scale_parse(e);
+#endif
+    if (!v) v = scale_file(UI_SCALE_FILE);
+    if (!v) v = scale_file(UI_SCALE_MACHINE);
+    return v ? scale_clamp(v) : 100;
+}
+
+int ui_scale(void)
+{
+    return sess_pct;
+}
+
+void ui_set_scale(int pct)
+{
+    sess_pct = scale_clamp(pct);
+    sess_read = 1;
+    gfx_draw_pct = ui_scale_draws ? sess_pct : 100;
+}
+
+int ui_scale_poll(void)
+{
+    static uint64_t last;
+    uint64_t now = clock_ms();
+    if (last && now - last < 1000) return 0;
+    last = now;
+    int v = scale_file(UI_SCALE_FILE);
+    if (!v) return 0;
+    v = scale_clamp(v);
+    if (v == sess_pct) return 0;
+    ui_set_scale(v);
+    return 1;
+}
+
+int ui_scale_write(int pct)
+{
+    char b[8];
+    int n = ksnprintf(b, sizeof b, "%d\n", scale_clamp(pct));
+    int e = vfs_write_all(UI_SCALE_MACHINE, b, (size_t)n);
+    vfs_mkdir_p("/run/devios", 0755);
+    int e2 = vfs_write_all(UI_SCALE_FILE, b, (size_t)n);
+    return e ? e : e2;
+}
 
 /* ------------------------------------------------------------------ gc */
 void gfx_gc_init(ui_gc *g, uint32_t *px, int stride, int w, int h, int argb)
@@ -48,8 +169,16 @@ void gfx_gc_clip(ui_gc *g, int x, int y, int w, int h)
     ui_rect_isect(&g->clip, &g->clip, &r);
 }
 
+/* narrow the clip to a rect in gc (logical) coordinates */
+void gfx_gc_clip_l(ui_gc *g, int x, int y, int w, int h)
+{
+    if (SC()) sc_rect(&x, &y, &w, &h);
+    gfx_gc_clip(g, g->ox + x, g->oy + y, w, h);
+}
+
 void ui_push(ui_gc *g, int x, int y, int w, int h)
 {
+    if (SC()) sc_rect(&x, &y, &w, &h);
     if (g->depth < 8) {
         g->st[g->depth].ox = g->ox;
         g->st[g->depth].oy = g->oy;
@@ -133,6 +262,7 @@ static int crect(const ui_gc *g, int x, int y, int w, int h, struct ui_rect *o)
 void gfx_clear(ui_gc *g, int x, int y, int w, int h, uint32_t v)
 {
     struct ui_rect r;
+    if (SC()) sc_rect(&x, &y, &w, &h);
     if (!crect(g, x, y, w, h, &r)) return;
     if (!g->argb) v &= 0xFFFFFF;
     for (int j = 0; j < r.h; j++) {
@@ -145,6 +275,7 @@ void ui_fill(ui_gc *g, int x, int y, int w, int h, ui_color c)
 {
     struct ui_rect r;
     int a = a256(c);
+    if (SC()) sc_rect(&x, &y, &w, &h);
     if (!a || !crect(g, x, y, w, h, &r)) return;
     if (a >= 256 && !g->argb) {
         uint32_t v = c & 0xFFFFFF;
@@ -212,6 +343,7 @@ static inline int rr_cov(const uint8_t *T, int r, int w, int h, int i, int j)
 
 void ui_fill_round(ui_gc *g, int x, int y, int w, int h, int r, ui_color c)
 {
+    if (SC()) { sc_rect(&x, &y, &w, &h); RAW(ui_fill_round(g, x, y, w, h, gfx_pw(r), c)); return; }
     struct ui_rect cr;
     int a = a256(c);
     if (r > w / 2) r = w / 2;
@@ -242,6 +374,7 @@ void ui_fill_round(ui_gc *g, int x, int y, int w, int h, int r, ui_color c)
 
 void ui_frame(ui_gc *g, int x, int y, int w, int h, int t, ui_color c)
 {
+    if (SC()) { sc_rect(&x, &y, &w, &h); RAW(ui_frame(g, x, y, w, h, gfx_pw(t), c)); return; }
     if (t <= 0) return;
     ui_fill(g, x, y, w, t, c);
     ui_fill(g, x, y + h - t, w, t, c);
@@ -251,6 +384,7 @@ void ui_frame(ui_gc *g, int x, int y, int w, int h, int t, ui_color c)
 
 void ui_frame_round(ui_gc *g, int x, int y, int w, int h, int r, int t, ui_color c)
 {
+    if (SC()) { sc_rect(&x, &y, &w, &h); RAW(ui_frame_round(g, x, y, w, h, gfx_pw(r), gfx_pw(t), c)); return; }
     struct ui_rect cr;
     int a = a256(c);
     if (r > w / 2) r = w / 2;
@@ -282,6 +416,7 @@ void ui_frame_round(ui_gc *g, int x, int y, int w, int h, int r, int t, ui_color
  * `outside`, AA at the edge: used to cut a surface's corners to a colour */
 void gfx_round_corners(ui_gc *g, int x, int y, int w, int h, int r, uint32_t outside)
 {
+    if (SC()) { sc_rect(&x, &y, &w, &h); r = gfx_pw(r); }
     if (r <= 0) return;
     if (r > CORNER_MAX) r = CORNER_MAX;
     const uint8_t *T = gfx_corner(r);
@@ -303,6 +438,7 @@ void gfx_round_corners(ui_gc *g, int x, int y, int w, int h, int r, uint32_t out
 void ui_gradient(ui_gc *g, int x, int y, int w, int h, ui_color top, ui_color bottom)
 {
     struct ui_rect r;
+    if (SC()) sc_rect(&x, &y, &w, &h);
     if (h <= 0 || !crect(g, x, y, w, h, &r)) return;
     int Y = g->oy + y;
     for (int ty = r.y; ty < r.y + r.h; ty++) {
@@ -318,6 +454,7 @@ void ui_gradient(ui_gc *g, int x, int y, int w, int h, ui_color top, ui_color bo
 void gfx_hgradient(ui_gc *g, int x, int y, int w, int h, ui_color left, ui_color right)
 {
     struct ui_rect r;
+    if (SC()) sc_rect(&x, &y, &w, &h);
     if (w <= 0 || !crect(g, x, y, w, h, &r)) return;
     int X = g->ox + x;
     for (int tx = r.x; tx < r.x + r.w; tx++) {
@@ -348,6 +485,12 @@ void gfx_circle(ui_gc *g, int cx2, int cy2, int r2, ui_color c)
 /* AA ring of thickness t2/2 (0 = filled disc) */
 void gfx_ring(ui_gc *g, int cx2, int cy2, int r2, int t2, ui_color c)
 {
+    if (SC()) {
+        cx2 = cx2 * gfx_draw_pct / 100; cy2 = cy2 * gfx_draw_pct / 100; r2 = r2 * gfx_draw_pct / 100;
+        if (t2 > 0) { t2 = t2 * gfx_draw_pct / 100; if (t2 < 1) t2 = 1; }
+        RAW(gfx_ring(g, cx2, cy2, r2, t2, c));
+        return;
+    }
     int a = a256(c);
     int x0 = (cx2 - r2) / 2 - 1, y0 = (cy2 - r2) / 2 - 1, x1 = (cx2 + r2) / 2 + 2, y1 = (cy2 + r2) / 2 + 2;
     struct ui_rect cr;
@@ -372,6 +515,22 @@ void gfx_ring(ui_gc *g, int cx2, int cy2, int r2, int t2, ui_color c)
 /* 1 px anti-aliased line (Wu) */
 void ui_line(ui_gc *g, int x0, int y0, int x1, int y1, ui_color c)
 {
+    if (SC()) {
+        if (x0 == x1 || y0 == y1) {              /* a rule: the logical pixel row/column, so it thickens */
+            int x = x0 < x1 ? x0 : x1, y = y0 < y1 ? y0 : y1;
+            ui_fill(g, x, y, (x1 > x0 ? x1 - x0 : x0 - x1) + 1, (y1 > y0 ? y1 - y0 : y0 - y1) + 1, c);
+            return;
+        }
+        int t = gfx_pw(1), steep = (y1 > y0 ? y1 - y0 : y0 - y1) > (x1 > x0 ? x1 - x0 : x0 - x1);
+        x0 = gfx_px(x0); y0 = gfx_px(y0); x1 = gfx_px(x1); y1 = gfx_px(y1);
+        gfx_raw++;
+        for (int k = 0; k < t; k++) {
+            if (steep) ui_line(g, x0 + k, y0, x1 + k, y1, c);
+            else ui_line(g, x0, y0 + k, x1, y1 + k, c);
+        }
+        gfx_raw--;
+        return;
+    }
     int a = a256(c);
     int dx = x1 - x0, dy = y1 - y0;
     int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
@@ -422,6 +581,7 @@ static void stroke(ui_gc *g, int x0_2, int y0_2, int x1_2, int y1_2, int w2, ui_
 
 void gfx_check(ui_gc *g, int x, int y, int s, ui_color c)
 {
+    if (SC()) { RAW(gfx_check(g, gfx_px(x), gfx_px(y), gfx_pw(s), c)); return; }
     /* a tick in an s x s box, coordinates in half pixels */
     int w2 = s >= 14 ? 4 : 3;
     int ax = 2 * x + s * 2 * 22 / 100, ay = 2 * y + s * 2 * 52 / 100;
@@ -461,9 +621,10 @@ void gfx_check(ui_gc *g, int x, int y, int s, ui_color c)
 
 void gfx_chevron(ui_gc *g, int cx, int cy, int s, int dir, ui_color c)
 {
-    /* two AA lines meeting at a point, doubled for weight */
-    int h = s / 2, q = s / 4;
-    for (int k = 0; k < 2; k++) {
+    if (SC()) { RAW(gfx_chevron(g, gfx_px(cx), gfx_px(cy), gfx_pw(s), dir, c)); return; }
+    /* two AA lines meeting at a point, doubled for weight (more at a larger scale) */
+    int h = s / 2, q = s / 4, nk = gfx_draw_pct != 100 && s >= 20 ? 3 : 2;
+    for (int k = 0; k < nk; k++) {
         if (dir == 0) { ui_line(g, cx - h, cy - q + k, cx, cy + q + k, c); ui_line(g, cx, cy + q + k, cx + h, cy - q + k, c); }
         else if (dir == 1) { ui_line(g, cx - h, cy + q - k, cx, cy - q - k, c); ui_line(g, cx, cy - q - k, cx + h, cy + q - k, c); }
         else if (dir == 2) { ui_line(g, cx - q + k, cy - h, cx + q + k, cy, c); ui_line(g, cx + q + k, cy, cx - q + k, cy + h, c); }
@@ -522,10 +683,56 @@ int ui_text_fit(const struct font *f, const char *s, int n, int max_w)
     return i;
 }
 
+/* a glyph's coverage at target (X, Y), enlarged to tw x th when they differ from its size (no larger face) */
+static void glyph_blit(ui_gc *g, const struct font *f, const struct font_glyph *gl, int X, int Y, int tw, int th,
+                       int fake_bold, ui_color c)
+{
+    int a = a256(c);
+    const uint8_t *cov = f->a + gl->off;
+    int cx0 = g->clip.x, cy0 = g->clip.y, cx1 = g->clip.x + g->clip.w, cy1 = g->clip.y + g->clip.h;
+    if (!(X < cx1 && Y < cy1 && X + tw + fake_bold > cx0 && Y + th > cy0)) return;
+    for (int j = 0; j < th; j++) {
+        int ty = Y + j;
+        if (ty < cy0 || ty >= cy1) continue;
+        uint32_t *row = g->px + ty * g->stride;
+        const uint8_t *cr = cov + (th == gl->h ? j : j * gl->h / th) * gl->w;
+        for (int i = 0; i < tw + fake_bold; i++) {
+            int si = tw == gl->w ? i : i * gl->w / tw;
+            int v = i < tw ? cr[si] : 0;
+            if (fake_bold && i > 0) { int pi = tw == gl->w ? i - 1 : (i - 1) * gl->w / tw; if (cr[pi] > v) v = cr[pi]; }
+            int tx = X + i;
+            if (!v || tx < cx0 || tx >= cx1) continue;
+            put(g, row + tx, c, (v + (v >> 7)) * a >> 8);
+        }
+    }
+}
+
 int gfx_text_cp(ui_gc *g, const struct font *f, int x, int y, uint32_t cp, ui_color c)
 {
     const struct font_glyph *gl = font_glyph(f, cp);
     int a = a256(c);
+    if (SC()) {                                  /* logical pen and line; the glyph from the larger face */
+        if (!gl) {
+            if (cp == '\t' || cp == '\n' || cp == '\r') return x + gfx_text_width_cp(f, cp);
+            int bw = f->px * 6 / 10 + 2;
+            ui_frame(g, x + 1, y + f->ascent - f->px * 7 / 10, bw - 2, f->px * 7 / 10, 1, c);
+            return x + bw;
+        }
+        if (gl->w) {
+            const struct font *hf = ui_font_hi(f);
+            const struct font_glyph *hg = hf ? font_glyph(hf, cp) : 0;
+            int fb = (f->flags & 0x80) != 0;
+            if (hg && hg->w)
+                glyph_blit(g, hf, hg, g->ox + gfx_px(x) + hg->bx, g->oy + gfx_px(y + f->ascent) - hf->ascent + hg->by,
+                           hg->w, hg->h, fb ? gfx_pw(1) : 0, c);
+            else if (!hg) {
+                int X0 = gfx_px(x + gl->bx), Y0 = gfx_px(y + gl->by);
+                glyph_blit(g, f, gl, g->ox + X0, g->oy + Y0, gfx_px(x + gl->bx + gl->w) - X0,
+                           gfx_px(y + gl->by + gl->h) - Y0, fb, c);
+            }
+        }
+        return x + gl->adv;
+    }
     if (!gl) {
         if (cp == '\t' || cp == '\n' || cp == '\r') return x + gfx_text_width_cp(f, cp);
         int bw = f->px * 6 / 10 + 2;
@@ -561,6 +768,7 @@ int gfx_text_n(ui_gc *g, const struct font *f, int x, int y, const char *s, int 
     int i = 0;
     n = slen(s, n);
     int clip_r = g->clip.x + g->clip.w - g->ox;
+    if (SC()) clip_r = gfx_lx(clip_r) + 1;
     while (i < n) {
         int cp = ui_utf8_next(s, n, &i);
         if (cp == '\n') break;
@@ -573,7 +781,8 @@ int gfx_text_n(ui_gc *g, const struct font *f, int x, int y, const char *s, int 
 int ui_text(ui_gc *g, const struct font *f, int x, int y, const char *s, int n, ui_color c)
 {
     if (!f) f = &font_body;
-    if (y >= g->clip.y + g->clip.h - g->oy || y + f->line_h <= g->clip.y - g->oy)
+    if (SC() ? gfx_px(y) >= g->clip.y + g->clip.h - g->oy || gfx_px(y + f->line_h) + 2 <= g->clip.y - g->oy
+             : y >= g->clip.y + g->clip.h - g->oy || y + f->line_h <= g->clip.y - g->oy)
         return x + ui_text_width(f, s, n);
     return gfx_text_n(g, f, x, y, s, n, c);
 }
@@ -656,6 +865,7 @@ static inline uint32_t argb_over_rgb(uint32_t d, uint32_t s, int op)
 void ui_image(ui_gc *g, int x, int y, const struct image *img)
 {
     struct ui_rect r;
+    if (SC()) { if (img) ui_image_scaled(g, x, y, img->w, img->h, img); return; }
     if (!img || !img->px || !crect(g, x, y, img->w, img->h, &r)) return;
     int X = g->ox + x, Y = g->oy + y;
     for (int ty = r.y; ty < r.y + r.h; ty++) {
@@ -672,6 +882,7 @@ void ui_image(ui_gc *g, int x, int y, const struct image *img)
 void ui_image_scaled(ui_gc *g, int x, int y, int w, int h, const struct image *img)
 {
     struct ui_rect r;
+    if (SC()) { sc_rect(&x, &y, &w, &h); RAW(ui_image_scaled(g, x, y, w, h, img)); return; }
     if (!img || !img->px || w <= 0 || h <= 0 || !crect(g, x, y, w, h, &r)) return;
     if (w == img->w && h == img->h) { ui_image(g, x, y, img); return; }
     int X = g->ox + x, Y = g->oy + y;
@@ -826,6 +1037,7 @@ static int size_slot(int size)
  * taskbar, the Start menu, lists, the switcher) draws them */
 #define DYN_MAX 64
 static uint32_t *dyn_px[DYN_MAX][4];
+static struct image dyn_big[DYN_MAX];   /* display scale: a copy of its biggest source over 48 px (at most 256) */
 static int ndyn;
 
 /* the source closest to n (the smallest at least n, else the biggest), fitted
@@ -870,18 +1082,179 @@ int ui_icon_add(const struct image *const *imgs, int nimg)
     for (int s = 0; s < 4; s++)
         if (dyn_size(p[s], icon_sizes[s], imgs, nimg)) { kmfree(m); return 0; }
     for (int s = 0; s < 4; s++) dyn_px[ndyn][s] = p[s];
+    const struct image *big = 0;
+    for (int i = 0; i < nimg; i++)
+        if (imgs[i] && imgs[i]->px && imgs[i]->w > 48 && imgs[i]->w == imgs[i]->h && (!big || imgs[i]->w > big->w)) big = imgs[i];
+    /* a copy: the callers free their pictures once this returns (theme icons: Chrome's one big PNG
+     * was read back zeroed at 175 %, w 0) */
+    memset(&dyn_big[ndyn], 0, sizeof dyn_big[ndyn]);
+    if (big) {
+        int n = big->w > 256 ? 256 : big->w;
+        if (image_scale(big, n, n, &dyn_big[ndyn])) memset(&dyn_big[ndyn], 0, sizeof dyn_big[ndyn]);
+    }
     return UI_ICON_DYN + ndyn++;
+}
+
+/* ------------------------------------------------------------------ icons in the accent
+ * The icon set is drawn in teal (tools/mkicons.py).  A program that asks (ui_icons_accent: dv-shell) gets its teal
+ * family turned to the accent's hue at load time, the rest (white, grey, red, amber) as drawn; the teal accent, or
+ * none asked: the pictures as drawn, the same pixels.  App pictures of DeviOS's own follow when marked
+ * (ui_icon_follow_accent). */
+#define ICON_BLOCK (16 * 16 + 24 * 24 + 32 * 32 + 48 * 48)
+#define TEAL_RGB 0x14A3A0u                            /* the default accent, the set's own colour */
+static const int slot_off[4] = { 0, 256, 256 + 576, 256 + 576 + 1024 };
+static int acc_on, acc_h, teal_h;
+static uint32_t acc_rgb;
+static uint32_t *icon_tpx[ICON_TOTAL], *dyn_tpx[DYN_MAX];
+static struct image dyn_tbig[DYN_MAX];
+static unsigned char dyn_follow[DYN_MAX];
+
+static int hue_of(uint32_t c, int *mx, int *d)       /* 0..1535 (256 a sixth) */
+{
+    int r = (int)(c >> 16 & 255), g = (int)(c >> 8 & 255), b = (int)(c & 255);
+    int M = r > g ? (r > b ? r : b) : (g > b ? g : b), m = r < g ? (r < b ? r : b) : (g < b ? g : b), h;
+    *mx = M; *d = M - m;
+    if (!*d) return 0;
+    if (M == r) h = 256 * (g - b) / *d;
+    else if (M == g) h = 512 + 256 * (b - r) / *d;
+    else h = 1024 + 256 * (r - g) / *d;
+    return h < 0 ? h + 1536 : h;
+}
+
+static uint32_t recolor(uint32_t c)
+{
+    int M, d, h = hue_of(c, &M, &d);
+    if (!(c >> 24) || d * 100 < 12 * M) return c;     /* clear, white, grey: as drawn */
+    int off = h - teal_h;
+    if (off > 768) off -= 1536;
+    if (off < -768) off += 1536;
+    if (off < -86 || off > 86) return c;              /* outside the teal family (20 degrees each side) */
+    h = (acc_h + off * 2 + 1536 * 2) % 1536;
+    int m = M - d, f = h & 255, up = m + d * f / 256, dn = M - d * f / 256, r, g, b;
+    switch (h >> 8) {
+    case 0: r = M; g = up; b = m; break;
+    case 1: r = dn; g = M; b = m; break;
+    case 2: r = m; g = M; b = up; break;
+    case 3: r = m; g = dn; b = M; break;
+    case 4: r = up; g = m; b = M; break;
+    default: r = M; g = m; b = dn; break;
+    }
+    return (c & 0xFF000000u) | (uint32_t)r << 16 | (uint32_t)g << 8 | (uint32_t)b;
+}
+
+static void tint_dyn(int k)
+{
+    if (!dyn_tpx[k]) dyn_tpx[k] = kmalloc(ICON_BLOCK * 4);
+    if (dyn_tpx[k]) for (int i = 0; i < ICON_BLOCK; i++) dyn_tpx[k][i] = recolor(dyn_px[k][0][i]);
+    image_free(&dyn_tbig[k]);
+    const struct image *b = &dyn_big[k];
+    if (!b->px || b->w <= 0 || b->h <= 0) return;
+    uint32_t *px = kmalloc((size_t)b->w * (size_t)b->h * 4);
+    if (!px) return;
+    for (int y = 0; y < b->h; y++)
+        for (int x = 0; x < b->w; x++) px[(size_t)y * (size_t)b->w + (size_t)x] = recolor(b->px[(size_t)y * (size_t)b->stride + (size_t)x]);
+    dyn_tbig[k] = (struct image){ b->w, b->h, b->w, px, 1 };
+}
+
+int ui_icons_accent(uint32_t accent)
+{
+    uint32_t a = accent & 0xFFFFFFu;
+    int M, d;
+    if (a == TEAL_RGB) { int was = acc_on; acc_on = 0; return was; }
+    if (acc_on && a == acc_rgb) return 0;
+    teal_h = hue_of(TEAL_RGB, &M, &d);
+    acc_h = hue_of(a, &M, &d);
+    acc_rgb = a;
+    for (int i = 1; i < ICON_TOTAL; i++) {
+        if (!icon_px[i][0]) continue;
+        if (!icon_tpx[i]) icon_tpx[i] = kmalloc(ICON_BLOCK * 4);
+        if (icon_tpx[i]) for (int n = 0; n < ICON_BLOCK; n++) icon_tpx[i][n] = recolor(icon_px[i][0][n]);
+    }
+    for (int k = 0; k < ndyn; k++) if (dyn_follow[k]) tint_dyn(k);
+    acc_on = 1;
+    return 1;
+}
+
+int ui_icons_accent_on(void) { return acc_on; }
+
+void ui_icon_follow_accent(int icon)
+{
+    int k = icon - UI_ICON_DYN;
+    if (k < 0 || k >= ndyn || dyn_follow[k]) return;
+    dyn_follow[k] = 1;
+    if (acc_on) tint_dyn(k);
+}
+
+static const struct image *dyn_big_of(int k)
+{
+    return acc_on && dyn_follow[k] && dyn_tbig[k].px ? &dyn_tbig[k] : &dyn_big[k];
 }
 
 const uint32_t *gfx_icon_px(int icon, int size)
 {
-    if (icon >= UI_ICON_DYN && icon < UI_ICON_DYN + ndyn) return dyn_px[icon - UI_ICON_DYN][size_slot(size)];
+    if (icon >= UI_ICON_DYN && icon < UI_ICON_DYN + ndyn) {
+        int k = icon - UI_ICON_DYN;
+        if (acc_on && dyn_follow[k] && dyn_tpx[k]) return dyn_tpx[k] + slot_off[size_slot(size)];
+        return dyn_px[k][size_slot(size)];
+    }
     if (icon <= 0 || icon >= ICON_TOTAL) return 0;
+    if (acc_on && icon_tpx[icon]) return icon_tpx[icon] + slot_off[size_slot(size)];
     return icon_px[icon][size_slot(size)];
+}
+
+/* display scale: an icon drawn S x S target pixels at (X, Y) from an n x n source (bilinear) */
+static void icon_scaled(ui_gc *g, const uint32_t *p, int n, int stride, int X, int Y, int S, int tinted, ui_color tint)
+{
+    struct ui_rect r, b = { X, Y, S, S };
+    if (!p || n <= 0 || stride < n || S <= 0) return;       /* an empty picture (w 0) read p[-1] at 175 % */
+    if (!ui_rect_isect(&r, &b, &g->clip)) return;
+    int ta = a256(tint);
+    int64_t st = ((int64_t)n << 16) / S;
+    for (int ty = r.y; ty < r.y + r.h; ty++) {
+        int64_t sy = (ty - Y) * st + st / 2 - 32768;
+        if (sy < 0) sy = 0;
+        int y0 = (int)(sy >> 16), fy = (int)(sy >> 8 & 255), y1 = y0 + 1 < n ? y0 + 1 : y0;
+        if (y0 >= n) y0 = y1 = n - 1;
+        const uint32_t *r0 = p + (size_t)y0 * stride, *r1 = p + (size_t)y1 * stride;
+        uint32_t *d = g->px + ty * g->stride;
+        for (int tx = r.x; tx < r.x + r.w; tx++) {
+            int64_t sx = (tx - X) * st + st / 2 - 32768;
+            if (sx < 0) sx = 0;
+            int x0 = (int)(sx >> 16), fx = (int)(sx >> 8 & 255), x1 = x0 + 1 < n ? x0 + 1 : x0;
+            if (x0 >= n) x0 = x1 = n - 1;
+            /* premultiplied while mixing, so transparent neighbours do not darken the edge */
+            uint32_t q[4] = { r0[x0], r0[x1], r1[x0], r1[x1] };
+            int wq[4] = { (256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy };
+            int64_t sa = 0, sr = 0, sg = 0, sb = 0;
+            for (int k = 0; k < 4; k++) {
+                int64_t al = (int64_t)(q[k] >> 24) * wq[k];
+                sa += al; sr += (q[k] >> 16 & 255) * al; sg += (q[k] >> 8 & 255) * al; sb += (q[k] & 255) * al;
+            }
+            if (!sa) continue;
+            uint32_t c = (uint32_t)(sr / sa) << 16 | (uint32_t)(sg / sa) << 8 | (uint32_t)(sb / sa);
+            int a = (int)(sa >> 16);
+            if (a > 255) a = 255;
+            if (!a) continue;
+            a += a >> 7;
+            if (tinted) put(g, d + tx, tint, a * ta >> 8);
+            else put(g, d + tx, c, a);
+        }
+    }
 }
 
 static void icon_draw(ui_gc *g, int icon, int size, int x, int y, int tinted, ui_color tint)
 {
+    if (SC()) {
+        int S = gfx_pw(size), X = g->ox + gfx_px(x), Y = g->oy + gfx_px(y), k = 0;
+        while (k < 3 && icon_sizes[k] < S) k++;
+        int n = icon_sizes[k];
+        if (n == S) { RAW(icon_draw(g, icon, n, gfx_px(x), gfx_px(y), tinted, tint)); return; }
+        const struct image *big = icon >= UI_ICON_DYN && icon < UI_ICON_DYN + ndyn ? dyn_big_of(icon - UI_ICON_DYN) : 0;
+        if (big && big->px && big->w > 0 && big->h > 0 && S > 48) { icon_scaled(g, big->px, big->w, big->stride, X, Y, S, tinted, tint); return; }
+        const uint32_t *p = gfx_icon_px(icon, n);
+        if (p) icon_scaled(g, p, n, n, X, Y, S, tinted, tint);
+        return;
+    }
     int s = size_slot(size), n = icon_sizes[s];
     const uint32_t *p = gfx_icon_px(icon, size);
     struct ui_rect r;

@@ -9,11 +9,19 @@
 #include "chat.h"
 
 #define STATE_MAX  240000                       /* dv-chat reads at most 256 KiB */
+#define OUT_KEEP   3000                         /* of a step's output, its end, in the state */
 #define SEND_MAX   600000                       /* the oldest messages stay behind when there is more */
 #define SEND_PICS  4                            /* ... and all but the newest pictures */
 
 struct msg msgs[MAXMSG];
-int nmsg, talk_busy, talk_quiet, talk_eyes = -1, think_shown = 1;
+int nmsg, talk_busy, talk_quiet, talk_eyes = -1, think_shown = 1, talk_agent, talk_ctx, talk_ctx_max;
+int talk_sent;                                  /* the messages the last request took: the owner's words after them wait for the next (Queued) */
+struct sb talk_summary;
+char talk_model[96];
+static int compacting;                                       /* the answer that comes is /compact's summary */
+static const char compact_ask[] = "Sum up our talk so far for yourself, so that you can go on from the summary alone: what the owner wants, what was done "
+    "(files, builds, what works and what does not), what was decided, and what is left to do. Plain sentences, at most 300 words. Call no tools.";
+static void begin(void);
 struct sb thought;
 static uint64_t think_t0;                       /* when this thought began */
 uint64_t talk_since;
@@ -80,6 +88,8 @@ static void msg_free(struct msg *m)
     kmfree(m->lk);
     if (m->th) { sb_free(&m->th->t); kmfree(m->th->runs); kmfree(m->th); }
     sb_free(&m->t);
+    sb_free(&m->cmd);
+    sb_free(&m->tail);
     kmfree(m->runs);
     memset(m, 0, sizeof *m);
 }
@@ -94,12 +104,36 @@ static void msg_drop(int from, int n)
     else if (ans >= from) ans = -1;
 }
 
+int talk_take(int from, struct msg *out, int max)
+{
+    int n = KMIN(nmsg - from, max);
+    if (n <= 0 || talk_busy) return 0;
+    memcpy(out, msgs + from, sizeof msgs[0] * (size_t)n);
+    memmove(msgs + from, msgs + from + n, sizeof msgs[0] * (size_t)(nmsg - from - n));
+    nmsg -= n;
+    memset(msgs + nmsg, 0, sizeof msgs[0] * (size_t)n);
+    view_dirty = 1;
+    return n;
+}
+void talk_give(struct msg *m, int n)
+{
+    while (nmsg + n > MAXMSG) msg_drop(0, 1);
+    memcpy(msgs + nmsg, m, sizeof msgs[0] * (size_t)n);
+    for (int i = nmsg; i < nmsg + n; i++) msgs[i].lay_n = -1;      /* laid out anew */
+    nmsg += n;
+    memset(m, 0, sizeof m[0] * (size_t)n);
+    view_dirty = 1;
+}
+void talk_free(struct msg *m, int n) { for (int i = 0; i < n; i++) msg_free(&m[i]); }
+
 struct msg *msg_add(int who, const char *text, int n)
 {
     if (nmsg == MAXMSG) msg_drop(0, 1);
     struct msg *m = &msgs[nmsg++];
     memset(m, 0, sizeof *m);
     m->who = who;
+    m->ms = -1;
+    m->code = CODE_NONE;
     sb_put(&m->t, text, n);
     view_dirty = 1;
     return m;
@@ -258,16 +292,21 @@ static void request_body(struct sb *b)
     }
     clock_localtime(clock_time(), &tm);
     sb_put(b, "{\"model\":\"", -1);
-    sb_json(b, model[0] ? model : found, -1);
-    sb_put(b, "\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"", -1);
+    sb_json(b, talk_model[0] ? talk_model : model[0] ? model : found, -1);
+    sb_put(b, "\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[{\"role\":\"system\",\"content\":\"", -1);
     struct sb ab = { 0 };
     P.about(&ab);
     sb_json(b, ab.p ? ab.p : "", ab.n);
     sb_free(&ab);
+    if (talk_summary.n) {                                    /* what /compact left of the talk before */
+        sb_put(b, "\\n\\nThe talk with the owner so far, summed up by you before:\\n", -1);
+        sb_json(b, talk_summary.p, talk_summary.n);
+    }
     sb_fmt(b, "\\nToday is %04d-%02d-%02d.\"}", tm.year, tm.mon, tm.mday);
     for (int i = first; i < nmsg; i++) {
         struct msg *m = &msgs[i];
-        if (m->who == W_YOU) put_question(b, m, pics[i], i == q);
+        if (m->who == W_YOU && compacting && i == q) put_text(b, "user", compact_ask, (int)sizeof compact_ask - 1);
+        else if (m->who == W_YOU) put_question(b, m, pics[i], i == q);
         else if (m->who == W_CHAT && m->t.n && !(i + 1 < nmsg && ROUND(&msgs[i + 1]))) put_text(b, "assistant", m->t.p, m->t.n);
         else if (ROUND(m)) {                                 /* the lookups of one round: the calls, then what they gave */
             int e = i;
@@ -298,8 +337,9 @@ static void request_body(struct sb *b)
         }
     }
     sb_put(b, "]", 1);
-    if (P.tools && !spent()) { sb_put(b, ",\"tools\":", -1); sb_put(b, P.tools(), -1); }
+    if (P.tools && !spent() && !compacting) { sb_put(b, ",\"tools\":", -1); sb_put(b, P.tools(), -1); }
     sb_put(b, "}", 1);
+    talk_ctx = b->n / 4;                                     /* a guess, until the server counts it (usage) */
     klog(KLOG_INFO, "%s: asks with %d messages, %d bytes", P.tag, nmsg - first, b->n);
 }
 
@@ -323,6 +363,7 @@ static void fail(int err, int http)
     else if (http == 503) strlcpy(t, "The model on your PC is still starting. Try again in a minute.", sizeof t);
     else ksnprintf(t, sizeof t, "The model on your PC could not answer this (its server reported error %d).", http);
     sb_free(&oops);
+    compacting = 0;
     klog(KLOG_INFO, "%s: no answer (reason %d, http %d)", P.tag, err, http);
     msg_add(W_NOTE, t, -1);
     talk_save(0);
@@ -386,6 +427,12 @@ static void on_data(const char *p, int n)
         if (!oops.n) sb_put(&oops, "error", -1);
         return;
     }
+    const char *u = js_get(p, e, "usage");
+    if (u && *u == '{') {                                    /* the last piece: how many tokens it read and wrote */
+        long t = js_int(js_get(u, e, "total_tokens"), e, 0);
+        if (!t) t = js_int(js_get(u, e, "prompt_tokens"), e, 0) + js_int(js_get(u, e, "completion_tokens"), e, 0);
+        if (t > 0) talk_ctx = (int)t;
+    }
     const char *c = js_at(js_get(p, e, "choices"), e, 0), *d = js_get(c, e, "delta");
     if (!d) d = js_get(c, e, "message");
     const char *th = js_get(d, e, "reasoning_content");
@@ -445,6 +492,7 @@ static void calls_run(void)
         k->round = rounds;
         struct msg *m = msg_add(W_LOOK, "", 0);
         m->lk = k;
+        m->t0 = clock_ms();                                  /* an action that waits for a click begins again with the yes (bld_ask.c) */
         think_to(m);                                         /* the first call of the round, when no words came before it */
         if (!spent()) {
             going = k;
@@ -538,6 +586,36 @@ static int call_in_text(struct sb *t)
     return first != 0;
 }
 
+/* /compact: the summary stands for the talk from now on, in the system message; the talk itself goes */
+static void compacted(struct msg *m)
+{
+    struct sb s = { 0 }, t = { 0 };
+    int n = nmsg;
+    compacting = 0;
+    if (!m->t.n) return;
+    sb_put(&s, m->t.p, m->t.n);
+    msg_drop(0, n);
+    sb_free(&talk_summary);
+    talk_summary = s;
+    sb_fmt(&t, "The talk before this was summed up with /compact (%d messages); the model goes on from this:\n\n%s", n, s.p);
+    msg_add(W_NOTE, t.p ? t.p : "", t.n);
+    sb_free(&t);
+    talk_ctx = 0;
+    view_bottom();
+}
+
+void talk_compact(void)
+{
+    int you = 0;
+    for (int i = 0; i < nmsg; i++) you += msgs[i].who == W_YOU;
+    if (talk_busy) { view_say("Wait until the answer is complete, or stop it."); return; }
+    if (!you) { view_say("There is nothing to sum up yet."); return; }
+    compacting = 1;
+    msg_add(W_YOU, "/compact", -1);
+    talk_save(0);
+    begin();
+}
+
 static void on_done(int err, int http)
 {
     if (!err && !oops.n && P.tools && ncall && !spent()) { asked_again = 0; do_calls(); return; }
@@ -574,6 +652,7 @@ static void on_done(int err, int http)
     view_dirty = 1;
     klog(KLOG_INFO, "%s: answered with %d bytes in %u ms", P.tag, m->t.n, (unsigned)(clock_ms() - talk_since));
     if (full) stop_line();
+    if (compacting) compacted(m);
     talk_save(0);
 }
 
@@ -581,7 +660,11 @@ static void on_models(const char *p, int n)
 {
     const char *e = p + n;
     struct sb s = { 0 };
-    if (!js_str(js_get(js_at(js_get(p, e, "data"), e, 0), e, "id"), e, &s) && s.n) strlcpy(found, s.p, sizeof found);
+    const char *m0 = js_at(js_get(p, e, "data"), e, 0);
+    long mx = js_int(js_get(m0, e, "max_model_len"), e, 0);  /* vLLM; llama.cpp: meta.n_ctx_train */
+    if (!mx) mx = js_int(js_get(js_get(m0, e, "meta"), e, "n_ctx_train"), e, 0);
+    if (mx > 0 && !talk_ctx_max) talk_ctx_max = (int)mx;
+    if (!js_str(js_get(m0, e, "id"), e, &s) && s.n) strlcpy(found, s.p, sizeof found);
     sb_free(&s);
 }
 
@@ -596,6 +679,9 @@ static void on_models_done(int err, int http)
 static void on_props(const char *p, int n)
 {
     const char *e = p + n, *v = js_get(js_get(p, e, "modalities"), e, "vision");
+    long c = js_int(js_get(js_get(p, e, "default_generation_settings"), e, "n_ctx"), e, 0);
+    if (!c) c = js_int(js_get(p, e, "n_ctx"), e, 0);
+    if (c > 0) talk_ctx_max = (int)c;                        /* what the server was started with */
     if (v) talk_eyes = *v == 't';
 }
 
@@ -615,6 +701,7 @@ static void ask(void)
 {
     struct sb b = { 0 };
     int r;
+    talk_sent = nmsg;
     sb_free(&thought);
     if (P.tools && !eyes_asked) {
         eyes_asked = 1;
@@ -695,6 +782,7 @@ void talk_stop(void)
     talk_busy = 0;
     sb_free(&thought);
     msg_add(W_NOTE, "Stopped.", -1);
+    compacting = 0;
     klog(KLOG_INFO, "%s: stopped", P.tag);
     talk_save(0);
 }
@@ -734,20 +822,33 @@ void talk_new(void)
     talk_busy = 0;
     ans = -1;
     msg_drop(0, nmsg);
+    talk_ctx = 0;
+    sb_free(&talk_summary);
     view_bottom();
     talk_save(0);
 }
 
 void talk_switch(const char *file)
 {
-    int w = want_w, h = want_h;
     talk_stop();
     talk_save(0);
+    strlcpy(talk_file, file, sizeof talk_file);
+    talk_reload();
+}
+
+void talk_reload(void)
+{
+    int w = want_w, h = want_h;
+    talk_stop();
+    call_off();
+    calls_drop();
     sb_free(&in);
     in_car = in_sel = 0;
     while (npend) pend_drop(npend - 1);
     msg_drop(0, nmsg);
-    strlcpy(talk_file, file, sizeof talk_file);
+    talk_agent = talk_ctx = 0;
+    sb_free(&talk_summary);
+    talk_model[0] = 0;
     talk_load();
     want_w = w;
     want_h = h;
@@ -781,16 +882,34 @@ void talk_save(int shown)
 {
     struct sb b = { 0 };
     int first = nmsg, total = 0;
-    while (first > 0 && (total += msgs[first - 1].t.n + msgs[first - 1].t.n / 16 + 16) < STATE_MAX / 2) first--;
+    while (first > 0 && (total += msgs[first - 1].t.n + msgs[first - 1].t.n / 16 + (msgs[first - 1].cmd.n ? msgs[first - 1].cmd.n + OUT_KEEP : 0) + 16) < STATE_MAX / 2) first--;
     sb_put(&b, "input=", 6);
     esc(&b, in.p, in.n < 32768 ? in.n : 0);
     sb_fmt(&b, "\nsize=%d %d\n", want_w, want_h);
     if (shown) sb_put(&b, "shown=1\n", -1);
     if (!think_shown) sb_put(&b, "think=0\n", -1);
+    if (talk_agent) sb_put(&b, "agent=1\n", -1);           /* Plan; older versions skip lines they do not know */
+    if (talk_ctx) sb_fmt(&b, "ctx=%d %d\n", talk_ctx, talk_ctx_max);
+    if (talk_model[0]) sb_fmt(&b, "model=%s\n", talk_model);
+    if (talk_summary.n) { sb_put(&b, "summary=", -1); esc(&b, talk_summary.p, talk_summary.n); sb_put(&b, "\n", 1); }
+    if (P.save) P.save(&b);
     for (int i = first; i < nmsg; i++) {
         sb_fmt(&b, "msg=%d:", msgs[i].who);
         esc(&b, msgs[i].t.p, msgs[i].t.n);
         sb_put(&b, "\n", 1);
+        if (msgs[i].cmd.n) {                                 /* what a step ran, how it went and the end of what it wrote: shown again after a restart */
+            const struct sb *o = msgs[i].lk ? &msgs[i].lk->show : 0;
+            sb_put(&b, msgs[i].did ? "did=" : "cmd=", 4);
+            esc(&b, msgs[i].cmd.p, KMIN(msgs[i].cmd.n, 16384));
+            sb_fmt(&b, "\nran=%d %d\n", msgs[i].code, msgs[i].ms);
+            if (o && o->n) {
+                int from = KMAX(o->n - OUT_KEEP, 0);
+                while (from < o->n && ((uint8_t)o->p[from] & 0xC0) == 0x80) from++;
+                sb_put(&b, "out=", 4);
+                esc(&b, o->p + from, o->n - from);
+                sb_put(&b, "\n", 1);
+            }
+        }
         for (int k = 0; k < msgs[i].natt; k++) {             /* the name only, never what was in it */
             sb_put(&b, "att=", 4);
             esc(&b, msgs[i].att[k].name, (int)strlen(msgs[i].att[k].name));
@@ -820,6 +939,7 @@ int talk_load(void)
     int shown = 0;
     char path[128];
     ksnprintf(path, sizeof path, "%s/%s.state", P.dir, talk_file);
+    if (P.load) P.load(0, 0);                                /* a state begins: what the program keeps of the one before goes */
     if (vfs_read_all(path, (void **)&d, &len, 1 << 20) || !d) return 0;
     for (char *l = d, *e; l && l < d + len; l = e ? e + 1 : 0) {
         e = memchr(l, '\n', (size_t)(d + len - l));
@@ -833,6 +953,11 @@ int talk_load(void)
             want_h = (int)kstrtol(q, 0, 10);
         } else if (n == 7 && !memcmp(l, "shown=1", 7)) shown = 1;
         else if (n == 7 && !memcmp(l, "think=0", 7)) think_shown = 0;
+        else if (n == 7 && !memcmp(l, "agent=1", 7)) talk_agent = 1;
+        else if (n > 4 && !memcmp(l, "ctx=", 4)) { char *q; talk_ctx = (int)kstrtol(l + 4, &q, 10); talk_ctx_max = (int)kstrtol(q, 0, 10); }
+        else if (n > 6 && !memcmp(l, "model=", 6)) strlcpy(talk_model, l + 6, KMIN((size_t)(n - 6) + 1, sizeof talk_model));
+        else if (n > 8 && !memcmp(l, "summary=", 8)) { sb_free(&talk_summary); unesc(&talk_summary, l + 8, n - 8); }
+        else if (P.load && P.load(l, n)) { }
         else if (n > 6 && !memcmp(l, "msg=", 4) && l[5] == ':') {
             struct msg *m = msg_add(l[4] == '0' ? W_YOU : l[4] == '1' ? W_CHAT : l[4] == '3' ? W_LOOK : W_NOTE, "", 0);
             unesc(&m->t, l + 6, n - 6);
@@ -846,6 +971,20 @@ int talk_load(void)
                     m->t = t;
                     break;
                 }
+        } else if (n > 4 && (!memcmp(l, "cmd=", 4) || !memcmp(l, "did=", 4)) && nmsg) {
+            msgs[nmsg - 1].did = l[0] == 'd';
+            sb_free(&msgs[nmsg - 1].cmd);
+            unesc(&msgs[nmsg - 1].cmd, l + 4, n - 4);
+        } else if (n > 4 && !memcmp(l, "ran=", 4) && nmsg) {
+            char *q;
+            msgs[nmsg - 1].code = (int)kstrtol(l + 4, &q, 10);
+            msgs[nmsg - 1].ms = (int)kstrtol(q, 0, 10);
+        } else if (n > 4 && !memcmp(l, "out=", 4) && nmsg) {
+            struct msg *m = &msgs[nmsg - 1];
+            if (!m->lk && !(m->lk = kzalloc(sizeof *m->lk))) continue;           /* like line_add's: the model does not get it */
+            strlcpy(m->lk->title, "Output", sizeof m->lk->title);
+            sb_free(&m->lk->show);
+            unesc(&m->lk->show, l + 4, n - 4);
         } else if (n > 4 && !memcmp(l, "att=", 4) && nmsg) {
             struct msg *m = &msgs[nmsg - 1];
             struct att *a = m->natt < MAXATT ? krealloc(m->att, sizeof *a * (size_t)(m->natt + 1)) : 0;

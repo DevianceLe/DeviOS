@@ -79,6 +79,12 @@ static int tool_new(struct msg *m)
             ksnprintf(id, sizeof id, "%s-%d", base, j);
             ksnprintf(name, sizeof name, "%.59s %d", s.p, j);
         }
+        struct sb c = { 0 };
+        sb_fmt(&c, "appkit new %s", id);
+        if (kind.n && !strcmp(kind.p, "python")) sb_put(&c, " --python", -1);
+        else { sb_put(&c, " --name", -1); steps_arg(&c, name); }
+        steps_cmd_text(m, c.p, c.n);
+        sb_free(&c);
         r = ask_new(m, name, kind.n && !strcmp(kind.p, "python"));
     }
     sb_free(&s);
@@ -132,19 +138,29 @@ static const struct { const char *name; int (*run)(struct msg *m); int needs; } 
     { "name_change", tool_name_change, OS },     { "look_at_program", tool_look, OS },        { "offer_change", tool_offer, OS },
     { "what_changed", tool_diff, OS },
     { "take_back", tool_take_back, OS },         { "bring_over", tool_bring, OS },
+    { "todo_write", tool_todo, ALWAYS },
 };
 
 static int run(struct msg *m)
 {
     const char *name = m->lk->name;
     int i = 0, n = (int)KARRAY_SIZE(table);
+    if (win_chat && !act_known(name)) return tool_no(m, "Not done", "The Help chat has only its few actions. Say kindly that the owner can do this.");
+    if (act_known(name) && talk_agent) return tool_no(m, "Plan: no action now", "Not done: PLAN mode only reads and proposes. Say what this action would do; the owner presses Tab for BUILD to have it done.");
     if (act_known(name)) return ask_action(m);
     while (i < n && strcmp(table[i].name, name)) i++;
     if (i == n) return tool_no(m, "Asked for something DeviBuilder can't look up", "There is no such lookup, only the tools of the list.");
+    if (talk_agent && !steps_readonly(name)) {               /* Plan: it only reads and proposes */
+        char l[100];
+        ksnprintf(l, sizeof l, "Plan: %.60s was not called", name);
+        return tool_no(m, l, "Not done: the owner has DeviBuilder in PLAN mode. Nothing may be written, built, started, installed or asked for now: only look "
+                             "things up and read. Say what you would do, step by step, and which files you would change; the owner presses Tab for BUILD to have it done.");
+    }
     int needs = table[i].needs;
     if (needs != ALWAYS && !proj_cur()) return tool_no(m, "No project is open", "No project is open. Call new_project first.");
     if (needs == OS && !proj_os()) return tool_no(m, "This is no change of DeviOS", "This works only in the project DeviOS: the owner opens it at the left.");
     if (needs == APP && proj_os()) return tool_no(m, "This is no app", "The project DeviOS is open, not an app: here you name a change, write, build and offer it.");
+    steps_compose(m);
     return table[i].run(m);
 }
 
@@ -210,6 +226,10 @@ void tools_now(struct sb *o)
     build_new_question();
     calls_new_question();
     round_new();
+    undo_new_question();
+    if (win_chat) return;                                    /* the Help chat: no projects, no DeviOS */
+    if (talk_agent) sb_put(o, "[PLAN mode: the owner wants a plan, not changes. Only look things up and read; write, build, start, install and ask for nothing. "
+                              "Answer with what you would do, step by step, and which files you would change. The owner switches to BUILD to have it done.] ", -1);
     if (p && proj_os()) { os_now(o); return; }
     if (!p) {
         sb_put(o, "[DeviBuilder: no project is open. Projects:", -1);

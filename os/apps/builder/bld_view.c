@@ -1,7 +1,20 @@
 /* bld_view.c -- what stands above the input in DeviBuilder (builder.h): the things that can go along with a question, and what waits for the
- * owner's click.  A click on one of them shows exactly what will be sent.  And the ideas in the empty window. */
+ * owner's click.  A click on one of them shows exactly what will be sent.  And the ideas in the empty window.  The Window look puts the attach
+ * buttons into the composer (attach_list), and draws the rest as rounded cards and real buttons. */
 #include "builder.h"
 #include "ui_clip.h"
+
+#define WIN (view_look == LOOK_WINDOW)
+#define LX (WIN ? view_col_x : VIEW_PAD)                    /* where the column of the talk begins, and how wide it is */
+#define LW (WIN ? view_col_w : win_w - 2 * VIEW_PAD)
+static int dark(void) { struct ui_theme t; ui_theme_get(&t); return t.dark; }
+
+int attach_list(int i)                                       /* the composer's buttons: the screen, a file, this computer, the clipboard when it has text */
+{
+    static const int b[] = { B_SCREEN, B_FILE, B_COMPUTER, B_CLIP };
+    if (i == 3 && !win_clip && !ui_clip_has_text()) return 0;
+    return i >= 0 && i < 4 ? b[i] : 0;
+}
 
 static int shown(int i)
 {
@@ -10,48 +23,62 @@ static int shown(int i)
 }
 
 /* ------------------------------------------------------------ the empty window: something to click */
-int ideas(int y, int w, int draw)                            /* rows of buttons in the middle; returns their height */
+int ideas(int y, int w, int draw)                            /* a list of ideas, one a line; returns its height */
 {
-    int n = 0, h = 10;
+    int n = 0, cw = view_cw, ch = view_ch, tw = KMIN(w - 4 * cw, 64 * cw), x = VIEW_PAD + (w - tw) / 2;
     while (idea[n].t) n++;
     if (proj_cur()) return 0;                                /* a project knows what it is about */
-    for (int i = 0; i < n; ) {
-        int k = i, sum = 0, bw;
-        while (k < n && (k == i || sum + 8 + view_button_w(idea[k].t, 0) <= KMIN(w, 640))) sum += (k > i ? 8 : 0) + view_button_w(idea[k].t, 0), k++;
-        int x = VIEW_PAD + (w - sum) / 2;
-        for (; i < k; i++) {
-            bw = view_button_w(idea[i].t, 0);
-            if (draw) view_button(x, y + h, bw, 34, idea[i].t, B_IDEA, i, 0);
-            x += bw + 8;
+    if (WIN) {                                               /* cards, two in a row */
+        int cols = w >= 520 ? 2 : 1, gw = KMIN(w, 620), cwid = (gw - (cols - 1) * 10) / cols, ch_ = view_bh + 12, rows = (n + cols - 1) / cols;
+        x = view_col_x + (w - gw) / 2;
+        for (int i = 0; draw && i < n; i++) {
+            int cx = x + i % cols * (cwid + 10), cy = y + i / cols * (ch_ + 10), hot = hot_id == B_IDEA && hot_arg == i;
+            view_round(cx, cy, cwid, ch_, 10, hot ? view_col(VC_HOVER) : dark() ? view_col(VC_ELEM) : view_col(VC_BG), view_col(VC_BORDER));
+            view_icon(VI_SPARK, cx + 14, cy + (ch_ - 16) / 2, 16, hot ? view_col(VC_ACCENT) : view_col(VC_MUTED));
+            ui_text_box(&view_gc, view_font(UI_FONT_BODY), (struct ui_rect){ cx + 40, cy, cwid - 52, ch_ }, idea[i].t, hot ? view_col(VC_TEXT) : view_col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+            view_hit(cx, cy, cwid, ch_, B_IDEA, i);
         }
-        h += 42;
+        return rows * (ch_ + 10) + ch / 2;
     }
-    return h;
+    for (int i = 0; draw && i < n; i++) {
+        int yy = y + i * ch, hot = hot_id == B_IDEA && hot_arg == i;
+        ui_text(&view_gc, view_font(UI_FONT_BODY), x, yy, "\xE2\x86\x92", -1, hot ? view_agent_col() : view_col(VC_DIM));
+        ui_text_box(&view_gc, view_font(UI_FONT_BODY), (struct ui_rect){ x + 2 * cw, yy, tw - 2 * cw, ch }, idea[i].t, hot ? view_col(VC_ACCENT) : view_col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+        view_hit(x, yy, KMIN(tw, 2 * cw + ui_text_width(view_font(UI_FONT_BODY), idea[i].t, -1)), ch, B_IDEA, i);
+    }
+    return n * ch + ch / 2;
 }
 
 /* ------------------------------------------------------------ from the bottom up: the buttons, then the chips, then what waits.  Each returns its top */
-#define CHIP_H 44
+#define CH view_ch
+#define CW view_cw
 
-static int buttons(int bottom)
+static int buttons(int bottom)                               /* one line: what can go along with the question, as links; what is ready, as buttons */
 {
-    static const struct { const char *t; int id; } b[] = { { "This screen", B_SCREEN }, { "A file", B_FILE }, { "This computer", B_COMPUTER }, { "Clipboard text", B_CLIP } };
-    int y = bottom - 30, x = VIEW_PAD;
+    static const struct { const char *t; int id; } b[] = { { "+ screen", B_SCREEN }, { "+ file", B_FILE }, { "+ computer", B_COMPUTER }, { "+ clipboard", B_CLIP } };
+    if (WIN) {                                               /* the attach buttons are in the composer: here only what is ready */
+        int x = LX, y = bottom - view_bh, any = 0;
+        if (mend_ready()) { int w = view_button_w("Let it be mended", 1); view_button(x, y, w, view_bh, "Let it be mended", B_MEND, 0, 1); x += w + 8; any = 1; }
+        if (os_wish_ready()) { int w = view_button_w("Change DeviOS", 1); view_button(x, y, w, view_bh, "Change DeviOS", B_WISH, 0, 1); any = 1; }
+        return any ? y - 8 : bottom;
+    }
+    int y = bottom - CH, x = VIEW_PAD;
     if (mend_ready()) {
-        int w = view_button_w("Let it be mended", 0);
-        view_button(x, y, w, 28, "Let it be mended", B_MEND, 0, 1);
-        x += w + 8;
+        int w = view_button_w("Let it be mended", 1);
+        view_button(x, y, w, CH, "Let it be mended", B_MEND, 0, 1);
+        x += w + CW;
     }
     if (os_wish_ready()) {
-        int w = view_button_w("Change DeviOS", 0);
-        view_button(x, y, w, 28, "Change DeviOS", B_WISH, 0, 1);
-        x += w + 8;
+        int w = view_button_w("Change DeviOS", 1);
+        view_button(x, y, w, CH, "Change DeviOS", B_WISH, 0, 1);
+        x += w + CW;
     }
     for (int i = 0; i < (int)KARRAY_SIZE(b); i++) {
-        int w = ui_text_width(ui_font(UI_FONT_BODY), b[i].t, -1) + 24;
+        int w = view_button_w(b[i].t, 2);
         if (b[i].id == B_CLIP && !win_clip && !ui_clip_has_text()) continue;
-        if (x + w > win_w - VIEW_PAD) { x = VIEW_PAD; y -= 34; }
-        view_button(x, y, w, 28, b[i].t, b[i].id, 0, 0);
-        x += w + 8;
+        if (x + w > win_w - VIEW_PAD) { x = VIEW_PAD; y -= CH; }
+        view_button(x, y, w, CH, b[i].t, b[i].id, 0, 2);
+        x += w + 2 * CW;
     }
     return y;
 }
@@ -61,51 +88,106 @@ static int front_button(int y)                               /* a picture of the
     const char *f = attach_front_title();
     char t[120];
     for (int i = 0; f && i < npend; i++) if (pend[i].screen) {
-        if (pend[i].screen == 1) ksnprintf(t, sizeof t, "Send only the front window (%s)", f);
-        else strlcpy(t, "Send the whole screen", sizeof t);
-        y -= 28;
-        view_button(VIEW_PAD - 6, y, KMIN(view_button_w(t, 2), win_w - 2 * VIEW_PAD), 22, t, B_FRONT, i, 2);
+        if (pend[i].screen == 1) ksnprintf(t, sizeof t, "send only the front window (%s)", f);
+        else strlcpy(t, "send the whole screen", sizeof t);
+        y -= CH;
+        view_button(LX, y, KMIN(view_button_w(t, 2), LW), CH, t, B_FRONT, i, 2);
     }
     return y;
 }
 
-static void chip(int i, int x, int y, int w)
+#define CHIP_H (2 * CH)
+static void chip(int i, int x, int y, int w)                 /* what goes along: a block with a bar, its name, what it is, and x */
 {
     struct att *a = &pend[i];
-    int tx = x + 12;
-    ui_fill_round(&view_gc, x, y, w, CHIP_H, UI_CTRL_R, ui_color_of(UI_C_RAISED));
-    ui_frame_round(&view_gc, x, y, w, CHIP_H, UI_CTRL_R, 1, ui_color_of(shown(i) || (hot_id == B_CHIP && hot_arg == i) ? UI_C_ACCENT : UI_C_BORDER));
-    if (a->pic.px) {
-        int h = CHIP_H - 10, pw = KMIN((int)((int64_t)a->pic.w * h / a->pic.h), 72);
-        ui_image_scaled(&view_gc, x + 6, y + 5, KMAX(pw, 4), h, &a->pic);
-        tx = x + 6 + pw + 10;
+    int tx = x + 2 * CW, on = shown(i) || (hot_id == B_CHIP && hot_arg == i);
+    if (WIN) {                                               /* a rounded chip: the picture or an icon, the name, what it is, and x */
+        view_round(x, y, w, CHIP_H, 10, on ? view_col(VC_HOVER) : dark() ? view_col(VC_ELEM) : view_col(VC_BG), on ? view_agent_col() : view_col(VC_BORDER));
+        tx = x + 12;
+        if (a->pic.px) {
+            int h = CHIP_H - 12, pw = KMIN((int)((int64_t)a->pic.w * h / a->pic.h), 64);
+            ui_image_scaled(&view_gc, tx, y + 6, KMAX(pw, 4), h, &a->pic);
+            tx += pw + 10;
+        } else { view_icon(a->screen ? VI_SCREEN : !strcmp(a->name, "This computer") ? VI_CHIP : VI_FILE, tx, y + (CHIP_H - 16) / 2, 16, view_col(VC_MUTED)); tx += 26; }
+        ui_text_box(&view_gc, view_font(UI_FONT_BOLD), (struct ui_rect){ tx, y + 4, x + w - 40 - tx, CH }, a->name, view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+        ui_text_box(&view_gc, view_font(UI_FONT_SMALL), (struct ui_rect){ tx, y + CH, x + w - 40 - tx, CH - 6 }, a->about, view_col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+        view_hit(x, y, w - 36, CHIP_H, B_CHIP, i);
+        int hx = hot_id == B_UNCHIP && hot_arg == i;
+        if (hx) view_round(x + w - 34, y + (CHIP_H - 26) / 2, 26, 26, 6, view_col(VC_HOVER), 0);
+        view_icon(VI_CROSS, x + w - 34 + 5, y + (CHIP_H - 16) / 2, 16, hx ? view_col(VC_TEXT) : view_col(VC_MUTED));
+        view_hit(x + w - 34, y + (CHIP_H - 26) / 2, 26, 26, B_UNCHIP, i);
+        return;
     }
-    ui_text_box(&view_gc, ui_font(UI_FONT_BODY), (struct ui_rect){ tx, y + 3, x + w - 34 - tx, 22 }, a->name, ui_color_of(UI_C_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
-    ui_text_box(&view_gc, ui_font(UI_FONT_SMALL), (struct ui_rect){ tx, y + 23, x + w - 34 - tx, 17 }, a->about, ui_color_of(UI_C_TEXT_DIM), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
-    view_hit(x, y, w - 32, CHIP_H, B_CHIP, i);
-    view_button(x + w - 32, y + 8, 26, 26, "\xC3\x97", B_UNCHIP, i, 2);
+    ui_fill(&view_gc, x, y, w, CHIP_H, view_col(VC_ELEM));
+    ui_fill(&view_gc, x, y, 3, CHIP_H, on ? view_agent_col() : view_col(VC_BORDER));
+    if (a->pic.px) {
+        int h = CHIP_H - 8, pw = KMIN((int)((int64_t)a->pic.w * h / a->pic.h), 64);
+        ui_image_scaled(&view_gc, tx, y + 4, KMAX(pw, 4), h, &a->pic);
+        tx += pw + CW;
+    }
+    ui_text_box(&view_gc, view_font(UI_FONT_BOLD), (struct ui_rect){ tx, y, x + w - 4 * CW - tx, CH }, a->name, view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    ui_text_box(&view_gc, view_font(UI_FONT_BODY), (struct ui_rect){ tx, y + CH, x + w - 4 * CW - tx, CH }, a->about, view_col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    view_hit(x, y, w - 3 * CW, CHIP_H, B_CHIP, i);
+    view_button(x + w - 3 * CW, y + CH / 2, 2 * CW, CH, "\xC3\x97", B_UNCHIP, i, 0);
 }
 
-/* a card waits: it is in a window of the keeper's, and only a click there counts.  Here is where to look, and a way out of it */
+/* A card waits, inline as a terminal agent asks: what, and Allow once / Always / Reject.  The yes is a click on the keeper's own card and nowhere
+ * else (a changed DeviBuilder could click here): Allow once and Always bring that card on top, Reject is a no and needs no click there */
+static int win_waiting(int bottom)                           /* the Window look: a card with a shield, the question, and real buttons */
+{
+    const struct font *f = view_font(UI_FONT_BODY), *b = view_font(UI_FONT_BOLD), *sm = view_font(UI_FONT_SMALL);
+    static const char *const l[] = { "Allow once", "Always", "Reject" };
+    static const int id[] = { B_ALLOW, B_ALWAYS, B_CARDNO }, st[] = { 1, 0, 3 };
+    int x = LX, w = LW, tx = x + 52, tw = w - 52 - 18;
+    int th = KMIN(ui_text_box(0, f, (struct ui_rect){ 0, 0, tw, 400 }, card_title(), 0, UI_TEXT_WRAP), 2 * ui_font_height(f));
+    int h = 14 + CH + th + 12 + view_bh + 10 + CH + 10, y = bottom - h;
+    ui_color wc = view_col(VC_WARN);
+    view_round(x, y, w, h, 12, (wc & 0xFFFFFF) | 0x1E000000u, (wc & 0xFFFFFF) | 0x90000000u);
+    view_round(x + 14, y + 14, 28, 28, 8, (wc & 0xFFFFFF) | 0x38000000u, 0);
+    view_icon(VI_SHIELD, x + 20, y + 20, 16, wc);
+    ui_text_box(&view_gc, b, (struct ui_rect){ tx, y + 12, tw, CH }, "Permission required", view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    ui_text_box(&view_gc, f, (struct ui_rect){ tx, y + 12 + CH, tw, th }, card_title(), view_col(VC_MUTED), UI_TEXT_WRAP);
+    int by = y + 12 + CH + th + 12, bx = tx;
+    for (int i = 0; i < 3; i++) {
+        if (i == 1 && !card_always()) continue;
+        int bw = view_button_w(l[i], st[i]) + 8;
+        view_button(bx, by, bw, view_bh, l[i], id[i], 0, st[i]);
+        bx += bw + 8;
+    }
+    ui_text_box(&view_gc, sm, (struct ui_rect){ tx, by + view_bh + 6, tw, CH }, "The yes is your click on DeviBuilder's own card: Allow once and Always bring it on top, Enter too.",
+                view_col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    return y - 8;
+}
+
 static int waiting(int bottom)
 {
-    char t[260];
-    int w = win_w - 2 * VIEW_PAD, y = bottom - 44, bw = view_button_w("Don't", 0);
-    ksnprintf(t, sizeof t, "%s: DeviBuilder asks you in a window of its own. Only your click there counts.", card_title());
-    ui_fill_round(&view_gc, VIEW_PAD, y, w, 40, 10, ui_color_of(UI_C_RAISED));
-    ui_frame_round(&view_gc, VIEW_PAD, y, w, 40, 10, 2, ui_color_of(UI_C_ACCENT));
-    ui_text_box(&view_gc, ui_font(UI_FONT_BODY), (struct ui_rect){ VIEW_PAD + 14, y, w - bw - 34, 40 }, t, ui_color_of(UI_C_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
-    view_button(VIEW_PAD + w - bw - 8, y + 6, bw, 28, "Don't", B_CARDNO, 0, 0);
+    const struct font *f = view_font(UI_FONT_BODY), *b = view_font(UI_FONT_BOLD);
+    static const char *const l[] = { "Allow once", "Always", "Reject" };
+    static const int id[] = { B_ALLOW, B_ALWAYS, B_CARDNO };
+    if (WIN) return win_waiting(bottom);
+    int w = win_w - 2 * VIEW_PAD, h = 5 * CH, y = bottom - h, x = VIEW_PAD + 2 * CW, bx = x;
+    ui_fill(&view_gc, VIEW_PAD, y, w, h, view_col(VC_ELEM));
+    ui_fill(&view_gc, VIEW_PAD, y, 3, h, view_col(VC_WARN));
+    ui_text(&view_gc, b, x, y + CH / 2, "! Permission required", -1, view_col(VC_WARN));
+    ui_text_box(&view_gc, f, (struct ui_rect){ x, y + CH * 3 / 2, w - 4 * CW, CH }, card_title(), view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    for (int i = 0; i < 3; i++) {
+        if (i == 1 && !card_always()) continue;
+        int bw = view_button_w(l[i], i ? 0 : 1);
+        view_button(bx, y + CH * 3, bw, CH, l[i], id[i], 0, i ? 0 : 1);
+        bx += bw + CW;
+    }
+    ui_text_box(&view_gc, f, (struct ui_rect){ bx + CW, y + CH * 3, VIEW_PAD + w - bx - 2 * CW, CH }, "the yes is your click on DeviBuilder's card \xC2\xB7 enter: the card on top",
+                view_col(VC_DIM), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     return y;
 }
 
 int tools_draw(int bottom)
 {
     int wait = card_on(), y = front_button(wait ? bottom : buttons(bottom));
-    int cols = win_w >= 560 ? 2 : 1, cw = (win_w - 2 * VIEW_PAD - (cols - 1) * 8) / cols, rows = (npend + cols - 1) / cols;
-    if (npend) y -= rows * (CHIP_H + 6) + 2;
-    for (int i = 0; i < npend; i++) chip(i, VIEW_PAD + i % cols * (cw + 8), y + i / cols * (CHIP_H + 6), cw);
-    return wait ? waiting(npend ? y - 4 : y) : y;
+    int cols = LW >= 540 ? 2 : 1, cw = (LW - (cols - 1) * CW) / cols, rows = (npend + cols - 1) / cols;
+    if (npend) y -= rows * (CHIP_H + CH / 4) + CH / 4;
+    for (int i = 0; i < npend; i++) chip(i, LX + i % cols * (cw + CW), y + i / cols * (CHIP_H + CH / 4), cw);
+    return wait ? waiting(npend ? y - CH / 4 : y) : y;
 }
 
 /* ------------------------------------------------------------ the buttons */
@@ -113,7 +195,9 @@ int tools_press(int id, int arg)
 {
     if (id == B_CARDNO) { if (talk_tool()) talk_stop(); else card_drop(); return 1; }
     if (side_press(id, arg)) return 1;
-    if (id == B_NEW || id == B_STOP) { card_drop(); return 0; }      /* the talk does the rest */
+    if (id == B_NEW) { cmds_new(); return 1; }                 /* the talk goes into the list of sessions */
+    if (id == B_STOP) { card_drop(); return 0; }              /* the talk does the rest */
+    if (id == B_ALLOW || id == B_ALWAYS) { ask_show(KS_CARD); return 1; }        /* the yes is a click on the keeper's card, never here */
     if (id == B_MEND) mend();
     else if (id == B_WISH) os_wish();
     else if (id == B_IDEA) talk_send(idea[arg].say, (int)strlen(idea[arg].say));

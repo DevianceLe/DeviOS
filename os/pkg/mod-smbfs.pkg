@@ -1,0 +1,12 @@
+# pkg/mod-smbfs.pkg -- other computers' SMB2/3 shares as folders, read only (kernel/addons/net/smbfs.c); the command netmount (pkg-sys) loads it; its boot job
+# `netmount watch` mounts /etc/devios/netmounts.
+name     = mod-smbfs
+kind     = module
+summary  = SMB2/3 network shares, read only (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core mod-net
+module   = smbfs
+files    = /lib/modules/$(KABI_HASH)/smbfs.ko=kernel/mod/smbfs.ko \
+           /usr/share/devios/boot-jobs.d/netmount=data/usr/share/devios/boot-jobs.d/netmount

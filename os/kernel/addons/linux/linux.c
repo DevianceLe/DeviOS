@@ -3749,6 +3749,7 @@ static ssize_t cpu_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
     char b[32];
     (void)f;
     if (k == 0) l = ksnprintf(b, sizeof b, smp_cpus() > 1 ? "0-%d\n" : "%d\n", smp_cpus() - 1);
+    else if (k == 14) l = ksnprintf(b, sizeof b, "%d\n", smp_cpus() - 1);         /* kernel_max: the largest number a CPU can have (PyTorch) */
     else if (k == 1) l = ksnprintf(b, sizeof b, "%llu\n", (unsigned long long)(clock_tsc_hz() / 1000));   /* kHz: the nominal speed, as acpi-cpufreq says without boost */
     else {
         int kb = cpu_cache((k - 2) / 3, &lv, &t);
@@ -3783,12 +3784,12 @@ static void limit_nodes(void)
 }
 static void cpu_nodes(void)
 {
-    static const char *const top[] = { "possible", "present", "online" }, *const cf[] = { "size", "level", "type" };
+    static const char *const top[] = { "possible", "present", "online", "kernel_max" }, *const cf[] = { "size", "level", "type" };
     char p[80];
     int lv, ty;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         ksnprintf(p, sizeof p, "/sys/devices/system/cpu/%s", top[i]);
-        vfs_synth_node(p, S_IFREG | 0444, 0, &cpu_ops, 0);
+        vfs_synth_node(p, S_IFREG | 0444, 0, &cpu_ops, i < 3 ? 0 : (void *)14);
     }
     for (int c = 0; c < smp_cpus(); c++) {
         ksnprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);

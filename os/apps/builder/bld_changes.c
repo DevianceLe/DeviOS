@@ -165,7 +165,7 @@ int tool_offer(struct msg *m)
 
 void os_offer(void)
 {
-    if (talk_busy || card_on()) view_say("One thing at a time: wait for the answer that is still coming.");
+    if (talk_busy || card_on()) view_say("This waits for the answer that is still coming: press it again when the answer has ended, or press Stop first.");
     else if (!os_build_no()) view_say("Build it first.");
     else offer("", 0, 0);
 }
@@ -226,7 +226,7 @@ static int merge(int type, int id, int tool)
 
 static void owner(int type, int id)
 {
-    if (talk_busy || card_on()) view_say("One thing at a time: wait for the answer that is still coming.");
+    if (talk_busy || card_on()) view_say("This waits for the answer that is still coming: press it again when the answer has ended, or press Stop first.");
     else if (!merge(type, id, 0)) view_say("One moment: there is much at work already.");
 }
 void os_back(int id) { owner(W_BACK, id); }

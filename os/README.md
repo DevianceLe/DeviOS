@@ -9,8 +9,11 @@ It is a hobby system. It works, people have fun with it, and it can still lose y
 
 - **A desktop** with windows, a taskbar, a start menu, themes and event sounds, drawn by its own Wayland compositor. On Radeon Vega 8 and Intel Gen9 graphics
   [the graphics chip](docs/gfxaccel.md) does the copying.
-- **Programs of its own:** Files, Editor, Browser, Terminal, Settings, Mixer, Camera, Image Viewer, Software, Virtual Machines, a chat with your own language
-  model, and [DeviBuilder](docs/devibuilder.md), which writes small apps with that model and keeps them behind a fence.
+- **Programs of its own:** Files, Editor, Browser, Terminal, Settings, Task Manager, Mixer, Camera, Image Viewer, Software, Virtual Machines, Solitaire,
+  Help chat, which asks your own language model for a change and asks you before it changes anything, and [DeviBuilder](docs/devibuilder.md), which writes
+  small apps with that model and keeps them behind a fence.
+- **Accounts:** a sign-in screen and a lock, several accounts with their own looks, text sizes and pictures, a Simple desktop with big buttons, and a
+  colour of its own for [each computer](docs/machine-color.md).
 - **Linux programs.** Static and dynamic programs for 64-bit Linux run on it. It can install packages from Alpine Linux's catalog, Firefox among them.
 - **A small kernel.** Drivers and most other parts are add-ons that can be exchanged while the computer runs.
 - **Its own compiler** for C and C++, with assembler and linker. DeviOS can build itself.
@@ -18,19 +21,19 @@ It is a hobby system. It works, people have fun with it, and it can still lose y
 
 ## What it runs on
 
-A 64-bit PC (no AVX needed) with 2 GB of memory or more; 4 GB is better. **It has run on three real PCs so far**, and in QEMU:
+A 64-bit PC (no AVX needed) with 2 GB of memory or more; 4 GB is better. **It has run on a few real PCs so far**, and in QEMU:
 
 | | What has a driver |
 |---|---|
-| Start | BIOS; UEFI with [`boot/efi`](boot/efi/README.md); from memory over the network |
+| Start | BIOS; UEFI with [`boot/efi`](boot/efi/README.md), also from an image file on Windows' drive; from memory over the network |
 | Drives | SATA (AHCI), old IDE, USB sticks; NVMe: DeviOS can live on one ([UEFI only](docs/nvme-root.md)), all others are only read |
-| File systems | ext4 and XFS; FAT on USB sticks |
-| Network | Intel I219 and e1000, Realtek RTL8101 to 8169 and RTL8152 (USB), Aquantia AQC113 (10 Gbit/s), Qualcomm QCA9377 Wi-Fi |
+| File systems | ext4 and XFS; FAT on USB sticks; NTFS, read, and written only where you allow it in Settings; other computers' SMB shares, read only |
+| Network | Intel I219 and e1000, Realtek RTL8101 to 8169, RTL8127A (10 Gbit/s) and RTL8152 (USB), USB adapters that speak NCM (Realtek RTL8157, 8156, 8153), Aquantia AQC113 (10 Gbit/s), Qualcomm QCA9377 Wi-Fi |
 | Graphics | any screen the firmware sets up; Intel Gen9, such as the UHD Graphics 630 ([no tearing, no 3D](docs/intel-driver.md)); Radeon Vega 8 (Raven) with 3D |
 | Sound | Intel HD Audio, tried with Realtek codecs |
 | USB | xHCI: keyboards, mice, touchscreens, sticks, webcams |
 | Temperature | the processor's, on AMD Zen and Intel |
-| Fans | Dell computers whose firmware answers for them, such as the OptiPlex 7060; boards with a Nuvoton NCT6791D, such as some with the B360M chipset (full speed or the board's own) |
+| Fans | Dell computers whose firmware answers for them, such as the OptiPlex 7060; boards with a Nuvoton NCT6791D, such as some with the B360M chipset (full speed or the board's own); boards with an ITE IT8721F or IT8728F are only read |
 | Switching off | on Intel through the chipset first, because some firmware hangs there, then through the firmware; a computer that is still on after that restarts |
 | Virtual machines | Intel VT-x and AMD-V |
 
@@ -108,10 +111,11 @@ DeviOS writes to the drive it was installed on and to USB sticks; on a drive tha
   take them back after that: there DeviOS runs them by the processor's temperature until the next restart, and Settings says so. `sensors` shows what was found.
 - **No network?** `ifconfig` and Settings > Network say what each card waits for.
 - **Updates:** there is no update server behind DeviOS, so it looks for none. [Your own feed](docs/update-contract.md) needs a key pair and a small web server.
-- **Chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Put its address into
-  Settings > Chat. Without one they do nothing. [How DeviBuilder works](docs/devibuilder.md).
+- **Help chat and DeviBuilder** need a language model on a server of yours that speaks the usual chat completions interface (llama.cpp's server does). Write its address
+  into `/etc/devios/chat.conf`, lines `host=`, `port=` and `model=`. Without one they do nothing. [How DeviBuilder works](docs/devibuilder.md).
 - **The clock** starts in the time zone of New York. Settings > Date and time changes it.
-- **Programs run as the administrator**, except the apps DeviBuilder makes, which run behind [the fence](docs/fence.md). Treat DeviOS as a system without users and passwords.
+- **Accounts** are made in Settings > Accounts; the sign-in screen stays off until you switch it on there. They keep each person's desktop, look and programs apart,
+  not their files: **every program runs with full rights**, except the apps DeviBuilder makes, which run behind [the fence](docs/fence.md).
 
 ## Find your way
 
@@ -120,7 +124,7 @@ DeviOS writes to the drive it was installed on and to USB sticks; on a drive tha
 | `boot.asm`, `anim.asm`, `boot/efi/` | the start |
 | `kernel/` | the core; `kernel/addons/` the add-ons: disks, network, sound, graphics, USB, Linux programs, virtual machines |
 | `user/` | the desktop and the programs |
-| `apps/` | Chat, DeviBuilder, the kit that builds apps |
+| `apps/` | Help chat, DeviBuilder, the kit that builds apps |
 | `lib/` | the toolkit, the network and TLS code, packages |
 | `compiler/` | the C and C++ compiler, assembler, linker and archiver |
 | `ports/` | build rules for musl, zlib, Python, git and bash; `ports/fetch.sh` gets their sources (only DeviOS's own build uses them) |

@@ -9,13 +9,13 @@ static int nparts;
 static struct answer *going;
 static struct sb out, tried;                                 /* the build's lines; the try's */
 static int nerr, by_model, pct, good_no, stage;              /* good_no: the last build that worked */
-static char doing[100], last[160];                           /* what it is at; how the last one went */
+static char doing[100], last[360];                           /* what it is at; how the last one went */
 
 int os_build_no(void) { return good_no; }
 void os_source_changed(void) { good_no = 0; if (!going) last[0] = 0; }
 
 /* the same lines come while a change is put in or taken back (bld_changes.c): "progress 40 the taskbar and Start".  l 0: that has ended */
-static char other[120];
+static char other[300];
 void os_other(const char *what, const char *l)
 {
     if (!l) other[0] = 0;
@@ -23,7 +23,7 @@ void os_other(const char *what, const char *l)
         char *t;
         long n = kstrtol(l + 9, &t, 10);
         while (*t == ' ') t++;
-        ksnprintf(other, sizeof other, "%s: %ld%%%s%.80s", what, KCLAMP(n, 0L, 100L), *t ? ", " : "", t);
+        ksnprintf(other, sizeof other, "%s: %ld%%%s%.200s", what, KCLAMP(n, 0L, 100L), *t ? ", " : "", t);
     }
     view_dirty = 1;
 }
@@ -68,7 +68,7 @@ static void over(int ok)
     char t[300];
     stage = 0;
     news(t, sizeof t);
-    if (ok) ksnprintf(last, sizeof last, "Build %d works: %.120s", good_no, t);
+    if (ok) ksnprintf(last, sizeof last, "Build %d works: %s", good_no, t);
     else ksnprintf(last, sizeof last, nerr == 1 ? "%d error" : nerr ? "%d errors" : "The build did not work", nerr);
     klog(KLOG_INFO, "dv-builder: DeviOS build %d %s, %d errors", good_no, ok ? "ok" : "failed", nerr);
     mend_later(ok ? 0 : "The build of DeviOS does not work. Mend it.", "What the compiler said", &out);
@@ -126,6 +126,7 @@ static void line(struct answer *a, const char *l)
         if (p) p->built = !strncmp(z + 1, "same", 4) ? KB_SAME : !strncmp(z + 1, "new", 3) ? KB_NEW : KB_FAILED;
     }
     if (out.n < 48 * 1024) sb_fmt(&out, "%s\n", l);
+    if (by_model) steps_tail(l);
 }
 
 static void build_ended(struct answer *a)

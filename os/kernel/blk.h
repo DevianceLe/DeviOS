@@ -33,9 +33,21 @@
  *      (the release tool's self-build boot; never on the test laptop, as for 4).
  *      Since stage 9 the self-build is a ring-3 program: the first write to
  *      a disk's /dev node under selfbuild=1 asks for this rule (blk.c).
+ *   6. (ntfs) ONE NTFS partition, never its disk: who = "ntfs", the owner
+ *      allowed that volume's serial in Settings (/etc/devios/ntfs-write),
+ *      not an EFI system partition, not on a drive DeviOS starts from; open
+ *      only until ntfs.ko unmounts it ("ntfs-off").  blk.c says the rest.
+ *   7. (storage) a whole internal data drive the owner gave to DeviOS: its
+ *      "drive MODEL|SERIAL" line in /etc/devios/storage.conf (Settings >
+ *      Storage, `storage make|keep`); never the drive DeviOS starts from,
+ *      the running root's, or one with an EFI system partition, Windows'
+ *      recovery partition, an active MBR partition or a DeviOS install.
+ *      blk.c says the rest.
  * An NVMe drive may be somebody else's (another system's): it is
  * never the disk we booted from (rule 2) and never the installer's target
- * (rule 1), whatever is written on it; only rule 4 (QEMU) opens it.
+ * (rule 1), whatever is written on it; only rule 4 (QEMU) opens it, rule 6
+ * one NTFS partition on it that the owner allowed, and rule 7 when the owner
+ * gave that very drive to DeviOS for storage.
  * The netboot RAM disk and the QEMU/website boot disk (hda) are never
  * written.  There is no manual installer and no other way in: a terminal
  * command that wants to write a fixed disk gets -EPERM.  Every enable logs

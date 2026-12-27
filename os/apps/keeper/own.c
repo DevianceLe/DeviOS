@@ -22,6 +22,7 @@
 
 int own_have_lock;                                           /* the caller has the updater's lock already (dv-software) */
 int own_restart;                                             /* own_updated: DeviOS's core waits in the other slot */
+char own_not_live[400];                                      /* go_to: add-ons whose file went back but that run on as they were until the restart */
 
 /* ------------------------------------------------------------ the kernel */
 static int dev = -1, held;
@@ -499,6 +500,12 @@ static int go_to(struct own *o, int T, int live, own_prog p, char *why, size_t c
         int rc = req_s(DVU_MOD_UPDATE, ch[i]);
         SAY("%s: the loader says %d", ch[i], rc);
         if (rc && !bad && T && t && o->trial == T) { ksnprintf(why, cap, rc == -EBUSY ? "%s is in use now" : "%s did not start", ch[i]); bad = rc; }
+        else if (rc && !T) {                                 /* the file is DeviOS's, the one that runs is not: say so, and that a restart is needed */
+            const char *b = strrchr(ch[i], '/');
+            if (own_not_live[0]) strlcat(own_not_live, ", ", sizeof own_not_live);
+            strlcat(own_not_live, b ? b + 1 : ch[i], sizeof own_not_live);
+            klog(KLOG_WARN, "own: %s is DeviOS's on the drive again, but the changed one runs on until the restart (the loader says %d)", ch[i], rc);
+        }
     }
     for (int i = 0; i < nch && live && !bad; i++) if (kind[i] == OWN_PROGRAM) start_anew(ch[i]);
     SAY("set %d: %d of %d files changed", T, nch, total);
@@ -646,11 +653,13 @@ int own_put(struct own *o, struct own_set *s, own_prog p, char *why, size_t cap)
         return rc;
     }
     SAY("set %d goes in: %d file%s%s", s->id, s->nfile, s->nfile == 1 ? "" : "s", !core ? "" : live ? ", the core by a live patch" : ", the core with a restart");
+    int w = 0;
     if (!core || live) {
-        int w = watch_start(s->id);                          /* before anything can break; it waits for our lock */
+        w = watch_start(s->id);                              /* before anything can break; it waits for our lock */
         if (w < 0) { ksnprintf(why, cap, "nobody could be asked to watch over it (%s)", kstrerror(w)); rc = w; }
     }
     if (!rc) rc = allow(s, core && !live ? OWN_START_TRY : OWN_START_NOW, why, cap);
+    if (!rc && own_conf_snap && (w = own_conf_snap())) SAY("the settings could not be kept before it (%s): an undo of all will not know them", kstrerror(w));
     if (!rc) rc = go_to(o, s->id, 1, p, why, cap);
     if (!rc && core) {
         if (live) rc = patch_in(s->id, why, cap);
@@ -764,6 +773,7 @@ int own_all_back(own_prog p, char *why, size_t cap)
     char w[160], id[24];
     int core = own_core(id, sizeof id), try_ = 0, rc = o ? own_read(o, w, sizeof w) : -ENOMEM, restart = 0;
     why[0] = 0;
+    own_not_live[0] = 0;
     slots(0, &try_, 0);
     if (rc == -EPROTO) {                                     /* damaged: by DeviOS's signed list */
         SAY("%s", w);
@@ -792,6 +802,7 @@ int own_all_back(own_prog p, char *why, size_t cap)
         unlock();
     }
     sync_all();
+    if (!rc && own_not_live[0]) restart = 1;                 /* the file is right, what runs is not yet */
     SAY("without the owner's own changes: %s", rc ? why : restart ? "done, at the next start" : "done");
     kmfree(o);
     return rc ? rc : restart;

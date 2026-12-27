@@ -72,8 +72,13 @@ static struct fence_name *fence_names;
 static uint32_t fence_ram;                        /* st.dev of /tmp, ~0: it is a folder of the disk */
 #define FBIG(f) ((f)->flags & DVFP_BIG)           /* a large program with its own processes, sockets and shared memory */
 #ifndef FENCE_BIG_BY
-#define FENCE_BIG_BY   "/usr/bin/dv-discord"      /* the one program that may set it */
+#define FENCE_BIG_BY   "/usr/bin/dv-discord"      /* the programs that may set it */
+#define FENCE_BIG_BY2  "/usr/bin/dv-chrome"       /* chrome: Google Chrome */
 #endif
+#ifndef FENCE_BIG_BY2
+#define FENCE_BIG_BY2  FENCE_BIG_BY
+#endif
+#define FKEEPS(f)      ((f)->flags & DVFP_BIG)    /* its deleted files that are still open are its own: the disk keeps them until the last close */
 #define BIG_AREAS      60000
 #define BIG_LINKS      200
 #define BIG_SOCKS      1024
@@ -458,7 +463,7 @@ static int fence_still(struct fence *f, vfs_file *vf, char *who)
 {
     struct vfs_stat st;
     if (!who || vfs_fstat(vf, &st)) return 0;
-    if (FBIG(f)) return 1;                                              /* The disk keeps a deleted file until its last close */
+    if (FKEEPS(f)) return 1;                                            /* Python deletes a temporary file as soon as it is open */
     if (st.dev == fence_ram || (st.mode && !S_ISREG(st.mode) && !S_ISDIR(st.mode))) return 1;
     if (!st.mode) return 0;                                             /* deleted, and nobody has its place yet */
     if (fence_leads(who, st.dev, st.ino)) return 1;
@@ -486,7 +491,7 @@ static int fence_maps(struct uthread *t, int fd, vfs_file *vf, struct vfile *v)
     if (p_file(fd) != vf) return -EBADF;
     char *who = fence_who(fd);
     int r = !who ? -ENOMEM : !fence_still(UFENCE(t->up), vf, who) || vfs_fstat(vf, &st) ? -ESTALE : 0;
-    if (!r && !FBIG(UFENCE(t->up)) && st.dev != fence_ram) r = fence_note(0, v, st.dev, st.ino, who);
+    if (!r && !FKEEPS(UFENCE(t->up)) && st.dev != fence_ram) r = fence_note(0, v, st.dev, st.ino, who);
     kmfree(who);
     return r;
 }
@@ -495,7 +500,7 @@ static int fence_maps(struct uthread *t, int fd, vfs_file *vf, struct vfile *v)
 static int fence_shares(struct vfile *v)
 {
     struct uthread *t = ux_cur();
-    return !t || !FENCED(t) || FBIG(UFENCE(t->up)) || *fence_named(0, v, 0, 0);
+    return !t || !FENCED(t) || FKEEPS(UFENCE(t->up)) || *fence_named(0, v, 0, 0);
 }
 static int fence_vouch(struct vfile *v)
 {
@@ -1188,6 +1193,7 @@ static void fence_free(struct fence *f)
     }
     fence_forget(f, 0);
     if (f->rep) proc_pfile_put(f->rep);
+    if (FBIG(f)) ux_shm_end(f->pid);                       /* nobody else can say these names */
     for (int i = 0; i < 3; i++) kmfree(f->dir[i]);
     for (int i = 0; i < 4; i++) kmfree(f->exec[i]);
     kmfree(f);
@@ -1600,18 +1606,20 @@ static int fence_folder(const char *in, char **out)
     return r;
 }
 
+static int fence_asker(const char *exe)                    /* who asks says the kernel: the file that this process was started from */
+{
+    char *me = kmalloc(VFS_PATH_MAX);
+    int is = me && ux_own_who(me, VFS_PATH_MAX) == 1 && !strcmp(me, exe);
+    kmfree(me);
+    return is;
+}
 static long fence_fill(struct fence *f, const struct dvf_policy *p)
 {
     char *b;
     int r = 0;
     if (p->size != sizeof *p || (p->flags & ~63u) || p->mem_mb > (1u << 20) || p->nproc > 4096 || p->disk_mb > (1u << 20)) return -EINVAL;
     if (!memchr(p->project, 0, sizeof p->project) || !memchr(p->data, 0, sizeof p->data) || !memchr(p->tmp, 0, sizeof p->tmp)) return -EINVAL;
-    if (p->flags & DVFP_BIG) {                                          /* who asks says the kernel: the file that this process was started from */
-        char *exe = kmalloc(VFS_PATH_MAX);
-        int me = exe && ux_own_who(exe, VFS_PATH_MAX) == 1 && !strcmp(exe, FENCE_BIG_BY);
-        kmfree(exe);
-        if (!me) return -EPERM;
-    }
+    if ((p->flags & DVFP_BIG) && !fence_asker(FENCE_BIG_BY) && !fence_asker(FENCE_BIG_BY2)) return -EPERM;
     f->ver = FENCE_VER;
     f->size = sizeof *f;
     f->flags = p->flags;

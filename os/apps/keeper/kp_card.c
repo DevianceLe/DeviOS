@@ -8,17 +8,25 @@
  * in ten minutes is not done.  Two may stand there: a question, and "Keep it?".
  *
  * Of the administrative actions this file has only the ticket, which act_show() gives out when the card is drawn and act_yes()
- * takes back on the click. */
+ * takes back on the click.
+ *
+ * "ALWAYS" (as a terminal agent asks, "Allow once / Always / Reject").  A card that warns of nothing and needs one click
+ * has three buttons; "Always" is a yes like the other, with the same checks, and its card's key (what it does, act_key() for an action) is kept
+ * here in memory.  req_ask() lets a card with a kept key go without one, until the keeper ends.  Nothing of it is on the disk, nothing the window
+ * says puts a key here: only press(). */
 #include "kp_int.h"
 #include "act_click.h"                                       /* the approval of apps/actions: this file only */
 #include "dvwl_protocols.h"
+#include "tls.h"                                             /* sha256_* */
 
 #define EARLY_MS 500                                         /* a click meant for what was there before the card */
 #define TWICE_MS 1200                                        /* the second one, meant as such */
 #define W_CARD_W 640
+#define C_W    560                                           /* the Help chat's card (chat_draw) */
+#define C_BTN  64
 #define PAD 16
 #define PER_MIN 12                                           /* cards in a minute: more is no question any more */
-enum { H_NONE, H_YES, H_NO, H_TEXT };
+enum { H_NONE, H_YES, H_NO, H_TEXT, H_ALWAYS };
 
 static struct slot {
     int no;                                                  /* 0: none */
@@ -29,7 +37,9 @@ static struct slot {
     int act, second, hot, down, again;
     struct act_ticket ticket;
     int top, seen, lines, rows, wide, tall;                  /* the exact part: scrolled to, seen up to, all of it, on the screen */
-    struct ui_rect yes, no_, text;
+    struct ui_rect yes, no_, text, always;
+    uint8_t key[32];                                         /* what it does, for "Always": taken before its words are measured and cut */
+    int keyed;
     char note[160];
 } slot[2];
 static int last_no;
@@ -44,6 +54,32 @@ int often(void)                                              /* windows of ours 
     t[19] = now;
     return 0;
 }
+/* ------------------------------------------------------------ "Always": the keys of the cards it was clicked on */
+static uint8_t known[32][32];
+static int nknown;
+static void feed(struct sha256_ctx *h, const char *t) { uint64_t l = t ? strlen(t) : 0; sha256_update(h, &l, sizeof l); if (l) sha256_update(h, t, l); }
+static int key_of(const struct kcard *k, uint8_t out[32])
+{
+    struct sha256_ctx h;
+    if (k->act) return act_key(k->act, out);
+    sha256_init(&h);
+    feed(&h, k->title); feed(&h, k->what); feed(&h, k->exact); feed(&h, k->undo); feed(&h, k->yes);
+    sha256_final(&h, out);
+    return 0;
+}
+int card_known(const struct kcard *k)
+{
+    uint8_t key[32];
+    if (!k->always || key_of(k, key)) return 0;
+    for (int i = 0; i < nknown; i++) if (!memcmp(known[i], key, 32)) return 1;
+    return 0;
+}
+static void keep_key(const uint8_t key[32])
+{
+    if (nknown == (int)KARRAY_SIZE(known)) { memmove(known, known + 1, sizeof known - sizeof known[0]); nknown--; }
+    memcpy(known[nknown++], key, 32);
+}
+
 static struct slot *of(const ui_window *w) { return slot[0].no && slot[0].w == w ? &slot[0] : slot[1].no && slot[1].w == w ? &slot[1] : 0; }
 
 /* ------------------------------------------------------------ is it in plain sight */
@@ -134,9 +170,11 @@ static int open_(const struct kcard *c)
     if (c->act) {
         if (act_card(c->act, &a)) return -ENOENT;
         k.title = a.title; k.what = a.what; k.exact = a.exact; k.undo = a.undo; k.yes = a.yes; k.strong = a.strong; k.says = k.twice = 0; k.no = "No";
+        if (kp_chat) { k.title = "May I do this?"; k.exact = k.undo = ""; k.yes = "Yes"; k.always = 0; }      /* the Help chat: one plain sentence, Yes or No */
     }
     if (!k.undo) k.undo = "";
     s->k = k;
+    s->keyed = k.always && !key_of(c->act ? c : &k, s->key);       /* the caller's words, as card_known() sees them */
     s->act = c->act;
     s->made = now;
     set(s, 0, &s->k.title, k.title); set(s, 1, &s->k.what, k.what); set(s, 2, &s->k.exact, k.exact); set(s, 3, &s->k.undo, k.undo);
@@ -150,8 +188,9 @@ static int open_(const struct kcard *c)
 static int window_for(struct slot *s)
 {
     const struct kcard k = s->k;
-    struct ui_window_desc d = { .title = k.keep ? "DeviBuilder: keep it?" : k.band ? "DeviBuilder: Full mode" : k.strong == 2 ? "DeviBuilder asks: a part that protects you" : "DeviBuilder asks", .x = UI_POS_CENTER, .y = UI_POS_CENTER,
-                                .w = W_CARD_W, .h = s->tall, .flags = UI_WIN_DIALOG | UI_WIN_SELF_FILL | (k.keep ? UI_WIN_NO_CLOSE : 0),
+    int chat = kp_chat && s->act;                            /* the Help chat's: dv-shell puts it in the middle of the chat (sh_taskbar.c) */
+    struct ui_window_desc d = { .title = chat ? "Help chat asks" : k.keep ? "DeviBuilder: keep it?" : k.band ? "DeviBuilder: Full mode" : k.strong == 2 ? "DeviBuilder asks: a part that protects you" : "DeviBuilder asks", .x = UI_POS_CENTER, .y = UI_POS_CENTER,
+                                .w = chat ? C_W : W_CARD_W, .h = s->tall, .flags = UI_WIN_DIALOG | UI_WIN_SELF_FILL | (k.keep ? UI_WIN_NO_CLOSE : 0),
                                 .icon = k.strong ? UI_ICON_WARNING : UI_ICON_QUESTION, .on_event = on_event };
     s->w = ui_window_open(&d);
     return s->w ? 0 : -ENOMEM;
@@ -180,12 +219,27 @@ int card_none(int act)
     return e;
 }
 
+/* "Always" was clicked on a card that does exactly this action: it runs now, as after that click.  0, or -errno as card_none(); -EPERM: it warns, it is asked */
+int card_again(int act)
+{
+    int e = act_again(act);
+    if (e == -EBUSY) act_no(act);
+    return e;
+}
+
 void card_drop(void *arg)
 {
     if (slot[0].no && (!arg || slot[0].k.arg == arg)) { if (slot[0].act) act_no(slot[0].act); end(&slot[0], CARD_GONE); }
     if (arg && slot[1].no && slot[1].k.arg == arg) end(&slot[1], CARD_GONE);
 }
 int card_up(int keep) { return slot[!!keep].no != 0; }
+int card_front(void)
+{
+    struct slot *s = &slot[0];
+    if (!s->no || !s->w) return -ENOENT;
+    again(s);
+    return 0;
+}
 
 void card_tick(void)
 {
@@ -206,7 +260,7 @@ void card_tick(void)
 /* ------------------------------------------------------------ the click */
 static int in_sight(struct slot *s)
 {
-    int ok = win_clear(W_CARD_W, s->tall);
+    int ok = win_clear(kp_chat && s->act ? C_W : W_CARD_W, s->tall);
     if (ok < 0) note(s, "The desktop that runs now can't tell whether something covers this card. Restart the computer once.");
     else if (!ok) note(s, "This card was not in plain sight until just now. Read it, then click again.");
     if (ok != 1) klog(KLOG_INFO, "dv-builder: card %d: the click did not count", s->no);
@@ -223,7 +277,7 @@ static void press(struct slot *s, int id)
         end(s, CARD_NO);
         return;
     }
-    if (id != H_YES) return;
+    if (id != H_YES && !(id == H_ALWAYS && s->k.always)) return;
     if (s->seen < s->lines) { s->top = KCLAMP(s->seen, 0, s->lines - s->rows); redraw(s); return; }        /* "Read on": there is more of it below */
     if (s->down_at < s->moved + early || !in_sight(s)) return;
     if (s->k.twice && !s->second) {
@@ -234,12 +288,14 @@ static void press(struct slot *s, int id)
         redraw(s);
         return;
     }
+    int keep = id == H_ALWAYS && s->keyed;
     if (s->act) {
         int r = act_yes(&s->ticket);
         if (r == -EAGAIN) return;
         if (r == -EBUSY) { note(s, "Another action is still at work. Wait for it, then click again."); return; }
         memset(&s->ticket, 0, sizeof s->ticket);
     }
+    if (keep) { keep_key(s->key); klog(KLOG_INFO, "dv-builder: card %d: \"Always\"", s->no); }
     end(s, CARD_YES);
 }
 
@@ -280,8 +336,45 @@ static void stranger(struct sb *o, const char *t)
     }
 }
 
+/* The Help chat's card (kp_chat): its title, the one sentence and two big buttons, Yes and No, all in large print; a frame in the accent all round.
+ * The same checks as every card: only a click on it, half a second after it came, with the compositor saying it was in plain sight. */
+static int chat_h(const char *t, int w) { return *t ? ui_text_box(0, ui_font(UI_FONT_HEADING), (struct ui_rect){ 0, 0, w, 2000 }, t, 0, UI_TEXT_WRAP) : 0; }
+static void chat_measure(struct slot *s)
+{
+    int in = C_W - 2 * PAD - 24;
+    s->wide = in;
+    s->lines = s->rows = 0;
+    s->tall = PAD + 14 + ui_font(UI_FONT_HEADING)->line_h + 14 + chat_h(s->k.what, in) + 24 + C_BTN + NOTE + PAD;
+}
+static void chat_button(ui_gc *g, struct slot *s, struct ui_rect r, const char *t, int id, int accent)
+{
+    ui_fill_round(g, r.x, r.y, r.w, r.h, 14, ui_color_of(accent ? UI_C_ACCENT : UI_C_RAISED));
+    ui_frame_round(g, r.x, r.y, r.w, r.h, 14, 2, ui_color_of(accent ? UI_C_ACCENT : UI_C_BORDER));
+    if (s->hot == id) ui_fill_round(g, r.x, r.y, r.w, r.h, 14, s->down == id ? UI_ARGB(40, 0, 0, 0) : UI_ARGB(34, 255, 255, 255));
+    ui_text_box(g, ui_font(UI_FONT_HEADING), r, t, ui_color_of(accent ? UI_C_ACCENT_TEXT : UI_C_TEXT), UI_ALIGN_CENTER | UI_VALIGN_MIDDLE);
+}
+static void chat_draw(struct slot *s, ui_gc *g)
+{
+    const struct font *f = ui_font(UI_FONT_HEADING);
+    int in = s->wide, x = PAD + 12, y = PAD + 14, hw = chat_h(s->k.what, in);
+    ui_fill(g, 0, 0, C_W, s->tall, ui_color_of(UI_C_WINDOW));
+    ui_frame_round(g, 4, 4, C_W - 8, s->tall - 8, 16, 4, ui_color_of(UI_C_ACCENT));
+    ui_text_box(g, f, (struct ui_rect){ x, y, in, f->line_h }, s->k.title, ui_color_of(UI_C_ACCENT), UI_VALIGN_MIDDLE);
+    y += f->line_h + 14;
+    ui_text_box(g, f, (struct ui_rect){ x, y, in, hw }, s->k.what, ui_color_of(UI_C_TEXT), UI_TEXT_WRAP);
+    y += hw + 24;
+    int bw = (in - 16) / 2;
+    s->yes = (struct ui_rect){ x, y, bw, C_BTN };
+    s->no_ = (struct ui_rect){ x + bw + 16, y, bw, C_BTN };
+    s->always = (struct ui_rect){ 0, 0, 0, 0 };
+    chat_button(g, s, s->yes, "Yes", H_YES, 1);
+    chat_button(g, s, s->no_, "No", H_NO, 0);
+    ui_text_box(g, ui_font(UI_FONT_BODY), (struct ui_rect){ x, y + C_BTN + 2, in, NOTE }, s->note, ui_color_of(UI_C_ERROR), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+}
+
 static void measure(struct slot *s, int most)                /* how tall the window is, and how much of the exact part is on it */
 {
+    if (kp_chat && s->act) { chat_measure(s); return; }
     int in = W_CARD_W - 2 * PAD - 32, mh = ui_font_height(ui_font(UI_FONT_MONO));
     struct sb *all = &s->t[8];
     int hw = KMAX(box_h(s->k.what, in), s->k.twice ? box_h(s->k.twice, in) : 0), hu = *s->k.undo ? box_h(s->k.undo, in) + 8 : 0;
@@ -314,8 +407,10 @@ static void button(ui_gc *g, struct slot *s, struct ui_rect r, const char *t, in
 }
 static int button_w(const char *t) { return ui_text_width(ui_font(UI_FONT_BODY), t, -1) + 28; }
 
+static void chat_draw(struct slot *s, ui_gc *g);
 static void draw(struct slot *s, ui_gc *g)
 {
+    if (kp_chat && s->act) { chat_draw(s, g); goto shown; }
     const struct font *body = ui_font(UI_FONT_BODY);
     ui_color edge = ui_color_of(s->k.strong ? UI_C_ERROR : UI_C_ACCENT);
     int in = s->wide, mh = ui_font_height(ui_font(UI_FONT_MONO)), y = PAD, x = PAD + 16;
@@ -353,12 +448,14 @@ static void draw(struct slot *s, ui_gc *g)
         ui_text_box(g, body, (struct ui_rect){ x, y, in, hu }, s->k.undo, ui_color_of(UI_C_TEXT_DIM), UI_TEXT_WRAP);
         y += hu + 8;
     }
-    const char *b = s->seen < s->lines ? "Read on" : s->second ? "Yes, all the same" : s->k.yes;
-    int bw = button_w(b), nw = button_w(s->k.no);
+    const char *b = s->seen < s->lines ? "Read on" : s->second ? "Yes, all the same" : s->k.always ? "Allow once" : s->k.yes, *no = s->k.always ? "Reject" : s->k.no;
+    int bw = button_w(b), nw = button_w(no), aw = s->k.always && s->seen >= s->lines ? button_w("Always") : 0;
     s->yes = (struct ui_rect){ s->second ? x + in - bw : x, y, bw, 32 };                    /* the second click is not where the first one was */
-    s->no_ = (struct ui_rect){ s->second ? x : x + bw + 10, y, nw, 32 };
+    s->always = (struct ui_rect){ x + bw + 10, y, aw, aw ? 32 : 0 };
+    s->no_ = (struct ui_rect){ s->second ? x : x + bw + 10 + (aw ? aw + 10 : 0), y, nw, 32 };
     button(g, s, s->yes, b, H_YES, s->seen >= s->lines && !s->second);
-    button(g, s, s->no_, s->k.no, H_NO, 0);
+    if (aw) button(g, s, s->always, "Always", H_ALWAYS, 0);
+    button(g, s, s->no_, no, H_NO, 0);
     if (s->k.keep) {
         char t[100];
         int left = s->k.keep - (int)((clock_ms() - s->made) / 1000);
@@ -367,17 +464,21 @@ static void draw(struct slot *s, ui_gc *g)
         ui_text_box(g, ui_font(UI_FONT_SMALL), (struct ui_rect){ bx, y, x + in - bx, 32 }, t, ui_color_of(UI_C_TEXT_DIM), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     }
     ui_text_box(g, ui_font(UI_FONT_SMALL), (struct ui_rect){ x, y + 32, in, NOTE + 6 }, s->note, ui_color_of(UI_C_ERROR), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+shown:
     if (!s->shown) {
         s->shown = s->moved = clock_ms();
         if (s->again) klog(KLOG_INFO, TAG ": card %d once more, on top", s->no);
         klog(KLOG_INFO, "dv-builder: card %d waits for a click", s->no);
-        if (kcmdline_has("chat.marks")) klog(KLOG_INFO, TAG ": card %d%s \"%s\" yes %d,%d,%d,%d no %d,%d,%d,%d lines %d of %d", s->no, s->k.keep ? " keep" : "", s->k.title, s->yes.x, s->yes.y, s->yes.w, s->yes.h,
-                                             s->no_.x, s->no_.y, s->no_.w, s->no_.h, s->rows, s->lines);
-        if (s->act && act_show(s->act, &s->ticket)) act_no(s->act);        /* no ticket, no card: card_tick() ends it */
+        if (kcmdline_has("chat.marks")) klog(KLOG_INFO, TAG ": card %d%s \"%s\" yes %d,%d,%d,%d no %d,%d,%d,%d lines %d of %d always %d,%d,%d,%d", s->no, s->k.keep ? " keep" : "", s->k.title, s->yes.x, s->yes.y, s->yes.w, s->yes.h,
+                                             s->no_.x, s->no_.y, s->no_.w, s->no_.h, s->rows, s->lines, s->always.x, s->always.y, s->always.w, s->always.h);
+        if (s->act && !s->ticket.id && act_show(s->act, &s->ticket)) act_no(s->act);        /* no ticket, no card: card_tick() ends it.  Once more on top: the same one */
     }
 }
 
-static int over(const struct slot *s, int x, int y) { return ui_rect_hit(&s->yes, x, y) ? H_YES : ui_rect_hit(&s->no_, x, y) ? H_NO : ui_rect_hit(&s->text, x, y) ? H_TEXT : H_NONE; }
+static int over(const struct slot *s, int x, int y)
+{
+    return ui_rect_hit(&s->yes, x, y) ? H_YES : ui_rect_hit(&s->no_, x, y) ? H_NO : s->always.w && ui_rect_hit(&s->always, x, y) ? H_ALWAYS : ui_rect_hit(&s->text, x, y) ? H_TEXT : H_NONE;
+}
 
 static int on_event(const struct ui_event *ev)
 {

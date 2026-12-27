@@ -12,11 +12,14 @@ It is drawn at twice the size and scaled down for smooth edges.
   dusk     "Teal Horizon": the default, data/pictures/wallpaper.bmp, 1920x1080
   tide     "Violet Tide": violet and teal, low hills on the horizon
   orchid   "Orchid Night": darker, magenta orb, a field of stars
+  purple   "Dusk Horizon": the default before the teal one, the
+           Purple accent's picture, 1920x1080 (the file in git is the one
+           made then; its bytes, not a new drawing)
 
 The two extras go to data/usr/share/wallpapers/ at 1280x720 (the desktop
 scales them up smoothly) to keep the netboot RAM disk small.
 
-Usage:  python3 tools/mkwallpaper.py [name [out.bmp [WxH]]]   (no args: all three)
+Usage:  python3 tools/mkwallpaper.py [name [out.bmp [WxH]]]   (no args: all four)
 Needs:  numpy, Pillow
 """
 import os
@@ -45,6 +48,9 @@ THEMES = {
     "orchid": dict(top="#07040F", mid="#1C0B33", hor="#8A2A9E", floor0="#12071F", floor1="#05030A",
                    orb="#E0459B", orb_r=0.24, grid="#A855D8", glow="#E0459B", stars=160, hills=False,
                    out="data/usr/share/wallpapers/orchid-night.bmp", size=(1280, 720)),
+    "purple": dict(top="#120A22", mid="#2A1450", hor="#B04ACF", floor0="#1A0B30", floor1="#0B0614",
+                   orb="#F07AC8", orb_r=0.20, grid="#C25BEA", glow="#E35FB8", stars=40, hills=False,
+                   out="data/usr/share/wallpapers/dusk-horizon.bmp", size=(1920, 1080)),
 }
 
 

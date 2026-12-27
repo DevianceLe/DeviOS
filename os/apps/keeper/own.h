@@ -21,6 +21,7 @@
  *   protect       "1\n": the switch for the protecting parts is on.  Written by the keeper after a click in ITS window: Settings only starts
  *                 `dv-builder --protect`, because Settings is a program that can be changed too.  No file, anything else: off
  *   full          the same for Full mode: nothing asks the owner any more (docs/keeper.md).  It has `protect` in it
+ *   unfenced      the same for "Run DeviBuilder outside the fence": its window starts as an ordinary program (`dv-builder --fence`)
  *
  * THE RECORD: text, a line each, fields with a blank between, the free text always last.  Unknown words are skipped.
  *     devios-own 1                                  OWN_FORMAT; a higher one is -EPROTO
@@ -73,6 +74,7 @@
 #define OWN_ALLOWED  OWN_DIR "/allowed"
 #define OWN_PROTECT  OWN_DIR "/protect"
 #define OWN_FULL     OWN_DIR "/full"
+#define OWN_UNFENCED OWN_DIR "/unfenced"   /* "1\n": DeviBuilder's own window starts without the fence (written like `protect`, after a click on the keeper's card) */
 #define OWN_CORE_PATH "core"
 #define OWN_UP_MS        20000
 #define OWN_KEEP_MS      60000
@@ -154,11 +156,32 @@ int  own_watch(int g);                                       /* dv-recovery own-
 int  own_updated(own_prog p, char *why, size_t cap);         /* after an update or going back a version (dv-software): how many changes are behind now, or -errno */
 extern int own_have_lock;                                    /* 1: the caller has the updater's lock */
 extern int own_restart;                                      /* own_updated: DeviOS's core came into the other slot: the next start has it */
+extern char own_not_live[400];                               /* own_all_back: add-ons that are DeviOS's on the drive but run on as they were (", "); then it gives 1 */
 int  own_is(const char *path, const char *sha);              /* 1 the owner's, kept or on trial; 0 */
 int  own_core(char *id, size_t cap);                         /* 1: the running core is an own one, or has an own live patch */
 /* what a program that links own.c may bring (rec_pkg.c does, for dv-recovery and dv-software) */
 int  own_repair(own_prog p, char *why, size_t cap) __attribute__((weak));    /* DeviOS's files by its signed list */
 int  own_listed_sha(const char *path, char sha[65]) __attribute__((weak));   /* 1 and the SHA, 0 not in the signed list, -1 no list */
+
+/* ------------------------------------------------------------ own_conf.c: the settings files DeviBuilder's changes may have written (undo-all).
+ * OWN_CONF: "list" ("devios-conf 1", "since T", "f N SHA|- PATH" with PATH below /etc/devios) and the bytes of each as N: the baseline, made the first
+ *   time a set goes in (own_put) or an action or command of DeviBuilder's runs (act_run.c), never again until an undo took it.
+ * OWN_UNDONE: the copy of the last "Undo all DeviBuilder changes to DeviOS" (dv-recovery own-back, user/recovery/rec_undo.c): record, sets/, which,
+ *   when; conf-now/ (the settings as the undo found them, a list as above), conf/ (the baseline).  The keeper's --undo-back puts it in again. */
+#define OWN_CONF      OWN_DIR "/conf"
+#define OWN_UNDONE    OWN_DIR "/undone"
+#define OWN_CONF_MAX  256
+#define OWN_CONF_FILE (256u * 1024)
+enum { OWN_CONF_SAME, OWN_CONF_CHANGED, OWN_CONF_MADE, OWN_CONF_GONE };
+struct own_conf_file { char path[160]; char before[65], now[65]; int n, how; };     /* before "": it was not there; now "": it is not there now */
+struct own_conf { int have, nfile; uint64_t since; struct own_conf_file file[OWN_CONF_MAX]; };   /* have: there is a baseline */
+extern const char *own_conf_etc, *own_conf_dir;              /* /etc/devios, OWN_CONF; the tests use others */
+int  own_conf_snap(void) __attribute__((weak));              /* the baseline, once.  0, -errno.  Weak: own.c calls it where it is linked (the keeper) */
+int  own_conf_look(struct own_conf *c);                      /* the files that differ from it now: how many, -errno */
+int  own_conf_back(const struct own_conf *c, const char *keep, own_prog p, char *why, size_t cap);   /* each back; keep/conf-now first.  How many, -errno */
+int  own_conf_redo(const char *keep, own_prog p, char *why, size_t cap);                            /* keep/conf-now in place again, keep/conf the baseline */
+int  own_copy_tree(const char *from, const char *to);        /* files and folders; 0, -errno */
+void own_rm_tree(const char *path);
 
 /* ------------------------------------------------------------ the kernel's second list
  * module.c's trusted() and the live patcher take a file when a signed manifest lists it (as today) or when this list does: the same path, the

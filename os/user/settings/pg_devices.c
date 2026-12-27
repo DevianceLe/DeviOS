@@ -4,7 +4,7 @@
 #include "set.h"
 enum { ID_DEV = 1, ID_ADDON };
 static const struct { const char *mod, *what; } know[] = {
-    { "e1000", "Network card" }, { "rtl81xx", "Network card" }, { "r8152", "USB network adapter" }, { "ath10k", "Wi-Fi card" }, { "amdgpu", "Radeon graphics" },
+    { "e1000", "Network card" }, { "rtl81xx", "Network card" }, { "r8152", "USB network adapter" }, { "cdc-ncm", "USB network adapter" }, { "ath10k", "Wi-Fi card" }, { "amdgpu", "Radeon graphics" },
     { "snd-hda", "Sound" }, { "sensors", "Temperatures, fans and the keyboard's light" }, { "powerplan", "Power plans" }, { "usbcore", "USB" },
     { "usb-hid", "USB keyboards, mice and touchscreens" }, { "usb-storage", "USB sticks" }, { "uvcvideo", "Camera" }, { "vfat", "Files on sticks (FAT)" },
     { "xfs", "Files on the drive (XFS)" }, { "ext4", "Files on the drive (ext4)" }, { "net", "Networking" }, { "linux", "Linux programs" } };

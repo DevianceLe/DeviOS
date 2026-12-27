@@ -1,0 +1,794 @@
+/* cdc_ncm.c -- the module cdc-ncm: USB network adapters that speak the USB standard's own network protocols, CDC-NCM
+ * (frames packed many to a transfer) and CDC-ECM (one frame a transfer).
+ * Like its 2.5G and 1G siblings (RTL8156 0bda:8156,
+ * RTL8153 0bda:8153) it comes up in Realtek's own protocol: configuration 1, one interface of class ff, which Linux
+ * drives with r8152 and its register tables, PHY set-up and firmware.  Its other configurations speak NCM and/or ECM:
+ * there the adapter's own firmware runs the PHY and the link, so the driver needs none of Realtek's registers.  So
+ * this driver reads every configuration, takes NCM (else ECM) and switches the adapter over (SET_CONFIGURATION), as
+ * Linux does when r8152 is not there.  Any other adapter that already shows an NCM or ECM interface (class 02,
+ * subclass 0d or 06) works the same.  Docs.
+ *
+ * The parts:
+ *  - cn_switch: the configurations, the switch, d->config and d->intf as usb.c would have made them;
+ *  - cn_start: the descriptors (cdc_ncm_fmt.c), the NTB sizes (GET_NTB_PARAMETERS, SET_NTB_INPUT_SIZE), the data
+ *    interface's setting, the packet filter, the MAC (iMACAddress), then net_if.c's interface (netp_attach);
+ *  - receiving: CN_NRX bulk IN transfers stay in flight; rx() hands net.ko one frame at a time out of the block that
+ *    came first, then puts that buffer back on the endpoint;
+ *  - sending: frames go into a block (NTB16) that goes out as soon as the endpoint has room; while CN_TXFLY blocks are
+ *    in flight the next one fills on, so a burst travels many frames to a transfer (cdc_ncm_more: net.ko says when a
+ *    burst starts and ends);
+ *  - the link: the adapter's notifications on the interrupt endpoint (NETWORK_CONNECTION, CONNECTION_SPEED_CHANGE);
+ *  - errors: a halted endpoint is reset in the usb task (cn_service), never in a transfer's callback;
+ *  - unplugged: the interface (ethN, its address and routes) stays with its link down; the same adapter plugged in
+ *    again comes back to it and DHCP checks the lease (net_if.c's link_back).
+ * Log lines start "cdc-ncm:"; cat /proc/cdc-ncm shows each adapter and its counters. */
+#include <stdint.h>
+#include "klib.h"
+#include "debug.h"
+#include "clock.h"
+#include "net_priv.h"
+#include "module.h"
+#include "usb.h"
+#include "drvmod.h"             /* usb_add_driver_mod, usb_del_driver */
+#include "ptext.h"
+
+#include "cdc_ncm_fmt.c"
+
+#define CN_MAXDEV  2            /* adapters at once */
+#define CN_NRX     4            /* bulk IN transfers in flight (usb_submit takes 4 an endpoint) */
+#define CN_RXBUF   65536        /* one block (we ask for no more), or one ECM frame */
+#define CN_NTXB    8            /* blocks to send: in flight, closed and waiting, the one being filled */
+#define CN_TXBUF   16384
+#define CN_TXFLY   4            /* bulk OUT transfers in flight */
+#define CN_INTBUF  1024         /* one notification packet (an interrupt endpoint's packet is 1024 bytes at most) */
+#define CN_FRAME   1518         /* the largest frame we send (1514, or 1518 with a VLAN tag) */
+
+/* class requests (bmRequestType 0x21 out, 0xA1 in, to the control interface) */
+#define CN_SET_PACKET_FILTER   0x43
+#define CN_GET_NTB_PARAMETERS  0x80
+#define CN_SET_NTB_FORMAT      0x84
+#define CN_SET_NTB_INPUT_SIZE  0x86
+#define CN_SET_CRC_MODE        0x8A
+#define CN_FILTER  0x0E         /* directed, broadcast (DHCP, ARP), all multicast (IPv6, mDNS) */
+
+enum { B_IDLE, B_BUSY, B_FULL, B_READY, B_DONE };
+
+struct cn_dev;
+struct cn_buf {
+    struct usb_xfer x;
+    uint8_t *b;                 /* DMA */
+    uint32_t len;
+    uint8_t st;                 /* B_* */
+    struct cn_dev *c;
+};
+
+struct cn_dev {
+    struct usb_dev *d;          /* the adapter; 0 while it is unplugged (its interface waits with its link down) */
+    struct netp_if *nif;
+    struct pci_dev key;         /* net_if.c knows an interface by its device: this one stands for the adapter */
+    const struct pci_dev *keyp; /* the one its interface was made with (key, or an instance before this one's) */
+    struct cn_desc ds;
+    uint8_t mac[6];
+    uint16_t vid, pid;
+    struct usb_ep *ep_in, *ep_out, *ep_int;
+    uint32_t dcis;              /* their xHCI contexts (bit n = DCI n) */
+    struct cn_txp txp;
+    uint32_t rx_size;
+    int stopping, fix, more;
+    uint64_t fix_ms;
+    /* the link, from the notifications */
+    int link, notes, assumed;
+    uint32_t mbps, down_raw, up_raw;
+    uint64_t t_start;
+    /* receiving */
+    struct cn_buf rx[CN_NRX];
+    uint32_t r_next;            /* the buffer whose data comes next */
+    struct cn_rx it;            /* the block being handed out */
+    int it_on;
+    /* sending: [t_done, t_sub) in flight, [t_sub, t_fill) closed and waiting, t_fill filling while fill_on */
+    struct cn_buf tx[CN_NTXB];
+    uint32_t t_done, t_sub, t_fill;
+    struct cn_tx tb;
+    int fill_on;
+    uint16_t seq;
+    /* notifications */
+    struct usb_xfer ix;
+    uint8_t *ib;
+    int i_busy;
+    /* counters (/proc/cdc-ncm) */
+    uint64_t rx_blocks, rx_frames, rx_bytes, rx_bad, rx_skip, rx_big, rx_err;
+    uint64_t tx_blocks, tx_frames, tx_bytes, tx_full, tx_err, halts, plugs;
+};
+static struct cn_dev cn[CN_MAXDEV];
+static struct module *cn_self;
+
+static const char *cn_kind_name(int k) { return k == CN_NCM ? "NCM" : k == CN_ECM ? "ECM" : "none"; }
+static const char *cn_name(const struct cn_dev *c) { return c->nif ? c->nif->i.name : c->d ? c->d->name : "?"; }
+
+static struct cn_dev *cn_by_dev(const struct usb_dev *d)
+{
+    for (int i = 0; i < CN_MAXDEV; i++) if (cn[i].d == d) return &cn[i];
+    return 0;
+}
+static struct cn_dev *cn_attaching;    /* inside netp_attach: its first link() comes before it returns the interface */
+static struct cn_dev *cn_by_if(const struct netp_if *n)
+{
+    for (int i = 0; i < CN_MAXDEV; i++) if (cn[i].nif == n) return &cn[i];
+    if (cn_attaching) { cn_attaching->nif = (struct netp_if *)n; return cn_attaching; }
+    return 0;
+}
+static int cn_live(const struct cn_dev *c) { return c->d && !c->d->gone && !c->stopping; }
+
+/* Realtek's adapters that start in their own protocol and have NCM/ECM configurations besides */
+static int cn_realtek(uint16_t vid, uint16_t pid)
+{
+    return vid == 0x0BDA && (pid == 0x8157 || pid == 0x8156 || pid == 0x8153);
+}
+
+/* ------------------------------------------------------------------ errors: the usb task */
+static void cn_want_fix(struct cn_dev *c)
+{
+    c->fix = 1;
+    if (!c->d) return;
+    for (int i = 0; i < c->d->nintf; i++)
+        if (c->d->intf[i].num == c->ds.ctrl_if) c->d->intf[i].want_service = 1;
+    usb_service_kick();
+}
+static void cn_xfer_err(struct cn_dev *c, int st)
+{
+    if (st == -ENODEV || st == -ECANCELED || !cn_live(c)) return;
+    cn_want_fix(c);
+}
+
+/* ------------------------------------------------------------------ receiving */
+static void rx_cb(struct usb_xfer *x)
+{
+    struct cn_buf *b = x->ctx;
+    if (!x->status) { b->len = x->actual; b->st = B_FULL; return; }
+    b->st = B_IDLE;
+    if (x->status != -ENODEV && x->status != -ECANCELED) b->c->rx_err++;
+    cn_xfer_err(b->c, x->status);
+}
+static int cn_rx_submit(struct cn_dev *c, struct cn_buf *b)
+{
+    if (!cn_live(c)) return -ENODEV;
+    b->x.cb = rx_cb;
+    b->x.ctx = b;
+    b->st = B_BUSY;
+    int r = usb_submit(&b->x, c->ep_in, 0, 0, b->b, c->rx_size);
+    if (r) {
+        b->st = B_IDLE;
+        if (r == -EPIPE) cn_want_fix(c);
+    }
+    return r;
+}
+/* every idle buffer back on the endpoint, in ring order from r_next (so the data comes in that order) */
+static void cn_rx_fill(struct cn_dev *c)
+{
+    for (uint32_t i = 0; i < CN_NRX; i++) {
+        struct cn_buf *b = &c->rx[(c->r_next + i) % CN_NRX];
+        if (b->st == B_IDLE && cn_rx_submit(c, b)) break;
+    }
+}
+static void cn_rx_done(struct cn_dev *c, struct cn_buf *b)
+{
+    b->st = B_IDLE;
+    c->it_on = 0;
+    c->r_next++;
+    cn_rx_fill(c);
+}
+
+static int cn_rx(struct netp_if *n, uint8_t *buf, int cap)
+{
+    struct cn_dev *c = cn_by_if(n);
+    if (!c || !cn_live(c)) return 0;
+    for (int guard = 0; guard <= CN_NRX; guard++) {
+        struct cn_buf *b = &c->rx[c->r_next % CN_NRX];
+        if (b->st != B_FULL) {
+            if (b->st == B_IDLE) cn_rx_fill(c);
+            return 0;
+        }
+        if (c->ds.kind == CN_ECM) {                          /* one frame a transfer */
+            int len = (int)b->len, ok = len >= CN_ETH_MIN && len <= cap;
+            if (ok) { memcpy(buf, b->b, (size_t)len); c->rx_frames++; c->rx_bytes += (uint64_t)len; }
+            else if (len) c->rx_big++;
+            cn_rx_done(c, b);
+            if (ok) return len;
+            continue;
+        }
+        if (!c->it_on) {
+            if (!b->len) { cn_rx_done(c, b); continue; }    /* a zero-length packet alone */
+            c->rx_blocks++;
+            if (cn_rx_begin(&c->it, b->b, b->len)) { c->rx_bad++; cn_rx_done(c, b); continue; }
+            c->it_on = 1;
+        }
+        uint32_t off, fl;
+        int r;
+        while ((r = cn_rx_next(&c->it, &off, &fl)) == 1) {
+            if ((int)fl > cap) { c->rx_big++; continue; }
+            memcpy(buf, b->b + off, fl);
+            c->rx_frames++;
+            c->rx_bytes += fl;
+            return (int)fl;
+        }
+        if (r < 0) c->rx_bad++;
+        c->rx_skip += c->it.bad;
+        cn_rx_done(c, b);
+    }
+    return 0;
+}
+
+static int cn_rx_ready(struct netp_if *n)
+{
+    struct cn_dev *c = cn_by_if(n);
+    if (!c || !cn_live(c)) return 0;
+    return c->it_on || c->rx[c->r_next % CN_NRX].st == B_FULL;
+}
+
+/* ------------------------------------------------------------------ sending */
+static void cn_tx_pump(struct cn_dev *c);
+static void tx_cb(struct usb_xfer *x)
+{
+    struct cn_buf *b = x->ctx;
+    struct cn_dev *c = b->c;
+    if (x->status) {
+        if (x->status != -ENODEV && x->status != -ECANCELED) c->tx_err++;
+        cn_xfer_err(c, x->status);
+    }
+    b->st = B_DONE;
+    while (c->t_done != c->t_sub && c->tx[c->t_done % CN_NTXB].st == B_DONE) {
+        c->tx[c->t_done % CN_NTXB].st = B_IDLE;
+        c->t_done++;
+    }
+    if (!x->status) cn_tx_pump(c);
+}
+static void cn_tx_close(struct cn_dev *c)
+{
+    struct cn_buf *b = &c->tx[c->t_fill % CN_NTXB];
+    b->len = cn_tx_end(&c->tb, c->seq++, c->ep_out->mps);
+    b->st = B_READY;
+    c->t_fill++;
+    c->fill_on = 0;
+    c->tx_blocks++;
+}
+/* closed blocks onto the endpoint while it has room; the block being filled goes too when nothing waits before it */
+static void cn_tx_pump(struct cn_dev *c)
+{
+    if (!cn_live(c)) return;
+    if (c->fill_on && !c->more && c->t_sub == c->t_fill && c->t_sub - c->t_done < CN_TXFLY) cn_tx_close(c);
+    while (c->t_sub != c->t_fill && c->t_sub - c->t_done < CN_TXFLY) {
+        struct cn_buf *b = &c->tx[c->t_sub % CN_NTXB];
+        b->x.cb = tx_cb;
+        b->x.ctx = b;
+        b->st = B_BUSY;
+        int r = usb_submit(&b->x, c->ep_out, 0, 0, b->b, b->len);
+        if (r) {
+            b->st = B_READY;
+            if (r == -EPIPE) cn_want_fix(c);
+            break;
+        }
+        c->t_sub++;
+    }
+}
+
+static int cn_tx(struct netp_if *n, const void *frame, int len)
+{
+    struct cn_dev *c = cn_by_if(n);
+    if (!c || !cn_live(c)) return -ENETDOWN;
+    if (len < CN_ETH_MIN || len > CN_FRAME) return -EINVAL;
+    if (c->ds.kind == CN_ECM) {
+        if (c->t_fill - c->t_done >= CN_NTXB) { c->tx_full++; return -ENOBUFS; }
+        struct cn_buf *b = &c->tx[c->t_fill % CN_NTXB];
+        memcpy(b->b, frame, (size_t)len);
+        b->len = (uint32_t)len;
+        if (c->ep_out->mps && b->len % c->ep_out->mps == 0) b->b[b->len++] = 0;   /* a short packet ends it */
+        b->st = B_READY;
+        c->t_fill++;
+        c->tx_blocks++;
+    } else {
+        if (c->fill_on && cn_tx_add(&c->tb, frame, (uint32_t)len)) cn_tx_close(c);   /* full: it waits its turn */
+        if (!c->fill_on) {
+            if (c->t_fill - c->t_done >= CN_NTXB) { c->tx_full++; return -ENOBUFS; }
+            cn_tx_begin(&c->tb, c->tx[c->t_fill % CN_NTXB].b, &c->txp);
+            c->fill_on = 1;
+            if (cn_tx_add(&c->tb, frame, (uint32_t)len)) { c->fill_on = 0; return -EINVAL; }
+        }
+    }
+    c->tx_frames++;
+    c->tx_bytes += (uint64_t)len;
+    cn_tx_pump(c);                                           /* the block being filled waits while net.ko says more come */
+    return 0;
+}
+
+/* net.ko (net_big.c) on a link of 2500 Mb/s or more: 1 before a burst of frames, 0 after it */
+int cdc_ncm_more(struct netp_if *n, int on)
+{
+    struct cn_dev *c = cn_by_if(n);
+    if (!c) return 0;
+    c->more = on;
+    if (!on) cn_tx_pump(c);
+    return 0;
+}
+MOD_EXPORT(cdc_ncm_more)
+
+/* ------------------------------------------------------------------ the link */
+static void int_cb(struct usb_xfer *x);
+static void cn_int_arm(struct cn_dev *c)
+{
+    if (!c->ep_int || c->i_busy || !cn_live(c)) return;
+    uint32_t n = c->ep_int->mps;
+    if (!n || n > CN_INTBUF) n = CN_INTBUF;
+    c->ix.cb = int_cb;
+    c->ix.ctx = c;
+    c->i_busy = 1;
+    int r = usb_submit(&c->ix, c->ep_int, 0, 0, c->ib, n);
+    if (r) {
+        c->i_busy = 0;
+        if (r == -EPIPE) cn_want_fix(c);
+    }
+}
+static void cn_notice(struct cn_dev *c, const uint8_t *b, uint32_t len)
+{
+    struct cn_note n;
+    if (cn_parse_note(b, len, &n) != 1) return;
+    c->notes++;
+    if (n.code == 0x00) {
+        if (n.up != c->link)
+            klog(KLOG_INFO, "cdc-ncm: %s: the adapter says its link is %s", cn_name(c), n.up ? "up" : "down");
+        c->link = n.up;
+        c->assumed = 0;
+        return;
+    }
+    uint32_t m = cn_mbps(n.down_bps);
+    if (n.down_bps != c->down_raw || n.up_bps != c->up_raw)
+        klog(KLOG_INFO, "cdc-ncm: %s: link speed %u Mb/s (the adapter says %u bit/s down, %u up)", cn_name(c),
+             (unsigned)m, (unsigned)n.down_bps, (unsigned)n.up_bps);
+    c->down_raw = n.down_bps;
+    c->up_raw = n.up_bps;
+    c->mbps = m;
+}
+static void int_cb(struct usb_xfer *x)
+{
+    struct cn_dev *c = x->ctx;
+    c->i_busy = 0;
+    if (x->status) { cn_xfer_err(c, x->status); return; }
+    cn_notice(c, c->ib, x->actual);
+    cn_int_arm(c);
+}
+
+static int cn_link(struct netp_if *n)
+{
+    struct cn_dev *c = cn_by_if(n);
+    if (!c || !cn_live(c)) return 0;                        /* unplugged: down */
+    if (c->more) { c->more = 0; cn_tx_pump(c); }            /* net.ko ended in the middle of a burst */
+    if (!c->link && !c->notes && !c->assumed && clock_ms() - c->t_start > 5000) {
+        c->assumed = 1;
+        c->link = 1;
+        klog(KLOG_INFO, "cdc-ncm: %s: no word from the adapter about its link in 5 s: taken as up", n->i.name);
+    }
+    if (!c->link) return NETP_LINK_LATER;                   /* first_attach does not wait for it */
+    return NETP_LINK_UP | NETP_LINK_FD | (int)(c->mbps << 8);
+}
+
+static const struct netp_drv cn_drv_ncm = {
+    .name = "cdc_ncm", .tx = cn_tx, .rx = cn_rx, .rx_ready = cn_rx_ready, .link = cn_link,
+};
+static const struct netp_drv cn_drv_ecm = {
+    .name = "cdc_ecm", .tx = cn_tx, .rx = cn_rx, .rx_ready = cn_rx_ready, .link = cn_link,
+};
+
+/* ------------------------------------------------------------------ the configuration */
+/* d->intf for the configuration now in d->config, as usb.c's parse_interfaces makes it (settings other than 0 are
+ * left out), with the control interface first */
+static void cn_reparse(struct usb_dev *d, int ctrl_if)
+{
+    const uint8_t *p = d->config, *end = d->config + d->config_len;
+    struct usb_intf *cur = 0;
+    memset(d->intf, 0, sizeof d->intf);
+    d->nintf = 0;
+    for (; p + 2 <= end && p[0] >= 2; p += p[0]) {
+        if (p[1] != USB_DT_INTERFACE || p[0] < 9) continue;
+        if (cur) cur->desc_len = (uint16_t)(p - cur->desc);
+        cur = 0;
+        if (p[3] != 0 || d->nintf >= USB_MAX_INTF) continue;
+        cur = &d->intf[d->nintf++];
+        cur->num = p[2]; cur->alt = p[3]; cur->nep = p[4];
+        cur->cls = p[5]; cur->sub = p[6]; cur->proto = p[7];
+        cur->desc = p;
+    }
+    if (cur) cur->desc_len = (uint16_t)(end - cur->desc);
+    for (int i = 1; i < d->nintf; i++)
+        if (d->intf[i].num == ctrl_if) {
+            struct usb_intf t = d->intf[0];
+            d->intf[0] = d->intf[i];
+            d->intf[i] = t;
+            break;
+        }
+}
+
+/* Read every configuration, take NCM (else ECM), SET_CONFIGURATION, then d->config and d->intf anew.  0, or -errno
+ * with d as it was. */
+static int cn_switch(struct usb_dev *d)
+{
+    uint16_t vid = get_le16(d->dd + 8), pid = get_le16(d->dd + 10);
+    int ncfg = d->dd[17], best_kind = CN_NONE;
+    uint8_t *best = 0;
+    uint16_t best_len = 0;
+    struct cn_desc ds, bds;
+    char seen[120];
+    int sl = 0;
+    seen[0] = 0;
+    memset(&bds, 0, sizeof bds);
+    for (int i = 0; i < d->nintf; i++) if (d->intf[i].drv) return -EBUSY;
+    for (int i = 0; i < ncfg && i < 8; i++) {
+        uint8_t h[9];
+        int r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)(USB_DT_CONFIG << 8 | i), 0, h, 9, 1000);
+        if (r < 9 || h[1] != USB_DT_CONFIG) continue;
+        uint16_t total = get_le16(h + 2);
+        if (total < 9) continue;
+        if (total > 4096) total = 4096;
+        uint8_t *b = kmalloc(total);
+        if (!b) { kmfree(best); return -ENOMEM; }
+        r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)(USB_DT_CONFIG << 8 | i), 0, b, total, 1000);
+        int kind = r >= 9 ? cn_parse_config(b, (uint32_t)r, -1, &ds) : CN_NONE;
+        int fc = r >= 9 ? cn_first_class(b, (uint32_t)r) : -1;
+        if (sl < (int)sizeof seen - 1)
+            sl += ksnprintf(seen + sl, sizeof seen - (size_t)sl, "%s%u %s", sl ? ", " : "", r >= 9 ? (unsigned)b[5] : 0u,
+                            kind ? cn_kind_name(kind) : fc == 0xFF ? "vendor" : "other");
+        if (kind > best_kind) { kmfree(best); best = b; best_len = (uint16_t)r; best_kind = kind; bds = ds; }
+        else kmfree(b);
+    }
+    klog(KLOG_INFO, "cdc-ncm: %s %04x:%04x has %d configuration%s: %s", d->name, vid, pid, ncfg, ncfg == 1 ? "" : "s",
+         seen[0] ? seen : "none readable");
+    if (!best) {
+        klog(KLOG_WARN, "cdc-ncm: %s: no NCM or ECM configuration, only Realtek's own protocol, which this driver does not "
+             "speak: the adapter stays unused", d->name);
+        return -ENODEV;
+    }
+    int r = usb_control(d, 0x00, USB_REQ_SET_CONFIGURATION, bds.cfg_value, 0, 0, 0, 1000);
+    if (r < 0) {
+        klog(KLOG_WARN, "cdc-ncm: %s: SET_CONFIGURATION %u: %s", d->name, (unsigned)bds.cfg_value, kstrerror(r));
+        kmfree(best);
+        return r;
+    }
+    kmfree(d->config);
+    d->config = best;
+    d->config_len = best_len;
+    d->config_value = bds.cfg_value;
+    cn_reparse(d, bds.ctrl_if);
+    klog(KLOG_INFO, "cdc-ncm: %s now in configuration %u (%s)", d->name, (unsigned)bds.cfg_value, cn_kind_name(best_kind));
+    usb_sleep(20);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ starting */
+static int cn_read_mac(struct usb_dev *d, int idx, uint8_t mac[6])
+{
+    uint8_t l[4], s[64];
+    uint16_t lang = 0x0409;
+    if (usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_STRING << 8, 0, l, 4, 1000) >= 4) lang = get_le16(l + 2);
+    int r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)(USB_DT_STRING << 8 | idx), lang, s, sizeof s, 1000);
+    return r > 0 && !cn_mac_from_string(s, (uint32_t)r, mac) ? 0 : -EIO;
+}
+
+/* An interface that lost its driver (this module was reloaded, or restarted after a crash) and has this MAC: the key it
+ * was made with, so that netp_attach gives it back with its name, address and lease.  net.ko's table is looked up by
+ * name, not linked: this module must not hold net.ko (its updates replace it while drivers stay). */
+static const struct pci_dev *cn_old_key(const uint8_t mac[6])
+{
+    const struct netp_if *ifs = (const struct netp_if *)mod_symbol("netp_ifs");
+    if (!ifs) return 0;
+    for (int i = 0; i < NET_IF_MAX; i++)
+        if (!ifs[i].drv && ifs[i].pdev && !memcmp(ifs[i].i.mac, mac, 6)) return ifs[i].pdev;
+    return 0;
+}
+
+/* the slot for an adapter: its own if it was here before, else an empty one, else one whose adapter is unplugged */
+static struct cn_dev *cn_slot(const uint8_t mac[6])
+{
+    for (int i = 0; i < CN_MAXDEV; i++) if (!cn[i].d && cn[i].nif && !memcmp(cn[i].mac, mac, 6)) return &cn[i];
+    for (int i = 0; i < CN_MAXDEV; i++) if (!cn[i].d && !cn[i].nif) return &cn[i];
+    for (int i = 0; i < CN_MAXDEV; i++) if (!cn[i].d) return &cn[i];
+    return 0;
+}
+
+static void cn_free_bufs(struct cn_dev *c)
+{
+    for (int i = 0; i < CN_NRX; i++) { if (c->rx[i].b) mod_dma_free(cn_self, c->rx[i].b); c->rx[i].b = 0; }
+    for (int i = 0; i < CN_NTXB; i++) { if (c->tx[i].b) mod_dma_free(cn_self, c->tx[i].b); c->tx[i].b = 0; }
+    if (c->ib) mod_dma_free(cn_self, c->ib);
+    c->ib = 0;
+}
+static int cn_bufs(struct cn_dev *c)
+{
+    if (c->ib) return 0;
+    int ok = 1;
+    for (int i = 0; i < CN_NRX; i++) { c->rx[i].c = c; if (!(c->rx[i].b = mod_dma_alloc(cn_self, CN_RXBUF, 4096))) ok = 0; }
+    for (int i = 0; i < CN_NTXB; i++) { c->tx[i].c = c; if (!(c->tx[i].b = mod_dma_alloc(cn_self, CN_TXBUF, 4096))) ok = 0; }
+    if (!(c->ib = mod_dma_alloc(cn_self, CN_INTBUF, 64))) ok = 0;
+    if (!ok) { cn_free_bufs(c); return -ENOMEM; }
+    return 0;
+}
+
+static void cn_reset(struct cn_dev *c)
+{
+    for (int i = 0; i < CN_NRX; i++) c->rx[i].st = B_IDLE;
+    for (int i = 0; i < CN_NTXB; i++) c->tx[i].st = B_IDLE;
+    c->r_next = c->t_done = c->t_sub = c->t_fill = 0;
+    c->it_on = c->fill_on = c->i_busy = c->more = c->fix = 0;
+}
+
+/* NCM's sizes: GET_NTB_PARAMETERS, no CRC, 16-bit blocks, the largest block it may send us */
+static int cn_ncm_setup(struct cn_dev *c, struct usb_dev *d)
+{
+    uint8_t b[28];
+    struct cn_ntb p;
+    uint16_t ci = c->ds.ctrl_if;
+    int r = usb_control(d, 0xA1, CN_GET_NTB_PARAMETERS, 0, ci, b, sizeof b, 1000);
+    if (r < 28 || cn_parse_ntb(b, (uint32_t)r, &p)) {
+        klog(KLOG_WARN, "cdc-ncm: %s: GET_NTB_PARAMETERS: %s", d->name, r < 0 ? kstrerror(r) : "not an answer");
+        return -EIO;
+    }
+    if (c->ds.ncm_caps & 0x10) usb_control(d, 0x21, CN_SET_CRC_MODE, 0, ci, 0, 0, 1000);
+    if (p.formats & 2) usb_control(d, 0x21, CN_SET_NTB_FORMAT, 0, ci, 0, 0, 1000);
+    uint32_t in = p.in_max;
+    if (in > CN_RXBUF || in < 2048) {
+        uint8_t s[8];
+        in = in < 2048 ? 2048 : CN_RXBUF;
+        put_le32(s, in);
+        put_le32(s + 4, 0);
+        r = usb_control(d, 0x21, CN_SET_NTB_INPUT_SIZE, 0, ci, s, (c->ds.ncm_caps & 0x20) ? 8 : 4, 1000);
+        if (r < 0) {
+            klog(KLOG_WARN, "cdc-ncm: %s: the adapter sends blocks of %u bytes and keeps to it (SET_NTB_INPUT_SIZE %u: %s)",
+                 d->name, (unsigned)p.in_max, (unsigned)in, kstrerror(r));
+            if (p.in_max > CN_RXBUF) return -EIO;
+            in = p.in_max;
+        }
+    }
+    c->rx_size = in;
+    cn_tx_params(&p, CN_TXBUF, &c->txp);
+    klog(KLOG_INFO, "cdc-ncm: %s: NCM %x.%02x, blocks in %u bytes (the adapter's largest %u), out %u (%u), "
+         "%u frames a block, alignment %u/%u/%u, capabilities %02x", d->name, (unsigned)(c->ds.ncm_version >> 8),
+         (unsigned)(c->ds.ncm_version & 0xFF), (unsigned)in, (unsigned)p.in_max, (unsigned)c->txp.cap,
+         (unsigned)p.out_max, (unsigned)c->txp.maxn, (unsigned)c->txp.div, (unsigned)c->txp.rem,
+         (unsigned)c->txp.ndp_al, (unsigned)c->ds.ncm_caps);
+    usb_sleep(15);                                           /* some adapters need a moment before the data setting */
+    return 0;
+}
+
+static int cn_start(struct usb_dev *d, struct usb_intf *ci)
+{
+    struct cn_desc ds;
+    uint16_t vid = get_le16(d->dd + 8), pid = get_le16(d->dd + 10);
+    if (!cn_parse_config(d->config, d->config_len, ci->num, &ds)) {
+        klog(KLOG_WARN, "cdc-ncm: %s interface %u: no data interface with a bulk pair", d->name, (unsigned)ci->num);
+        return -ENODEV;
+    }
+    uint8_t mac[6];
+    if (!ds.imac || cn_read_mac(d, ds.imac, mac)) {
+        /* none: a made-up one, locally administered, the same for this adapter on this port each time */
+        mac[0] = 0x02; mac[1] = (uint8_t)(vid >> 8); mac[2] = (uint8_t)vid;
+        mac[3] = (uint8_t)(pid >> 8); mac[4] = (uint8_t)pid; mac[5] = (uint8_t)(d->root_port << 4 | d->port);
+        klog(KLOG_WARN, "cdc-ncm: %s: its MAC would not read (string %u): using a made-up one", d->name, (unsigned)ds.imac);
+    }
+    struct cn_dev *c = cn_slot(mac);
+    if (!c) {
+        klog(KLOG_WARN, "cdc-ncm: %s: %d adapters are driven already", d->name, CN_MAXDEV);
+        return -ENOSPC;
+    }
+    if (cn_bufs(c)) return -ENOMEM;
+    int back = c->nif && !memcmp(c->mac, mac, 6) && c->ds.kind == ds.kind;
+    cn_reset(c);
+    c->ds = ds;
+    c->vid = vid;
+    c->pid = pid;
+    c->link = c->notes = c->assumed = 0;
+    c->mbps = c->down_raw = c->up_raw = 0;
+
+    struct usb_intf da;                                      /* the data interface's setting with the bulk pair */
+    memset(&da, 0, sizeof da);
+    da.num = ds.data_if;
+    da.alt = ds.data_alt;
+    da.desc = d->config + ds.data_off;
+    da.desc_len = (uint16_t)ds.data_len;
+    struct usb_ep *ein = usb_find_ep(d, &da, 2, 1), *eout = usb_find_ep(d, &da, 2, 0);
+    struct usb_ep *eint = ds.ep_int ? usb_find_ep(d, ci, 3, 1) : 0;
+    if (!ein || !eout) return -ENODEV;
+    /* the data interface off and on (a fresh start), then off for the set-up */
+    usb_control(d, 0x01, USB_REQ_SET_INTERFACE, ds.data_alt, ds.data_if, 0, 0, 1000);
+    int r = usb_control(d, 0x01, USB_REQ_SET_INTERFACE, 0, ds.data_if, 0, 0, 1000);
+    if (r < 0) { klog(KLOG_WARN, "cdc-ncm: %s: SET_INTERFACE %u 0: %s", d->name, (unsigned)ds.data_if, kstrerror(r)); return r; }
+    if (ds.kind == CN_NCM) {
+        if ((r = cn_ncm_setup(c, d))) return r;
+    } else {
+        c->rx_size = 2048;                                   /* a frame, in whole packets */
+    }
+    uint32_t mask = 1u << ein->dci | 1u << eout->dci | (eint ? 1u << eint->dci : 0);
+    if (usb_ep_open(d, ci, ein) || usb_ep_open(d, ci, eout) || (eint && usb_ep_open(d, ci, eint))) return -ENOMEM;
+    r = xhci_configure(d, mask);
+    if (r) r = xhci_configure_ep(d, mask, mask);             /* still there from a driver before (a crash) */
+    if (r) return -EIO;
+    r = usb_control(d, 0x01, USB_REQ_SET_INTERFACE, ds.data_alt, ds.data_if, 0, 0, 1000);
+    if (r < 0) {
+        klog(KLOG_WARN, "cdc-ncm: %s: SET_INTERFACE %u %u: %s", d->name, (unsigned)ds.data_if, (unsigned)ds.data_alt, kstrerror(r));
+        xhci_configure_ep(d, mask, 0);
+        return r;
+    }
+    r = usb_control(d, 0x21, CN_SET_PACKET_FILTER, CN_FILTER, ds.ctrl_if, 0, 0, 1000);
+    if (r < 0) klog(KLOG_INFO, "cdc-ncm: %s: the packet filter is the adapter's own (%s)", d->name, kstrerror(r));
+
+    c->d = d;
+    c->ep_in = ein;
+    c->ep_out = eout;
+    c->ep_int = eint;
+    c->dcis = mask;
+    c->t_start = clock_ms();
+    c->plugs++;
+    cn_rx_fill(c);
+    cn_int_arm(c);
+    const struct netp_drv *drv = ds.kind == CN_NCM ? &cn_drv_ncm : &cn_drv_ecm;
+    if (c->nif && !back) { netp_detach(c->nif); c->nif = 0; }    /* another adapter's interface: it takes this one */
+    if (!c->nif) {
+        const struct pci_dev *old = cn_old_key(mac);
+        if (!c->keyp || old) {
+            c->key.vendor = vid;
+            c->key.device = pid;
+            c->keyp = old ? old : &c->key;
+        }
+        cn_attaching = c;
+        c->nif = netp_attach(drv, c->keyp, mac, cn_self);
+        cn_attaching = 0;
+        if (!c->nif) {
+            klog(KLOG_WARN, "cdc-ncm: %s: no network interface (the network add-on is not there, or every one is taken)", d->name);
+            c->stopping = 1;
+            for (int i = 0; i < 3; i++) {
+                struct usb_ep *e = i == 0 ? ein : i == 1 ? eout : eint;
+                if (!e) continue;
+                for (int k = 0; k < 4; k++) if (e->pend[k]) { xhci_abort_xfer(e->pend[k]); break; }
+            }
+            xhci_configure_ep(d, mask, 0);
+            usb_control(d, 0x01, USB_REQ_SET_INTERFACE, 0, ds.data_if, 0, 0, 1000);
+            cn_reset(c);
+            c->d = 0;
+            c->stopping = 0;
+            return -ENOSPC;
+        }
+    }
+    memcpy(c->mac, mac, 6);
+    klog(KLOG_INFO, "cdc-ncm: %s %04x:%04x \"%s\" %s: %s over %s%s, data interface %u setting %u, endpoints %02x/%02x%s",
+         cn_name(c), vid, pid, d->product, d->name, cn_kind_name(ds.kind), usb_speed_name(d->speed),
+         back ? " (the same adapter is back)" : "", (unsigned)ds.data_if, (unsigned)ds.data_alt, (unsigned)ein->addr,
+         (unsigned)eout->addr, eint ? "" : ", no notifications");
+    return 0;
+}
+
+/* Stop the adapter's transfers.  gone: it was unplugged (usb.c cancelled everything already).  Else its endpoints are
+ * stopped and dropped and the data interface goes to setting 0, so that a driver after this one starts clean. */
+static void cn_stop(struct cn_dev *c, int gone)
+{
+    struct usb_dev *d = c->d;
+    if (!d) return;
+    c->stopping = 1;
+    if (!gone && !d->gone) {
+        struct usb_ep *eps[3] = { c->ep_in, c->ep_out, c->ep_int };
+        for (int i = 0; i < 3; i++) {
+            if (!eps[i]) continue;
+            for (int k = 0; k < 4; k++) if (eps[i]->pend[k]) { xhci_abort_xfer(eps[i]->pend[k]); break; }
+        }
+        xhci_configure_ep(d, c->dcis, 0);
+        usb_control(d, 0x01, USB_REQ_SET_INTERFACE, 0, c->ds.data_if, 0, 0, 1000);
+    }
+    cn_reset(c);
+    c->d = 0;
+    c->link = 0;
+    c->ep_in = c->ep_out = c->ep_int = 0;
+    c->stopping = 0;
+}
+
+/* ------------------------------------------------------------------ usb.c's side */
+static int cn_probe(struct usb_dev *d, struct usb_intf *in)
+{
+    struct cn_dev *c = cn_by_dev(d);
+    if (c) return in->num == c->ds.ctrl_if || in->num == c->ds.data_if ? 0 : -ENODEV;   /* the adapter's other one */
+    if (in->cls == 0xFF) {
+        if (!cn_realtek(get_le16(d->dd + 8), get_le16(d->dd + 10)) || in != &d->intf[0]) return -ENODEV;
+        int r = cn_switch(d);
+        if (r) return r;
+        in = &d->intf[0];                                    /* the control interface, now */
+    }
+    if (in->cls != 2 || (in->sub != 0x0D && in->sub != 0x06)) return -ENODEV;
+    return cn_start(d, in);
+}
+
+static void cn_detach(struct usb_dev *d, struct usb_intf *in)
+{
+    struct cn_dev *c = cn_by_dev(d);
+    if (!c || in->num != c->ds.ctrl_if) return;              /* once an adapter */
+    int gone = d->gone;
+    cn_stop(c, gone);
+    if (gone && c->nif) klog(KLOG_INFO, "cdc-ncm: %s: the adapter was unplugged; %s waits for it", d->name, c->nif->i.name);
+}
+
+/* the usb task: a halted endpoint is reset, then every transfer goes back on */
+static void cn_service(struct usb_dev *d, struct usb_intf *in)
+{
+    (void)in;
+    struct cn_dev *c = cn_by_dev(d);
+    if (!c || !c->fix || !cn_live(c)) return;
+    if (clock_ms() - c->fix_ms < 100) usb_sleep(20);         /* an adapter that fails again and again: not faster */
+    c->fix_ms = clock_ms();
+    c->fix = 0;
+    struct usb_ep *eps[3] = { c->ep_in, c->ep_out, c->ep_int };
+    for (int i = 0; i < 3; i++) {
+        if (!eps[i] || !eps[i]->halted || d->gone) continue;
+        c->halts++;
+        int r = usb_clear_halt(d, eps[i]);
+        if (c->halts <= 5 || r)
+            klog(KLOG_WARN, "cdc-ncm: %s: endpoint %02x stopped with an error%s%s", cn_name(c), (unsigned)eps[i]->addr,
+                 r ? "; the reset failed: " : "; reset", r ? kstrerror(r) : "");
+    }
+    if (c->d != d || !cn_live(c)) return;
+    cn_rx_fill(c);
+    cn_int_arm(c);
+    cn_tx_pump(c);
+}
+
+static const struct usb_driver cn_usb = { "cdc-ncm", cn_probe, cn_detach, 0, cn_service };
+
+/* ------------------------------------------------------------------ /proc/cdc-ncm */
+static void cn_text(struct ptext *t)
+{
+    for (int i = 0; i < CN_MAXDEV; i++) {
+        struct cn_dev *c = &cn[i];
+        if (!c->nif && !c->d) continue;
+        ptext_printf(t, "adapter %d\n", i);
+        ptext_printf(t, "interface %s\n", c->nif ? c->nif->i.name : "none");
+        if (c->d) ptext_printf(t, "usb %s %04x:%04x %s\n", c->d->name, c->vid, c->pid, usb_speed_name(c->d->speed));
+        else ptext_printf(t, "usb unplugged\n");
+        ptext_printf(t, "protocol %s\n", cn_kind_name(c->ds.kind));
+        ptext_printf(t, "link %s %u%s\n", c->d && c->link ? "up" : "down", (unsigned)c->mbps, c->assumed ? " assumed" : "");
+        ptext_printf(t, "speed_said %u %u\n", (unsigned)c->down_raw, (unsigned)c->up_raw);
+        ptext_printf(t, "block_sizes %u %u\n", (unsigned)c->rx_size, (unsigned)c->txp.cap);
+        ptext_printf(t, "received blocks %llu frames %llu bytes %llu damaged %llu skipped %llu too_large %llu errors %llu\n",
+                     (unsigned long long)c->rx_blocks, (unsigned long long)c->rx_frames, (unsigned long long)c->rx_bytes,
+                     (unsigned long long)c->rx_bad, (unsigned long long)c->rx_skip, (unsigned long long)c->rx_big,
+                     (unsigned long long)c->rx_err);
+        ptext_printf(t, "sent blocks %llu frames %llu bytes %llu no_room %llu errors %llu\n", (unsigned long long)c->tx_blocks,
+                     (unsigned long long)c->tx_frames, (unsigned long long)c->tx_bytes, (unsigned long long)c->tx_full,
+                     (unsigned long long)c->tx_err);
+        ptext_printf(t, "halts %llu plugged %llu\n", (unsigned long long)c->halts, (unsigned long long)c->plugs);
+    }
+}
+static struct ptext_file cn_file = { "/proc/cdc-ncm", cn_text, 0, 0, 0 };
+
+/* ------------------------------------------------------------------ the module */
+static int cn_init(struct module *self)
+{
+    cn_self = self;
+    ptext_add(&cn_file, self);
+    usb_add_driver_mod(&cn_usb, self);                       /* adapters already on the bus are probed now */
+    return 0;
+}
+
+static void cn_exit(struct module *self, int handover)
+{
+    (void)self;
+    (void)handover;
+    usb_del_driver(&cn_usb);                                 /* every adapter: cn_detach, cn_stop */
+    for (int i = 0; i < CN_MAXDEV; i++) {
+        if (cn[i].nif) netp_detach(cn[i].nif);
+        cn[i].nif = 0;
+        cn_free_bufs(&cn[i]);
+    }
+}
+
+MOD_INFO_BEGIN("cdc-ncm", "1.0", "USB network adapters: CDC-NCM, CDC-ECM (Realtek RTL8157)")
+    .depends = "usbcore",
+    .nusb = 4,
+    .usb = { { 0x0BDA, 0x8157, MOD_ANY_CLASS, MOD_ANY_CLASS, 0 },
+             { 0x0BDA, 0x8156, MOD_ANY_CLASS, MOD_ANY_CLASS, 0 },
+             { 0x0BDA, 0x8153, MOD_ANY_CLASS, MOD_ANY_CLASS, 0 },
+             { MOD_ANY_ID, MOD_ANY_ID, 0x02, MOD_ANY_CLASS, 0 } },   /* any communications interface left over */
+    .init = cn_init,
+    .exit = cn_exit,
+MOD_INFO_END

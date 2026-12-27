@@ -43,6 +43,27 @@ int  rec_repair_run(struct rec_check *r, rec_prog p, int *fixed);    /* after a 
 int  rec_own(char *names, size_t cap);                               /* 1: there are own changes of the owner's; their names, a line each */
 int  rec_keep(int wait);                                             /* the kept set, after a good start */
 
+/* rec_undo.c: "Undo all DeviBuilder changes to DeviOS" (undo-all; the words: apps/keeper/own.h) */
+#include "own.h"
+#define REC_UNDO_PARTS 200
+struct rec_undo {
+    int  nparts;
+    struct { char path[160]; int kind; } part[REC_UNDO_PARTS];   /* programs and add-ons that go back */
+    int  core;                /* the kernel's core is DeviBuilder's (runs, or waits for the next start): a restart */
+    int  window;              /* DeviBuilder's own window is a changed one */
+    int  damaged;             /* the record is damaged: DeviOS's signed list decides */
+    int  changes;             /* changes by name that are in */
+    int  model;               /* a part in MODEL (rec_undo.c) is among the parts: it ends the running model */
+    char model_names[200];
+    int  restart;             /* a restart is needed for some of it */
+    int  conf_bad;            /* the settings' baseline cannot be read */
+    struct own_conf conf;     /* the settings files that go back */
+};
+int  rec_undo_look(struct rec_undo *u);                              /* how many things go back; 0 nothing; -errno */
+void rec_undo_words(const struct rec_undo *u, char *out, size_t cap);   /* the plain list for the question */
+int  rec_undo_run(int end_model, rec_prog p, char *why, size_t cap); /* 0 done, 1 done and a restart is needed, 2 nothing to undo; -EBUSY: the model needs its own yes */
+int  rec_undone(char *when, size_t cap);                             /* 1: the copy of an undo is there (dv-builder --undo-back) */
+
 /* rec_ops.c */
 #define REC_SET_LOOK    0
 #define REC_SET_SESSION 1

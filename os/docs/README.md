@@ -23,5 +23,6 @@ For people who want to change DeviOS. [The readme](../README.md) says how to bui
 | [intel-driver.md](intel-driver.md) | Intel graphics |
 | [gfxaccel.md](gfxaccel.md) | The desktop's copies on the graphics chip |
 | [sound-control.md](sound-control.md), [sound-capture.md](sound-capture.md) | Volumes, recording |
+| [machine-color.md](machine-color.md) | A colour of its own for each computer |
 
 The compiler has [a readme of its own](../compiler/README.md), and so has [the start on UEFI computers](../boot/efi/README.md). Most source files say at their top how they work.

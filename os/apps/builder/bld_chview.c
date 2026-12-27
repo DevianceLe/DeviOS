@@ -7,57 +7,61 @@ static int color_of(int state) { return state == OWN_GIVEN_UP ? UI_C_ERROR : sta
 
 static int behind(void) { int n = 0; for (int i = 0; i < nchanges; i++) n += changes[i].state == OWN_BEHIND; return n; }
 static int is_in(const struct change *c) { return c->state == OWN_TRIED || c->state == OWN_ASKING || c->state == OWN_KEPT; }
-static int any_in(void) { for (int i = 0; i < nchanges; i++) if (is_in(&changes[i])) return 1; return 0; }
 
 int os_side(int y)                                          /* below the open "DeviOS"; returns where it ends */
 {
-    if (proj_loading()) return side_text(y, proj_loading(), UI_FONT_SMALL, UI_C_ACCENT) + 8;
+    if (proj_loading()) return side_text(y, proj_loading(), UI_FONT_SMALL, UI_C_ACCENT) + view_ch / 2;
     if (!nchanges) y = side_text(y, "Nothing changed yet", UI_FONT_SMALL, UI_C_TEXT_DIM);
     for (int i = nchanges - 1; i >= 0; i--) {                /* the newest first */
         const struct change *c = &changes[i];
-        y = side_row(y, c->name, B_CHANGE, c->id, sel == c->id) - 8;
-        y = side_text(y, change_state(c), UI_FONT_SMALL, color_of(c->state));
+        y = side_row(y, c->name, B_CHANGE, c->id, sel == c->id);
+        y = side_note(y, change_state(c), UI_FONT_SMALL, color_of(c->state));
         if (sel != c->id) continue;
-        y = side_link(y, "What it changes", B_WHAT, c->id);
-        if (is_in(c)) y = side_link(y, "Take it back", B_TAKEBACK, c->id);
-        if (c->state == OWN_BEHIND) y = side_link(y, "Bring it over to the new DeviOS", B_BRING, c->id);
+        y = side_link(y, "  what it changes", B_WHAT, c->id);
+        if (is_in(c)) y = side_link(y, "  take it back", B_TAKEBACK, c->id);
+        if (c->state == OWN_BEHIND) y = side_link(y, "  bring it over to the new DeviOS", B_BRING, c->id);
     }
-    y += 4;
-    if (behind() > 1) y = side_link(y, "Bring all over", B_BRINGALL, 0);
-    if (any_in()) y = side_link(y, "Take all back", B_ALLBACK, 0);
-    y = side_link(y, "Versions of DeviBuilder", B_VERSIONS, 0);
-    for (int i = 0; i < nfiles; i++) {
-        const char *b = strrchr(files[i].name, '/');
-        if (!i) y = side_text(y + 6, "Changed files", UI_FONT_SMALL, UI_C_TEXT_DIM);
-        y = side_link(y, b ? b + 1 : files[i].name, B_SRC, i);
-    }
-    return y + 8;
+    if (behind() > 1) y = side_link(y, "bring all over", B_BRINGALL, 0);
+    y = side_link(y, "undo all DeviBuilder changes", B_ALLBACK, 0);       /* always: settings its changes wrote may differ with no change in; the keeper lists, asks once, or says there is nothing */
+    y = side_link(y, "versions of DeviBuilder", B_VERSIONS, 0);
+    return y + view_ch / 2;                                  /* the changed files: the sidebar's "Modified files" */
 }
 
-int os_bar(int y)                                           /* the row over the talk; returns its bottom */
+int os_buttons(struct tbtn *b)                              /* the Window look's: the same buttons, in the bar at the top (bld_gui.c) */
 {
-    int x = VIEW_PAD, top = y + 7, w;
-    char t[120];
+    char t[8];
+    int n = 0, at = os_build_at(t, sizeof t);
+    if (behind()) b[n++] = (struct tbtn){ "Bring my changes over", B_BRINGALL, 0, 1 };
+    if (change_open && !at) b[n++] = (struct tbtn){ "Build it", B_BUILD, 0, 0 };
+    if (change_open && os_build_no() && !at) b[n++] = (struct tbtn){ "Put it in", B_OFFER, 0, 1 };
+    return n;
+}
+
+int os_bar(int y)                                           /* the Terminal look's row over the talk; returns its bottom */
+{
+    int x = VIEW_PAD, top = y + view_ch / 2, w, cw = view_cw, ch = view_ch;
+    char t[400];
     int at = os_build_at(t, sizeof t);
     if (!change_open && !behind() && !t[0]) return y;
     if (behind()) {
-        w = view_button_w("Bring my changes over", 0) + 8;
-        view_button(x, top, w, 30, "Bring my changes over", B_BRINGALL, 0, 1);
-        x += w + 8;
+        w = view_button_w("Bring my changes over", 1);
+        view_button(x, top, w, ch, "Bring my changes over", B_BRINGALL, 0, 1);
+        x += w + cw;
     }
     if (change_open && !at) {
-        w = view_button_w("Build it", 0) + 8;
-        view_button(x, top, w, 30, "Build it", B_BUILD, 0, 0);
-        x += w + 8;
+        w = view_button_w("Build it", 0);
+        view_button(x, top, w, ch, "Build it", B_BUILD, 0, 0);
+        x += w + cw;
     }
     if (change_open && os_build_no() && !at) {
-        w = view_button_w("Put it in", 0) + 8;
-        view_button(x, top, w, 30, "Put it in", B_OFFER, 0, 1);
-        x += w + 8;
+        w = view_button_w("Put it in", 1);
+        view_button(x, top, w, ch, "Put it in", B_OFFER, 0, 1);
+        x += w + cw;
     }
-    ui_text_box(&view_gc, ui_font(UI_FONT_SMALL), (struct ui_rect){ x, top, win_w - VIEW_PAD - x, 30 }, t, ui_color_of(at ? UI_C_TEXT : UI_C_TEXT_DIM), UI_VALIGN_MIDDLE | UI_ALIGN_RIGHT | UI_TEXT_ELLIPSIS);
-    ui_fill(&view_gc, 0, y + 44, win_w, 1, ui_color_of(UI_C_BORDER));
-    return y + 45;
+    if (at) ui_text(&view_gc, view_font(UI_FONT_BODY), x, top, view_spinner(), -1, view_agent_col());
+    ui_text_box(&view_gc, view_font(UI_FONT_BODY), (struct ui_rect){ x + (at ? 2 * cw : 0), top, win_w - VIEW_PAD - x - (at ? 2 * cw : 0), ch }, t, view_col(at ? VC_TEXT : VC_DIM), UI_VALIGN_MIDDLE | UI_ALIGN_RIGHT | UI_TEXT_ELLIPSIS);
+    ui_fill(&view_gc, 0, y + 2 * ch - 1, win_w, 1, view_col(VC_BORDER));
+    return y + 2 * ch;
 }
 
 static void what(int id)                                     /* a click on "What it changes" */

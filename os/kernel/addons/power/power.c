@@ -24,6 +24,7 @@
 #include "devhook.h"
 #include "r3apps.h"        /* proc_exit_status, proc_reap */
 #include "pci.h"
+#include "smp.h"            /* machine-color: smp_cpus (the animated shutdown's pace) */
 
 static int eq(const volatile uint8_t *p, const char *s, int n)
 {
@@ -267,6 +268,9 @@ static int pw_off(void)
 #define SD_RECORD        "/var/lib/devios/shutdown"
 
 int  intro_shutdown_show(int reboot);           /* intro.c: 0, or -1 (no screen) */
+/* intro.ko (machine-color): a frame of the animated shutdown, found with mod_symbol; 0, or -1 (the still goes on) */
+typedef int (*sd_anim_fn)(uint32_t t, uint32_t total, int level, int reboot);
+static sd_anim_fn sd_anim;
 void intro_shutdown_level(int k);               /* brightness 0..4096 */
 void intro_shutdown_end(void);
 int  upd_enter(void);                           /* updhook.c: the updater's one-operation lock */
@@ -339,10 +343,16 @@ static void sd_record(const char *what)
         klog(KLOG_WARN, "power: could not record the shutdown: %s", kstrerror(e));
 }
 
-/* the screen: brightness for time t (ms since the sound started) */
+/* the screen: brightness for time t (ms since the sound started).  Animated (intro.ko), the story darkens by itself:
+ * full until 85 % of the plan, then to black at its end */
 static int sd_curve(uint32_t t)
 {
-    uint32_t hold = sd_total - sd_fade;
+    uint32_t hold = sd_anim ? sd_total * 85 / 100 : sd_total - sd_fade;
+    if (sd_anim && t >= hold && t < sd_total) {
+        int u = (int)((uint64_t)(t - hold) * 1024 / (sd_total - hold));
+        int s = (int)(((int64_t)u * u * (3 * 1024 - 2 * u)) >> 20);
+        return (1024 - s) * 4;
+    }
     if (t < hold)
         return 4096;
     if (t >= sd_total || !sd_fade)
@@ -378,7 +388,13 @@ static void power_fade_task(void *arg)
                 c = (int)((int64_t)SD_FLOOR * (1024 - s) >> 10);
             }
         }
-        if (c != k || frames == 0) {
+        if (sd_anim) {                          /* every frame: the story moves; a failed one gives the still back */
+            if (sd_anim(t, sd_total, c, power_reboot_req)) {
+                sd_anim = 0;
+                intro_shutdown_level(c);
+            }
+            frames++;
+        } else if (c != k || frames == 0) {
             intro_shutdown_level(c);
             frames++;
         }
@@ -386,7 +402,10 @@ static void power_fade_task(void *arg)
         if (k == 0)
             break;
         uint32_t spent = (uint32_t)(clock_ms() - now);
-        task_sleep_ms(k == 4096 ? 20 : spent < 16 ? 16 - spent : 1);
+        if (sd_anim)                            /* about 60 a second; a slow machine draws at most every other moment */
+            task_sleep_ms(spent < 16 ? 16 - spent : smp_cpus() > 2 ? 2 : spent);
+        else
+            task_sleep_ms(k == 4096 ? 20 : spent < 16 ? 16 - spent : 1);
     }
     klog(KLOG_INFO, "power: shutdown screen black at %u ms, %d frames", (unsigned)(clock_ms() - sd_t0), frames);
     sd_black = 1;
@@ -648,6 +667,7 @@ static int pw_run(int reboot)
     sd_bad[0] = 0;
     sd_steps_done = sd_black = 0;
     int shown = intro_shutdown_show(reboot) == 0;
+    sd_anim = shown ? (sd_anim_fn)(uintptr_t)mod_symbol("intro_sd_frame") : 0;
     uint32_t total = sound_start_shutdown();
     sd_t0 = clock_ms();
     int heard = total > 0;

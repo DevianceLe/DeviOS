@@ -13,6 +13,7 @@
 #include "vfs.h"
 #include "klib.h"
 #include "debug.h"
+#include "dvsys.h"
 
 #define BASH_FILE "/usr/bin/bash"
 #define DVSH      "/bin/dvsh"
@@ -34,7 +35,8 @@ void shells_home_skel(void)
     while (vfs_readdir(d, &de) > 0) {
         if (de.type != VFS_DT_REG || strncmp(de.name, "dot.", 4) || !de.name[4]) continue;
         ksnprintf(src, sizeof src, "/etc/skel/%s", de.name);
-        ksnprintf(dst, sizeof dst, "/home/user/.%s", de.name + 4);
+        const char *home = dv_getenv("HOME");                 /* the account's (dv-session), else /home/user */
+        ksnprintf(dst, sizeof dst, "%s/.%s", home && home[0] == '/' && strlen(home) < 100 ? home : "/home/user", de.name + 4);
         struct vfs_stat st;
         if (vfs_lstat(dst, &st) == 0) continue;
         void *data = 0;
@@ -42,7 +44,7 @@ void shells_home_skel(void)
         if (vfs_read_all(src, &data, &len, 1 << 20)) continue;
         e = vfs_write_all(dst, data, len);
         kmfree(data);
-        klog(e ? KLOG_WARN : KLOG_INFO, "shells: %s from %s%s%s", dst, src, e ? ": " : "", e ? kstrerror(e) : "");
+        klog(e ? KLOG_WARN : KLOG_INFO, "shells: ~/.%s from %s%s%s", de.name + 4, src, e ? ": " : "", e ? kstrerror(e) : "");   /* no account's name */
     }
     vfs_close(d);
 }

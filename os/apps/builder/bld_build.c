@@ -46,6 +46,7 @@ static void line(struct answer *a, const char *l)
     }
     if (!strncmp(l, "error ", 6)) nerr++;
     if (out.n < OUT_MAX) sb_fmt(&out, "%s\n", l);
+    if (a->tool) steps_tail(l);
 }
 
 /* what the model reads after a build, behind the compiler's lines */

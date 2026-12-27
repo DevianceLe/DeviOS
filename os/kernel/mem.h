@@ -48,6 +48,7 @@ void *kalloc_big_aligned(uint64_t size, uint64_t align);
  * the identity map. */
 uint64_t mem_arena_free(void);
 uint64_t mem_top(void);
+uint64_t mem_fb_high(void);     /* image-root (fbinfo.h): the picture's memory above 4 GiB, mapped for the kernel; 0: none */
 
 /* Usable RAM per E820, in MB. */
 uint32_t mem_total_mb(void);

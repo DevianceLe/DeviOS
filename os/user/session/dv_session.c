@@ -28,6 +28,7 @@
  * (svc.c); its log lines go to the kernel log as they are.  A restarted
  * dv-session gets the processes, clients and toplevels back from the kernel;
  * restart groups in progress are lost. */
+#include "../login/simple.h"
 #include <stdint.h>
 #include <stddef.h>
 #include "klib.h"
@@ -38,6 +39,8 @@
 #include "dvsys.h"
 #include "devwm.h"
 #include "sessctl.h"
+#include "../login/accounts.h"     /* the account on the screen: HOME, USER, DV_SCALE */
+#include "../login/login_auth.h"   /* LA_WAIT */
 
 /* as session.h / ui.h / ui_priv.h */
 #define SESS_INST_WINDOW 0
@@ -97,6 +100,7 @@ struct inst {
     int used;
     char id[48];
     int pid;
+    int uid;                      /* the account that opened it (0: none: the desktop, a job, one the kernel started) */
     char version[24];
     int state;
     uint32_t serial;
@@ -176,6 +180,10 @@ static int pend_sent = -1;
 static void save_soon(void) { if (!save_due) save_due = clock_ms() + 1000; }
 static void session_offer_choice(int g, int button);
 static int session_launch(const char *id, const char *arg);
+static int acct_cur_uid(void);
+static int system_app(const char *id);
+struct inst;
+static void begin_end(struct inst *I, const char *reason);
 
 /* ------------------------------------------------------------------ the kernel */
 static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
@@ -525,6 +533,7 @@ static struct inst *inst_new(int pid, const char *id, int group)
             I->state = I_RUNNING;
             I->t_launch = I->t_state = clock_ms();
             I->group = group;
+            I->uid = 0;                                 /* spawned() gives it its account: a program an account opened */
             app_version(id, I->version, sizeof I->version);
             for (int k = 0; k < CLIENT_MAX; k++)       /* a client that came first */
                 if (clients[k].used && clients[k].pid == pid) { clients[k].inst = i; I->client = (int)clients[k].id; }
@@ -617,6 +626,58 @@ static int k_spawn(const char *id, char **argv, char **envp, const char *keys, i
     return 0;
 }
 
+/* ------------------------------------------------------------------ the accounts
+ * dv-compositor writes the account on the screen (/run/devios/account) and the ones signed in (/run/devios/sessions).
+ * A program starts with its account's HOME, USER and DV_SCALE; when an account signs out, its programs end. */
+static struct acct sa;
+static int sa_ok;
+static uint64_t sa_t;
+static void acct_look(int force)
+{
+    uint64_t now = clock_ms();
+    if (!force && now - sa_t < 400) return;
+    sa_t = now;
+    sa_ok = !acct_current(&sa);
+}
+static int acct_cur_uid(void) { acct_look(0); return sa_ok ? sa.uid : 0; }
+
+/* the desktop itself and the computer's own jobs belong to no account: a sign-out never ends them (the
+ * compositor and dv-shell serve every session; without dv-shell the kernel shows its rescue screen) */
+static int system_app(const char *id)
+{
+    return !strcmp(id, "dvcomp") || !strcmp(id, "dvshell") || !strcmp(id, "dvsession") || !strncmp(id, "boot-", 5);
+}
+
+static void signed_out_look(void)
+{
+    static uint64_t t;
+    uint64_t now = clock_ms();
+    if (now - t < 500) return;
+    t = now;
+    void *d = 0;
+    size_t n = 0;
+    int in[ACCT_MAX], nin = 0;
+    if (vfs_read_all(ACCT_RUNDIR "/sessions", &d, &n, 4096) || !d) return;      /* no accounts' sessions yet */
+    for (char *p = d; *p && nin < ACCT_MAX; ) {
+        char *e;
+        long u = kstrtol(p, &e, 10);
+        if (e == p) break;
+        in[nin++] = (int)u;
+        p = e;
+        while (*p == '\n' || *p == ' ') p++;
+    }
+    kmfree(d);
+    for (int i = 0; i < INST_MAX; i++) {
+        struct inst *I = &insts[i];
+        if (!I->used || !I->uid || I->state != I_RUNNING || system_app(I->id)) continue;
+        int still = 0;
+        for (int k = 0; k < nin; k++) still |= in[k] == I->uid;
+        if (still) continue;
+        klog(KLOG_INFO, "session: %s pid %d ends: its account signed out", I->id, I->pid);
+        begin_end(I, "signed out");
+    }
+}
+
 /* start a process for app id; keys: DV_RESTORE (0 = a fresh start) */
 static int spawn(const char *id, const char *arg, const char *keys, int group)
 {
@@ -627,11 +688,29 @@ static int spawn(const char *id, const char *arg, const char *keys, int group)
     if (n < 1) return n;
     char e_id[64], e_restore[KEYS_MAX * 64 + 16];
     ksnprintf(e_id, sizeof e_id, "DV_APP_ID=%s", id);
-    char *envp[12];
+    char *envp[14], e_home[ACCT_HOME + 8], e_user[ACCT_NAME + 8], e_scale[24];
     int k = 0;
+    acct_look(1);
     envp[k++] = "PATH=/usr/bin:/bin";
-    envp[k++] = "HOME=/home/user";
-    envp[k++] = "USER=user";
+    if (sa_ok) {
+        ksnprintf(e_home, sizeof e_home, "HOME=%s", sa.home);
+        ksnprintf(e_user, sizeof e_user, "USER=%s", sa.name);
+        ksnprintf(e_scale, sizeof e_scale, "DV_SCALE=%d", sa.scale);
+        envp[k++] = e_home;
+        envp[k++] = e_user;
+        envp[k++] = e_scale;
+    } else {
+        struct acct all[ACCT_MAX];                        /* nobody signed in: account 1 ("user" with no accounts file) */
+        if (acct_has_file() && acct_load(all, ACCT_MAX) > 0) {
+            ksnprintf(e_home, sizeof e_home, "HOME=%s", all[0].home);
+            ksnprintf(e_user, sizeof e_user, "USER=%s", all[0].name);
+            envp[k++] = e_home;
+            envp[k++] = e_user;
+        } else {
+            envp[k++] = "HOME=/home/user";
+            envp[k++] = "USER=user";
+        }
+    }
     envp[k++] = "WAYLAND_DISPLAY=wayland-0";
     envp[k++] = "XDG_RUNTIME_DIR=/run/user/0";
     envp[k++] = "DV_SESSION_DEV=/dev/dvsession";
@@ -670,7 +749,9 @@ static void spawned(uint32_t token, int pid)
         }
         return;
     }
-    if (inst_of_pid(pid) < 0) inst_new(pid, w->id, G ? w->group : -1);
+    int ii = inst_of_pid(pid);
+    if (ii < 0) { struct inst *I = inst_new(pid, w->id, G ? w->group : -1); ii = I ? (int)(I - insts) : -1; }
+    if (ii >= 0) insts[ii].uid = system_app(w->id) ? 0 : acct_cur_uid();      /* it ends when that account signs out */
     klog(KLOG_INFO, "app: launch %s pid %d%s%s", w->id, pid, w->keys[0] ? " restore " : "", w->keys);
     if (G) { G->pid = pid; G->t_launch = clock_ms(); }
     save_soon();
@@ -1246,6 +1327,7 @@ static void poll_fn(void)
         }
     }
     for (int g = 0; g < GRP_MAX; g++) if (groups[g].used) group_tick(g, now);
+    signed_out_look();
     if (now - last_geo >= 500) {
         last_geo = now;
         uint32_t h = geometry_hash();
@@ -1684,11 +1766,30 @@ static void jobs_look(void)
     if (d) vfs_close(d);
 }
 
+/* the sign-in screen: nobody has signed in since the start, and what starts by itself waits (the boot jobs do not) */
+static int login_waits(void)
+{
+    struct vfs_stat st;
+    static uint64_t t0;
+    if (!t0) t0 = clock_ms();
+    if (!vfs_lstat(LA_WAIT, &st)) return 1;
+    /* an account signs in by itself in a moment: its programs start with its HOME and USER (60 s at most) */
+    return acct_signin_pending() && clock_ms() - t0 < 60000;
+}
+
 static void desktop_tick(uint64_t now)
 {
+    static int rest_done, waits = 1;
+    static uint64_t look;
     if (!desk_up) return;
+    if (waits && now >= look) { look = now + 300; waits = login_waits(); }
     if (!desk_done) {
         desk_done = 1;
+        jobs_look();
+    }
+    if (waits) return;
+    if (!rest_done) {
+        rest_done = 1;
         desk_t = now;
         if (kcmdline_has("session.restore") && !mark_has("restore")) {
             mark_add("restore");
@@ -1699,7 +1800,6 @@ static void desktop_tick(uint64_t now)
             if (vfs_read_all(path, &data, &len, 1 << 20)) klog(KLOG_INFO, "session: nothing to restore at %s", path);
             else { session_restore_record(data, len); kmfree(data); }
         }
-        jobs_look();
     }
     /* browser.open=<url>: dv-browser is a Wayland program; the manifest may come later still */
     if (!browser_done && wl_up) {
@@ -1900,6 +2000,30 @@ static void cmd_list(struct conn *c)
         if (swins[k].used) c_out(c, "window %s %s ghost %d\n", swins[k].key, swins[k].app, swins[k].ghost);
 }
 
+/* the browser of the account on the screen (desktop.conf browser=ID,ID): the first installed one; "chrome"
+ * is any app whose id has chrome in it.  0: the account names none (links go to Firefox, as before) */
+static int account_browser(char *out, size_t cap)
+{
+    struct sd_conf sc;
+    sd_load_current(&sc, 0, 0);
+    if (!sc.browser[0]) return 0;
+    for (char *s = sc.browser; *s; ) {
+        char *e = s;
+        while (*e && *e != ',') e++;
+        char one[48];
+        size_t l = (size_t)(e - s) < sizeof one - 1 ? (size_t)(e - s) : sizeof one - 1;
+        memcpy(one, s, l);
+        one[l] = 0;
+        if (!man_of(one) && strcmp(one, "chrome")) scan_manifests();
+        if (session_is_program(one)) { strlcpy(out, one, cap); return 1; }
+        if (!strcmp(one, "chrome"))
+            for (int i = 0; i < MAN_MAX; i++)
+                if (mans[i].used && strstr(mans[i].id, "chrome") && session_is_program(mans[i].id)) { strlcpy(out, mans[i].id, cap); return 1; }
+        s = *e ? e + 1 : e;
+    }
+    return 0;
+}
+
 static void command(struct conn *c, int argc, char **argv)
 {
     const char *cmd = argc > 0 ? argv[0] : "list";
@@ -1908,9 +2032,11 @@ static void command(struct conn *c, int argc, char **argv)
         /* web links go to Firefox when it is there: sign-in pages and most of today's pages need it.  It is
          * started by dv-session, so it is a program of its own, whoever asked */
         if (kstrtol(argv[1], 0, 10) == 1 && (!strncasecmp(argv[2], "https://", 8) || !strncasecmp(argv[2], "http://", 7))) {
+            char id[48];
             if (!man_of("firefox")) scan_manifests();
-            if (session_is_program("firefox")) {
-                int e = session_launch("firefox", argv[2]);
+            if (!account_browser(id, sizeof id)) strlcpy(id, "firefox", sizeof id);
+            if (session_is_program(id)) {
+                int e = session_launch(id, argv[2]);
                 if (!e || e == -EALREADY) { c_done(c, 0); return; }
             }
         }
@@ -1925,7 +2051,7 @@ static void command(struct conn *c, int argc, char **argv)
     }
     if (!strcmp(cmd, "list")) { cmd_list(c); c_done(c, 0); return; }
     if (argc < 2 && strcmp(cmd, "session") && strcmp(cmd, "rescan") && strcmp(cmd, "restore") && strcmp(cmd, "drill")) {
-        c_out(c, "usage: app list | launch ID [ARG] | update ID [OLD NEW] | restart ID | quit ID | session | rescan | hold MS\n");
+        c_out(c, "usage: app list | launch ID [ARG] | update ID [OLD NEW] | restart ID | quit ID | end PID [SIGNAL] | session | rescan | hold MS\n");
         c_done(c, 2);
         return;
     }
@@ -1946,6 +2072,16 @@ static void command(struct conn *c, int argc, char **argv)
         return;
     }
     if (!strcmp(cmd, "quit")) { c_out(c, "asked %d windows\n", session_app_quit(argv[1])); c_done(c, 0); return; }
+    if (!strcmp(cmd, "end")) {                           /* end PID [SIGNAL] (the Task Manager): ended on purpose, so not a crash to come back from */
+        int pid = (int)kstrtol(argv[1], 0, 10), ii = pid > 0 ? inst_of_pid(pid) : -1;
+        int sig = argc > 2 ? (int)kstrtol(argv[2], 0, 10) : SIGTERM;
+        if (ii < 0 || (sig != SIGTERM && sig != SIGKILL)) { c_out(c, "app: %s is not a program of this session\n", argv[1]); c_done(c, 1); return; }
+        klog(KLOG_INFO, "app: end %s pid %d signal %d (asked for)", insts[ii].id, pid, sig);
+        insts[ii].ended_by_us = 1;
+        k_kill(pid, sig);
+        c_done(c, 0);
+        return;
+    }
     if (!strcmp(cmd, "session")) {
         char *buf = kmalloc(32768);
         if (!buf) { c_done(c, 1); return; }

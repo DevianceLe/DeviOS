@@ -17,6 +17,8 @@
 #include "smp.h"
 #include "session.h"
 #include "handover.h"
+#include "ui_palette.h"    /* appearance: the roles and tints from the accent */
+#include "machcolor.h"     /* machine-color: the computer's own colour, the accent of an account without one */
 #ifndef UI_BACKEND_WAYLAND
 #include "devwm.h"         /* the wallpaper goes to dv-compositor */
 #endif
@@ -81,22 +83,21 @@ void ui_fonts_load(void)
 /* ------------------------------------------------------------------ theme */
 struct ui_theme ui_cur_theme = { 1, UI_HEX(0x14A3A0), "", 1 };
 ui_color ui_pal[UI_C_COUNT];
+ui_color ui_tints[UI_T_COUNT];
 
+/* appearance: every role and tint from the mode and the accent (ui_palette.h); each program runs this
+ * on every theme change (ui_theme_apply), so open windows follow all of it, not only the accent */
 static void palette(void)
 {
-    static const uint32_t dusk[UI_C_COUNT] = {
-        0x0C2624, 0x102726, 0x15302F, 0x1F3F3D, 0x305754, 0xE6FAF9, 0xA9D6D3, 0x5F8E8B,
-        0, 0xFFFFFF, 0, 0x88E0DD, 0xFF6B81, 0x4CD9A0 };
-    static const uint32_t lilac[UI_C_COUNT] = {
-        0xE0F5F4, 0xF0FAF9, 0xFFFFFF, 0xE7F7F6, 0xC4E2E0, 0x0B2221, 0x4F7A77, 0x9CC0BE,
-        0, 0xFFFFFF, 0, 0x0F7F7C, 0xD6334F, 0x1E9E6A };
-    const uint32_t *p = ui_cur_theme.dark ? dusk : lilac;
+    uint32_t p[UI_C_COUNT], t[UI_T_COUNT];
+    ui_palette_make(ui_cur_theme.dark, ui_cur_theme.accent & 0xFFFFFF, p, t);
     for (int i = 0; i < UI_C_COUNT; i++) ui_pal[i] = UI_HEX(p[i]);
-    ui_pal[UI_C_ACCENT] = ui_cur_theme.accent | 0xFF000000u;
-    ui_pal[UI_C_SELECTION] = (ui_cur_theme.accent & 0xFFFFFF) | (ui_cur_theme.dark ? 0x80000000u : 0xE0000000u);
+    for (int i = 0; i < UI_T_COUNT; i++) ui_tints[i] = UI_HEX(t[i]);
+    ui_pal[UI_C_SELECTION] = p[UI_C_SELECTION];
 }
 
 ui_color ui_color_of(int role) { return role >= 0 && role < UI_C_COUNT ? ui_pal[role] : UI_HEX(0xFF00FF); }
+ui_color ui_tint(int t) { return t >= 0 && t < UI_T_COUNT ? ui_tints[t] : UI_HEX(0xFF00FF); }
 void ui_theme_get(struct ui_theme *t) { *t = ui_cur_theme; }
 
 static int hexval(const char *s)
@@ -105,10 +106,14 @@ static int hexval(const char *s)
     return (int)kstrtoul(s, 0, 16);
 }
 
+/* machine-color: an accent that is the computer's colour is kept as "the computer's" (accent.machine=1), so it follows
+ * when that colour changes; any other is the account's own choice.  style=3: files from before (style 2) had the teal
+ * default written out, which counts as not chosen (ui_theme_init). */
 static void conf_text(char *buf, size_t cap, const struct ui_theme *t)
 {
-    ksnprintf(buf, cap, "theme=%s\naccent=#%06X\nwallpaper=%s\nanimations=%d\nstyle=2\n",
-              t->dark ? "dusk" : "lilac", t->accent & 0xFFFFFF, t->wallpaper, t->animations);
+    uint32_t a = t->accent & 0xFFFFFF;
+    ksnprintf(buf, cap, "theme=%s\naccent=#%06X\n%swallpaper=%s\nanimations=%d\nstyle=3\n",
+              t->dark ? "dusk" : "lilac", a, a == mc_machine(0) ? "accent.machine=1\n" : "", t->wallpaper, t->animations);
 }
 
 static void conf_log(const char *what, const char *txt)
@@ -125,17 +130,18 @@ void ui_theme_init(void)
 {
     void *data;
     size_t len;
+    int own = 0;                        /* machine-color: 1 when the file has an accent the account chose itself */
     if (!vfs_read_all("/etc/devios/ui.conf", &data, &len, 4096)) {
         char *s = data;
-        int style = 1;
-        const uint32_t accent = ui_cur_theme.accent;
+        int style = 1, has = 0, mach = 0;
         while (*s) {
             char *e = s;
             while (*e && *e != '\n') e++;
             char c = *e;
             *e = 0;
             if (!strncmp(s, "theme=", 6)) ui_cur_theme.dark = strcmp(s + 6, "lilac") != 0;
-            else if (!strncmp(s, "accent=", 7)) ui_cur_theme.accent = UI_HEX(hexval(s + 7) & 0xFFFFFF);
+            else if (!strncmp(s, "accent=", 7)) { ui_cur_theme.accent = UI_HEX(hexval(s + 7) & 0xFFFFFF); has = 1; }
+            else if (!strncmp(s, "accent.machine=", 15)) mach = s[15] == '1';
             else if (!strncmp(s, "wallpaper=", 10)) strlcpy(ui_cur_theme.wallpaper, s + 10, sizeof ui_cur_theme.wallpaper);
             else if (!strncmp(s, "animations=", 11)) ui_cur_theme.animations = s[11] != '0';
             else if (!strncmp(s, "style=", 6)) style = hexval(s + 6);
@@ -144,13 +150,16 @@ void ui_theme_init(void)
         }
         kmfree(data);
         if (style < 2) {                /* saved before the default became teal: once */
-            ui_cur_theme.accent = accent;
+            has = 0;
             ui_cur_theme.wallpaper[0] = 0;
         }
+        /* the teal of a file from before machine-color (style 2) was the default written out, not a choice */
+        own = has && !mach && !(style < 3 && (ui_cur_theme.accent & 0xFFFFFF) == UI_PAL_TEAL);
+        if (!own) ui_cur_theme.accent = UI_HEX(mc_machine(0));
         char txt[256];
         conf_text(txt, sizeof txt, &ui_cur_theme);
         conf_log("loaded", txt);
-    }
+    } else ui_cur_theme.accent = UI_HEX(mc_machine(0));              /* no file yet: the computer's colour */
     const char *v = kcmdline_get("ui.theme");
     if (v) ui_cur_theme.dark = strcmp(v, "lilac") != 0;
     ui_anim_scale = (int)kcmdline_int("ui.anim_scale", 1);
@@ -204,6 +213,12 @@ int ui_theme_set(const struct ui_theme *t)
     return 0;
 }
 
+/* appearance: the picture that ships as the default ("Teal Horizon"): turned to the accent's hue when drawn */
+int ui_wallpaper_is_builtin(const char *path)
+{
+    return !path || !*path || !strcmp(path, "/pictures/wallpaper.bmp");
+}
+
 #ifndef UI_BACKEND_WAYLAND
 /* the wallpaper is dv-compositor's: it decodes the file and logs
  * "wp: bmp WxH path" (as "app dvcomp: wp: ...").  The kernel only checks that
@@ -220,15 +235,33 @@ int ui_wallpaper_apply(const char *path)
     return 0;
 }
 #else
+int (*ui_wallpaper_make)(uint32_t accent, struct image *img, char *name, size_t cap);
+
 int ui_wallpaper_apply(const char *path)
 {
     struct image img;
     const char *p = path && *path ? path : "/pictures/wallpaper.bmp";
+    char made[160];
+    if (ui_wallpaper_is_builtin(p) && ui_wallpaper_make && !ui_wallpaper_make(ui_cur_theme.accent & 0xFFFFFF, &img, made, sizeof made)) {
+        wm_set_wallpaper_img(&img);                  /* machine-color: the intro's horizon in the accent */
+        ui_mk("wp: bmp %dx%d %s", img.w, img.h, made);
+        image_free(&img);
+        return 0;
+    }
     int e = image_load(p, &img);
     if (e) {
         ui_mk("ui: wallpaper %s: %s", p, kstrerror(e));
         if (!path || !*path) { wm_wallpaper_gradient(); ui_mk("wp: procedural"); return 0; }
         return e;
+    }
+    if (ui_wallpaper_is_builtin(p)) {                /* appearance: the built-in picture in the accent's hue */
+        int dh, k;
+        ui_pal_shift(ui_cur_theme.accent & 0xFFFFFF, &dh, &k);
+        if (dh || k < 256)
+            for (int y = 0; y < img.h; y++) {
+                uint32_t *row = img.px + (size_t)y * (size_t)img.stride;
+                for (int x = 0; x < img.w; x++) row[x] = (row[x] & 0xFF000000u) | ui_pal_turn(row[x], dh, k);
+            }
     }
     wm_set_wallpaper_img(&img);
     ui_mk("wp: bmp %dx%d %s", img.w, img.h, p);

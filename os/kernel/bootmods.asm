@@ -39,6 +39,7 @@ body mediafs, "mod/mediafs.ko"
 body xfs,     "mod/xfs.ko"
 body ext4,    "mod/ext4.ko"
 body rescue,  "mod/rescue.ko"
+body intro,   "mod/intro.ko"
 body ksyms,   "ksyms.bin"       ; not a module: the core's symbol table (tools/mksyms.py, ksyms.c)
 
 ; ---- the entries
@@ -50,6 +51,7 @@ entry mediafs, 'mediafs'
 entry xfs,     'xfs'
 entry ext4,    'ext4'
 entry rescue,  'rescue'
+entry intro,   'intro'
 entry ksyms,   'ksyms'
 
 ; the trailer: magic, count, total bytes

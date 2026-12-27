@@ -42,7 +42,7 @@ struct card {
     int shown, spent, full;                         /* full: it ran without a question, in Full mode */
     uint64_t made_ms, shown_ms;
     int pid, code, lost;                            /* the run */
-    uint64_t t0, stop_ms;
+    uint64_t t0, stop_ms, t1;                       /* t1: it ended */
     char file[ACT_PATH];                            /* its output while it runs */
     struct sb out;
     struct sb why;                                  /* why it did not start */
