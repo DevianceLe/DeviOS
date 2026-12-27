@@ -40,6 +40,8 @@ void netp_dhcp_input(struct netp_if *n, const uint8_t *p, int len);
 void netp_dhcp_tick(struct netp_if *n, uint64_t now);
 void netp_dhcp_start(struct netp_if *n);
 void netp_dhcp_link_back(struct netp_if *n);
+void netp_dhcp_stop(struct netp_if *n);         /* a fixed address */
+void netp_dhcp_name(const char *t);                      /* the name the router hears; a new one renews at once */
 void netp_dhcp_adopt(struct netp_if *n);       /* a lease the kernel already holds */
 /* net_dns.c */
 void netp_dns_flush(void);

@@ -19,6 +19,10 @@
  *  - IMAGES ARE KEPT.  An instance that ran is never freed: open files, hooks
  *    and kernel objects may still point at its code or strings, and that code
  *    stays correct because the data is shared.
+ *    vfs_synth_node_mod stays, with the files that have it open: the next
+ *    version's init registers the same path and takes it over.  Between a
+ *    crash and the restart a second later its calls wait (3 s at most, then
+ *    -ENODEV until the module is loaded again).
  *  - QUIESCE.  Around a reload, a rollback and a restart after a crash the
  *    core's quiesce() / resume() run (mod_live_register): nobody inside the
  *    module while one instance replaces the other.
@@ -42,9 +46,12 @@ struct mod_live_ops {
 int  mod_live_register(const char *name, const struct mod_live_ops *ops);
 /* in init: 0 a first load (fresh data), 1 a reload that adopted the data, 2 the same after a crash */
 int  mod_live_reason(const struct module *self);
+/* 0 not a live module, 1 it runs, 2 it crashed and its next instance is on its way */
+int  mod_live_state(const struct module *m);
 /* the caller recovered a thread from a crash inside m: mark it dead (module.c rolls back or restarts it) */
 void mod_live_crashed(struct module *m, const char *why);
 /* "linux:sys_futex+0x12" for an address inside a module, else the core's symbol */
 void mod_addr_format(uint64_t a, char *buf, int cap);
+int  mod_has_code(uint64_t a);                       /* a lies in a loaded module (or an older instance's image) */
 
 #endif /* MODLIVE_H */

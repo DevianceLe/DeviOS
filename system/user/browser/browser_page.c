@@ -286,8 +286,7 @@ void br_page_free(struct br_page *p)
     kmfree(p);
 }
 
-/* ------------------------------------------------------------ charsets
- * (from http.c; only the engine decodes text) */
+/* ------------------------------------------------------------ charsets (from http.c; */
 extern const uint16_t br_cp1252[32];
 
 static int valid_utf8(const uint8_t *s, size_t n)

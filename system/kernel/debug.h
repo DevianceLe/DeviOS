@@ -1,4 +1,4 @@
-/* debug.h -- round-3 contract: the kernel log, dmesg, panic, assert,
+/* debug.h -- the kernel log, dmesg, panic, assert,
  * symbols and backtraces, the hang watchdog, the kernel command line and
  * boot self-tests.
  *
@@ -134,19 +134,13 @@ int  debug_backtrace(uint64_t rbp, uint64_t *pcs, int max);
 /* Log a backtrace of the caller at `level`. */
 void debug_dump_stack(int level);
 
-/* -------------------------------------------------------- hang watchdog
- * A dedicated application processor watches a counter that CPU 0's main loop
- * bumps (kloop_step calls debug_heartbeat).  No bump for `watchdog_ms`
- * (default 10000; cmdline "watchdog=<ms>", "watchdog=0" off) while CPU 0 is
- * in the kernel => NMI to CPU 0 => panic "watchdog: CPU 0 stopped
- * responding for N ms in <symbol>".  While CPU 0 runs a ring-3 program the
- * limit is 120 s, then the NMI ends the program ("*** ring 3: the program
- * is ended (watchdog)", exit status 137) instead of panicking.  If CPU 0
- * does not answer the NMI within 2 s, the watchdog CPU draws the panic
- * screen itself, flushes the log and reboots. */
+/* No bump for `watchdog_ms` (default 10000; cmdline "watchdog=<ms>", "watchdog=0" off) while CPU 0 is in the
+ * kernel => NMI to CPU 0 => panic "watchdog: CPU 0 stopped responding for N ms in <symbol>". While CPU 0
+ * runs a ring-3 program the limit is 120 s, then the NMI ends the program ("*** ring 3: the program is ended
+ * (watchdog)", exit status 137) instead of panicking. If CPU 0 does not answer the NMI within 2 s, the
+ * watchdog CPU draws the panic screen itself, flushes the log and reboots. */
 void debug_heartbeat(void);
 void debug_watchdog_start(void);       /* desktop_run, via debug_desktop_up */
-void debug_watchdog_suspend(int on);   /* 1: a known-long CPU-0 operation follows; 0: back on.  Prefer yielding. */
 
 /* ------------------------------------------------------ the command line
  * Source, first found: QEMU fw_cfg file "opt/devios/cmdline" (QEMU:
@@ -175,6 +169,9 @@ void        debug_set_build_id(const char *id);
 int         debug_build_number(void);
 void        debug_set_build_number(int n);
 const char *debug_build_label(void);
+/* Programs only (libdvsys; the core keeps the kernel's number): the release file's "point=<n>", 0 without
+ * one. buildnum.h) */
+int         debug_build_point(void);
 /* The release file again, after an update applied with no restart: its
  * build= and number= become the running build (1: changed, 0: same, <0: no
  * file); logs "update: now DeviOS Build N (id)".  An additive export
@@ -197,6 +194,8 @@ void debug_selftest_unregister(selftest_fn fn);
  * dropped when the module goes (unload, reload, crash). */
 struct module;
 void debug_selftest_register_mod(const char *name, selftest_fn fn, struct module *owner);
+/* the i-th registered test, or -ENOENT: for the add-on that runs them (selftest_run.c, package mod-selftest) */
+int  debug_selftest_get(int i, const char **name, selftest_fn *fn, struct module **owner);
 /* for modules) */
 int  debug_console_expected(void);
 int  debug_console_seen(void);
@@ -215,14 +214,8 @@ int debug_trigger(int what);
 
 /* nothing above changed. */
 
-/* A release build has no debug_trigger symbol at all (`nm kernel.elf | grep
- * debug_trigger` is empty): calls go to debug_notrigger, which returns
- * -ENOSYS as promised.  (A function-like macro, so a stub that still
- * defines `int debug_trigger(int w)` just defines debug_notrigger.) */
-#ifndef DEBUG
-int debug_notrigger(int what);
-#define debug_trigger(what) debug_notrigger(what)
-#endif
+/* A release build has no debug_trigger at all (`nm kernel.elf | grep
+ * debug_trigger` is empty); nothing outside debug.c's DEBUG part calls it. */
 
 /* The CPU state pm.asm saves for every exception (vectors 0-31) and the
  * NMI, lowest address first: what fault_report (kern.c) and the panic

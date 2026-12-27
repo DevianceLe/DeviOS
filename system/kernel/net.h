@@ -1,11 +1,11 @@
-/* net.h -- round-3 contract: the network.  Replaces the round-2 kernel/net.h
+/* net.h -- the network.  Replaces the kernel/net.h
  * (every declaration that file had is kept, with the same signature, so the
  * base tree's net.c, power.c, hwinfo.c, apps.c and desktop.c still build).
  *
- *           kernel/power.c; kernel/clock.c is in clock.h).
+ *           kernel/addons/power/power.c; kernel/clock.c is in clock.h).
  *
  * ADDRESSES are IPv4 in HOST byte order (10.0.2.2 == 0x0A000202, as in
- * the round-2 net.c); ports in host order.  No IPv6 this round.
+ * the net.c); ports in host order.  No IPv6 this round.
  *
  * BLOCKING: net_connect, net_send, net_recv*, net_resolve, net_ping and
  * net_wait_configured block by yielding (task.h) and may only be called from
@@ -19,7 +19,6 @@
  *
  * REALHW build on an e1000.  QEMU tests must never give a NIC that MAC.  On
  * ("host=<ip>" and "port=<n>", default 6666); without that file it stays
- * off.  remote.py answers the source of each heartbeat.  For QEMU tests of
  *
  * INTERFACE NAMES: eth0, eth1 ... in PCI order.  Drivers: Intel e1000
  * family (82540EM 8086:100e is QEMU's default NIC; also 100f, 10d3 82574L)
@@ -34,14 +33,13 @@
 #include <stddef.h>
 #include "klib.h"          /* ssize_t, errno values */
 
-/* ------------------------------------------------- round-2 API, kept */
+/* ------------------------------------------------- API, kept */
 /* Bounded: never waits more than ~3 s for a link. */
 void net_init(void);
-/* Receive, answer, retransmit, send log / screen / heartbeat.  The kloop
- * poller; may also be called directly. */
+/* The kloop poller; may also be called directly. */
 void net_poll(void);
 int  net_busy(void);                /* 1 while there is network work queued */
-uint32_t net_key(void);             /* round-2 viewer key, or 0; returns 0 once
+uint32_t net_key(void);             /* viewer key, or 0; returns 0 once
                                        the remote viewer's keys go through
                                        input_push_legacy_key (input.h) */
 void net_screen_dirty(int x, int y, int w, int h);   /* any CPU; cheap with no viewer */
@@ -49,14 +47,12 @@ void net_flush_wait(uint32_t ms);  /* wait for a down link (up to ms), then flus
 void net_flush(void);               /* send the rest of the log (~0.3 s), before a reset */
 void net_arm_wol(void);             /* before an ACPI power-off */
 void net_status(char *buf, int cap);   /* one line: "eth0 RTL8136 10.0.2.15 100 Mb/s" */
-/* Kept so old includes still see it; from round 3 it is DEFINED in debug.c
- * (debug.h), and net.c reads the log through klog_end/klog_read. */
+/* Kept so old includes still see it; */
 void klog_putc(char c);
 /* power.c */
 void power_off(void);               /* ACPI S5; returns only if that failed */
-void power_reboot(void);            /* 8042 pulse, then 0xCF9, then a triple fault */
+void power_reboot(void);            /* the FADT's reset, 8042 pulse, 0xCF9, a triple fault */
 void power_request(int reboot);     /* save, the shutdown screen and sound, then power off (0) or reboot (1) */
-void power_init(void);              /* the power button and the poweroff command (after proc_init) */
 
 /* Takes no lock that a halted CPU could hold (trylock and give up). Logs nothing. */
 void net_panic_flush(uint32_t max_ms);

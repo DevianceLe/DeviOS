@@ -53,7 +53,7 @@ struct xhci {
     int ndevnum;                /* next lsusb device number */
 };
 
-#define XHCI_MAX 4
+#define XHCI_MAX 8              /* room for more */
 extern struct xhci *xhci_ctl[XHCI_MAX];
 extern int xhci_nctl;
 
@@ -229,14 +229,10 @@ int  usb_hub_probe_dev(struct usb_dev *d);
 
 void usb_add_driver(const struct usb_driver *d);
 
-/* usb_test.c / pci.c: self-tests and commands */
+/* usb_test.c / pci.c: self-tests */
 void usb_selftests_register(void);
 uint32_t pci_ecam_read32(const struct pci_dev *d, uint16_t off);
 int  usb_init_done(void);
-void pci_lspci(int flags, void (*out)(const char *line, void *ctx), void *ctx);
-#define LSPCI_NUMERIC  1
-#define LSPCI_NAMES    2
-#define LSPCI_VERBOSE  4
 
 /* standard requests */
 #define USB_REQ_GET_STATUS        0

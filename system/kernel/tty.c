@@ -50,7 +50,6 @@ static uint64_t tty_poll_ms[TTY_MAX];
 
 const char *tty_name(struct tty *t) { return t->name; }
 int tty_path(struct tty *t, char *buf, size_t cap) { return ksnprintf(buf, cap, "/dev/%s", t->name); }
-int tty_fg_pgrp(struct tty *t) { return t->fg_pgid; }
 
 /* ------------------------------------------------------------- output */
 static void dev_out(struct tty *t, const char *s, int n)
@@ -233,6 +232,7 @@ static ssize_t tty_write(struct tty *t, const char *buf, size_t n)
 static struct tty *ctty_of_caller(void);
 struct tty *proc_ctty(void);                    /* proc.c */
 void proc_set_ctty(struct tty *t);
+void proc_drop_ctty(struct tty *t);
 static struct tty *node_tty(void *ctx) { return ctx ? (struct tty *)ctx : ctty_of_caller(); }
 static int n_open(void *ctx, int flags)
 {
@@ -250,6 +250,7 @@ static void tty_release(struct tty *t)
     kmfree(t->ob);
     t->ob = 0;
     t->used = 0;
+    proc_drop_ctty(t);                          /* a program that outlived its window must not get the next one's */
 }
 static void n_close(void *ctx)
 {
@@ -380,7 +381,6 @@ int tty_master_read(struct tty *t, char *buf, int n)
     if (k) waitq_wake_all(&t->wq);
     return k;
 }
-int tty_master_pending(struct tty *t) { return (int)(t->ot - t->oh); }
 int tty_reader_idle(struct tty *t, uint32_t *gen)
 {
     if (gen) *gen = t->rblocks;

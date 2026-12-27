@@ -7,12 +7,14 @@
  * "stack overflow in task <name>". Stacks are filled with a pattern at spawn so task_list can tell the peak
  * use. */
 #include "task.h"
+#include "ux_int.h"
 #include "klib.h"
 #include "debug.h"
 #include "clock.h"
 #include "debug_int.h"
 #include "livepatch.h"     /* livepatch_step, task_stack_ranges */
 #include "smp.h"
+#include "modlive.h"       /* mod_addr_format */
 
 /* always on some task's stack, so a live patch cannot replace them */
 DV_NOPATCH(kloop_step);
@@ -71,15 +73,15 @@ struct task {
 
 static struct task t0 = { .tid = 0, .name = "main", .state = 'R' };
 static struct task *tasks;          /* every task but task 0, oldest first */
-/* The big kernel lock (BKL) is what CPU 0 alone used to be: whoever runs the main loop, a poller, a timer or
- * a task holds it, so kernel code still needs no other lock, and tasks still switch only where they block or
- * yield. CPU 0 holds it except while it halts (kloop_idle) or lets a waiting AP in (bkl_yield, once a pass).
- * With smp.tasks=1 an AP may take it to run a movable task: one CPU 0 offered (left for an idle AP,
- * task_ap_run) or a program thread's K task right where the thread trapped (task_run_here), instead of the
- * IPI to CPU 0 and the wait for its next pass. Each CPU has its own current task and main context;
- * smp_cpu_index works on any stack (TSC_AUX). Pinned to CPU 0: the main loop, pollers, timers, and every
- * task not marked movable (task_set_movable) or that asked for CPU 0 (task_go_cpu0, before its program runs
- * in ring 3 on CPU 0). */
+/* docs/smp-kernel.md). The big kernel lock (BKL) is what CPU 0 alone used to be: whoever runs the main loop,
+ * a poller, a timer or a task holds it, so kernel code still needs no other lock, and tasks still switch
+ * only where they block or yield. CPU 0 holds it except while it halts (kloop_idle) or lets a waiting AP in
+ * (bkl_yield, once a pass). With smp.tasks=1 an AP may take it to run a movable task: one CPU 0 offered
+ * (left for an idle AP, task_ap_run) or a program thread's K task right where the thread trapped
+ * (task_run_here), instead of the IPI to CPU 0 and the wait for its next pass. Each CPU has its own current
+ * task and main context; smp_cpu_index works on any stack (TSC_AUX). Pinned to CPU 0: the main loop,
+ * pollers, timers, and every task not marked movable (task_set_movable) or that asked for CPU 0
+ * (task_go_cpu0, before its program runs in ring 3 on CPU 0). */
 extern int smp_tscaux_ok;
 extern volatile int smp_task_mig;
 extern volatile int smp_ap_in_task[];
@@ -95,6 +97,7 @@ static volatile int bkl_owner = 0;           /* CPU index holding it, -1 none (C
 static volatile int bkl_want;                /* APs waiting for it */
 static volatile int bkl_cpu0_wants;          /* CPU 0 waits for it: APs hand it back soon */
 static volatile int offered_n;               /* tasks left for APs right now (a hint) */
+static volatile int offer_lost;              /* the AP woken for one found the lock busy and halted again */
 /* what the lock costs (/proc/cpustat): CPU 0's and the APs' waits, the
  * APs' give-ups (the thread went to CPU 0 instead), runs on APs */
 static uint64_t bkl_wait0_us, bkl_waitap_us, bkl_giveups, bkl_ap_runs, bkl_ipi0;
@@ -173,6 +176,8 @@ int task_bkl_owner(void) { return bkl_owner; }
 static int next_tid = 1;
 static int ready;
 static uint32_t pass;               /* kloop_step passes */
+uint32_t task_passes(void);
+uint32_t task_passes(void) { return __atomic_load_n(&pass, __ATOMIC_RELAXED); }        /* debug.c: does the main loop still come round? */
 static int nzombies;
 
 static struct { const char *name; kloop_fn fn; void *arg; uint64_t us; } pollers[MAX_POLLERS];
@@ -263,6 +268,21 @@ static void switch_to(struct task *t)
     curv[cpu] = cpu ? &apmain[cpu] : &t0;
 }
 
+/* " a+0x12/0x80 e1000:b+0x40 ...": the callers of the function that calls this, by frame pointers,
+ * at most max of them (one copy of it, add-ons by name) */
+static __attribute__((noinline)) void callers(char *b, int cap, int max)
+{
+    uint64_t *fp = *(uint64_t **)__builtin_frame_address(0);
+    for (int i = 0, l = 0; i < max && fp && ((uint64_t)(uintptr_t)fp & 7) == 0 && l < cap - 40; i++) {
+        char at[96];
+        mod_addr_format(fp[1], at, sizeof at);
+        l += ksnprintf(b + l, (size_t)(cap - l), " %s", at);
+        uint64_t *up = (uint64_t *)(uintptr_t)fp[0];
+        if (up <= fp || (uint64_t)(up - fp) > 65536) break;
+        fp = up;
+    }
+}
+
 /* a task that kept CPU 0 for over half a second: where it gave it back
  * (the call chain of its yield, by frame pointers), to find the loop that ran on */
 static void long_run_where(const char *name, uint64_t ran)
@@ -270,16 +290,7 @@ static void long_run_where(const char *name, uint64_t ran)
     char b[300];
     int l = ksnprintf(b, sizeof b, "task: %s ran %llu ms without yielding; it yielded in", name,
                       (unsigned long long)(ran / 1000));
-    uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
-    for (int i = 0; i < 7 && fp && ((uint64_t)(uintptr_t)fp & 7) == 0 && l < (int)sizeof b - 40; i++) {
-        uint64_t ret = fp[1], off = 0;
-        const char *n = ksym_lookup(ret, &off);
-        if (n) l += ksnprintf(b + l, sizeof b - (size_t)l, " %s+0x%llx", n, (unsigned long long)off);
-        else l += ksnprintf(b + l, sizeof b - (size_t)l, " %llx", (unsigned long long)ret);   /* a module: its load address is logged */
-        uint64_t *up = (uint64_t *)(uintptr_t)fp[0];
-        if (up <= fp || (uint64_t)(up - fp) > 65536) break;
-        fp = up;
-    }
+    callers(b + l, (int)sizeof b - l, 7);
     klog(KLOG_WARN, "%s", b);
 }
 
@@ -332,8 +343,6 @@ void task_go_cpu0(void)
     cur->pin_once = 1;
     back_to_main();
 }
-
-int task_main_ready(void) { return ready; }
 
 static int on_ap(void)
 {
@@ -494,6 +503,12 @@ int task_alive(int tid)
     return t && t->state != 'Z';
 }
 
+int task_waits_on(int tid, const struct waitq *q)       /* ux_int.h */
+{
+    struct task *t = find(tid);
+    return t && t->state == 'S' && t->wq == q;
+}
+
 void task_request_stop(int tid)
 {
     struct task *t = find(tid);
@@ -585,12 +600,6 @@ int waitq_wait_ms(struct waitq *q, uint32_t ms)
     return block(q, ms ? now_us() + (uint64_t)ms * 1000 : 0, 0, 0, 1);
 }
 
-void waitq_wake_one(struct waitq *q)
-{
-    struct task *t = (struct task *)q->first;
-    if (t) wake(t, 1);
-}
-
 void waitq_wake_all(struct waitq *q)
 {
     for (struct task *t; (t = (struct task *)q->first); ) wake(t, 1);
@@ -666,10 +675,10 @@ static void reap(void)
     }
 }
 
-static int offer(struct task *t, uint64_t now)
+static int offer(struct task *t, uint64_t now, int lost)
 {
     if (!smp_task_mig || !t->movable || t->pin_once) return 0;
-    if (t->offered_us) return now - t->offered_us < 2000;   /* no AP took it in 2 ms: CPU 0 runs it */
+    if (t->offered_us) return !lost && now - t->offered_us < 2000;   /* no AP took it (in 2 ms): CPU 0 runs it */
     int ap = sched_idle_ap();
     if (ap <= 0) return 0;
     t->offered_us = now ? now : 1;
@@ -766,16 +775,7 @@ void task_main_waited(const char *what, uint64_t us)
     last_ms = clock_ms();
     char b[320];
     int l = ksnprintf(b, sizeof b, "disk: the main loop waited %llu ms for %s in", (unsigned long long)(us / 1000), what);
-    uint64_t *fp = (uint64_t *)__builtin_frame_address(0);
-    for (int i = 0; i < 9 && fp && ((uint64_t)(uintptr_t)fp & 7) == 0 && l < (int)sizeof b - 40; i++) {
-        uint64_t ret = fp[1], off = 0;
-        const char *n = ksym_lookup(ret, &off);
-        if (n) l += ksnprintf(b + l, sizeof b - (size_t)l, " %s+0x%llx", n, (unsigned long long)off);
-        else l += ksnprintf(b + l, sizeof b - (size_t)l, " %llx", (unsigned long long)ret);
-        uint64_t *up = (uint64_t *)(uintptr_t)fp[0];
-        if (up <= fp || (uint64_t)(up - fp) > 65536) break;
-        fp = up;
-    }
+    callers(b + l, (int)sizeof b - l, 9);
     klog(KLOG_WARN, "%s", b);
 }
 
@@ -823,21 +823,9 @@ int task_io_text(char *b, size_t cap)
     return l;
 }
 
-void kloop_step(void)
+/* One pass's work: the pollers, the timers, the tasks. this can. */
+static __attribute__((noinline)) void kloop_work(void)
 {
-    static int depth;
-    if (cur != &t0 || on_ap() || depth) return;    /* only the main loop steps */
-    depth = 1;
-    static uint64_t smp_checked_ms;                 /* /etc/devios/cmdline comes at desktop up */
-    if (!smp_task_mig && smp_checked_ms < 120000 && clock_ms() - smp_checked_ms >= 1000) {
-        smp_checked_ms = clock_ms();
-        if (smp_tscaux_ok && smp_cpus() > 1 && kcmdline_int("smp.tasks", 1) > 0) {
-            smp_task_mig = 1;
-            klog(KLOG_INFO, "task: kernel tasks may run on the APs (smp.tasks=0 turns it off)");
-        }
-    }
-    livepatch_step();                               /* a live patch's stop, between passes */
-    debug_heartbeat();
     int busy = 0;
     for (int i = 0; i < npollers; i++) {
         uint64_t p0 = now_us();
@@ -855,14 +843,33 @@ void kloop_step(void)
     }
     uint32_t this_pass = pass++;
     now = now_us();
+    int lost = __atomic_exchange_n(&offer_lost, 0, __ATOMIC_SEQ_CST);
     for (struct task *t = tasks; t; t = t->next) {
         if ((int32_t)(t->born - this_pass) > 0) continue;   /* spawned during this pass */
         if (t->run_on) continue;                            /* an AP runs it */
         if (t->state == 'S') check_wake(t, now);
-        if (t->state == 'R' && !offer(t, now)) { switch_to(t); bkl_yield(); }
+        if (t->state == 'R' && !offer(t, now, lost)) { switch_to(t); bkl_yield(); }
     }
     reap();
     bkl_yield();
+}
+
+void kloop_step(void)
+{
+    static int depth;
+    if (cur != &t0 || on_ap() || depth) return;    /* only the main loop steps */
+    depth = 1;
+    static uint64_t smp_checked_ms;                 /* /etc/devios/cmdline comes at desktop up */
+    if (!smp_task_mig && smp_checked_ms < 120000 && clock_ms() - smp_checked_ms >= 1000) {
+        smp_checked_ms = clock_ms();
+        if (smp_tscaux_ok && smp_cpus() > 1 && kcmdline_int("smp.tasks", 1) > 0) {
+            smp_task_mig = 1;
+            klog(KLOG_INFO, "task: kernel tasks may run on the APs (smp.tasks=0 turns it off)");
+        }
+    }
+    livepatch_step();                               /* a live patch's stop, between passes */
+    debug_heartbeat();
+    kloop_work();
     depth = 0;
 }
 
@@ -890,7 +897,11 @@ static int ap_run_ready(int cpu, uint64_t t0_)
     }
     bkl_ap_runs += (uint64_t)ran;
     for (struct task *t = tasks; t; t = t->next)
-        if (t->state == 'R' && !t->run_on && !t->offered_us) { smp_ipi(0, 0x40); bkl_ipi0++; break; }
+        if (t->state == 'R' && !t->run_on) {
+            if (t->offered_us) offer_lost = 1;             /* offered to an AP, and this one leaves without it */
+            if (!bkl_cpu0_wants) { smp_ipi(0, 0x40); bkl_ipi0++; }
+            break;
+        }
     sched_cpu_add_sys(cpu, clock_us() - t0_);
     return ran;
 }
@@ -905,6 +916,12 @@ int task_ap_run(int cpu)
     if (bkl_lock_ap(cpu, 50)) {
         ran = ap_run_ready(cpu, clock_us());
         bkl_unlock_ap();
+    } else {
+        /* nobody would come back for it: the task, a program in the middle of a system
+         * call, stood still until CPU 0 took it back after 2 ms (one call in five of a busy
+         * network program).  The holder runs it in its next pass instead of halting. */
+        __atomic_store_n(&offer_lost, 1, __ATOMIC_SEQ_CST);
+        if (bkl_owner < 0) smp_ipi(0, 0x40);
     }
     smp_ap_in_task[cpu] = 0;
     return ran > 0;
@@ -944,7 +961,7 @@ int kloop_busy(void)
         if (timers[i].fn && now >= timers[i].due_us) { busy_note('t', "timer"); return 1; }
     for (struct task *t = tasks; t; t = t->next) {
         if (t->run_on) continue;                    /* an AP runs it */
-        if (t->state == 'R' && t->offered_us && now - t->offered_us < 2000) continue;   /* an AP's */
+        if (t->state == 'R' && t->offered_us && !offer_lost && now - t->offered_us < 2000) continue;   /* an AP's */
         if (t->state == 'R') { busy_note('r', t->name); return 1; }
         /* a task waiting on a condition no longer keeps the loop awake:
          * the condition is re-checked after the next interrupt (the 1 kHz PIT at
@@ -995,17 +1012,6 @@ int kloop_busy_text(char *b, size_t cap)
         l += ksnprintf(b + l, cap - (size_t)l, "; longest task run %s %llu ms", long_name, (unsigned long long)(long_us / 1000));
     long_us = 0;
     return l;
-}
-
-uint64_t task_next_due_us(void)
-{
-    uint64_t best = ~0ull;
-    if (kloop_busy()) return 0;
-    for (int i = 0; i < MAX_TIMERS; i++)
-        if (timers[i].fn && timers[i].due_us < best) best = timers[i].due_us;
-    for (struct task *t = tasks; t; t = t->next)
-        if (t->state == 'S' && t->wake_at_us && t->wake_at_us < best) best = t->wake_at_us;
-    return best;
 }
 
 void kloop_idle(void)

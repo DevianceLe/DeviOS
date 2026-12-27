@@ -1,7 +1,6 @@
 /* trywd.c -- a new core's one try that hangs before the desktop
  * is up restarts the machine by itself, and stage 2 then loads the confirmed
  * core (bootslot.h).  Before this, only the power button did that: the
- * watchdog in debug.c judges CPU 0's heartbeat from the desktop on.
  *
  * ONE DEADLINE: the desktop is up TRYWD_S seconds after the start, or the
  * core is given up.  It covers a CPU stuck with interrupts off and a kernel
@@ -25,6 +24,8 @@
  * or IOAPIC register, and nothing can be left over from an earlier try: the
  * HPET and the IOAPIC only make NMIs, the CPU restarts the machine.
  * NOT COVERED: stage 2, and _start in pm.asm before kern_main.
+ * AT ONCE : a try without a root file system (vfs_init: its disk's driver
+ * failed, or XFS did) can only end at the rescue screen, with nobody there: trywd_failed.
  * Markers: "trywd: ..."; the report says "watchdog: the new core in slot B
  * did not bring the desktop up in 90 s ...". */
 #include <stdint.h>
@@ -34,6 +35,7 @@
 #include "bootslot.h"
 #include "handover.h"
 #include "crashrec.h"
+#include "modlive.h"      /* mod_addr_format, an add-on's code by name */
 #include "klib.h"
 #include "clock.h"
 #include "smp.h"
@@ -173,7 +175,7 @@ static void fire(struct dbg_regs *r, uint64_t rip, uint64_t flags)
 {
     char sym[80], w[120];
     fired = 1;
-    ksym_format(rip, sym, sizeof sym);
+    mod_addr_format(rip, sym, sizeof sym);
     ksnprintf(w, sizeof w, "was in %s%s", sym, flags & 0x200 ? "" : ", interrupts off");
     what_line(w);
     if (stage < 2 || !r) {
@@ -296,6 +298,13 @@ void trywd_smp_ready(void)
     else klog(KLOG_WARN, "trywd: no other CPU to watch%s", nmi_on ? "" : ": a hang needs the power button");
 }
 
+/* this start cannot get any further: on a try, the version before it is the way out */
+void trywd_failed(const char *why)
+{
+    if (on && stage == 2 && !fired)
+        panic("a new version's first start failed: %s. The version before it starts again", why);
+}
+
 void trywd_off(const char *why)
 {
     if (!on) return;
@@ -304,3 +313,4 @@ void trywd_off(const char *why)
     if (why) klog(KLOG_NOTICE, "trywd: over: %s (%u ms after the start, %u NMI ticks, %u foreign)", why,
                   (unsigned)clock_ms(), ticks, foreign);
 }
+int trywd_watching(void) { return on; }

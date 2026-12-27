@@ -1,8 +1,7 @@
-/* html.c -- the HTML tokenizer and tree builder. Tolerates real-world markup the way browsers mostly do:
- * implied <html>/<head>/<body>, implied end tags (p, li, dt/dd, option, table cells and rows, headings),
- * stray end tags ignored, misnested inline tags closed, void elements, raw text for
- * script/style/textarea/title, comments, doctypes, CDATA, and entities (named, decimal, hex, with the
- * Windows-1252 fix-ups for 128-159). The tree lives in one arena. Portable. */
+/* Tolerates real-world markup the way browsers mostly do: implied <html>/<head>/<body>, implied end tags (p,
+ * li, dt/dd, option, table cells and rows, headings), stray end tags ignored, misnested inline tags closed,
+ * void elements, raw text for script/style/textarea/title, comments, doctypes, CDATA, and entities (named,
+ * decimal, hex, with the Windows-1252 fix-ups for 128-159). The tree lives in one arena. Portable. */
 #include "browser.h"
 
 /* --------------------------------------------------------------- tag table */
@@ -215,7 +214,6 @@ static char *decode(struct br_arena *a, const char *s, size_t n, int *outlen)
     return o;
 }
 
-/* ------------------------------------------------------------ tree builder */
 #define MAX_DEPTH 200
 #define MAX_NODES 400000
 

@@ -14,8 +14,9 @@
  * which matches mod_info.usb[] by vendor, product AND interface class
  * (class_code; MOD_ANY_CLASS any).
  *
- * FILE SYSTEMS.  vfs.c knows ramfs, the boot medium's mediafs and XFS
- * itself; others register (vfs_fstype_register).  mount -t <type> and the
+ * FILE SYSTEMS.  vfs.c knows ramfs itself; the others register
+ * (vfs_fstype_register; mediafs and xfs lie in the core's image,
+ * bootmods.h).  mount -t <type> and the
  * removable disks' automount load the module of that name when the type is
  * not registered (vfs_fstype_load: "vfat").  A module's mounts hold it
  * (mod_get), so it cannot be unloaded under them; when it goes anyway (a

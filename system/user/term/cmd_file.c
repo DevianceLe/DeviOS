@@ -288,29 +288,64 @@ static int ask(const char *fmt, const char *a)
     while (d != '\n' && p_read(0, &d, 1) == 1) { }
     return c == 'y' || c == 'Y';
 }
+static int all_zero(const char *b, size_t n)
+{
+    const uint64_t *q = (const uint64_t *)b;
+    for (size_t i = 0; i < n / 8; i++) if (q[i]) return 0;
+    for (size_t i = n / 8 * 8; i < n; i++) if (b[i]) return 0;
+    return 1;
+}
+static int write_all(int out, const char *b, size_t n)
+{
+    for (size_t k = 0; k < n; ) {                         /* a full disk takes a part, and says so only at the next try */
+        ssize_t w = p_write(out, b + k, n - k);
+        if (w > 0) k += (size_t)w;
+        else return w ? (int)w : -ENOSPC;
+    }
+    return 0;
+}
+
+#define CP_BUF  (1u << 20)
+#define CP_HOLE 65536u
 static int copy_file(const char *src, const char *dst, const struct vfs_stat *st, int preserve)
 {
     int in = p_open(src, O_RDONLY, 0);
     if (in < 0) return in;
     int out = p_open(dst, O_WRONLY | O_CREAT | O_TRUNC, st->mode & 0777);
     if (out < 0) { p_close(in); return out; }
-    char *buf = kmalloc(65536);
-    int e = 0;
-    for (;;) {
-        ssize_t r = p_read(in, buf, 65536);
+    size_t cap = CP_BUF;
+    char *buf = kmalloc(cap);
+    if (!buf) buf = kmalloc(cap = CP_HOLE);
+    int e = buf ? 0 : -ENOMEM, sparse = S_ISREG(st->mode) && st->blocks * 512 < st->size;
+    uint64_t hole = 0;
+    while (!e) {
+        ssize_t r = p_read(in, buf, cap);
         if (r < 0) { e = (int)r; break; }
         if (!r) break;
-        ssize_t w = p_write(out, buf, (size_t)r);
-        if (w < 0) { e = (int)w; break; }
+        for (size_t k = 0; k < (size_t)r && !e; ) {
+            size_t n = (size_t)r - k < CP_HOLE ? (size_t)r - k : CP_HOLE;
+            if (sparse && all_zero(buf + k, n)) { hole += n; k += n; continue; }
+            if (hole) {
+                if (p_lseek(out, (int64_t)hole, 1) < 0) { e = -EIO; break; }      /* SEEK_CUR: a hole in the copy */
+                hole = 0;
+            }
+            e = write_all(out, buf + k, n);
+            k += n;
+        }
+    }
+    if (!e && hole) {                                     /* it ends in zeros: its last byte is written, so the size is right */
+        if (p_lseek(out, (int64_t)hole - 1, 1) < 0) e = -EIO;
+        else e = write_all(out, "", 1);
     }
     kmfree(buf);
     p_close(in);
-    p_close(out);
+    int ce = p_close(out);
+    if (!e && ce < 0) e = ce;
     char abs[VFS_PATH_MAX];
     if (!e && preserve && !p_abspath(dst, abs, sizeof abs)) { vfs_chmod(abs, st->mode & 07777); vfs_utime(abs, st->mtime); }
     return e;
 }
-struct cpo { int r, i, f, v, p, n, l; };      /* l: a link stays a link */
+struct cpo { int r, i, f, v, p, n, l; };      /* l (mv): a link stays a link, and what can't be copied is an error */
 static int cp_one(const char *src, const char *dst, struct cpo *o)
 {
     struct vfs_stat st, dt;
@@ -341,8 +376,8 @@ static int cp_one(const char *src, const char *dst, struct cpo *o)
         vfs_file *d = vfs_open(sabs, O_RDONLY | O_DIRECTORY, 0, &err);
         if (!d) return 1;
         struct vfs_dirent de;
-        int rc = 0;
-        while (vfs_readdir(d, &de) == 1) {
+        int rc = 0, k;
+        while ((k = vfs_readdir(d, &de)) == 1) {
             if (!strcmp(de.name, ".") || !strcmp(de.name, "..")) continue;
             char s2[VFS_PATH_MAX], d2[VFS_PATH_MAX];
             join(s2, sizeof s2, src, de.name);
@@ -350,8 +385,11 @@ static int cp_one(const char *src, const char *dst, struct cpo *o)
             rc |= cp_one(s2, d2, o);
         }
         vfs_close(d);
+        if (k < 0) { p_dprintf(2, "cp: cannot read all of the directory '%s': %s\n", src, kstrerror(k)); rc = 1; }
+        if (o->p) { vfs_chmod(dabs, st.mode & 07777); vfs_utime(dabs, st.mtime); }
         return rc;
     }
+    if (o->l && !S_ISREG(st.mode)) { p_dprintf(2, "cp: cannot copy '%s': not a regular file\n", src); return 1; }
     if (!p_stat(dst, &dt)) {
         if (dt.ino == st.ino && dt.dev == st.dev) { p_dprintf(2, "cp: '%s' and '%s' are the same file\n", src, dst); return 1; }
         if (o->n) return 0;
@@ -406,8 +444,17 @@ static int cp_mv(int argc, char **argv, int mv)
         p_abspath(target, b, sizeof b);
         e = vfs_rename(a, b);
         if (e == -EXDEV) {
-            struct cpo all = { .r = 1, .p = 1, .l = 1 };            /* another file system: copy all of it, then remove it here */
-            e = cp_one(argv[i], target, &all) || rm_one(argv[i], 1, 0, 0, 0) ? -EIO : 0;
+            /* another file system: copy all of it, and remove it here only when every part of it has arrived */
+            struct cpo all = { .r = 1, .p = 1, .l = 1 };
+            struct vfs_stat lt;
+            e = 0;
+            if (!p_lstat(target, &lt)) {                /* like a rename: a folder takes only an empty folder's place, a file a file's */
+                if (S_ISDIR(st.mode)) e = S_ISDIR(lt.mode) ? vfs_rmdir(b) : -ENOTDIR;
+                else if (S_ISDIR(lt.mode)) e = -EISDIR;
+                else if (S_ISLNK(lt.mode)) e = vfs_unlink(b);
+            }
+            if (!e && cp_one(argv[i], target, &all)) { p_dprintf(2, "mv: '%s' stays where it is: the copy in '%s' is not complete\n", argv[i], target); rc = 1; continue; }
+            if (!e && rm_one(argv[i], 1, 0, 0, 0)) { rc = 1; continue; }
         }
         if (e) { p_dprintf(2, "mv: cannot move '%s' to '%s': %s\n", argv[i], target, kstrerror(e)); rc = 1; continue; }
         if (co.v) p_printf("renamed '%s' -> '%s'\n", argv[i], target);
@@ -881,7 +928,9 @@ static int f_prim(struct fctx *c, int *i, const char *path, struct vfs_stat *st)
         return e->cmpm < 0 ? units < e->num : e->cmpm > 0 ? units > e->num : units == e->num; }
     case F_NEWER: return st->mtime > e->mt;
     case F_PRINT: p_printf("%s\n", path); c->printed_any = 1; return 1;
-    case F_DELETE: { char abs[VFS_PATH_MAX]; p_abspath(path, abs, sizeof abs);
+    case F_DELETE: {
+        char abs[VFS_PATH_MAX];
+        p_abspath(path, abs, sizeof abs);
         c->printed_any = 1;
         if (!strcmp(path, ".")) return 1;
         int e2 = S_ISDIR(st->mode) ? vfs_rmdir(abs) : vfs_unlink(abs);

@@ -796,7 +796,17 @@ static int bi_jobs(struct sh *sh, int argc, char **argv)
     for (int i = 0; i < JOB_MAX; i++) {
         struct sh_job *j = &sh->jobs[i];
         if (!j->used || j->fg) continue;
-        if (pids_only) { p_printf("%d\n", j->pids[0]); continue; }
+        if (pids_only) { if (!sh_job_finished(j)) p_printf("%d\n", j->pids[0]); continue; }
+        if (sh_job_finished(j)) {                           /* said once, then forgotten */
+            int s = j->st[j->npids - 1];
+            char t[48];
+            if (PROC_WIFSIGNALED(s)) strlcpy(t, proc_sigdesc(PROC_WTERMSIG(s)), sizeof t);
+            else if (PROC_WEXITSTATUS(s)) ksnprintf(t, sizeof t, "Done(%d)", PROC_WEXITSTATUS(s));
+            else strlcpy(t, "Done", sizeof t);
+            p_printf("[%d] + %-24s %s\n", j->id, t, j->cmd);
+            sh_job_drop(sh, j);
+            continue;
+        }
         p_printf("[%d] %c %-24s %s\n", j->id, '+', j->stopped ? "Stopped" : "Running", j->cmd);
     }
     return 0;
@@ -805,6 +815,7 @@ static int bi_fg(struct sh *sh, int argc, char **argv)
 {
     struct sh_job *j = sh_find_job(sh, argc > 1 ? argv[1] : 0);
     if (!j) { sh_err(sh, "%s: %s: no such job", argv[0], argc > 1 ? argv[1] : "current"); return 2; }
+    if (sh_job_finished(j)) { sh_err(sh, "%s: job has terminated", argv[0]); sh_job_drop(sh, j); return 1; }
     int fg = argv[0][0] == 'f';
     if (fg) p_printf("%s\n", j->cmd);
     else p_printf("[%d] %s &\n", j->id, j->cmd);
@@ -832,7 +843,7 @@ static int bi_wait(struct sh *sh, int argc, char **argv)
                     j->done[k] = 1;
                     if (r > 0) j->st[k] = w;
                 }
-            j->used = 0;
+            sh_job_drop(sh, j);
         }
         return 0;
     }
@@ -850,7 +861,7 @@ static int bi_wait(struct sh *sh, int argc, char **argv)
                 j->st[k] = r > 0 ? w : 127 << 8;
             }
         st = sh_status_of(j->st[j->npids - 1]);
-        j->used = 0;
+        sh_job_drop(sh, j);
     }
     return st;
 }
@@ -883,6 +894,7 @@ static int kill_main(struct sh *sh, int argc, char **argv)
                 for (int k = 0; k < j->npids; k++) if (!j->done[k]) proc_kill(j->pids[k], sig);
                 continue;
             }
+            if (sh_job_finished(j)) { p_dprintf(2, "kill: %s: No such process\n", argv[i]); rc = 1; continue; }
             target = -j->pgid;
         } else {
             char *e;
@@ -915,7 +927,7 @@ static int bi_trap(struct sh *sh, int argc, char **argv)
     int reset = 0;
     char *e;
     kstrtol(action, &e, 10);
-    if (!*e) reset = 1;                     /* "trap 2 3": reset those */
+    if (*action && !*e) reset = 1;          /* "trap 2 3": reset those; "trap '' 2": ignore it */
     else { i++; if (!strcmp(action, "-")) reset = 1; }
     int rc = 0;
     for (; i < argc; i++) {
@@ -1041,6 +1053,15 @@ static int bi_let(struct sh *sh, int argc, char **argv)
     return v == 0;
 }
 
+/* the browser edition: `poweroff` works also after `rm -rf /*` has taken /usr/bin (its README's game); reboot(2) as
+ * user/sys/power.c, the kernel's safe shutdown */
+long dv_syscall(long nr, long a, long b, long c, long d, long e, long f);
+static int bi_poweroff(struct sh *sh, int argc, char **argv)
+{
+    (void)sh; (void)argc; (void)argv;
+    return dv_syscall(169, 0xfee1deadL, 672274793L, 0x4321FEDCL, 0, 0, 0) != 0;
+}
+
 static const struct sh_builtin builtins[] = {
     { ".", bi_dot, BI_SPECIAL }, { ":", bi_colon, BI_SPECIAL }, { "[", bi_test, 0 }, { "alias", bi_alias, 0 },
     { "bg", bi_fg, 0 }, { "break", bi_break, BI_SPECIAL }, { "cd", bi_cd, 0 }, { "command", bi_command, 0 },
@@ -1048,7 +1069,9 @@ static const struct sh_builtin builtins[] = {
     { "exec", bi_exec, BI_SPECIAL }, { "exit", bi_exit, BI_SPECIAL }, { "export", bi_export, BI_SPECIAL },
     { "false", bi_false, 0 }, { "fg", bi_fg, 0 }, { "getopts", bi_getopts, 0 }, { "hash", bi_hash, 0 },
     { "help", bi_help, 0 }, { "history", bi_history, 0 }, { "jobs", bi_jobs, 0 }, { "kill", bi_kill, 0 },
-    { "let", bi_let, 0 }, { "local", bi_local, 0 }, { "printf", bi_printf, 0 }, { "pwd", bi_pwd, 0 },
+    { "let", bi_let, 0 }, { "local", bi_local, 0 },
+    { "poweroff", bi_poweroff, 0 },
+    { "printf", bi_printf, 0 }, { "pwd", bi_pwd, 0 },
     { "read", bi_read, 0 }, { "readonly", bi_readonly, BI_SPECIAL }, { "return", bi_return, BI_SPECIAL },
     { "set", bi_set, BI_SPECIAL }, { "shift", bi_shift, BI_SPECIAL }, { "source", bi_dot, BI_SPECIAL },
     { "test", bi_test, 0 }, { "times", bi_times, BI_SPECIAL }, { "trap", bi_trap, BI_SPECIAL },
@@ -1079,6 +1102,11 @@ static int bi_help(struct sh *sh, int argc, char **argv)
     for (int i = 0; i < n; i++) {
         const struct proc_prog *p = proc_prog_at(i);
         bw_printf(&w, "  %-10s %s\n", p->name, p->summary ? p->summary : "");
+    }
+    struct vfs_stat st;
+    if (!p_stat("/usr/bin/cc", &st)) {        /*  the compilers, in the package devtools */
+        bw_str(&w, "\nYour own programs:\n  cc         C: cc hello.c -o hello, then ./hello\n");
+        if (!p_stat("/usr/bin/c++", &st)) bw_str(&w, "  c++        C++: c++ hello.cpp -o hello, then ./hello\n");
     }
     bw_flush(&w);
     return 0;

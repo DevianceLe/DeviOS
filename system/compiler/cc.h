@@ -1,46 +1,29 @@
 /* cc.h -- the shared header for the DeviOS C compiler.
  *
- * Everything the compiler is made of includes this: the lexer (lex.c), the
- * parser (parse.c), the codegen (codegen.c), the driver, the OS runtime
- * (runtime.c) and the host runtime (host_runtime.c).  It holds three things:
+ * Everything the compiler is made of includes this: the lexer, the parsers, the
+ * code generators and the drivers.  It holds
  *
- *   1. the syscall wrapper prototypes -- the six int 0x80 services a ring-3
- *      program calls.  runtime.c defines them as int 0x80 wrappers (on the OS);
- *      host_runtime.c defines the same six as plain C (on the host) so lex /
- *      parse / codegen can be unit-tested without QEMU.
+ *   1. what the compiler needs from outside: runtime.c gives it on the OS,
+ *      host_runtime.c on the PC.
  *   2. the token set the lexer produces and the parser consumes.
- *   3. the AST node types the parser builds and the codegen walks.
+ *   3. the AST node types the parser builds and the code generators walk.
  *
  * Later tasks extend this header ADDITIVELY (append token / AST cases); existing
  * enumerators and struct fields are never renamed or reordered.
  *
- * The C subset (see the design spec): 8/16/32-bit ints, pointers, arrays,
- * structs, functions, control flow, arithmetic/bitwise/compare, casts,
- * globals/statics, recursion, static inline, aligned/packed, volatile, inline
- * asm.  No float, no varargs, no long long. */
+ * README.md: which file does what. */
 #ifndef CC_H
 #define CC_H
 
 #include "stdint.h"
 
 /* ------------------------------------------------------------------ */
-/* 1. syscall wrappers (int 0x80).  eax = call number; args in
- *    ebx, ecx, edx, esi, edi, ebp; return in eax.
- *      0 print(str)            1 read_file(path, buf, &len)
- *      2 list_dir(dir, names, max)   3 alloc(size) -> ptr
- *      4 free(ptr)             5 exit(code)
- * ------------------------------------------------------------------ */
-uint32_t syscall_print(const char *s);
-uint32_t syscall_read_file(const char *path, char *buf, uint32_t *len);
-int      syscall_list_dir(const char *dir, char names[][64], int max);
-void    *syscall_alloc(uint32_t size);
-void     syscall_free(void *p);
-void     syscall_exit(int code);
+/* 1. the outside world */
+uint32_t syscall_print(const char *s);         /* debug output only */
+uint32_t syscall_read_file(const char *path, char *buf, uint32_t *len);     /* *len = the room, then the bytes read; 0 = done */
 
-/* the compiler's own bump heap, implemented over syscall_alloc (kalloc). */
-void     heap_init(void);
+/* the compiler's heap: nothing is ever given back */
 void    *heap_alloc(uint32_t size);
-void     heap_free(void *p);   /* no-op: kalloc never reclaims */
 
 /* Include-path bases the preprocessor resolves #include against: <...> comes
  * from cc_builtin_inc (the compiler's built-in include dir, e.g. "compiler" on
@@ -96,8 +79,19 @@ typedef enum {
 
     TOK_ELLIPSIS,                   /* ...  (x86-64 lexer only) */
 
-    TOK_FLTLIT                      /* floating constant (x86-64 lexer only): text/slen = its
+    TOK_FLTLIT,                     /* floating constant (x86-64 lexer only): text/slen = its
                                      * spelling without the suffix, lflags CC_LIT_F / CC_LIT_L */
+    /* --- appended : C++ only (cc_cxx), compiler/cxx.h --- */
+    TOK_COLCOL, TOK_DOTSTAR, TOK_ARROWSTAR, TOK_SPACESHIP,      /* :: .* ->* <=> */
+    TOK_BOOL, TOK_TRUE, TOK_FALSE, TOK_NULLPTR, TOK_WCHAR_T, TOK_CHAR8_T, TOK_CHAR16_T, TOK_CHAR32_T,
+    TOK_FLOAT, TOK_DOUBLE, TOK_INT128, TOK_AUTO, TOK_DECLTYPE, TOK_TYPEOF,
+    TOK_CLASS, TOK_PUBLIC, TOK_PRIVATE, TOK_PROTECTED, TOK_VIRTUAL, TOK_FRIEND, TOK_EXPLICIT,
+    TOK_MUTABLE, TOK_OPERATOR, TOK_THIS, TOK_NEW, TOK_DELETE, TOK_NAMESPACE, TOK_USING,
+    TOK_TEMPLATE, TOK_TYPENAME, TOK_CONCEPT, TOK_REQUIRES,
+    TOK_CONSTEXPR, TOK_CONSTEVAL, TOK_CONSTINIT, TOK_STATIC_ASSERT, TOK_NOEXCEPT, TOK_ALIGNAS, TOK_ALIGNOF,
+    TOK_THREAD_LOCAL, TOK_REGISTER, TOK_RESTRICT, TOK_EXTENSION,
+    TOK_STATIC_CAST, TOK_CONST_CAST, TOK_REINTERPRET_CAST, TOK_DYNAMIC_CAST, TOK_TYPEID,
+    TOK_TRY, TOK_CATCH, TOK_THROW, TOK_EXPORT, TOK_CO_AWAIT, TOK_CO_YIELD, TOK_CO_RETURN
 } TokenKind;
 
 typedef struct {
@@ -111,7 +105,10 @@ typedef struct {
     unsigned long long ival64;  /* integer / char literal, full 64-bit value */
     int         lflags;         /* integer literal suffix / base: CC_LIT_* */
     const char *file;           /* source file the token came from */
-    int         pack;           /* (round 5) the #pragma pack value in force here, 0 = none */
+    int         pack;
+    /* --- appended  --- */
+    const char *udl;            /* C++: a literal's user-defined suffix ("_km", "s"), 0 = none */
+    const char *raw;            /* C++: a number's spelling, when it has such a suffix */
 } Token;
 
 /* ------------------------------------------------------------------ */
@@ -154,20 +151,22 @@ struct Type {
 
     int       is_bool;    /* _Bool: kind T_uchar; a conversion to it yields 0 / 1 */
     int       is_i128;    /* __int128: kind T_long / T_ulong, size and alignment 16 */
-    int       is_float;   /* float / double / long double (size 4 / 8 / 16 in `size`, kind
-                           * T_uint / T_ulong): round 4 had declarations only; round 5
-                           *  computes with float and double (SSE), and with
-                           * long double under -mlong-double-64 (8 bytes); a 16-byte long
-                           * double value is still an error */
+    int       is_float;   /* a 16-byte long double value is still an error */
 
     int       is_ldbl;    /* long double (with is_float) */
     struct CcSym *vla;    /* a variable length array type (size 0 here): the hidden local
                            * (unsigned long) holding its size in bytes, set where the type
                            * is declared */
-    uint32_t    talign;   /* (round 5) aligned(N) on a typedef: its alignment, 0 = the type's own */
+    uint32_t    talign;
 
     void     *dvl;        /* x86-64 front end, an enum type: its .note.dvlayout entry
-                           * (parse64.c), 0 = none */
+                           * (parse64_decl.c), 0 = none */
+    /* --- appended : C++ only, 0 in C (cxx.h) --- */
+    uint8_t   cx;         /* CX_*: a C++ type of its own over the C one (long long, wchar_t,
+                           * references, nullptr_t, member pointers) */
+    uint8_t   fq;         /* T_func: FQ_* (cv and ref qualifiers of a member function, noexcept) */
+    struct CxSym *cs;     /* a class or an enum: its symbol */
+    Type     *mcls;       /* a member pointer: the class */
 };
 
 /* a struct / union definition: an ordered list of fields + its layout */
@@ -182,9 +181,10 @@ struct Field {
 
     int         bit_width;  /* a bit-field: its width (1..64), 0 = not a bit-field */
     int         bit_off;    /* a bit-field: its first bit within the storage unit at offset */
-    int         bit_unit;   /* a bit-field: the storage unit read and written, 1/2/4/8 bytes;
-                             * (round 5) 9: a packed one over 9 bytes (8 + 1) */
+    int         bit_unit;   /* a bit-field: the storage unit read and written, 1/2/4/8 bytes; */
     int         is_bitfield;/* declared with ':' (also an unnamed or zero-width one) */
+    /* --- appended  --- */
+    struct CxSym *cs;       /* C++: the member's symbol (a base class subobject: 0) */
 };
 
 struct StructDef {
@@ -198,9 +198,11 @@ struct StructDef {
 
     int         complete;   /* x86-64 front end: the body has been seen */
     uint32_t    align_attr; /* aligned(N) on the type, 0 = none */
-    uint32_t    pack;       /* (round 5) #pragma pack(N) at its body: members align to at most N */
+    uint32_t    pack;
 
-    void       *dvl;        /* x86-64 front end: its .note.dvlayout entry (parse64.c), 0 = none */
+    void       *dvl;        /* x86-64 front end: its .note.dvlayout entry (parse64_decl.c), 0 = none */
+    /* --- appended  --- */
+    struct CxClass *cls;    /* C++: the class (cxx.h), 0 in C */
 };
 
 /* ------------------------------------------------------------------ */
@@ -266,8 +268,14 @@ typedef enum {
 
     N_intrin,         /* a machine intrinsic: op = INTR_*, a = operand (cc64.h) */
     N_cliteral,       /* a block-scope compound literal: a = its N_vardecl, sym = the object */
-    N_stmtexpr        /* GNU ({ ... }): a = N_block (its statements), b = the value (the last
+    N_stmtexpr,       /* GNU ({ ... }): a = N_block (its statements), b = the value (the last
                        * expression statement, taken out of the block) or 0 (type void) */
+    /* --- appended : C++ exceptions, cc64.h --- */
+    N_ehpad,          /* a landing pad: an exception arrives here: ival = its label; a, b = the locals that get it and the handler's number */
+    N_ehsel,          /* the number of the type sym (a type_info object) in this function's table */
+    /* --- appended : the C++ front end's own nodes start here (cxx.h);
+     * cxx_lower.c turns them into the ones above before the back end runs --- */
+    N_cxfirst
 } NodeKind;
 
 /* binary / unary operator ids stored in Node.op.
@@ -319,6 +327,11 @@ struct Node {
     int32_t     frame_aux;     /* N_func: rbp offset of the saved hidden struct-return
                                 * pointer (0 = none); N_call returning a struct: rbp
                                 * offset of the temporary that receives the value */
+    /* --- appended : C++ only, 0 in C (cxx.h) --- */
+    uint8_t     cat;           /* the value category: CAT_* */
+    uint8_t     cxf2;
+    uint16_t    cxf;           /* CXF_* */
+    struct CxSym *cs;          /* the C++ symbol an expression names */
 };
 
 /* the lexer + preprocessor entry point: preprocess src (object-like #define
@@ -328,34 +341,26 @@ struct Node {
 int      lex(const char *src, Token **out, int *count);
 
 /* the parser entry point: recursive-descent parse of a Token[] stream into an
- * AST rooted at an N_prog node (its `decls` chain holds the top-level decls). */
+ * AST rooted at an N_prog node (its `decls` chain holds the top-level decls);
+ * 0 after an error.  C++ too (cc_cxx). */
 Node    *parse(Token *tokens, int count);
 
-/* the codegen entry point: walk an N_prog AST and emit a position-independent
- * flat x86 binary (.text/.rodata/.data/.bss laid out at linked address 0,
- * intra-module symbols resolved).  Returns the heap-allocated image and stores
- * its byte count in *size. */
-uint8_t *codegen(Node *prog, uint32_t *size);
-
 /* ------------------------------------------------------------------ */
-/* 5. cc_target picks the target before lex() and parse(); CC_I386 (the default) keeps every Stage-0
- * behaviour and output. CC_X86_64 selects the LP64 front end and codegen_obj(), which returns an ELF64
- * relocatable object image. Errors are collected in cc_errmsg (cc_nerrors counts them): lex() resets them,
- * and a phase that fails returns 0 / NULL after recording one. */
-enum { CC_I386 = 0, CC_X86_64 = 1 };
-extern int cc_target;
+/* 5. Errors are collected in cc_errmsg (cc_nerrors counts them): lex() resets them, and a phase that fails
+ * returns 0 / NULL after recording one. */
 extern const char *cc_src_name;        /* the main file's name, for messages */
 
 #define CC_LIT_U      1                 /* u / U suffix */
 #define CC_LIT_L      2                 /* l / L suffix */
 #define CC_LIT_LL     4                 /* ll / LL suffix */
 #define CC_LIT_NONDEC 8                 /* hex or octal spelling */
-#define CC_LIT_F      16                /* (round 5) floating constant: f / F suffix */
-/* (round 5) the encoding prefix of a TOK_STRLIT / TOK_CHARLIT, in its lflags */
+#define CC_LIT_F      16
+
 #define CC_ENC_W      1                 /* L: wchar_t (int), code points */
 #define CC_ENC_16     2                 /* u: char16_t (unsigned short), UTF-16 */
 #define CC_ENC_32     3                 /* U: char32_t (unsigned int), code points */
 #define CC_ENC_8      4                 /* u8: char, UTF-8 */
+#define CC_ENC_MULTI  5                 /*  'ab', C++ only: an int */
 
 #define CC_ERRMSG_MAX 2048
 extern char cc_errmsg[CC_ERRMSG_MAX];
@@ -363,9 +368,9 @@ extern int  cc_nerrors;
 /* record "<file>:<line>: error: <a><b><c>\n" (b, c may be 0) */
 void     cc_error(const char *file, int line, const char *a, const char *b, const char *c);
 
-/* the x86-64 back end: walk an N_prog AST (from parse() with cc_target ==
- * CC_X86_64) and build an ELF64 relocatable object.  Returns the heap image
- * and stores its byte count in *size, or returns 0 after an error. */
+/* the x86-64 back end: walk an N_prog AST and build an ELF64
+ * relocatable object.  Returns the heap image and stores its byte count in
+ * *size, or returns 0 after an error. */
 uint8_t *codegen_obj(Node *prog, uint32_t *size);
 
 /* ------------------------------------------------------------------ */
@@ -375,7 +380,6 @@ uint8_t *codegen_obj(Node *prog, uint32_t *size);
  *   'D' "NAME" or "NAME=VALUE"   (-D)        'U' "NAME"  (-U)
  *   'i' "FILE"                    (-include)  'I' "DIR"   (-I, searched in order)
  *   'A' "DIR"                     (-idirafter: searched after the compiler's own headers)
- *   'S' "DIR"                     (round 5: -isystem, searched after every -I dir)
  * Includes: "x" next to the including file, then each -I dir, then each 'S'
  * dir, then <cc_builtin_inc>/include, then cc_builtin_inc, then each 'A' dir.
  * <x> skips the first step.
@@ -387,10 +391,9 @@ uint8_t *codegen_obj(Node *prog, uint32_t *size);
 void     cc_pp_option(int kind, const char *text);
 void     cc_pp_reset_options(void);
 char    *cc_preprocess(const char *src, uint32_t *len);
-extern int cc_pp_asm;                  /* (round 5) preprocessing a .S file */
-extern int cc_ldbl64;                  /* (round 5) -mlong-double-64: long double is double */
-extern int cc_no_sse;                  /* (round 5) -mgeneral-regs-only / -mno-sse: no floating
-                                        * point, no xmm register is touched (the kernel) */
+extern int cc_pp_asm;
+extern int cc_ldbl64;
+extern int cc_no_sse;
 extern const char *cc_date;
 extern const char *cc_time;
 extern int cc_opt_level;
@@ -405,9 +408,23 @@ extern int cc_opt_level;
  *   cc_dvlayout       the .note.dvlayout section: 0 = with
  *                     -ffunction-sections, 1 = -fdvlayout (always),
  *                     -1 = -fno-dvlayout (never)
- * The exact names and the note's format: x64.c's and parse64.c's comments. */
+ * The exact names and the note's format: x64.c's and parse64_decl.c's comments. */
 extern int cc_func_sections;
 extern int cc_data_sections;
 extern int cc_dvlayout;
+
+/* ------------------------------------------------------------------ */
+/* 8. appended : C++.  The drivers set cc_cxx before lex() for a C++
+ * file (named .cpp .cc .cxx .C ..., -x c++, or the compiler called c++): the
+ * standard's year (11, 14, 17, 20); 0 = C, for which nothing changes.  parse()
+ * then hands the tokens to the C++ front end (compiler/cxx_*.c, cxx.h,
+ * docs/cxx.md), which gives codegen_obj() the same kind of tree as C.
+ *   cx_atom()  the one address of a name or an operator's spelling, so that
+ *              names compare as pointers; *kw = its token kind when it is a
+ *              keyword or an operator, else 0 */
+extern int cc_cxx;
+extern int cc_cxx_noexc;                /* -fno-exceptions */
+extern int cc_cxx_nortti;               /* -fno-rtti */
+const char *cx_atom(const char *s, uint32_t n, int *kw);
 
 #endif /* CC_H */

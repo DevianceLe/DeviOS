@@ -13,7 +13,7 @@
  *  - What only the kernel knows comes from /proc: /proc/procs (ps),
  *    /proc/kmsg (dmesg), /proc/meminfo (free), /proc/mounts; what only the
  *    kernel can do goes to /proc/devctl (date -s, mount, umount, sync,
- *    dmesg -C/-n, edit/open: kernel/devctl.c).
+ *    dmesg -C/-n, edit/open: kernel/addons/linux/devctl.c).
  *  - The registry (proc_register ...) is dvsh's own table of commands. */
 #include "r3apps.h"
 #include "vfs.h"
@@ -525,7 +525,7 @@ int proc_spawn_fn(const char *name, int (*fn)(void *), void *arg, void (*freefn)
     return (int)pid;
 }
 
-/* /proc/procs (kernel/devctl.c): "pid ppid pgid state ring3 start_ms cpu_ms rss_kb tty name\tcmdline\tcwd" */
+/* /proc/procs (kernel/addons/linux/devctl.c): "pid ppid pgid state ring3 start_ms cpu_ms rss_kb tty name\tcmdline\tcwd" */
 int proc_list(struct proc_info *out, int max)
 {
     char *t = 0;

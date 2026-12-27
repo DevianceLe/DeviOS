@@ -3,7 +3,7 @@
  *
  * the session manager is the ring-3 program dv-session
  * (user/session/, package pkg-session).  The kernel's half is
- * kernel/sessrelay.c: these calls, carried to dv-session over
+ * kernel/addons/desk/sessrelay.c: these calls, carried to dv-session over
  * /dev/dvsessctl (sessctl.h), and the mechanism it keeps (spawning apps from
  * the main loop, watching them end, the transports' clients, claiming a
  * ghost, the fd store, /dev/applog).  Without dv-session the kernel still
@@ -63,7 +63,9 @@
 #define SESS_WHY_RESTART   4      /* "update" too on the wire: an explicit restart */
 
 /* ------------------------------------------------- start-up (kdisp.c) */
-void session_init(void);              /* the relay, /dev/applog, /dev/dvsessctl; dv-session starts */
+void session_init(int crashed);       /* every instance of desktop.ko: /dev/dvsessctl, the transports' device files, the poller */
+void session_start(void);             /* once: the apps' manifests; dv-session starts */
+int  session_app_name(int pid, char *b, int cap);   /* the app a process belongs to: 1, or 0 */
 void session_desktop_up(void);        /* the desktop is up (dv-session: session.restore=, the boot jobs) */
 
 /* ------------------------------------------- launching (ui_app.c, 3.5) */

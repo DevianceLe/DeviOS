@@ -28,6 +28,8 @@
 #include "wl.h"
 #include "input.h"
 #include "comp.h"
+#include "lock.h"
+#include "comp_sess.h"
 #include "devwm.h"
 #include "devshell.h"
 
@@ -40,6 +42,8 @@ int wl_hid_to_evdev(uint16_t hid);
 
 #define WLC_MAX    32
 #define WL_INCAP   16384
+#define WL_GO_US   10000          /* microseconds a client gets in one go: then the others, the mouse and the
+                                   * picture have their turn (a program that sends without a pause held up all for seconds) */
 #define WL_OUTCAP  (256 * 1024)
 #define WL_FDS     28
 #define WL_IDMAX   65536u
@@ -79,7 +83,7 @@ struct wlo {
     struct wlo *next;           /* the client's pointers / keyboards / outputs / dv_sessions, or a callback list */
 };
 struct wlc {
-    int used, idx, pid;
+    int used, idx, pid, acct;                         /* acct: the session on the screen when it connected */
     struct usock *s;
     uint8_t in[WL_INCAP];
     int inlen;
@@ -103,11 +107,23 @@ struct wlc {
     uint64_t held;              /* since when its next commit waits for the GPU (wl_dmabuf.c), 0 */
     uint64_t nudge;             /* its picture came after a hang: ask for a fresh one then (hang_nudge), 0 */
     int nudged;
-    int clipctl;                /* it runs dv-chat: may have ext-data-control (wl_clip.h) */
+    int clipctl, scrctl;        /* it runs dv-chat: may have ext-data-control; */
+    int tasksctl;               /* it runs dv-tasks: may have dv_tasks_v1 (wl_tasks.h) */
+    uint64_t pinged;            /* when it was sent the ping it has not answered (wl_tasks.h), 0 */
+
+    int fenced, who;            /* made by a fenced program; the last other process that wrote to it */
+    int64_t go;                 /* when this go began */
+    int late;                   /* requests wait: its time in this go, or the fenced ones' together, is used up */
+    int npools;                 /* fenced: pieces of picture memory it has with us */
+    uint64_t input_ms, paste_ms;   /* when a click or key, a Ctrl+V or Shift+Insert went to its window */
+    uint64_t link_ms;           /* the click or key that has opened a web address already */
+    uint64_t act_ms, full_ms, esc_ms;   /* the last click or key but Esc; the one that has filled the screen already; Esc is down since */
+    int starter;                /* fenced, and a package's own (fence_known): the program that started it, */
+    char known[48], kname[64], kpic[64];   /* the entry's id, name and picture; "": no package's */
 };
 
 /* ------------------------------------------------------------ surfaces */
-struct wbuf_pool { int refs; struct pfile *f; struct memfd *m; int32_t size; int dma; };   /* dma: a dma-buf (wl_dmabuf.c) */
+struct wbuf_pool { int refs; struct pfile *f; struct memfd *m; int32_t size; int dma; struct wlc *fc; };   /* dma: a dma-buf (wl_dmabuf.c); fc: the fenced client it counts for */
 struct wbuf { struct wlo *o; struct wbuf_pool *pool; int32_t off, w, h, stride; uint32_t fmt; };
 struct wxs;
 #define WR_MAX 64
@@ -143,6 +159,7 @@ struct wsurf {
     struct wsurf *parent, *subs, *sib;
     int sx, sy;
     struct wlo *subo, *vpo;     /* its wl_subsurface and wp_viewport objects */
+    struct wlo *fso;            /* scaling: its wp_fractional_scale_v1 */
 };
 struct wpos { int w, h; struct ui_rect ar; uint32_t anchor, gravity, cadj; int ox, oy; };
 struct wtop;
@@ -178,6 +195,7 @@ struct wtop {
     int fs;                     /* the client asked for the whole screen */
     uint32_t fs_serial;         /* the configure a change of fs sent: older sizes do not count */
     int nudge_h;                /* hang_nudge's: the height to go back to, 0 */
+    int waits;                  /* a fenced client's: too many opened just now, it opens later (fence_tick) */
 };
 struct wpop {
     int used;
@@ -233,6 +251,8 @@ static void d_dsource(struct wlc *, struct wlo *, int, struct wla *);
 static void d_ddevice(struct wlc *, struct wlo *, int, struct wla *);
 static void d_viewporter(struct wlc *, struct wlo *, int, struct wla *);
 static void d_viewport(struct wlc *, struct wlo *, int, struct wla *);
+static void d_fsmgr(struct wlc *, struct wlo *, int, struct wla *);      /* scaling: wp_fractional_scale_v1 */
+static void d_fscale(struct wlc *, struct wlo *, int, struct wla *);
 static void d_session(struct wlc *, struct wlo *, int, struct wla *);
 static void d_shell(struct wlc *, struct wlo *, int, struct wla *);
 static void d_kdemgr(struct wlc *, struct wlo *, int, struct wla *);
@@ -253,6 +273,7 @@ static void x_xsurf(struct wlo *);
 static void x_toplevel(struct wlo *);
 static void x_popup(struct wlo *);
 static void x_viewport(struct wlo *);
+static void x_fscale(struct wlo *);
 static void x_kfree(struct wlo *);
 static void x_dmaparams(struct wlo *);
 static void x_dsource(struct wlo *);
@@ -285,6 +306,7 @@ static const char *const r_dsource[] = { "s", "", "u" };
 static const char *const r_ddevice[] = { "?oo?ou", "?ou", "" };
 static const char *const r_viewporter[] = { "", "no" };
 static const char *const r_viewport[] = { "", "ffff", "ii" };
+static const char *const r_fsmgr[] = { "", "no" };
 static const char *const r_session[] = { "s", "os", "u", "sh", "sss", "ss" };
 static const char *const r_shell[] = { "s", "s", "", "s" };
 static const char *const r_kdemgr[] = { "no" };
@@ -322,6 +344,8 @@ static const struct wli I_dsource = { "wl_data_source", N(r_dsource), r_dsource,
 static const struct wli I_ddevice = { "wl_data_device", N(r_ddevice), r_ddevice, d_ddevice, x_ddevice };
 static const struct wli I_viewporter = { "wp_viewporter", N(r_viewporter), r_viewporter, d_viewporter, 0 };
 static const struct wli I_viewport = { "wp_viewport", N(r_viewport), r_viewport, d_viewport, x_viewport };
+static const struct wli I_fsmgr = { "wp_fractional_scale_manager_v1", N(r_fsmgr), r_fsmgr, d_fsmgr, 0 };
+static const struct wli I_fscale = { "wp_fractional_scale_v1", N(r_one), r_one, d_fscale, x_fscale };
 static const struct wli I_session = { "dv_session_v1", N(r_session), r_session, d_session, x_listed };
 static const struct wli I_shell = { "dv_shell_v1", N(r_shell), r_shell, d_shell, 0 };
 static const struct wli I_kdemgr = { "org_kde_kwin_server_decoration_manager", N(r_kdemgr), r_kdemgr, d_kdemgr, 0 };
@@ -343,7 +367,8 @@ static void bind_deco(struct wlc *c, struct wlo *o) { (void)o; c->deco = 1; }
 static void bind_session(struct wlc *c, struct wlo *o) { o->next = c->sessions; c->sessions = o; }
 
 extern const struct wli I_relmgr, I_conmgr, I_inhmgr;
-extern const struct wli I_dcmgr, I_chat;
+extern const struct wli I_dcmgr, I_scr;
+extern const struct wli I_tasks;                             /* wl_tasks.h: for dv-tasks only */
 
 struct wlg { const struct wli *ifc; int version; void (*bind)(struct wlc *c, struct wlo *o); };
 static const struct wlg globals[] = {
@@ -365,8 +390,12 @@ static const struct wlg globals[] = {
     { &I_conmgr, 1, 0 },
     { &I_inhmgr, 1, 0 },
     { &I_dcmgr, 1, 0 },
-    { &I_chat, 1, 0 },
+    { &I_scr, 1, 0 },
+    { &I_tasks, 1, 0 },
+    { &I_fsmgr, 1, 0 },                                   /* scaling: announced only while the scale is not 100 */
 };
+
+#include "wl_fence.h"
 
 /* ------------------------------------------------------------ message counts  */
 /* requests in and events out by interface and opcode, for the cpu0 report:
@@ -421,8 +450,8 @@ static void post(struct wlc *c, uint32_t id, int op, const char *sig, ...)
         switch (*p) {
         case 's':
             s = __builtin_va_arg(ap, const char *);
-            if (!s) { v = 0; memcpy(msg + n, &v, 4); n += 4; break; }
-            v = (uint32_t)strlen(s) + 1;
+            if (!s && n + 4 <= (int)sizeof msg) { v = 0; memcpy(msg + n, &v, 4); n += 4; break; }
+            v = s ? (uint32_t)strlen(s) + 1 : sizeof msg;
             if (n + 4 + (int)((v + 3) & ~3u) > (int)sizeof msg) { __builtin_va_end(ap); return; }
             memcpy(msg + n, &v, 4);
             memset(msg + n + 4 + ((v - 1) & ~3u), 0, 4);
@@ -443,6 +472,7 @@ static void post(struct wlc *c, uint32_t id, int op, const char *sig, ...)
             break;
         default:
             v = __builtin_va_arg(ap, uint32_t);
+            if (n + 4 > (int)sizeof msg) { __builtin_va_end(ap); return; }
             memcpy(msg + n, &v, 4);
             n += 4;
             break;
@@ -498,7 +528,7 @@ static struct wlo *obj_get(struct wlc *c, uint32_t id)
 
 static struct wlo *obj_new(struct wlc *c, uint32_t id, const struct wli *ifc, int ver, void *data)
 {
-    if (!id || id >= WL_IDMAX) { wl_error(c, 1, 0, "new id out of range"); return 0; }
+    if (!id || id >= (c->fenced ? FC_IDS : WL_IDMAX)) { wl_error(c, 1, 0, "new id out of range"); return 0; }
     if (id >= c->nobjs) {
         uint32_t n = c->nobjs ? c->nobjs : 64;
         while (n <= id) n *= 2;
@@ -611,6 +641,7 @@ static int parse(struct wlc *c, const char *sig, const uint8_t *p, int len, stru
 static void dispatch_all(struct wlc *c)
 {
     int pos = 0;
+    int64_t t0 = (int64_t)clock_us(), left = c->fenced ? fence_time() : c->go + WL_GO_US - t0;
     while (!c->dead && c->inlen - pos >= 8) {
         uint32_t id, h1;
         memcpy(&id, c->in + pos, 4);
@@ -618,6 +649,7 @@ static void dispatch_all(struct wlc *c)
         int size = (int)(h1 >> 16), op = (int)(h1 & 0xFFFF);
         if (size < 8 || (size & 3) || size > 4096) { wl_error(c, 1, 1, "bad message size"); break; }
         if (c->inlen - pos < size) break;
+        if ((int64_t)clock_us() - t0 >= left) { c->late = 1; break; }     /* the rest of the desktop is next */
         struct wlo *o = obj_get(c, id);
         if (!o) { wl_error(c, id, 0, "unknown object"); break; }
         if (op >= o->ifc->nreq || !o->ifc->dispatch) { wl_error(c, id, 1, "bad opcode"); break; }
@@ -634,12 +666,50 @@ static void dispatch_all(struct wlc *c)
         pos += size;
     }
     if (pos) { memmove(c->in, c->in + pos, (size_t)(c->inlen - pos)); c->inlen -= pos; }
+    if (c->fenced) fence_us -= (int64_t)clock_us() - t0;
+}
+
+/* ------------------------------------------------------------ display scale (branch scaling)
+ * The compositor works in screen pixels; what a client sees is LOGICAL (surface) pixels: screen pixels * 100 / the
+ * session's scale (ui_scale(), percent).  Everything here stays in screen pixels: a client's sizes and places are
+ * converted where they come in (window geometry, min/max size, subsurface places, viewport destinations, popup
+ * placement, regions, pointer hints), ours where they go out (configure sizes, popup places, pointer positions).
+ * A surface's size on the screen is its logical size (viewport destination, else buffer / buffer_scale) times the
+ * scale; a buffer of exactly that size is copied 1:1 (Firefox, GTK 4, Qt 6 with wp_fractional_scale_v1 and the
+ * viewporter, our own toolkit apps, buffer_scale 2 at 200 %), any other is scaled (paint_scaled, pop_draw: the
+ * fallback for programs that know no scale).  At 100 every conversion is the number itself and nothing new is
+ * announced. */
+static int wsc = 100;                                     /* the scale the clients were told, percent */
+static int sp(int v)                                      /* logical -> screen pixels, rounded half away from 0 */
+{
+    if (wsc == 100) return v;
+    int64_t t = (int64_t)v * wsc;
+    return (int)(t >= 0 ? (t + 50) / 100 : -((-t + 50) / 100));
+}
+static int ls(int v)                                      /* screen -> logical pixels, rounded */
+{
+    if (wsc == 100) return v;
+    int64_t t = (int64_t)v * 100;
+    return (int)(t >= 0 ? (t + wsc / 2) / wsc : -((-t + wsc / 2) / wsc));
+}
+static uint32_t lfix(int v)                               /* screen pixels -> wl_fixed logical (fractions kept) */
+{
+    return wsc == 100 ? (uint32_t)(v * 256) : (uint32_t)(int32_t)((int64_t)v * 25600 / wsc);
+}
+static void region_sp(struct wregion *g)                  /* a region from a client, in screen pixels */
+{
+    if (wsc == 100) return;
+    for (int i = 0; i < g->n; i++) {
+        int x0 = sp(g->r[i].x), y0 = sp(g->r[i].y), x1 = sp(g->r[i].x + g->r[i].w), y1 = sp(g->r[i].y + g->r[i].h);
+        g->r[i] = (struct ui_rect){ x0, y0, x1 - x0, y1 - y0 };
+    }
 }
 
 /* ------------------------------------------------------------ helpers */
 static struct wsurf *surf_of(struct wlo *o) { return o && o->ifc == &I_surface ? o->data : 0; }
-static int surf_lw(struct wsurf *s) { return s->vp_w ? s->vp_w : s->vs_w ? (s->vs_w + 255) >> 8 : s->bw / (s->scale > 0 ? s->scale : 1); }
-static int surf_lh(struct wsurf *s) { return s->vp_h ? s->vp_h : s->vs_w ? (s->vs_h + 255) >> 8 : s->bh / (s->scale > 0 ? s->scale : 1); }
+/* a surface's size on the screen (vp_w, vp_h are kept in screen pixels) */
+static int surf_lw(struct wsurf *s) { return s->vp_w ? s->vp_w : s->vs_w ? sp((s->vs_w + 255) >> 8) : sp(s->bw / (s->scale > 0 ? s->scale : 1)); }
+static int surf_lh(struct wsurf *s) { return s->vp_h ? s->vp_h : s->vs_w ? sp((s->vs_h + 255) >> 8) : sp(s->bh / (s->scale > 0 ? s->scale : 1)); }
 static struct wsurf *surf_root(struct wsurf *s)
 {
     int guard = 0;
@@ -679,6 +749,7 @@ static void top_off(struct wtop *t, int *gx, int *gy)
 static void cursor_reset(void);
 static uint32_t keys_enter(uint32_t *v, uint32_t max);
 static int key_news(const struct input_key *k);
+static void key_fresh(const struct input_key *k, int back);
 static void clip_tell(struct wlc *c);
 static void con_update(void);
 static void con_commit(struct wsurf *s);
@@ -716,19 +787,20 @@ static void ptr_leave(void)
 /* pointer at surface-local (x, y) of s: enter or motion */
 static void ptr_move(struct wsurf *s, int x, int y)
 {
+    if (lock_is_on) return;                                /* the lock */
     if (ptr_focus != s) {
         ptr_leave();
         ptr_focus = s;
         cursor_reset();
         struct wlc *c = s->o->c;
         uint32_t ser = next_serial();
-        for (struct wlo *p = c->pointers; p; p = p->next) post(c, p->id, 0, "uoff", ser, s->o->id, x * 256, y * 256);
+        for (struct wlo *p = c->pointers; p; p = p->next) post(c, p->id, 0, "uoff", ser, s->o->id, lfix(x), lfix(y));
         ptr_frame(c);
         flush(c);
         return;
     }
     struct wlc *c = s->o->c;
-    for (struct wlo *p = c->pointers; p; p = p->next) post(c, p->id, 2, "uff", now32(), x * 256, y * 256);
+    for (struct wlo *p = c->pointers; p; p = p->next) post(c, p->id, 2, "uff", now32(), lfix(x), lfix(y));
     ptr_frame(c);
     flush(c);
 }
@@ -740,6 +812,7 @@ static void ptr_button(struct wsurf *s, int bit, int down)
     if (btn_client != c) { btn_client = c; btn_held = 0; }
     if (down) btn_held |= (uint8_t)bit;
     else btn_held &= (uint8_t)~bit;
+    if (down) c->input_ms = c->act_ms = clock_ms();
     uint32_t ser = next_serial();
     for (struct wlo *p = c->pointers; p; p = p->next) post(c, p->id, 3, "uuuu", ser, now32(), b, (uint32_t)down);
     ptr_frame(c);
@@ -784,7 +857,7 @@ static void kbd_leave(void)
 }
 static void kbd_enter(struct wsurf *s)
 {
-    if (kbd_focus == s) return;
+    if (kbd_focus == s || lock_is_on) return;              /* the lock */
     kbd_leave();
     kbd_focus = s;
     struct wlc *c = s->o->c;
@@ -800,11 +873,12 @@ static void kbd_key(struct wsurf *s, const struct input_key *k)
     if (k->repeat) return;                                /* clients repeat keys themselves */
     int code = wl_hid_to_evdev(k->code);
     if (!code) return;
-    if (kbd_focus != s) kbd_enter(s);
+    if (kbd_focus != s) { key_fresh(k, 0); kbd_enter(s); key_fresh(k, 1); }
     if (!key_news(k)) return;
     struct wlc *c = s->o->c;
     uint32_t ser = next_serial();
     c->keys++;
+    fence_key(c, k);
     for (struct wlo *kb = c->keyboards; kb; kb = kb->next) post(c, kb->id, 3, "uuuu", ser, now32(), (uint32_t)code, (uint32_t)(k->down ? 1 : 0));
     kbd_send_mods(c, k->mods, 0);
     flush(c);
@@ -938,7 +1012,7 @@ static void top_configure(struct wtop *t, int w, int h)
     if (w0 && w0->maximized) st[n++] = 1;
     if (t->fs) st[n++] = 2;                               /* fullscreen */
     if (t->active) st[n++] = 4;
-    post(c, t->o->id, 0, "iia", w, h, (const void *)st, (uint32_t)(n * 4));
+    post(c, t->o->id, 0, "iia", ls(w), ls(h), (const void *)st, (uint32_t)(n * 4));   /* a window size: logical */
     xs->serial = next_serial();
     post(c, xs->o->id, 0, "u", xs->serial);
     flush(c);
@@ -1173,7 +1247,7 @@ static const char *log_title(struct wlc *c, const char *title, char *b, size_t c
 {
     static int all = -1;                                  /* cmdline wl.log_titles=1: every title (tests) */
     if (all < 0) all = (int)kcmdline_int("wl.log_titles", 0);
-    if (c->app_id[0] || all) return title;
+    if ((c->app_id[0] && !c->fenced) || all) return title;
     int n = 0;
     for (const unsigned char *q = (const unsigned char *)title; *q; q++) n += (*q & 0xC0) != 0x80;
     ksnprintf(b, cap, "title (%d chars)", n);
@@ -1184,6 +1258,7 @@ static void top_map(struct wtop *t)
 {
     struct wsurf *s = t->xs->s;
     struct wlc *c = t->o->c;
+    if ((t->waits = c->fenced && !fence_opens())) return;
     int w = t->xs->geom_set ? t->xs->geom.w : surf_lw(s), h = t->xs->geom_set ? t->xs->geom.h : surf_lh(s);
     if (w < 1) w = 1;
     if (h < 1) h = 1;
@@ -1194,10 +1269,11 @@ static void top_map(struct wtop *t)
     d.w = w; d.h = h;
     d.min_w = t->min_w; d.min_h = t->min_h;
     d.flags = (t->min_w && t->min_w == t->max_w && t->min_h == t->max_h) ? 0 : UI_WIN_RESIZABLE;
-    if (!c->app_id[0]) d.flags |= UI_WIN_PRIVATE_TITLE;
+    if (!c->app_id[0] || c->fenced) d.flags |= UI_WIN_PRIVATE_TITLE;
     char lt[32];
+    const char *pic = pic_id(c, t->app_id);
     d.icon = UI_ICON_PROGRAM;
-    if (t->app_id[0] && ui_app_icon_id(t->app_id) > 0) d.icon = ui_app_icon_id(t->app_id);   /* the app's own */
+    if (pic_icon(c, pic) > 0) d.icon = pic_icon(c, pic);   /* the app's own */
     d.on_event = top_event;
     if (t->fs) d.flags |= UI_WIN_FULLSCREEN;              /* it opens over the whole screen */
     struct ui_window *pw = t->parent ? wm_win(t->parent) : 0;
@@ -1224,10 +1300,15 @@ static void top_map(struct wtop *t)
             ui_window_size(t->win, &cw, &ch);
             if (cw != w || ch != h) { t->self_resize = 1; ui_window_resize(t->win, w, h); t->self_resize = 0; }
             ui_window_invalidate(t->win, 0, 0, -1, -1);
-            if (!c->app_id[0] && wm_win(t->win)) wm_win(t->win)->flags |= UI_WIN_PRIVATE_TITLE;
+            if ((!c->app_id[0] || c->fenced) && wm_win(t->win)) wm_win(t->win)->flags |= UI_WIN_PRIVATE_TITLE;
             klog(KLOG_INFO, "wl: toplevel \"%s\" app %s took over its ghost %dx%d", log_title(c, d.title, lt, sizeof lt),
                  t->app_id[0] ? t->app_id : "-", w, h);
             for (struct wlo *o = c->outputs; o; o = o->next) post(c, s->o->id, 0, "o", o->id);
+            if (wm_win(t->win) && wm_focused() == wm_win(t->win)) {      /* it had the keyboard all the time: no FOCUS event comes */
+                t->active = 1;
+                kbd_enter(s);
+                top_configure(t, w, h);
+            }
             flush(c);
             return;
         }
@@ -1235,11 +1316,15 @@ static void top_map(struct wtop *t)
         t->win = 0;                                       /* not claimable any more: a window of our own */
     }
     t->self_resize = 1;
+    wm_open_behind = c->fenced && !fence_ahead(c);
+    csess_creating = c->acct;                             /* the session its program connected in (comp_sess.c) */
     t->win = ui_window_open(&d);
+    csess_creating = 0;
+    wm_open_behind = 0;
     t->self_resize = 0;
     if (!t->win) { klog(KLOG_WARN, "wl: toplevel \"%s\": no window (out of memory)", log_title(c, d.title, lt, sizeof lt)); return; }
     if (c->sess) sess_toplevel_mapped(c->sess, t->o->id, t->win);
-    comp_set_class(t->win, t->app_id);                    /* its icon in the kernel's taskbar list */
+    comp_set_class(t->win, pic);                          /* its icon in the kernel's taskbar list */
     t->mapped_once = 1;
     klog(KLOG_INFO, "wl: toplevel \"%s\" app %s map %dx%d", log_title(c, d.title, lt, sizeof lt),
          t->app_id[0] ? t->app_id : "-", w, h);
@@ -1350,23 +1435,27 @@ static void pop_place(struct wpop *p, int *rx, int *ry)
     xs_screen(p->parent, &px, &py);
     uint32_t an = p->pos.anchor, gr = p->pos.gravity;
     int x, y, sw = wm_screen_w(), sh = wm_work_h();
+    int pw = sp(p->pos.w), ph = sp(p->pos.h);             /* the positioner is the client's: logical */
     pos_place(&p->pos, an, gr, &x, &y);
-    if ((px + x < 0 || px + x + p->pos.w > sw) && (p->pos.cadj & 4)) {
+    x = sp(x); y = sp(y);
+    if ((px + x < 0 || px + x + pw > sw) && (p->pos.cadj & 4)) {
         int x2, y2;
         pos_place(&p->pos, flip_x(an), flip_x(gr), &x2, &y2);
-        if (px + x2 >= 0 && px + x2 + p->pos.w <= sw) { an = flip_x(an); gr = flip_x(gr); x = x2; }
+        x2 = sp(x2);
+        if (px + x2 >= 0 && px + x2 + pw <= sw) { an = flip_x(an); gr = flip_x(gr); x = x2; }
     }
-    if ((py + y < 0 || py + y + p->pos.h > sh) && (p->pos.cadj & 8)) {
+    if ((py + y < 0 || py + y + ph > sh) && (p->pos.cadj & 8)) {
         int x2, y2;
         pos_place(&p->pos, flip_y(an), flip_y(gr), &x2, &y2);
-        if (py + y2 >= 0 && py + y2 + p->pos.h <= sh) y = y2;
+        y2 = sp(y2);
+        if (py + y2 >= 0 && py + y2 + ph <= sh) y = y2;
     }
     if (p->pos.cadj & 1) {
-        if (px + x + p->pos.w > sw) x = sw - p->pos.w - px;
+        if (px + x + pw > sw) x = sw - pw - px;
         if (px + x < 0) x = -px;
     }
     if (p->pos.cadj & 2) {
-        if (py + y + p->pos.h > sh) y = sh - p->pos.h - py;
+        if (py + y + ph > sh) y = sh - ph - py;
         if (py + y < 0) y = -py;
     }
     *rx = x; *ry = y;
@@ -1415,6 +1504,12 @@ static void pop_show(struct wpop *p)
     int gx = p->xs->geom_set ? p->xs->geom.x : 0, gy = p->xs->geom_set ? p->xs->geom.y : 0;
     int lw = surf_lw(s), lh = surf_lh(s);
     int sx = p->x - gx, sy = p->y - gy;
+    if (lw > 2 * wm_screen_w() || lh > 2 * vga_h) return;    /* no menu is that large */
+    if (p->o->c->fenced) {
+        if (!fence_popup(p, &sx, &sy, lw, lh)) { pop_done(p); return; }
+        p->x = sx + gx;
+        p->y = sy + gy;
+    }
     if (!p->L) {
         p->L = wm_layer_new(LK_MENU, sx, sy, lw, lh, 1);
         if (!p->L) return;
@@ -1473,13 +1568,16 @@ int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, in
             for (int k = 0; k < WL_POPS; k++) {
                 struct wpop *t = pop_grabbing();
                 if (!t) break;
+                t->o->c->input_ms = t->o->c->act_ms = 0;  /* a fenced client may not take the next click too */
                 pop_done(t);
             }
             swallow_btn |= pressed;
             wm_set_capture_none();
             return 1;
         }
-        if (released) { wm_set_capture_none(); if (swallow_btn & released) { swallow_btn &= (uint8_t)~released; return 1; } }
+        if (swallow_btn & released) { wm_set_capture_none(); swallow_btn &= (uint8_t)~released; return 1; }
+        /* the window that took the press gets its release too (wm.c).  It used to be lost when the press had opened a
+         * list: the program thought the button was still down, and the next click anywhere in it opened the same list again. */
         return 0;
     }
     struct wsurf *s = p->xs->s;
@@ -1498,18 +1596,22 @@ int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, in
 
 #include "wl_input.h"
 #include "wl_clip.h"
+#include "wl_tasks.h"
 
 /* ------------------------------------------------------------ commits */
 /* returns 1 when every copied pixel is opaque (alpha 255, or a format without alpha) */
 static int buf_copy_rect(struct wsurf *s, struct wbuf *b, struct ui_rect r)
 {
     struct memfd *m = b->pool->m;
+    int here = b->pool->fc != 0;                          /* a fenced client's: all rows are read first, never where they lie */
+    if (here) memfd_rows(m, (uint64_t)b->off + (uint64_t)r.y * (uint64_t)b->stride + (uint64_t)r.x * 4, (uint64_t)b->stride,
+                         s->px + (size_t)r.y * (size_t)s->bw + (size_t)r.x, (uint64_t)s->bw * 4, (uint64_t)r.w * 4, r.h);
     uint32_t all = 0xFF000000u;
     for (int y = r.y; y < r.y + r.h; y++) {
         uint64_t off = (uint64_t)b->off + (uint64_t)y * (uint64_t)b->stride + (uint64_t)r.x * 4;
         uint32_t *d = s->px + (size_t)y * (size_t)s->bw + (size_t)r.x;
         size_t n = (size_t)r.w * 4;
-        const uint32_t *p = memfd_ptr(m, off, n);
+        const uint32_t *p = here ? d : memfd_ptr(m, off, n);
         if (b->fmt == 1) {                                /* XRGB: copy and make opaque */
             if (p) px_copy(d, p, r.w, 0xFFFFFFFFu, 0xFF000000u);
             else {
@@ -1536,13 +1638,16 @@ static int rect_clip(struct ui_rect *r, int w, int h)
     if (r->y + r->h > h) r->h = h - r->y;
     return r->w > 0 && r->h > 0;
 }
+/* a number from a client that places or sizes something: none here is larger than this, and sums of a few such
+ * numbers stay numbers (a damage of INT_MAX, 0, 1, 1 used to be written far outside the picture) */
+static int near0(int v) { return v > 0x4000 ? 0x4000 : v < -0x4000 ? -0x4000 : v; }
 static void rect_union(struct ui_rect *a, int *has, int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0) return;
     if (w > 0x4000) w = 0x4000;
     if (h > 0x4000) h = 0x4000;
-    if (x < -0x4000) x = -0x4000;
-    if (y < -0x4000) y = -0x4000;
+    x = near0(x);
+    y = near0(y);
     if (!*has) { a->x = x; a->y = y; a->w = w; a->h = h; *has = 1; return; }
     int x1 = a->x + a->w > x + w ? a->x + a->w : x + w, y1 = a->y + a->h > y + h ? a->y + a->h : y + h;
     if (x < a->x) a->x = x;
@@ -1611,6 +1716,7 @@ static void surf_commit(struct wsurf *s)
             if (bo && bo->uid == s->p_buid && bo->ifc == &I_buffer) {
                 struct wbuf *b = bo->data;
                 if (b->w != s->bw || b->h != s->bh || !s->px) {
+                    if (c->fenced && fence_memory(s, b->w, b->h)) { wl_error(c, 1, 2, "too much picture memory"); return; }
                     uint32_t *np = kmalloc((size_t)b->w * (size_t)b->h * 4);
                     if (!np) { wl_error(c, 1, 2, "out of memory for a surface"); return; }
                     int tw = (b->w + 31) / 32, th = (b->h + 31) / 32;
@@ -1679,7 +1785,7 @@ static void surf_commit(struct wsurf *s)
             xs->initial_done = 1;
             if (xs->top) {
                 struct wlc *cc = xs->top->o->c;
-                if (xs->top->o->ver >= 4) post(cc, xs->top->o->id, 2, "ii", wm_screen_w(), wm_work_h() - UI_TITLE_H);
+                if (xs->top->o->ver >= 4) post(cc, xs->top->o->id, 2, "ii", ls(wm_screen_w()), ls(wm_work_h() - UI_TITLE_H));
                 if (xs->top->o->ver >= 5) { uint32_t caps[3] = { 2, 3, 4 }; post(cc, xs->top->o->id, 3, "a", (const void *)caps, 12u); }
                 top_sess(xs->top, 0);
                 if (xs->top->fs) top_configure(xs->top, wm_screen_w(), vga_h);
@@ -1687,7 +1793,7 @@ static void surf_commit(struct wsurf *s)
             } else {
                 int x, y;
                 pop_place(xs->pop, &x, &y);
-                post(c, xs->pop->o->id, 0, "iiii", x, y, xs->pop->pos.w, xs->pop->pos.h);
+                post(c, xs->pop->o->id, 0, "iiii", ls(x), ls(y), xs->pop->pos.w, xs->pop->pos.h);
                 xs->serial = next_serial();
                 post(c, xs->o->id, 0, "u", xs->serial);
             }
@@ -1698,7 +1804,14 @@ static void surf_commit(struct wsurf *s)
             int ox, oy;
             surf_offset(s, &ox, &oy);
             int sc = s->scale > 0 ? s->scale : 1;
-            d.x = d.x / sc + ox; d.y = d.y / sc + oy; d.w = (d.w + sc - 1) / sc + 1; d.h = (d.h + sc - 1) / sc + 1;
+            if (wsc == 100 || !s->bw || !s->bh) {
+                d.x = d.x / sc + ox; d.y = d.y / sc + oy; d.w = (d.w + sc - 1) / sc + 1; d.h = (d.h + sc - 1) / sc + 1;
+            } else {                                      /* buffer -> screen pixels: the surface's size on the screen over the buffer's */
+                int64_t lw = surf_lw(s), lh = surf_lh(s);
+                int x0 = (int)(d.x * lw / s->bw), y0 = (int)(d.y * lh / s->bh);
+                int x1 = (int)(((int64_t)(d.x + d.w) * lw + s->bw - 1) / s->bw), y1 = (int)(((int64_t)(d.y + d.h) * lh + s->bh - 1) / s->bh);
+                d.x = x0 + ox; d.y = y0 + oy; d.w = x1 - x0 + 1; d.h = y1 - y0 + 1;
+            }
             if (root == s) top_commit(xs->top, newbuf ? &d : 0, full || (!quiet && (s->vp_w || s->vp_h)), quiet);
             else if (xs->top->win && newbuf && !turned) {
                 int gx, gy;
@@ -1758,7 +1871,9 @@ static int frames_tick(void)
 /* ------------------------------------------------------------ wl_display, wl_registry */
 static int global_there(struct wlc *c, const struct wlg *g)
 {
-    return g->ifc == &I_dmabuf ? dmabuf_there() : g->ifc == &I_dcmgr || g->ifc == &I_chat ? c->clipctl : 1;
+    if (c->fenced) return fence_global(g->ifc);
+    return g->ifc == &I_dmabuf ? dmabuf_there() : g->ifc == &I_dcmgr ? c->clipctl : g->ifc == &I_scr ? c->scrctl : g->ifc == &I_tasks ? c->tasksctl :
+           g->ifc == &I_fsmgr ? wsc != 100 : 1;
 }
 static void d_display(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
@@ -1781,7 +1896,7 @@ static void d_registry(struct wlc *c, struct wlo *o, int op, struct wla *a)
     uint32_t name = a[0].u, ver = a[2].u;
     if (!name || name > (uint32_t)N(globals)) { wl_error(c, o->id, 0, "bind: no such global"); return; }
     const struct wlg *g = &globals[name - 1];
-    if ((g->ifc == &I_dcmgr || g->ifc == &I_chat) && !c->clipctl) { wl_error(c, o->id, 0, "bind: no such global"); return; }
+    if (!global_there(c, g)) { wl_error(c, o->id, 0, "bind: no such global"); return; }
     if (strcmp(a[1].s ? a[1].s : "", g->ifc->name)) { wl_error(c, o->id, 0, "bind: wrong interface"); return; }
     if (!ver || ver > (uint32_t)g->version) { wl_error(c, o->id, 0, "bind: bad version"); return; }
     struct wlo *n = obj_new(c, a[3].u, g->ifc, (int)ver, 0);
@@ -1833,6 +1948,7 @@ static void x_surface(struct wlo *o)
     if (s->xs) s->xs->s = 0;
     if (s->subo) s->subo->data = 0;
     if (s->vpo) s->vpo->data = 0;
+    if (s->fso) s->fso->data = 0;
     kmfree(s->px);
     kmfree(s->tm);
     kmfree(s);
@@ -1862,7 +1978,7 @@ static void d_surface(struct wlc *c, struct wlo *o, int op, struct wla *a)
     }
     case 4:                                               /* opaque region: a copy, the client may destroy its own (surf_solid) */
         if (a[0].o && a[0].o->ifc != &I_region) { wl_error(c, o->id, 0, "set_opaque_region: not a wl_region"); return; }
-        if (a[0].o) s->p_op = *(struct wregion *)a[0].o->data;
+        if (a[0].o) { s->p_op = *(struct wregion *)a[0].o->data; region_sp(&s->p_op); }
         else s->p_op.n = 0;
         s->p_hasop = 1;
         return;
@@ -1871,7 +1987,7 @@ static void d_surface(struct wlc *c, struct wlo *o, int op, struct wla *a)
     case 7: return;                                       /* buffer transform: normal only */
     case 8:
         if ((int)a[0].u < 1) { wl_error(c, o->id, 0, "invalid scale"); return; }
-        s->p_scale = (int)a[0].u;
+        s->p_scale = (int)a[0].u > 64 ? 64 : (int)a[0].u;
         return;
     case 9: rect_union(&s->p_bdmg, &s->p_hasbdmg, (int)a[0].u, (int)a[1].u, (int)a[2].u, (int)a[3].u); return;
     case 10: return;                                      /* offset */
@@ -1914,8 +2030,8 @@ static void d_subsurf(struct wlc *c, struct wlo *o, int op, struct wla *a)
     if (op == 0) { obj_destroy(o); return; }
     if (!s) return;
     if (op == 1) {
-        s->sx = (int)a[0].u;
-        s->sy = (int)a[1].u;
+        s->sx = sp((int)a[0].u);                          /* kept in screen pixels */
+        s->sy = sp((int)a[1].u);
         struct wsurf *r = surf_root(s);
         if (r->xs && r->xs->top && r->xs->top->win) ui_window_invalidate(r->xs->top->win, 0, 0, -1, -1);
     }
@@ -1930,14 +2046,16 @@ static void bind_shm(struct wlc *c, struct wlo *o)
 static void pool_put(struct wbuf_pool *p)
 {
     if (!p || --p->refs > 0) return;
+    if (p->fc) p->fc->npools--;
     proc_pfile_put(p->f);
     kmfree(p);
 }
 static void d_shm(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     if (op == 1) { obj_destroy(o); return; }
-    struct memfd *m = memfd_of(a[1].f);
+    struct memfd *m = c->fenced ? memfd_unmapped(a[1].f) : memfd_of(a[1].f);
     int32_t size = (int32_t)a[2].u;
+    if (c->fenced && fence_pools(c)) { wl_error(c, 1, 2, "too many pools"); return; }
     if (!m) { wl_error(c, o->id, 2, "create_pool: the fd is not a memfd or /dev/shm object"); return; }
     if (size <= 0 || (uint64_t)size > memfd_size(m)) { wl_error(c, o->id, 2, "create_pool: bad size"); return; }
     struct wbuf_pool *p = kzalloc(sizeof *p);
@@ -1947,6 +2065,7 @@ static void d_shm(struct wlc *c, struct wlo *o, int op, struct wla *a)
     a[1].f = 0;
     p->m = m;
     p->size = size;
+    if (c->fenced) { p->fc = c; c->npools++; }
     if (!obj_new(c, a[0].u, &I_pool, 1, p)) pool_put(p);
 }
 static void x_pool(struct wlo *o) { pool_put(o->data); o->data = 0; }
@@ -1968,6 +2087,8 @@ static void d_pool(struct wlc *c, struct wlo *o, int op, struct wla *a)
         wl_error(c, o->id, 1, "create_buffer: outside the pool");
         return;
     }
+    if (c->fenced && fence_size(w, h)) { wl_error(c, 1, 2, "create_buffer: far larger than the screen"); return; }
+    if (c->fenced && st - w * 4 > 4096) { wl_error(c, 1, 2, "create_buffer: its rows lie too far apart"); return; }   /* memfd_rows reads what is between them */
     struct wbuf *b = kzalloc(sizeof *b);
     if (!b) { wl_error(c, 1, 2, "out of memory"); return; }
     b->pool = p;
@@ -2001,7 +2122,7 @@ static void bind_output(struct wlc *c, struct wlo *o)
     c->outputs = o;
     post(c, o->id, 0, "iiiiissi", 0, 0, w * 254 / 960, h * 254 / 960, 0, "DeviOS", "Display", 0);
     post(c, o->id, 1, "uiii", 3u, w, h, 60000);
-    if (o->ver >= 2) post(c, o->id, 3, "i", 1);
+    if (o->ver >= 2) post(c, o->id, 3, "i", (wsc + 99) / 100);   /* scaling: 2 above 100 % (integer clients draw larger) */
     if (o->ver >= 4) { post(c, o->id, 4, "s", "DV-1"); post(c, o->id, 5, "s", "DeviOS display"); }
     if (o->ver >= 2) post(c, o->id, 2, "");
 }
@@ -2030,8 +2151,11 @@ static void d_seat(struct wlc *c, struct wlo *o, int op, struct wla *a)
         if (!k) return;
         k->next = c->keyboards;
         c->keyboards = k;
-        if (keymap_f) post(c, k->id, 0, "uhu", 1u, keymap_f, (uint32_t)wl_keymap_us_len);
-        else post(c, k->id, 0, "uhu", 0u, keymap_f, 0u);
+        /* everybody has the same open file and could write in it: a fenced client gets one of its own */
+        struct pfile *kf = c->fenced ? memfd_kernel("xkb-keymap", wl_keymap_us, wl_keymap_us_len) : keymap_f;
+        if (kf) post(c, k->id, 0, "uhu", 1u, kf, (uint32_t)wl_keymap_us_len);
+        else post(c, k->id, 0, "uhu", 0u, kf, 0u);
+        if (c->fenced) proc_pfile_put(kf);
         if (k->ver >= 4) post(c, k->id, 5, "ii", 30, 500);
         if (kbd_focus && kbd_focus->o->c == c)
         {
@@ -2074,7 +2198,7 @@ static void d_wmbase(struct wlc *c, struct wlo *o, int op, struct wla *a)
         s->role = ROLE_XDG;
         return;
     }
-    case 3: return;                                       /* pong */
+    case 3: c->pinged = 0; return;                        /* pong */
     }
 }
 static void x_positioner(struct wlo *o) { kmfree(o->data); o->data = 0; }
@@ -2085,14 +2209,14 @@ static void d_positioner(struct wlc *c, struct wlo *o, int op, struct wla *a)
     case 0: obj_destroy(o); return;
     case 1:
         if ((int)a[0].u <= 0 || (int)a[1].u <= 0) { wl_error(c, o->id, 0, "set_size: not positive"); return; }
-        p->w = (int)a[0].u; p->h = (int)a[1].u; return;
+        p->w = near0((int)a[0].u); p->h = near0((int)a[1].u); return;
     case 2:
         if ((int)a[2].u < 0 || (int)a[3].u < 0) { wl_error(c, o->id, 0, "set_anchor_rect: negative size"); return; }
-        p->ar.x = (int)a[0].u; p->ar.y = (int)a[1].u; p->ar.w = (int)a[2].u; p->ar.h = (int)a[3].u; return;
+        p->ar.x = near0((int)a[0].u); p->ar.y = near0((int)a[1].u); p->ar.w = near0((int)a[2].u); p->ar.h = near0((int)a[3].u); return;
     case 3: p->anchor = a[0].u; return;
     case 4: p->gravity = a[0].u; return;
     case 5: p->cadj = a[0].u; return;
-    case 6: p->ox = (int)a[0].u; p->oy = (int)a[1].u; return;
+    case 6: p->ox = near0((int)a[0].u); p->oy = near0((int)a[1].u); return;
     default: return;                                      /* reactive, parent size, parent configure */
     }
 }
@@ -2124,7 +2248,7 @@ static void d_xsurf(struct wlc *c, struct wlo *o, int op, struct wla *a)
         if (xs->top || xs->pop) { wl_error(c, o->id, 1, "get_toplevel: already has a role"); return; }
         struct wtop *t = 0;
         for (int i = 0; i < WL_TOPS; i++) if (!tops[i].used) { t = &tops[i]; break; }
-        if (!t) { wl_error(c, 1, 2, "too many toplevels"); return; }
+        if (!t || (c->fenced && fence_windows(c))) { wl_error(c, 1, 2, "too many toplevels"); return; }
         memset(t, 0, sizeof *t);
         struct wlo *n = obj_new(c, a[0].u, &I_toplevel, o->ver, t);
         if (!n) return;
@@ -2132,6 +2256,8 @@ static void d_xsurf(struct wlc *c, struct wlo *o, int op, struct wla *a)
         t->o = n;
         t->xs = xs;
         xs->top = t;
+        if (c->fenced) fence_id(c, t->app_id, sizeof t->app_id, c->app_id);
+        if (c->known[0]) strlcpy(t->title, c->kname, sizeof t->title);
         return;
     }
     case 2: {
@@ -2142,7 +2268,7 @@ static void d_xsurf(struct wlc *c, struct wlo *o, int op, struct wla *a)
         if (!pos->w || !pos->h) { wl_error(c, o->id, 2, "get_popup: incomplete positioner"); return; }
         struct wpop *p = 0;
         for (int i = 0; i < WL_POPS; i++) if (!pops[i].used) { p = &pops[i]; break; }
-        if (!p) { wl_error(c, 1, 2, "too many popups"); return; }
+        if (!p || (c->fenced && fence_popups(c))) { wl_error(c, 1, 2, "too many popups"); return; }
         memset(p, 0, sizeof *p);
         struct wlo *n = obj_new(c, a[0].u, &I_popup, o->ver, p);
         if (!n) return;
@@ -2155,7 +2281,12 @@ static void d_xsurf(struct wlc *c, struct wlo *o, int op, struct wla *a)
         return;
     }
     case 3:
+        for (int i = 0; i < 4; i++) a[i].u = (uint32_t)near0((int)a[i].u);
         if ((int)a[2].u <= 0 || (int)a[3].u <= 0) { wl_error(c, o->id, 2, "set_window_geometry: not positive"); return; }
+        if (wsc != 100) {                                 /* kept in screen pixels */
+            int gx = sp((int)a[0].u), gy = sp((int)a[1].u), gw = sp((int)a[2].u), gh = sp((int)a[3].u);
+            a[0].u = (uint32_t)gx; a[1].u = (uint32_t)gy; a[2].u = (uint32_t)(gw > 0 ? gw : 1); a[3].u = (uint32_t)(gh > 0 ? gh : 1);
+        }
         if (!xs->geom_set || xs->geom.x != (int)a[0].u || xs->geom.y != (int)a[1].u || xs->geom.w != (int)a[2].u ||
             xs->geom.h != (int)a[3].u) {
             if (xs->s) xs->s->vchanged = 1;
@@ -2215,6 +2346,7 @@ static void d_toplevel(struct wlc *c, struct wlo *o, int op, struct wla *a)
         return;
     }
     case 2:
+        if (c->known[0]) return;                                  /* the taskbar shows the package's name, not what it says */
         if (strncmp(t->title, a[0].s, sizeof t->title - 1))       /* page loads show in the log */
         {
             char lt[32];
@@ -2223,25 +2355,34 @@ static void d_toplevel(struct wlc *c, struct wlo *o, int op, struct wla *a)
         strlcpy(t->title, a[0].s, sizeof t->title);
         if (t->win) ui_window_set_title(t->win, t->title);
         return;
-    case 3:
-        strlcpy(t->app_id, a[0].s, sizeof t->app_id);
-        if (t->win) { comp_set_class(t->win, t->app_id); comp_wins_dirty(); }
-        if (t->win && wm_win(t->win) && ui_app_icon_id(t->app_id) > 0) {   /* set after the map */
-            wm_win(t->win)->icon = ui_app_icon_id(t->app_id);
+    case 3: {
+        if (c->fenced) fence_id(c, t->app_id, sizeof t->app_id, c->app_id[0] ? c->app_id : a[0].s);
+        else strlcpy(t->app_id, a[0].s, sizeof t->app_id);
+        if (!t->win) return;
+        const char *pic = pic_id(c, t->app_id);
+        comp_set_class(t->win, pic);
+        comp_wins_dirty();
+        if (wm_win(t->win) && pic_icon(c, pic) > 0) {  /* set after the map */
+            wm_win(t->win)->icon = pic_icon(c, pic);
             ui_window_invalidate(t->win, 0, 0, -1, -1);
             taskbar_update();
         }
         return;
+    }
     case 4: return;                                       /* show_window_menu */
     case 5: case 6: return;                               /* move / resize: the DeviOS frame does it */
-    case 7: t->max_w = (int)a[0].u; t->max_h = (int)a[1].u; return;
-    case 8: t->min_w = (int)a[0].u; t->min_h = (int)a[1].u; return;
+    case 7: t->max_w = sp(near0((int)a[0].u)); t->max_h = sp(near0((int)a[1].u)); return;
+    case 8: t->min_w = sp(near0((int)a[0].u)); t->min_h = sp(near0((int)a[1].u)); return;
     case 9: if (t->win) ui_window_maximize(t->win, 1); return;   /* under a fullscreen window: for when it ends */
     case 10: if (t->win) ui_window_maximize(t->win, 0); return;
-    case 11: case 12: top_fullscreen(t, op == 11); return;
+    case 11: case 12:
+        if (!c->fenced || t->fs) top_fullscreen(t, op == 11);
+        else if (op == 11 && fence_full(c, t)) { top_fullscreen(t, 1); fence_full_says(c, t); }
+        else if (t->win) ui_window_maximize(t->win, op == 11);
+        else if (op == 11) { t->want_w = wm_screen_w(); t->want_h = wm_work_h() - UI_TITLE_H; }
+        return;
     case 13: { struct ui_window *w = t->win ? wm_win(t->win) : 0; if (w) wm_minimize(w); return; }
     }
-    (void)c;
 }
 
 static void x_popup(struct wlo *o)
@@ -2262,7 +2403,7 @@ static void d_popup(struct wlc *c, struct wlo *o, int op, struct wla *a)
     struct wpop *p = o->data;
     switch (op) {
     case 0: obj_destroy(o); return;
-    case 1: p->grab = 1; return;
+    case 1: p->grab = !c->fenced || fence_used(c); return;
     case 2:
         if (!a[0].o || a[0].o->ifc != &I_positioner) { wl_error(c, o->id, 0, "reposition: not a positioner"); return; }
         p->pos = *(struct wpos *)a[0].o->data;
@@ -2270,7 +2411,7 @@ static void d_popup(struct wlc *c, struct wlo *o, int op, struct wla *a)
             int x, y;
             pop_place(p, &x, &y);
             post(c, o->id, 2, "u", a[1].u);
-            post(c, o->id, 0, "iiii", x, y, p->pos.w, p->pos.h);
+            post(c, o->id, 0, "iiii", ls(x), ls(y), p->pos.w, p->pos.h);
             p->xs->serial = next_serial();
             post(c, p->xs->o->id, 0, "u", p->xs->serial);
         }
@@ -2372,6 +2513,10 @@ static void d_viewport(struct wlc *c, struct wlo *o, int op, struct wla *a)
         int unset = x == -256 && y == -256 && w == -256 && h == -256;
         if (!unset && (x < 0 || y < 0 || w <= 0 || h <= 0)) { wl_error(c, o->id, 0, "set_source: bad rectangle"); return; }
         if (unset) x = y = w = h = 0;
+        if (x > 0x400000) x = 0x400000;                   /* 24.8 fixed: near0's limit */
+        if (y > 0x400000) y = 0x400000;
+        if (w > 0x400000) w = 0x400000;
+        if (h > 0x400000) h = 0x400000;
         if (s->vs_x != x || s->vs_y != y || s->vs_w != w || s->vs_h != h) s->vchanged = 1;
         s->vs_x = x; s->vs_y = y; s->vs_w = w; s->vs_h = h;
         return;
@@ -2380,9 +2525,65 @@ static void d_viewport(struct wlc *c, struct wlo *o, int op, struct wla *a)
         int w = (int)a[0].u, h = (int)a[1].u;
         if (w == -1 && h == -1) { if (s->vp_w || s->vp_h) s->vchanged = 1; s->vp_w = s->vp_h = 0; return; }
         if (w <= 0 || h <= 0) { wl_error(c, o->id, 0, "set_destination: bad size"); return; }
+        w = sp(near0(w));                                 /* kept in screen pixels */
+        h = sp(near0(h));
+        if (w < 1) w = 1;
+        if (h < 1) h = 1;
         if (s->vp_w != w || s->vp_h != h) s->vchanged = 1;
         s->vp_w = w; s->vp_h = h;
     }
+}
+
+/* ------------------------------------------------------------ fractional scale (branch scaling) */
+static uint32_t fs_value(void) { return (uint32_t)(wsc * 120 / 100); }    /* preferred_scale: 120ths */
+static void d_fsmgr(struct wlc *c, struct wlo *o, int op, struct wla *a)
+{
+    if (op == 0) { obj_destroy(o); return; }
+    struct wsurf *s = surf_of(a[1].o);
+    if (!s) { wl_error(c, o->id, 0, "get_fractional_scale: not a surface"); return; }
+    if (s->fso) { wl_error(c, o->id, 0, "get_fractional_scale: the surface has one"); return; }   /* fractional_scale_exists */
+    s->fso = obj_new(c, a[0].u, &I_fscale, 1, s);
+    if (s->fso) post(c, s->fso->id, 0, "u", fs_value());
+}
+static void x_fscale(struct wlo *o)
+{
+    struct wsurf *s = o->data;                            /* 0 when the surface went first */
+    if (s) s->fso = 0;
+    o->data = 0;
+}
+static void d_fscale(struct wlc *c, struct wlo *o, int op, struct wla *a)
+{
+    (void)c; (void)op; (void)a;
+    obj_destroy(o);
+}
+
+/* the session's scale changed (Settings; comp_main.c reads the file): every client hears it, every window gets a
+ * configure with its logical size at the new scale, so the window keeps its size on the screen.  What a client
+ * placed earlier (geometry, viewport, subsurfaces) was converted at the old scale and holds until it sends it again;
+ * programs draw anew on the configure, so that is at once for most */
+static void scale_tick(void)
+{
+    int s = ui_scale();
+    if (s < 100 || s > 200) s = 100;
+    if (s == wsc) return;
+    klog(KLOG_INFO, "wl: display scale %d%% (was %d%%)", s, wsc);
+    wsc = s;
+    for (int i = 0; i < WLC_MAX; i++) {
+        struct wlc *c = &clients[i];
+        if (!c->used || c->closing) continue;
+        for (struct wlo *o = c->outputs; o; o = o->next)
+            if (o->ver >= 2) { post(c, o->id, 3, "i", (wsc + 99) / 100); post(c, o->id, 2, ""); }
+        for (uint32_t k = 0; k < c->nobjs; k++) {
+            struct wlo *o = c->objs[k];
+            if (o && o->ifc == &I_fscale && o->data) post(c, o->id, 0, "u", fs_value());
+        }
+    }
+    for (int i = 0; i < WL_TOPS; i++) {
+        struct wtop *t = &tops[i];
+        if (!t->used || !t->o || t->orphan || !t->xs || !t->xs->initial_done) continue;
+        if (t->win && wm_win(t->win)) { int cw, ch; ui_window_size(t->win, &cw, &ch); top_configure(t, cw, ch); }
+    }
+    for (int i = 0; i < WLC_MAX; i++) if (clients[i].used) flush(&clients[i]);
 }
 
 /* ------------------------------------------------------------ cursor shapes (the device: wl_input.h) */
@@ -2402,11 +2603,13 @@ static int icon_by_name(const char *n)
 }
 static void d_session(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
+    if (fence_session(c, op, a, op == 4 ? icon_by_name(a[2].s) : 0)) return;
     switch (op) {
     case 0:
         if (c->app_id[0]) return;                         /* once */
-        strlcpy(c->app_id, a[0].s, sizeof c->app_id);
-        c->sess = sess_identify(c->pid, c->app_id, &sess_ops, c);
+        if (c->fenced) fence_id(c, c->app_id, sizeof c->app_id, a[0].s);
+        else strlcpy(c->app_id, a[0].s, sizeof c->app_id);
+        if (!c->fenced || (!c->known[0] && strcmp(c->app_id, "my-app") && fence_session_room(c->pid))) c->sess = sess_identify(c->pid, c->app_id, &sess_ops, c);
         klog(KLOG_INFO, "wl: client %d is app %s%s", c->idx, c->app_id, c->sess ? " (session)" : "");
         return;
     case 1: {                                             /* toplevel_key: a restored window names its key */
@@ -2437,25 +2640,47 @@ static void d_shell(struct wlc *c, struct wlo *o, int op, struct wla *a)
         klog(KLOG_WARN, "wl: dv_shell_v1 request %d from app \"%s\" refused", op, c->app_id);
         return;
     }
+    /* a change comes as several requests, one a field, and the kernel's answer to the first comes after the last:
+     * each goes on from the one before, or the last would put the old values back */
+    static struct ui_theme asked;
+    static uint32_t asked_ms;
+    static int asked_once;
     struct ui_theme th;
-    ui_theme_get(&th);
+    if (asked_once && now32() - asked_ms < 500) th = asked;
+    else ui_theme_get(&th);
     if (op == 0) { strlcpy(th.wallpaper, a[0].s, sizeof th.wallpaper); comp_theme_request(&th); }
     else if (op == 1) {
+        /* appearance: one request carries every field, one a line ("theme=dusk\naccent=#E0457B\nanimations=1
+         * [\nwallpaper=PATH]"); the old one-field forms ("dusk", "accent=#..") still work */
         const char *n = a[0].s;
-        if (!strcmp(n, "dusk")) th.dark = 1;
-        else if (!strcmp(n, "lilac")) th.dark = 0;
-        else if (!strncmp(n, "animations=", 11)) th.animations = n[11] == '1';
-        else if (!strncmp(n, "accent=#", 8)) {
-            uint32_t v = 0;
-            for (const char *p = n + 8; *p; p++) {
-                int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
-                if (d < 0) break;
-                v = v << 4 | (uint32_t)d;
+        while (n && *n) {
+            const char *e = n;
+            while (*e && *e != '\n') e++;
+            size_t len = (size_t)(e - n);
+            if (!strncmp(n, "theme=", 6)) n += 6, len -= 6;
+            if (len == 4 && !strncmp(n, "dusk", 4)) th.dark = 1;
+            else if (len == 5 && !strncmp(n, "lilac", 5)) th.dark = 0;
+            else if (len > 11 && !strncmp(n, "animations=", 11)) th.animations = n[11] == '1';
+            else if (len >= 10 && !strncmp(n, "wallpaper=", 10)) {
+                size_t k = len - 10 < sizeof th.wallpaper - 1 ? len - 10 : sizeof th.wallpaper - 1;
+                memcpy(th.wallpaper, n + 10, k);
+                th.wallpaper[k] = 0;
+            } else if (len > 8 && !strncmp(n, "accent=#", 8)) {
+                uint32_t v = 0;
+                for (const char *p = n + 8; p < e; p++) {
+                    int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'a' && *p <= 'f' ? *p - 'a' + 10 : *p >= 'A' && *p <= 'F' ? *p - 'A' + 10 : -1;
+                    if (d < 0) break;
+                    v = v << 4 | (uint32_t)d;
+                }
+                th.accent = UI_HEX(v & 0xFFFFFF);
             }
-            th.accent = UI_HEX(v & 0xFFFFFF);
+            n = *e ? e + 1 : e;
         }
         comp_theme_request(&th);                          /* the kernel sets and saves it, then tells us */
     }
+    asked = th;
+    asked_ms = now32();
+    asked_once = 1;
 }
 
 /* ------------------------------------------------------------ clients */
@@ -2494,6 +2719,14 @@ static void client_gone(struct wlc *c, const char *why)
 static void client_new(struct usock *s)
 {
     struct wlc *c = 0;
+    int pid = usock_peer_pid(s), fenced = pid_fenced(pid);
+    if (fenced && !fence_admit(pid)) {
+        fence_serving = 1;
+        klog(KLOG_WARN, "wl: pid %d is fenced and has too many connections", pid);
+        fence_serving = 0;
+        usock_close(s);
+        return;
+    }
     for (int i = 0; i < WLC_MAX; i++) if (!clients[i].used) { c = &clients[i]; c->idx = i; break; }
     if (!c) { klog(KLOG_WARN, "wl: too many clients"); usock_close(s); return; }
     int idx = c->idx;
@@ -2503,19 +2736,28 @@ static void client_new(struct usock *s)
     if (!c->out) { usock_close(s); return; }
     c->used = 1;
     c->s = s;
-    c->pid = usock_peer_pid(s);
+    c->pid = pid;
+    c->acct = csess_cur;
+    c->fenced = fenced;
     struct wlo *d = obj_new(c, 1, &I_display, 1, 0);
     if (!d) { client_gone(c, "out of memory"); return; }
-    c->clipctl = clip_may_control(c->pid);
-    klog(KLOG_INFO, "wl: client %d pid %d%s", c->idx, c->pid, c->clipctl ? " (the chat: clipboard, front window)" : "");
+    c->clipctl = !fenced && client_is(c->pid, "/usr/bin/dv-chat");
+    c->scrctl = !fenced && client_is(c->pid, "/usr/bin/dv-builder");
+    c->tasksctl = !fenced && client_is(c->pid, "/usr/bin/dv-tasks");
+    if (fenced) fence_known(c);
+    fence_serving = fenced;
+    klog(KLOG_INFO, "wl: client %d pid %d%s", c->idx, c->pid, c->known[0] ? " (fenced, a package's)" : fenced ? " (fenced)" : c->clipctl ? " (the chat: clipboard)" : c->scrctl ? " (DeviBuilder: the screen)" : "");
+    fence_serving = 0;
 }
 
 static int client_pump(struct wlc *c)
 {
     int work = 0;
-    if (c->held) {
+    c->go = (int64_t)clock_us();
+    if (c->held || c->late) {
+        c->late = 0;
         dispatch_all(c);
-        if (c->held) { flush(c); return 0; }
+        if (c->held || c->late) { flush(c); return 0; }
         work = 1;                                         /* the poll list made before this left the client out: go round again */
     }
     for (int round = 0; round < 64 && !c->dead; round++) {
@@ -2528,11 +2770,17 @@ static int client_pump(struct wlc *c)
         }
         if (n == -EAGAIN) break;
         if (n <= 0) { client_gone(c, "disconnected"); return 1; }
+        int who = usock_writer(c->s);
+        if (who && who != c->pid && who != c->who) {      /* another process speaks here (wl_fence.h) */
+            if (!c->fenced && pid_fenced(who)) { client_gone(c, "a fenced program wrote to it"); return 1; }
+            c->who = who;
+        }
+        if (c->fenced && fence_files()) wl_error(c, 1, 1, "too many fds");
         c->inlen += (int)n;
         wst_reads++;
         work = 1;
         dispatch_all(c);
-        if (c->held) break;
+        if (c->held || c->late) break;
     }
     flush(c);
     if (c->dead == 2 || (c->dead && !c->outlen)) { client_gone(c, c->dead == 2 ? "events not read" : "protocol error"); return 1; }
@@ -2550,7 +2798,7 @@ int wl_poll_fds(struct dv_pollfd *p, int max)
     for (int i = 0; i < WLC_MAX && n < max; i++)
         if (clients[i].used) {
             p[n].fd = usock_fd(clients[i].s);
-            p[n].events = (clients[i].held ? 0 : DV_POLLIN) | (clients[i].outlen ? DV_POLLOUT : 0);
+            p[n].events = (clients[i].held || clients[i].late ? 0 : DV_POLLIN) | (clients[i].outlen ? DV_POLLOUT : 0);
             p[n].revents = 0;
             n++;
         }
@@ -2589,11 +2837,21 @@ int wl_step(uint32_t *wait_ms)
 {
     if (!wl_up) { *wait_ms = 1000; return 0; }
     int work = 0;
+    fence_tick();
+    scale_tick();
     for (int k = 0; k < 2; k++) {
         struct usock *ns;
-        while (lsock[k] && (ns = usock_accept(lsock[k]))) { client_new(ns); work = 1; }
+        for (int n = 0; n < 8 && lsock[k] && (ns = usock_accept(lsock[k])); n++) { client_new(ns); work = 1; }     /* more: on the next pass */
     }
-    for (int i = 0; i < WLC_MAX; i++) if (clients[i].used) work |= client_pump(&clients[i]);
+    static int first;                                     /* fenced clients share their time: each begins once */
+    first = (first + 1) % WLC_MAX;
+    for (int k = 0; k < WLC_MAX; k++) {
+        struct wlc *c = &clients[(first + k) % WLC_MAX];
+        if (!c->used) continue;
+        fence_serving = c->fenced;
+        work |= client_pump(c);
+        fence_serving = 0;
+    }
     int pending = frames_tick();
     orphans_reap();
     con_update();
@@ -2608,6 +2866,7 @@ int wl_step(uint32_t *wait_ms)
     uint32_t ms = nms;
     if (pending) { uint32_t d = next_frame_ms > now ? (uint32_t)(next_frame_ms - now) : 1; if (d < ms) ms = d; }
     for (int i = 0; i < WLC_MAX; i++) if (clients[i].used && clients[i].outlen) { ms = ms < 5 ? ms : 5; break; }
+    for (int i = 0; i < WLC_MAX; i++) if (clients[i].used && clients[i].late) { uint32_t d = clients[i].fenced ? fence_wait() : 0; ms = ms < d ? ms : d; }
     for (int i = 0; i < WLC_MAX; i++) if (clients[i].used && clients[i].held) { ms = 1; break; }
     *wait_ms = ms;
     /* the kernel's update policy needs every connection (WMQ_WLCOUNT) */
@@ -2622,6 +2881,7 @@ void wl_server_start(void)
 {
     if (wl_up) return;
     wl_debug = (int)kcmdline_int("wl.debug", 0);
+    fence_watch();
     int e1 = 0, e2 = 0;
     lsock[0] = usock_listen_unix("/run/user/1000/wayland-0", 32, &e1);
     lsock[1] = usock_listen_unix("/run/user/0/wayland-0", 32, &e2);

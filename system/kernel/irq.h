@@ -36,8 +36,8 @@
  *
  * Log lines: "irq: <name> <bb:dd.f> MSI vector 0x50", "irq: <name> legacy
  * line 11", "irq: <name> FAILED: ... (polling)", "irq: line 11 is stuck
- * (N unclaimed): masked, back to polling".  The `irqstat` command lists the
- * sources and their counts. */
+ * (N unclaimed): masked, back to polling".  /proc/irqs lists the
+ * sources and their counts (the `irqstat` command, user/sys/irqstat.c). */
 #ifndef IRQ_H
 #define IRQ_H
 #include <stdint.h>
@@ -52,21 +52,16 @@
 #define IRQ_KIND_INTX  3
 
 struct module;
-/* ack(arg): clear the device's interrupt cause; 1 if it had one, 0 if not.
- * Runs in the main loop (never in interrupt context), inside owner's guard. */
+/* ack(arg): clear the device's interrupt cause; 1 if it had one, 0 if not. */
 typedef int (*irq_ack_fn)(void *arg);
 
-/* Route d's interrupt to a wake-up of the main loop.  Returns a handle >= 0
- * (pass it to irq_free) or -errno: then nothing was changed and the driver
- * keeps polling.  The driver enables its card's interrupt causes only after
- * this succeeded.  owner: the module (0 = core code); its handles are freed
- * when it goes away (mod_on_gone).  irq_kind(h) says which kind it got. */
+/* Route d's interrupt to a wake-up of the main loop. Returns a handle >= 0 (pass it to irq_free) or -errno:
+ * then nothing was changed and the driver keeps polling. The driver enables its card's interrupt causes only
+ * after this succeeded. its handles are freed when it goes away (mod_on_gone). */
 int  irq_request(const struct pci_dev *d, irq_ack_fn ack, void *arg, const char *name,
                  struct module *owner, unsigned flags);
 /* Stop: MSI/MSI-X disabled in the device, the 8259 line masked when its last
  * handler goes.  The driver masks its card's causes first. */
 void irq_free(int h);
-int  irq_kind(int h);                      /* IRQ_KIND_*, 0 for a bad or dead handle */
-uint32_t irq_count(int h);                 /* interrupts seen (passes with it pending) */
 
 #endif /* IRQ_H */

@@ -49,7 +49,8 @@ All steps are in [system/Makefile](../system/Makefile).
 
 1. **`kernel/kabi.h`**: [tools/kabi.py](../system/tools/kabi.py) calculates the [hash](kernel.md#modules) of the module interface.
 2. **`kernel/panic_art.c`**: the picture of the panic screen, made from [tools/art/panic.png](../system/tools/art/panic.png).
-3. **Modules**: each is one object file. XFS goes into the kernel.
+3. **Add-ons**: each is one object file. The ones the start needs before there are files (the boot animation, the panic screen, the disk in
+   memory, keyboard and mouse) go into the kernel.
 4. **`kernel.elf`**: linked twice. [tools/mksyms.py](../system/tools/mksyms.py) puts a table of all functions into the second one.
 5. **`kernel.bin`**: the same without the ELF parts.
 6. **Programs**: compiled and linked into `build/apps/`.

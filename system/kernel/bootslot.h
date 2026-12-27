@@ -1,4 +1,6 @@
 /* bootslot.h -- two kernel slots, so a bad new core cannot leave an installed
+ * DeviOS drive unbootable (modular contract 5.7; docs/
+ * core-slots.md has the exact layout and stage 2's behaviour).
  *
  * THE SLOTS: the layout-2 boot area holds two kernels, slot A at LBA 17 (where
  * the kernel always was) and slot B at LBA 30737 (17 + 30720), each up to
@@ -38,7 +40,8 @@
  * "bootslot: off: <why>"); "bootslot: wrote slot <X> ...; armed: the next
  * start tries it once"; "bootslot: slot <X> confirmed build <id>";
  * "bootslot: not confirmed: <why>"; "bootslot: refused: <why>".
- * The shell command: bootslot [status] | confirm | write FILE [--id ID]. */
+ * The shell command: bootslot [status] | confirm | write FILE [--id ID]
+ * (user/sys/slots.c, over /proc/bootslot and /dev/dvupdate). */
 #ifndef BOOTSLOT_H
 #define BOOTSLOT_H
 #include <stdint.h>
@@ -74,10 +77,6 @@ struct bootslot_block {
     uint32_t generation;
     char     build[2][17];              /* NUL-terminated */
 };
-
-/* kern.c: this start's line ("bootslot: slot B trying ..."), the `bootslot`
- * command, and for a try the task that confirms it after the desktop is up */
-void bootslot_init(void);
 
 /* The slot this start came from: 0 = A, 1 = B; -1 when stage 2 did not
  * choose one (a network or MEMDISK start, an older stage 2 or drive). */

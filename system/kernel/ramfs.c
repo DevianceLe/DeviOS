@@ -353,11 +353,6 @@ int ramfs_mount(struct vfs_mnt *m)
     return 0;
 }
 
-int ramfs_add_backed(struct vfs_mnt *m, const char *path, uint64_t size, blk_dev *dev, uint64_t lba)
-{
-    return ramfs_add_backed_mode(m, path, size, dev, lba, 0644);
-}
-
 /* the same with the file's permission bits (a packed tree's tar gives them) */
 int ramfs_add_backed_mode(struct vfs_mnt *m, const char *path, uint64_t size, blk_dev *dev, uint64_t lba,
                           uint32_t perm)

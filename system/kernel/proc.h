@@ -1,32 +1,21 @@
-/* proc.h -- round-3 contract: processes for the Unix terminal.  argv,
- * environ, file descriptors 0/1/2, pipes, exit status, signals, the native
- * program registry (/bin), and the ring-3 program ABI.
+/* proc.h -- processes for the Unix terminal.  argv,
+ * environ, file descriptors 0/1/2, pipes, exit status, signals.
  *
- *           kernel/cmd_*.c; additive hooks in loader.c and kern.c).
  *
- * TWO KINDS OF PROGRAM
- *  - NATIVE programs: kernel functions `int main(int argc, char **argv)`
- *    registered with proc_register.  Each run is a process in its own
- *    cooperative task (task.h); it talks to the world ONLY through the p_*
- *    calls below (never klog for user-visible output), so pipes and
- *    redirection work.  It appears as /bin/<name> (a synthetic file,
- *    vfs.h), so $PATH lookup, `which` and `ls /bin` see it.
- *  - RING-3 programs: static Linux ELF64 programs (uproc.h,
- *    cc.bin, the int 0x80 ABI).
+ * Every program is a static or dynamic Linux ELF64 program in ring 3 (
+ * uproc.h, linux.c).  The commands that were kernel functions (proc_register)
+ * user/term (dvsh), the system's in user/sys (dvsys).  An add-on's command has
+ * its work in the add-on and its name in user/sys (modcmd.h).
  *
- * CONVENTIONS for native programs (coreutils behaviour):
+ * dvsh, dvsys and the other programs that were made of kernel files keep this
+ * header: struct proc_prog, proc_register and the p_* calls have the same names
+ * there (user/term/pshim.c, user/sys/sys_lib.c, user/software/sw_kapi.c).
+ *
+ * CONVENTIONS for commands (coreutils behaviour):
  *  - exit status 0 success, 1 failure, 2 usage error; 126 found but not
  *    executable; 127 not found; 128+N killed by signal N (Ctrl-C = 130);
  *  - errors to fd 2 as "<prog>: <what>: <kstrerror(err)>";
- *  - `--help` prints the usage to fd 1 and exits 0 (proc.c does this for
- *    every registered program with a usage text, before calling main);
- *  - check p_signal_pending() in loops (and between output lines) and
- *    return 128+sig; call task_yield() at least every ~20 ms of CPU work.
- *  - main must not keep static state across runs (several may run at once).
- *
- * STUBS before integration: p_write(1|2, ...) to the log, p_read(0) = 0
- * (EOF), proc_register stores the table so your own self-test can call
- * your main() with an argv. */
+ *  - `--help` prints the usage to fd 1 and exits 0. */
 #ifndef PROC_H
 #define PROC_H
 #include <stdint.h>
@@ -45,15 +34,8 @@ struct proc_prog {
     const char  *summary;       /* one line for `help` and `man -k` */
     const char  *usage;         /* the text for `--help` and `man <name>`; may be 0 */
 };
-/* Register (any time; at init normally).  p must stay valid.  0, -EEXIST. */
+/* ring 3 only: a program's own table of commands */
 int proc_register(const struct proc_prog *p);
-/* a module's command, before the module goes away (its
- * /bin node too).  0, -ENOENT. */
-int proc_unregister(const struct proc_prog *p);
-/* a module's command: main runs through the module's
- * guard, and the command goes when the module goes (unload, reload, crash). */
-struct module;
-int proc_register_mod(const struct proc_prog *p, struct module *owner);
 const struct proc_prog *proc_find_prog(const char *name);
 
 /* -------------------------------------------------------------- signals */
@@ -169,7 +151,7 @@ int p_tcsetattr(int fd, const struct p_termios *t);
 int p_winsize(int fd, int *rows, int *cols);     /* -ENOTTY for non-terminals */
 int p_tcsetpgrp(int fd, int pgid);               /* the shell's job control */
 
-/* Set up the registry, /bin, ttys, /dev/null /dev/zero.
+/* Set up /bin (a link to /usr/bin), ttys, /dev/null /dev/zero.
  * Called from kern_main after vfs_init. */
 void proc_init(void);
 #endif /* PROC_H */

@@ -547,6 +547,7 @@ void br_app_close(struct br_app *a) { ui_window_close(a->win); }
  * sends a second launch's URL here (X-DeviOS-Instance=window): a new window. */
 int main(int argc, char **argv)
 {
+    ui_scale_draws = 0;                       /* the page is painted pixel by pixel: the compositor enlarges it */
     if (ui_init(argc, argv, "browser")) return 1;
     const char *url = 0;
     for (int i = 1; i < argc; i++) if (argv[i][0] && argv[i][0] != '-') url = argv[i];

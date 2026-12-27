@@ -26,7 +26,8 @@
  * the protocol's interface; the app sets its dispatch)/.a/.h (an fd the app
  * now owns: close it if unused).
  *
- * One thread: everything here runs on the UI thread.  Plain C in the OS */
+ * One thread: everything here runs on the UI thread.  Plain C in the OS
+ * compiler's dialect (docs/c-dialect.md). */
 #ifndef DVWL_H
 #define DVWL_H
 #include <stdint.h>

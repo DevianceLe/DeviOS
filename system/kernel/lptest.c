@@ -10,6 +10,10 @@
  *   V >= 3: lptest_probe also calls a new function that counts in a new
  *           variable, and `lptest stats` prints it (lptest_report: new code,
  *           new data)
+ *           lptest_table is a constant that differs in every version, and
+ *           only the unchanged lptest_values() reads it; lptest_limit has
+ *           DV_NEWVAL; V >= 4: DV_ATPATCH doubles lptest_state (such a patch
+ *           cannot be reverted), and lptest_hold may be in use (DV_INUSE_OK)
  * Callers (their code is the same in every version, so they are never
  * replaced, only what they call):
  *   - a kernel task on CPU 0 (yields every 256 calls);
@@ -17,7 +21,7 @@
  *   - programs, through the private system call 0x4C50 (linux.c, on any CPU).
  * `lptest start|stop|stats|probe|hold MS` (livepatch.h's tests drive it).
  *
- * lptest.c is compiled -O0 (kernel/mk/coreswap.mk) so nothing is inlined. */
+ * lptest.c is compiled -O0 (mk/kernel.mk) so nothing is inlined. */
 #include "livepatch.h"
 #include "klib.h"
 #include "debug.h"
@@ -28,6 +32,19 @@
 #ifndef LPTEST_V
 #define LPTEST_V 1
 #endif
+
+const int lptest_table[2] = { 100 * LPTEST_V, 1000 * LPTEST_V };
+int lptest_limit = 10 * LPTEST_V;
+DV_NEWVAL(lptest_limit);
+int lptest_state = LPTEST_V >= 4 ? 6 : 3;
+#if LPTEST_V >= 4
+DV_ATPATCH(lptest_state) { lptest_state *= 2; }
+#endif
+void lptest_values(void)
+{
+    p_printf("lptest: table %d %d limit %d state %d\n", ((const volatile int *)lptest_table)[0], ((const volatile int *)lptest_table)[1],
+             lptest_limit, lptest_state);
+}
 
 /* calls through the system call, by version (lptest_cmd.c prints them) */
 volatile uint64_t lptest_sys_v[8];
@@ -51,8 +68,7 @@ int lptest_probe(int x)
 }
 
 #if LPTEST_V >= 2
-/* an additive export (kexports_add.h): the patch r1 -> r2 adds it to the
- * running core, and test/coreswap/src/lpmod.c (a module) uses it */
+
 int lptest_export_probe(int x)
 {
     return 1000 * LPTEST_V + x;
@@ -64,6 +80,9 @@ int lptest_hold(int ms)
     task_sleep_ms((uint32_t)ms);
     return LPTEST_V;
 }
+#if LPTEST_V >= 4
+DV_INUSE_OK(lptest_hold, "r4: only the number");
+#endif
 
 long lptest_syscall(long x)
 {
@@ -81,4 +100,5 @@ void lptest_report(void)
     p_printf("lptest: new function calls %llu\n", (unsigned long long)lpt_new_calls);
 #endif
     p_printf("lptest: probe(10) = %d\n", lptest_probe(10));
+    lptest_values();
 }

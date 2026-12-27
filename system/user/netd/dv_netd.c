@@ -6,11 +6,11 @@
  *            The kernel's own net_resolve/net_dns_query ask here (upcalls);
  *            Linux programs read /etc/resolv.conf (the kernel writes it from
  *            the servers this daemon's leases carry) and ask those servers.
- *   NTP      runs dv-ntp (package net-time), if it is installed, after the
- *            first address, then hourly
+ *   NTP      SNTP (moved from clock.c) after the first address, then hourly
  *            (every minute after a failure, up to 5); the kernel applies the
  *            offset and writes the RTC.
- *   clock    /etc/devios/clock.conf (tz, tzset, hour12, rtc, ntp), the zone
+ *            "eth0.gw=", "eth0.dns=A[,B]" (dns also without addr: the own name server beside DHCP).
+ *   clock    /etc/devios/clock.conf (tz, tzset, hour12, rtc, ntp, ntpsync), the zone
  *            table (kernel/clock.c's ring-3 half), the default zone; the
  *            kernel gets the zone as offsets .
  *            /etc/devios/wifi.conf says autoconnect=1 and holds a network,
@@ -18,7 +18,7 @@
  *            modload) and turns Wi-Fi on (/proc/wifi); dv-wifi, which the
  *            kernel starts once /dev/wifi exists, joins the saved network.
  * The protocol is kernel/netctl.h.  The kernel starts this program at boot
- * (kernel/netd.c) and again if it ends.  `dv-netd --selftest` checks the
+ * (kernel/addons/net/netd.c) and again if it ends.  `dv-netd --selftest` checks the
  * zone table (the vectors the kernel's clock self-test had).
  *
  * Threads: the main one reads /dev/netctl and runs DHCP (it never blocks
@@ -92,6 +92,154 @@ static void push(struct netp_if *n)
     if (!n->static_cfg) netsys_send(nc, NCC_LEASE, &l, sizeof l, 0, 0);
 }
 
+/* ------------------------------------------------- fixed addresses  */
+#define NETCONF "/etc/devios/network.conf"
+#define TRIAL   "/tmp/network.trial"
+struct fixed { uint32_t addr, mask, gw, dns[2]; };
+static struct fixed fx[NET_IF_MAX];
+static uint32_t lease_dns[NET_IF_MAX][2];              /* what DHCP said, while an own name server is used */
+static uint8_t own_dns[NET_IF_MAX], is_fixed[NET_IF_MAX];
+
+static int fx_value(const char *t, const char *ifn, const char *key, char *out, size_t cap)
+{
+    char k[32];
+    size_t n = (size_t)ksnprintf(k, sizeof k, "%s.%s=", ifn, key), i = 0;
+    out[0] = 0;
+    for (const char *l = t; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if (strncmp(l, k, n)) continue;
+        for (i = 0; l[n + i] && l[n + i] != '\n' && l[n + i] != '\r' && i < cap - 1; i++) out[i] = l[n + i];
+        out[i] = 0;
+    }
+    return out[0] != 0;
+}
+static void fx_apply(int k)
+{
+    struct netp_if *n = &netp_ifs[k];
+    const struct fixed *f = &fx[k];
+    if (n->static_cfg) return;                       /* net.static= and ifconfig stay above this */
+    if (f->addr) {
+        if (is_fixed[k] && n->i.addr == f->addr && n->i.netmask == f->mask && n->i.gateway == f->gw && n->i.configured) return;
+        netp_dhcp_stop(n);
+        n->i.addr = f->addr; n->i.netmask = f->mask; n->i.gateway = f->gw;
+        if (!f->dns[0]) { n->i.dns[0] = f->gw; n->i.dns[1] = 0; }
+        n->i.configured = 1;
+        is_fixed[k] = 1;
+        netp_configured(n);
+        klog(KLOG_INFO, "net: %s has the address from the settings", n->i.name);
+    } else if (is_fixed[k]) {
+        is_fixed[k] = 0;
+        n->i.configured = 0;
+        n->i.addr = n->i.netmask = n->i.gateway = n->i.dns[0] = n->i.dns[1] = 0;
+        klog(KLOG_INFO, "net: %s asks for an address again (DHCP)", n->i.name);
+        if (n->i.link_up && n->has_drv) netp_dhcp_start(n);
+    }
+}
+static void fx_dns(int k)                            /* before every push: the own name server over the lease's */
+{
+    struct netp_if *n = &netp_ifs[k];
+    const uint32_t *d = fx[k].dns;
+    if (d[0] && n->i.configured && !n->static_cfg) {
+        if (n->i.dns[0] == d[0] && n->i.dns[1] == d[1]) return;
+        lease_dns[k][0] = n->i.dns[0]; lease_dns[k][1] = n->i.dns[1];
+        n->i.dns[0] = d[0]; n->i.dns[1] = d[1];
+        own_dns[k] = 1;
+        netp_dns_flush();
+    } else if (!d[0] && own_dns[k]) {
+        own_dns[k] = 0;
+        if (n->i.configured && !is_fixed[k]) { n->i.dns[0] = lease_dns[k][0]; n->i.dns[1] = lease_dns[k][1]; }
+        else if (is_fixed[k]) { n->i.dns[0] = fx[k].gw; n->i.dns[1] = 0; }
+        netp_dns_flush();
+    }
+}
+static void fx_load(const char *path)
+{
+    void *d = 0;
+    size_t len = 0;
+    char v[64];
+    if (vfs_read_all(path, &d, &len, 8192)) d = 0;
+    for (int k = 0; k < netp_nifs; k++) {
+        struct fixed f;
+        memset(&f, 0, sizeof f);
+        const char *nm = netp_ifs[k].i.name;
+        if (d && fx_value(d, nm, "addr", v, sizeof v)) {
+            char *s = strchr(v, '/');
+            int bits = s ? (int)kstrtol(s + 1, 0, 10) : 24;
+            if (s) *s = 0;
+            if (bits < 1 || bits > 30 || net_parse_ip(v, &f.addr)) f.addr = 0;
+            f.mask = 0xFFFFFFFFu << (32 - (bits < 1 || bits > 30 ? 24 : bits));
+            if (f.addr && fx_value(d, nm, "gw", v, sizeof v) && net_parse_ip(v, &f.gw)) f.gw = 0;
+        }
+        if (d && fx_value(d, nm, "dns", v, sizeof v)) {
+            char *s = strchr(v, ',');
+            if (s) *s++ = 0;
+            if (net_parse_ip(v, &f.dns[0])) f.dns[0] = 0;
+            if (!f.dns[0] || !s || net_parse_ip(s, &f.dns[1])) f.dns[1] = 0;
+        }
+        fx[k] = f;
+        fx_apply(k);
+    }
+    kmfree(d);
+}
+/* every half second: is one of the two files another one now? */
+static void fx_look(uint64_t now)
+{
+    static uint64_t next, trial_end, ino, mt;
+    static int nifs, on_trial = -1;
+    struct vfs_stat st;
+    if (now < next) return;
+    next = now + 500;
+    int tr = !vfs_stat(TRIAL, &st);
+    if (tr && on_trial == 1 && now >= trial_end) {
+        klog(KLOG_NOTICE, "net: nobody kept the new address settings: back to the ones before");
+        dv_unlink(TRIAL);
+        tr = 0;
+    }
+    if (!tr && vfs_stat(NETCONF, &st)) memset(&st, 0, sizeof st);
+    if (tr == on_trial && (uint64_t)st.ino == ino && (uint64_t)st.mtime == mt && nifs == netp_nifs) return;
+    if (tr && (on_trial != 1 || (uint64_t)st.ino != ino)) trial_end = now + 15000;
+    on_trial = tr;
+    ino = (uint64_t)st.ino; mt = (uint64_t)st.mtime;
+    nifs = netp_nifs;
+    fx_load(tr ? TRIAL : NETCONF);
+}
+
+/* every two seconds: has the computer another name now? (Settings, hostname) */
+static void name_look(uint64_t now)
+{
+    static uint64_t next, ino, mt;
+    static int first = 1;
+    struct vfs_stat st;
+    if (now < next) return;
+    next = now + 2000;
+    if (vfs_stat("/etc/hostname", &st)) memset(&st, 0, sizeof st);
+    if (!first && (uint64_t)st.ino == ino && (uint64_t)st.mtime == mt) return;
+    first = 0;
+    ino = (uint64_t)st.ino; mt = (uint64_t)st.mtime;
+    void *d = 0;
+    size_t n = 0;
+    char b[80];
+    if (vfs_read_all("/etc/hostname", &d, &n, 256)) { d = 0; n = 0; }
+    if (n > sizeof b - 1) n = sizeof b - 1;
+    if (d) memcpy(b, d, n);
+    b[n] = 0;
+    kmfree(d);
+    netp_dhcp_name(b);
+}
+
+/* An update put a newer dv-netd in place: end, and net.ko starts that one, which takes the leases over (the addresses stay). */
+static int newer_one(uint64_t now)
+{
+    static uint64_t next, ino, mt;
+    static int have, seen;
+    struct vfs_stat st;
+    if (now < next) return 0;
+    next = now + 2000;
+    if (vfs_stat("/usr/bin/dv-netd", &st) || !st.size) return 0;
+    if (!have) { have = 1; ino = (uint64_t)st.ino; mt = (uint64_t)st.mtime; }
+    seen = (uint64_t)st.ino != ino || (uint64_t)st.mtime != mt ? seen + 1 : 0;
+    return seen > 1;                                 /* twice: whoever writes it is done */
+}
+
 static void on_if(const struct nc_if *r)
 {
     if (r->idx >= NET_IF_MAX) return;
@@ -112,6 +260,12 @@ static void on_if(const struct nc_if *r)
         n->i.lease_s = r->lease_s; n->i.lease_left_s = r->lease_left_s;
         n->i.dhcp_state = r->dhcp_state;
         n->dhcp_server = r->server;
+    }
+    if (fx[r->idx].addr && !n->static_cfg) {         /* its address is fixed, DHCP stays out of it */
+        if (r->how == NCI_SYNC) memset(&pushed[r->idx], 0, sizeof pushed[0]);
+        is_fixed[r->idx] = 0;
+        fx_apply((int)r->idx);
+        return;
     }
     if (r->how == NCI_SYNC) {
         memset(&pushed[r->idx], 0, sizeof pushed[0]);
@@ -136,7 +290,7 @@ static void on_if(const struct nc_if *r)
 #define CONF "/etc/devios/clock.conf"
 #define TZ_DEFAULT "America/New_York"
 static char tzname[48] = "UTC", ntp_server[64] = "pool.ntp.org";
-static int tzset, hour12 = 1, rtc_local;
+static int tzset, hour12 = 1, rtc_local, ntp_on = 1, ntp_busy;
 static int64_t tz_resend;                      /* UTC seconds: the zone's next change (send again then) */
 
 /* the settings and the zone as offsets (the kernel evaluates no
@@ -165,11 +319,47 @@ static void clock_send(void)
     netsys_send(nc, NCC_CLOCK, &c, sizeof c, 0, 0);
 }
 
+/* "ntp=SERVER" and "ntpsync=0|1" (the clock set from the network, or not) are Settings' to write: it puts
+ * a new clock.conf in place, and this looks once a second whether the file is another one. */
+static uint64_t cc_ino, cc_mt;
+static int ntp_read(void)                      /* 1: they changed */
+{
+    struct vfs_stat st;
+    char sv[64];
+    void *d = 0;
+    size_t len = 0;
+    if (vfs_stat(CONF, &st) || ((uint64_t)st.ino == cc_ino && (uint64_t)st.mtime == cc_mt)) return 0;
+    cc_ino = (uint64_t)st.ino;
+    cc_mt = (uint64_t)st.mtime;
+    if (vfs_read_all(CONF, &d, &len, 4096)) return 0;
+    int was = ntp_on, diff = 0;
+    ntp_on = !(strstr(d, "ntpsync=0"));
+    for (char *l = d; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if (strncmp(l, "ntp=", 4)) continue;
+        size_t i = 0;
+        for (; l[4 + i] && l[4 + i] != '\n' && i < sizeof sv - 1; i++) sv[i] = l[4 + i];
+        sv[i] = 0;
+        if (i && strcmp(sv, ntp_server)) { strlcpy(ntp_server, sv, sizeof ntp_server); diff = 1; }
+    }
+    kmfree(d);
+    return diff || was != ntp_on;
+}
+static void ntp_look(uint64_t now)
+{
+    static uint64_t next;
+    if (now < next) return;
+    next = now + 1000;
+    if (!ntp_read()) return;
+    klog(KLOG_INFO, "ntp: %s", ntp_on ? "the clock is set from the network" : "the clock is not set from the network");
+    if (ntp_on && !ntp_busy && ntp_next) ntp_next = 1;
+}
+
 static void conf_save(void)
 {
-    char b[200];
-    int n = ksnprintf(b, sizeof b, "tz=%s\ntzset=%d\nhour12=%d\nrtc=%s\nntp=%s\n", tzname, tzset, hour12,
-                      rtc_local ? "local" : "utc", ntp_server);
+    char b[256];
+    ntp_read();                                /* what Settings wrote a moment ago stays */
+    int n = ksnprintf(b, sizeof b, "tz=%s\ntzset=%d\nhour12=%d\nrtc=%s\nntp=%s\nntpsync=%d\n", tzname, tzset, hour12,
+                      rtc_local ? "local" : "utc", ntp_server, ntp_on);
     vfs_mkdir_p("/etc/devios", 0755);
     int r = vfs_write_all(CONF, b, (size_t)n);
     if (r) klog(KLOG_WARN, "clock: could not save %s: %s", CONF, kstrerror(r));
@@ -195,6 +385,7 @@ static void conf_load(void)
             s = e + 1;
         }
         kmfree(d);
+        ntp_read();
         klog(KLOG_INFO, "clock: settings tz=%s tzset=%d hour12=%d rtc=%s ntp=%s", tzname, tzset, hour12,
              rtc_local ? "local" : "utc", ntp_server);
     }
@@ -236,60 +427,55 @@ static void on_clock(const char *t)
     conf_save();
 }
 
-/* --------------------------------------------------------------- Internet Time
- * A package of its own (user/net/dv_ntp.c): this daemon only runs it, once the
- * network is up and then hourly, and hands its answer to the kernel.  Without
- * the package no time server is ever asked. */
-#define NTP_PROG "/usr/bin/dv-ntp"
-static int ntp_installed(void)
+/* --------------------------------------------------------------------- SNTP */
+static int64_t ntp_us(const uint8_t *p)        /* NTP timestamp -> UNIX microseconds */
 {
-    int fd = dv_open(NTP_PROG, DV_O_CLOEXEC, 0);
-    if (fd >= 0) dv_close(fd);
-    return fd >= 0;
+    uint64_t s = get_be32(p), f = get_be32(p + 4);
+    return (int64_t)(s - 2208988800u) * 1000000 + (int64_t)((f * 1000000) >> 32);
 }
 
+/* clock.c's clock_ntp_sync, moved: query server (0: the configured one), hand the offset to the kernel */
 static int ntp_sync(const char *server, uint32_t timeout_ms, int64_t *offset_ms)
 {
-    char ms[12], b[160], *e;
-    int fds[2], n = 0, st = 0;
-    if (!ntp_installed()) return -ENOENT;
     if (!server || !*server) server = ntp_server;
-    ksnprintf(ms, sizeof ms, "%u", timeout_ms);
-    char *av[] = { (char *)"dv-ntp", (char *)"-q", (char *)server, ms, 0 };
-    int rc = dv_pipe2(fds, DV_O_CLOEXEC);
-    if (rc < 0) return rc;
-    long pid = dv_syscall(57 /* fork */, 0, 0, 0, 0, 0, 0);
-    if (!pid) {
-        dv_syscall(33 /* dup2 */, fds[1], 1, 0, 0, 0, 0);
-        dv_syscall(59 /* execve */, (long)NTP_PROG, (long)av, (long)dv_environ, 0, 0, 0);
-        dv_exit_group(127);
+    uint32_t addr[4];
+    uint64_t end = clock_ms() + timeout_ms;
+    int na = net_resolve(server, addr, 4, timeout_ms);
+    if (na < 0) return na;
+    net_sock s = net_socket(NET_UDP);
+    if (s < 0) return s;
+    int rc = -ETIMEDOUT;
+    for (int tries = 0; tries < 4 && clock_ms() < end; tries++) {
+        uint32_t a = addr[tries % na];
+        uint8_t q[48], r[64];
+        memset(q, 0, sizeof q);
+        q[0] = 0x23;                           /* LI 0, version 4, client */
+        int64_t t1 = netsys_real_us();
+        put_be32(q + 40, (uint32_t)(t1 / 1000000 + 2208988800u));
+        put_be32(q + 44, (uint32_t)(((uint64_t)(t1 % 1000000) << 32) / 1000000));
+        if (net_sendto(s, q, 48, a, 123) < 0) continue;
+        uint64_t left = end - clock_ms();
+        uint32_t ra;
+        uint16_t rp;
+        ssize_t n = net_recvfrom(s, r, sizeof r, 0, left > 2000 ? 2000 : (uint32_t)left, &ra, &rp);
+        int64_t t4 = netsys_real_us();
+        if (n == -EINTR) { rc = (int)n; break; }
+        if (n < 48 || ra != a || rp != 123) continue;
+        if ((r[0] & 7) != 4 || (r[0] >> 6) == 3 || !r[1] || r[1] > 15 || memcmp(r + 24, q + 40, 8)) continue;
+        int64_t t2 = ntp_us(r + 32), t3 = ntp_us(r + 40);
+        int64_t off = ((t2 - t1) + (t3 - t4)) / 2, delay = (t4 - t1) - (t3 - t2);
+        struct nc_ntp m;
+        memset(&m, 0, sizeof m);
+        m.offset_us = off; m.delay_us = delay; m.server_ip = a; m.stratum = r[1];
+        strlcpy(m.server, server, sizeof m.server);
+        netsys_send(nc, NCC_NTP, &m, sizeof m, 0, 0);   /* the kernel applies it, writes the RTC, logs it */
+        tz_resend = 1;                                   /* the main loop sends the zone's offsets again for the new time */
+        if (offset_ms) *offset_ms = off / 1000;
+        rc = 0;
+        break;
     }
-    dv_close(fds[1]);
-    if (pid < 0) { dv_close(fds[0]); return (int)pid; }
-    for (uint64_t end = clock_ms() + timeout_ms + 6000; n < (int)sizeof b - 1;) {
-        struct dv_pollfd p = { fds[0], DV_POLLIN, 0 };
-        if (clock_ms() >= end) { dv_kill((int)pid, 9); break; }
-        if (dv_poll(&p, 1, 500) <= 0) continue;
-        long k = dv_read(fds[0], b + n, sizeof b - 1 - (size_t)n);
-        if (k == -EINTR) continue;
-        if (k <= 0) break;
-        n += (int)k;
-    }
-    b[n] = 0;
-    dv_close(fds[0]);
-    while (dv_syscall(61 /* wait4 */, pid, (long)&st, 0, 0, 0, 0) == -EINTR) { }
-    if (st || !n) return st & 0x7f || !st || st >> 8 == 127 ? -EIO : -(st >> 8 & 255);
-    struct nc_ntp m;
-    memset(&m, 0, sizeof m);
-    m.offset_us = kstrtol(b, &e, 10);
-    m.delay_us = kstrtol(e, &e, 10);
-    m.server_ip = (uint32_t)kstrtoul(e, &e, 10);
-    m.stratum = (uint32_t)kstrtoul(e, &e, 10);
-    strlcpy(m.server, server, sizeof m.server);
-    netsys_send(nc, NCC_NTP, &m, sizeof m, 0, 0);   /* the kernel applies it, writes the RTC, logs it */
-    tz_resend = 1;                                   /* the main loop sends the zone's offsets again for the new time */
-    if (offset_ms) *offset_ms = m.offset_us / 1000;
-    return 0;
+    net_close(s);
+    return rc;
 }
 
 /* ------------------------------------------------------------ the workers */
@@ -297,7 +483,7 @@ static int ntp_sync(const char *server, uint32_t timeout_ms, int64_t *offset_ms)
 #define NJOB  32
 struct job { struct nc_req r; char text[1025]; };
 static struct job jobs[NJOB];
-static int jh, jt, ntp_busy, ntp_fails;
+static int jh, jt, ntp_fails;
 static volatile int jgen;
 static struct dv_mutex jmx;
 
@@ -459,6 +645,7 @@ int main(int argc, char **argv)
     uint32_t proto = NETCTL_PROTO;
     netsys_send(nc, NCC_HELLO, &proto, 4, 0, 0);
     conf_load();
+    name_look(clock_ms());                             /* before the first question to the router */
     for (int i = 0; i < NWORK; i++) dv_thread_spawn(worker, 0, 128 * 1024);
     dv_thread_spawn(wifi_startup, 0, 64 * 1024);
     uint8_t *buf = kmalloc(65536 + 16);
@@ -477,13 +664,17 @@ int main(int argc, char **argv)
             o += 8 + len;
         }
         uint64_t now = clock_ms();
+        fx_look(now);
+        name_look(now);
+        if (newer_one(now)) { klog(KLOG_INFO, "dv-netd: a newer version is here: it takes over"); return 0; }
+        ntp_look(now);
         if (tz_resend && clock_time() >= tz_resend) clock_send();   /* summer time began or ended */
         for (int i = 0; i < netp_nifs; i++) {
             netp_dhcp_tick(&netp_ifs[i], now);
+            fx_dns(i);
             push(&netp_ifs[i]);
         }
-        if (ntp_next && !ntp_busy && now >= ntp_next && !ntp_installed()) ntp_next = now + 5000;   /* installed later: noticed then */
-        else if (ntp_next && !ntp_busy && now >= ntp_next) {
+        if (ntp_on && ntp_next && !ntp_busy && now >= ntp_next) {
             struct nc_req r = { 0, NCR_NTP, 0, 8000 };
             ntp_busy = 1;
             ntp_next = (uint64_t)-1;

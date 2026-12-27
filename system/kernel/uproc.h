@@ -101,7 +101,7 @@ struct mm {
 
 /* physical page frames for programs (vm.c) */
 #define FR_USED   0x01
-#define FR_ANON   0x02                        /* a program page, owner (mmid, va) */
+#define FR_ANON   0x02
 #define FR_PT     0x04                        /* a page table */
 #define FR_BUSY   0x08                        /* swap I/O in progress */
 struct frame {
@@ -179,7 +179,6 @@ struct vm_use {                               /* pages */
     uint64_t rss, priv, cow, file, shm, device, swapped, ptpages;
     uint64_t pss_b;                           /* bytes */
 };
-void vm_mm_usage(struct mm *mm, struct vm_use *u);
 struct vm_frames {                            /* the program frame pool, in pages (arena_free, reserve: bytes) */
     uint64_t total, free, anon, ptables, other, arena_free, reserve;
     int pool_full;
@@ -193,10 +192,8 @@ struct vm_summary {                           /* bytes, for free and the reports
 };
 void vm_mem_summary(struct vm_summary *s);
 
-/* ------------------------------------------------------------- swap.c */
-void swap_init(void);
-int  swap_on(const char *path);               /* 0 or -errno */
-int  swap_off(const char *path);
+/* ------------------------------------------------------------- swap: the core's hooks (devhook.c) for swap.ko */
+int  swap_exhausted(void);                    /* no swap, or under 64 MiB of it free */
 void swap_totals(uint64_t *total_pages, uint64_t *free_pages);
 void swap_free_slot(uint64_t slot);
 void swap_dup_slot(uint64_t slot);            /* fork: one more page-table entry holds it */
@@ -204,9 +201,7 @@ int  swap_in(struct mm *mm, uint64_t va);     /* CPU 0 task: 0, -EAGAIN (retry),
 int  swap_reclaim(int want);                  /* CPU 0 task: pages freed */
 void swap_kick(void);                         /* any CPU: memory is short */
 void swap_wait_io(void);                      /* CPU 0 task: wait for a page under I/O */
-int  swap_create_file(const char *path, uint64_t bytes);   /* the installer */
-void swap_mem_report(uint64_t *prog_bytes, uint64_t *swap_total, uint64_t *swap_free);
-void oom_kill(void);                          /* CPU 0 task: end the biggest program (linux.c) */
+void oom_kill(void);                          /* CPU 0 task: end the biggest program */
 
 /* ------------------------------------------------------------- threads */
 struct proc;
@@ -301,7 +296,6 @@ int  run_user(struct percpu *pc, struct uthread *t);   /* -> the trap vector */
 void fpu_save_here(struct uthread *t);        /* before t leaves this CPU */
 void fpu_init_thread(struct uthread *t);      /* the initial state (CPU 0, or a thread live nowhere) */
 void fpu_sanitize(uint8_t *area);             /* make a state from a program safe to load */
-void fpu_flush_cpu0(void);                    /* CPU 0: save the live program state (before legacy ring 3) */
 void fpu_copy(struct uthread *dst, struct uthread *src);
 uint32_t fpu_area_size(void);
 void sched_enqueue(struct uthread *t);        /* onto the APs' run queue */
@@ -353,12 +347,9 @@ int  proc_ux_signal(struct proc *p, uint32_t blocked);
 /* execve's point of no return: argv, environ, name, cmdline, exe; close-on-
  * exec fds closed; caught signals back to the default */
 void proc_exec_reset(struct proc *p, const char *path, char *const argv[], char *const envp[]);
-/* what a path is: 0 a native /bin program, 1 a "#!" script (interp, iarg),
- * 2 a flat ring-3 binary, 3 an ELF; or -errno.  full: the absolute path. */
+/* what a path is: 1 a "#!" script (interp, iarg), 3 an ELF; or -errno.
+ * full: the absolute path. */
 int  proc_exec_kind(const char *path, char *full, size_t cap, char *interp, size_t icap, char *iarg, size_t acap);
-/* run a native program or a flat binary in the current process (after
- * proc_exec_reset); never returns */
-void proc_run_image(struct proc *p, int kind, const char *full) __attribute__((noreturn));
 void proc_finish_status(struct proc *p, int wstatus) __attribute__((noreturn));
 int  proc_fd_poll(int fd);                    /* VFS_POLL* bits, -EBADF */
 int  proc_fd_getflags(int fd);

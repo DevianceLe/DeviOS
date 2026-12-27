@@ -50,7 +50,7 @@ int blk_booted_from_disk(void);                                /* the updater pa
 
 /* every update is a new build: debug_build_reload (debug.h: declared there already) */
 
-/* irq_request, irq_free, irq_kind, irq_count (irq.h: declared there already) */
+/* irq_request, irq_free (irq.h: declared there already) */
 
 /* mod_info.flags bit (module.h's flags; defined here so KABI_HASH stays):
  * the module may also link against every GLOBAL symbol of the core's own symbol table (ksyms), after
@@ -59,8 +59,6 @@ int blk_booted_from_disk(void);                                /* the updater pa
 #define MOD_F_CORESYMS 0x0002
 
 /* power management's core side (powerd.c): the daemon's events, the thermal failsafe */
-void powerd_post(const char *ev);
-int  powerd_daemon_up(void);
 int  thermal_sample(int mc);
 int  thermal_throttled(void);
 

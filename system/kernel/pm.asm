@@ -338,7 +338,7 @@ fault_common:
 ; ---------------------------------------------------------------------------
 ; IRQ stubs for the remapped PICs (vectors 0x20-0x2F, pic_init in kern.c).
 ; Interrupts only wake the CPU from `sti; hlt`; the PS/2 bytes are read by
-; ps2_poll, so a stub acknowledges the PIC(s) and returns.
+; ps2.ko's poller, so a stub acknowledges the PIC(s) and returns.
 ; preemption point: utrap_user (utrap acknowledges the PIC).
 ; ---------------------------------------------------------------------------
 global irq_master_stub

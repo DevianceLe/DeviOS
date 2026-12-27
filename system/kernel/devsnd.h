@@ -9,8 +9,8 @@
  * programs use (/dev/snd/controlC0, /dev/snd/pcmC0D0p: user/sound/alsa.c) and
  * /dev/snd/dvsnd for ring-3 programs (play, the terminal's bell).  When
  * dv-sound is not running there is silence, nothing waits for it, and the
- * kernel starts it again.  (No capture: hda.c has never driven an input
- * stream; the device would get HWIO_CAPTURE when it does.)
+ * kernel starts it again.  (Recording is not
+ * here: the module snd-hda has its own device for it, sndcap.h.)
  *
  * 1. /dev/snd/dvhw (the kernel, sound.c)
  *    Anyone: HWIO_INFO, HWIO_SET (volume, mute, events, startup: the kernel
@@ -19,7 +19,6 @@
  *    the DMA ring itself (HDA_RING_BYTES, read/write; write back each line
  *    you wrote with clflush: the controller may not snoop).  Absolute frame
  *    a is ring slot (a + ring_off) % ring_frames; HWIO_POS says which frame
- *    the DMA engine is at.  The kernel zeroes every frame the DMA has passed,
  *    so whatever the mixer did not write in time plays as silence, never as
  *    an echo of the last lap: keep the mix some way ahead (dv-sound: 200 ms)
  *    and rewrite from ~3 ms past the position when something changes.
@@ -76,7 +75,7 @@ struct sndhw_info {
     char status[160];       /* sound_status(): "HDA 8086:2668 codec 1af4:0022, 48000 Hz, speaker" */
 };
 struct sndhw_pos {
-    uint64_t pos;           /* the absolute frame the DMA engine is at */
+    uint64_t pos;
     uint64_t ns;            /* when (the monotonic clock, CLOCK_MONOTONIC's ns) */
     uint32_t ring_off, gen; /* gen: +1 at every attach and detach */
     int32_t attached, pad;

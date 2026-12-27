@@ -135,7 +135,7 @@ They are plain text in `/etc/devios`, one `name=value` on each line. A file appe
 | `ui.conf` | `theme` (`dusk` is dark, `lilac` is light), `accent`, `wallpaper`, `animations` |
 | `desktop.conf` | `stats`: the text at the top right |
 | `sensors.conf` | `show`: temperature and fans |
-| `clock.conf` | `tz`, `tzset`, `hour12`, `rtc`, `ntp` |
+| `clock.conf` | `tz`, `tzset`, `hour12`, `rtc`, `ntp`, `ntpsync` (Internet Time) |
 | `input.conf` | `repeat_delay`, `repeat_rate` |
 
 ## UI toolkit
@@ -184,7 +184,7 @@ All text uses one file, `/usr/share/fonts/devios-ui.dvf`. It holds pictures of t
 
 The letters come from Fira Sans and Noto Sans Mono. Characters that a face doesn't have appear as a box.
 
-**Format** (all numbers little-endian; the reader is [font_pack.c](../system/kernel/font_pack.c)):
+**Format** (all numbers little-endian; the reader is [font_pack.c](../system/lib/ui/font_pack.c)):
 
 | Part | Content |
 |---|---|
@@ -200,7 +200,7 @@ The kernel has one small face inside, for the rescue screen and for the time bef
 ## Icons
 
 The built-in icons are in `/usr/share/icons/devios-ui.dvi`. The reader is `gfx_icons_init` in
-[ui_gfx.c](../system/kernel/ui_gfx.c).
+[ui_gfx.c](../system/lib/ui/ui_gfx.c).
 
 | Part | Content |
 |---|---|

@@ -399,16 +399,16 @@ page: see [emulator.md](emulator.md#the-network-inside-the-page).
 | `ping HOST` | Tests a connection. `-c N` how many, `-i S` seconds between, `-W S` how long to wait | `ping -c 3 10.0.2.2` |
 | `host NAME` | Looks up a name | `host devios.web` |
 | `nslookup NAME` | The same, and names the server | `nslookup example.com` |
-| `internet-time install\|remove` | Adds or removes [Internet Time](#internet-time) | `internet-time install` |
-| `ntpdate [SERVER]` | Sets the clock from a time server. [Not installed at first](#internet-time) | `ntpdate` |
+| `internet-time install\|remove` | Switches [Internet Time](#internet-time) on or off | `internet-time install` |
+| `ntpdate [SERVER]` | Sets the clock from a time server, once | `ntpdate` |
 | `ss`, `netstat` | Lists connections. `-t` TCP, `-u` UDP, `-n` numbers, `-a` all | `ss -ta` |
 
 Inside the page only addresses that start with `10.` answer `ping`.
 
 ### Internet Time
 
-`ntpdate` says "not found" until you install Internet Time with `internet-time install`. The clock is then set within seconds, and again every
-hour. `internet-time remove` takes it away, and `internet-time` alone says whether it is installed. Without a SERVER it asks the one in the
+`internet-time install` switches Internet Time on: the clock is then set within seconds, and again every hour. `internet-time remove`
+switches it off, and `internet-time` alone says whether it is on. `ntpdate` asks once, either way. Without a SERVER it asks the one in the
 `ntp=` line of `/etc/devios/clock.conf`, which is `pool.ntp.org`. It has no page in `man`.
 
 ## Commands: apps

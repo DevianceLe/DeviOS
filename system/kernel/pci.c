@@ -1,19 +1,19 @@
 /* pci.c -- PCI enumeration, configuration space, BAR mapping
- * (pci.h), and the lspci command.
+ * (pci.h), and /proc/pci (lspci: user/sys/lspci.c).
  *
  * Config space: ports 0xCF8/0xCFC for offsets below 256, the ACPI MCFG's
  * ECAM window for the extended space (checked against 0xCF8 before use).
  * pci_scan walks bus 0 and every bus behind a PCI-to-PCI bridge, sizes the
  * BARs (decoding off while it does), and logs one line per function:
- *   "pci: 00:03.0 8086:100e Ethernet controller"
+ *   "pci: 00:03.0 8086:100e class 0200"         (lspci has the names)
  * It is idempotent: the first call scans, later calls return the count. */
 #include "pci.h"
 #include "usb.h"
 #include "klib.h"
 #include "debug.h"
 #include "clock.h"
-#include "proc.h"
 #include "io.h"
+#include "ptext.h"
 
 #define PCI_MAX 96
 static struct pci_dev devs[PCI_MAX];
@@ -170,84 +170,6 @@ uint32_t pci_ecam_read32(const struct pci_dev *d, uint16_t off)
     return p ? *(volatile uint32_t *)p : 0xFFFFFFFFu;
 }
 
-/* ----------------------------------------------------------------- names */
-static const struct { uint16_t cs; uint8_t pi; const char *name; } cnames[] = {
-    { 0x0000, 0xFF, "Non-VGA unclassified device" }, { 0x0001, 0xFF, "VGA compatible unclassified device" },
-    { 0x0100, 0xFF, "SCSI storage controller" }, { 0x0101, 0xFF, "IDE interface" },
-    { 0x0104, 0xFF, "RAID bus controller" }, { 0x0105, 0xFF, "ATA controller" },
-    { 0x0106, 0xFF, "SATA controller" }, { 0x0107, 0xFF, "Serial Attached SCSI controller" },
-    { 0x0108, 0xFF, "Non-Volatile memory controller" }, { 0x0180, 0xFF, "Mass storage controller" },
-    { 0x0200, 0xFF, "Ethernet controller" }, { 0x0280, 0xFF, "Network controller" },
-    { 0x0300, 0xFF, "VGA compatible controller" }, { 0x0302, 0xFF, "3D controller" },
-    { 0x0380, 0xFF, "Display controller" }, { 0x0401, 0xFF, "Multimedia audio controller" },
-    { 0x0403, 0xFF, "Audio device" }, { 0x0480, 0xFF, "Multimedia controller" },
-    { 0x0500, 0xFF, "RAM memory" }, { 0x0580, 0xFF, "Memory controller" },
-    { 0x0600, 0xFF, "Host bridge" }, { 0x0601, 0xFF, "ISA bridge" }, { 0x0604, 0xFF, "PCI bridge" },
-    { 0x0680, 0xFF, "Bridge" }, { 0x0700, 0xFF, "Serial controller" },
-    { 0x0780, 0xFF, "Communication controller" }, { 0x0805, 0xFF, "SD Host controller" },
-    { 0x0806, 0xFF, "IOMMU" }, { 0x0880, 0xFF, "System peripheral" }, { 0x0c00, 0xFF, "FireWire (IEEE 1394)" },
-    { 0x0c03, 0x00, "USB controller" }, { 0x0c03, 0xFF, "USB controller" }, { 0x0c05, 0xFF, "SMBus" },
-    { 0x0c80, 0xFF, "Serial bus controller" }, { 0x0d11, 0xFF, "Bluetooth" },
-    { 0x1080, 0xFF, "Encryption controller" }, { 0x1101, 0xFF, "Signal processing controller" },
-    { 0x1180, 0xFF, "Signal processing controller" }, { 0x1300, 0xFF, "Non-Essential Instrumentation" },
-};
-static const char *const classes[] = {
-    "Unclassified device", "Mass storage controller", "Network controller", "Display controller",
-    "Multimedia controller", "Memory controller", "Bridge", "Communication controller",
-    "Generic system peripheral", "Input device controller", "Docking station", "Processor",
-    "Serial bus controller", "Wireless controller", "Intelligent controller",
-    "Satellite communications controller", "Encryption controller", "Signal processing controller",
-};
-
-static const char *class_name(uint8_t c, uint8_t s)
-{
-    uint16_t cs = (uint16_t)(c << 8 | s);
-    for (size_t i = 0; i < KARRAY_SIZE(cnames); i++)
-        if (cnames[i].cs == cs) return cnames[i].name;
-    return c < KARRAY_SIZE(classes) ? classes[c] : "Unassigned class";
-}
-
-static const struct { uint16_t v; const char *name; } vnames[] = {
-    { 0x8086, "Intel Corporation" }, { 0x1022, "Advanced Micro Devices, Inc. [AMD]" },
-    { 0x1002, "Advanced Micro Devices, Inc. [AMD/ATI]" }, { 0x10ec, "Realtek Semiconductor Co., Ltd." },
-    { 0x1b36, "Red Hat, Inc." }, { 0x1af4, "Red Hat, Inc." }, { 0x1234, "QEMU" },
-    { 0x1033, "NEC Corporation" }, { 0x168c, "Qualcomm Atheros" }, { 0x10de, "NVIDIA Corporation" },
-    { 0x1912, "Renesas Technology Corp." }, { 0x1b21, "ASMedia Technology Inc." },
-};
-static const struct { uint16_t v, d; const char *name; } dnames[] = {
-    { 0x8086, 0x100e, "82540EM Gigabit Ethernet Controller" }, { 0x8086, 0x10d3, "82574L Gigabit Network Connection" },
-    { 0x8086, 0x1237, "440FX - 82441FX PMC [Natoma]" }, { 0x8086, 0x7000, "82371SB PIIX3 ISA [Natoma/Triton II]" },
-    { 0x8086, 0x7010, "82371SB PIIX3 IDE [Natoma/Triton II]" }, { 0x8086, 0x7113, "82371AB/EB/MB PIIX4 ACPI" },
-    { 0x8086, 0x29c0, "82G33/G31/P35/P31 Express DRAM Controller" }, { 0x8086, 0x2918, "82801IB (ICH9) LPC Interface Controller" },
-    { 0x8086, 0x2922, "82801IR/IO/IH (ICH9R/DO/DH) 6 port SATA Controller [AHCI mode]" },
-    { 0x8086, 0x2930, "82801I (ICH9 Family) SMBus Controller" }, { 0x8086, 0x2668, "82801FB/FBM/FR/FW/FRW (ICH6 Family) High Definition Audio Controller" },
-    { 0x8086, 0x293e, "82801I (ICH9 Family) HD Audio Controller" },
-    { 0x1234, 0x1111, "QEMU Standard VGA" }, { 0x1b36, 0x000d, "QEMU XHCI Host Controller" },
-    { 0x1b36, 0x000c, "QEMU PCIe Root port" }, { 0x1033, 0x0194, "uPD720200 USB 3.0 Host Controller" },
-    { 0x10ec, 0x8136, "RTL810xE PCI Express Fast Ethernet controller" },
-    { 0x1022, 0x15e0, "Raven USB 3.1" }, { 0x1022, 0x15e1, "Raven USB 3.1" },
-    { 0x1022, 0x7901, "FCH SATA Controller [AHCI mode]" }, { 0x1022, 0x15e3, "Family 17h (Models 10h-1fh) HD Audio Controller" },
-    { 0x1002, 0x15dd, "Raven Ridge [Radeon Vega Series / Radeon Vega Mobile Series]" },
-    { 0x168c, 0x0042, "QCA9377 802.11ac Wireless Network Adapter" },
-};
-
-static const char *vendor_name(uint16_t v)
-{
-    for (size_t i = 0; i < KARRAY_SIZE(vnames); i++) if (vnames[i].v == v) return vnames[i].name;
-    return 0;
-}
-static const char *device_name(uint16_t v, uint16_t d)
-{
-    for (size_t i = 0; i < KARRAY_SIZE(dnames); i++) if (dnames[i].v == v && dnames[i].d == d) return dnames[i].name;
-    return 0;
-}
-
-int pci_describe(const struct pci_dev *d, char *buf, size_t cap)
-{
-    return ksnprintf(buf, cap, "%02x:%02x.%u %04x:%04x %s", d->bus, d->dev, d->fn, d->vendor, d->device,
-                     class_name(d->class_code, d->subclass));
-}
-
 /* ------------------------------------------------------------------ scan */
 static void size_bars(struct pci_dev *p)
 {
@@ -317,9 +239,8 @@ static void scan_bus(uint8_t bus, int depth)
                 p->subsys_vendor = (uint16_t)ss; p->subsys_id = (uint16_t)(ss >> 16);
             }
             size_bars(p);
-            char line[96];
-            pci_describe(p, line, sizeof line);
-            klog(KLOG_INFO, "pci: %s", line);
+            klog(KLOG_INFO, "pci: %02x:%02x.%u %04x:%04x class %02x%02x", p->bus, p->dev, p->fn, p->vendor, p->device,
+                 p->class_code, p->subclass);
             if ((p->header_type & 0x7F) == 1 && depth < 16) {
                 uint8_t sec = (uint8_t)(rd32(bus, dv, fn, 0x18) >> 8);
                 if (sec > bus) scan_bus(sec, depth + 1);
@@ -327,6 +248,35 @@ static void scan_bus(uint8_t bus, int depth)
         }
     }
 }
+
+/* ------------------------------------------------------------------ /proc/pci (ptext.h) */
+/* one line a function: where, ids, class, subclass, interface, revision, header, IRQ line and pin, subsystem, then
+ * " BAR:address:size:FLAGS" a BAR (i: I/O, w: 64-bit) */
+static void pci_text(struct ptext *t)
+{
+    for (int i = 0; i < ndev; i++) {
+        const struct pci_dev *d = &devs[i];
+        ptext_printf(t, "%02x:%02x.%u %04x:%04x %02x %02x %02x %02x %02x %u %u %04x:%04x", d->bus, d->dev, d->fn, d->vendor,
+                     d->device, d->class_code, d->subclass, d->prog_if, d->revision, d->header_type, d->irq_line, d->irq_pin,
+                     d->subsys_vendor, d->subsys_id);
+        for (int b = 0; b < 6; b++)
+            if (d->bar_size[b])
+                ptext_printf(t, " %d:%llx:%llx:%s%s", b, (unsigned long long)d->bar[b], (unsigned long long)d->bar_size[b],
+                             d->bar_io[b] ? "i" : "", d->bar_64[b] ? "w" : "");
+        ptext_printf(t, "\n");
+    }
+}
+/* "INDEX OFFSET": a dword of the configuration space of line INDEX of the file (from 0), all of it hexadecimal */
+static int pci_cmd(struct ptext *t, char *line)
+{
+    char *w[2];
+    ptext_words(line, w, 2);
+    const struct pci_dev *d = pci_get((int)kstrtoul(w[0], 0, 16));
+    if (!d) return -ENODEV;
+    ptext_printf(t, "%x\n", pci_read32(d, (uint16_t)(kstrtoul(w[1], 0, 16) & 0xFFC)));
+    return 0;
+}
+static struct ptext_file pci_file = { .path = "/proc/pci", .text = pci_text, .cmd = pci_cmd };
 
 int pci_scan(void)
 {
@@ -336,6 +286,7 @@ int pci_scan(void)
     ecam_init();
     scan_bus(0, 0);
     klog(KLOG_INFO, "pci: %d functions, scan took %u us", ndev, (unsigned)(clock_us() - t0));
+    ptext_add(&pci_file, 0);
     return ndev;
 }
 
@@ -381,142 +332,3 @@ int pci_find_cap(const struct pci_dev *d, uint8_t id)
     return 0;
 }
 
-int pci_find_ext_cap(const struct pci_dev *d, uint16_t id)
-{
-    if (!ecam_at(d->bus, d->dev, d->fn, 0x100)) return 0;
-    int off = 0x100;
-    for (int n = 0; off >= 0x100 && n < 96; n++) {
-        uint32_t h = pci_read32(d, (uint16_t)off);
-        if (h == 0 || h == 0xFFFFFFFFu) return 0;
-        if ((h & 0xFFFF) == id) return off;
-        off = (int)(h >> 20) & 0xFFC;
-    }
-    return 0;
-}
-
-/* ------------------------------------------------------------------ lspci */
-static const char *cap_name(uint8_t id)
-{
-    switch (id) {
-    case 0x01: return "Power Management";
-    case 0x05: return "MSI";
-    case 0x09: return "Vendor Specific Information";
-    case 0x0d: return "Subsystem";
-    case 0x10: return "Express";
-    case 0x11: return "MSI-X";
-    case 0x12: return "SATA HBA";
-    case 0x13: return "PCI Advanced Features";
-    default: return "Capability";
-    }
-}
-
-static void fmt_size(char *b, size_t cap, uint64_t s)
-{
-    if (s >= (1ull << 30) && !(s & ((1ull << 30) - 1))) ksnprintf(b, cap, "%lluG", (unsigned long long)(s >> 30));
-    else if (s >= (1u << 20) && !(s & ((1u << 20) - 1))) ksnprintf(b, cap, "%lluM", (unsigned long long)(s >> 20));
-    else if (s >= 1024 && !(s & 1023)) ksnprintf(b, cap, "%lluK", (unsigned long long)(s >> 10));
-    else ksnprintf(b, cap, "%llu", (unsigned long long)s);
-}
-
-void pci_lspci(int flags, void (*out)(const char *line, void *ctx), void *ctx)
-{
-    char l[192], sz[16];
-    pci_scan();
-    for (int i = 0; i < ndev; i++) {
-        const struct pci_dev *d = &devs[i];
-        int n = ksnprintf(l, sizeof l, "%02x:%02x.%u ", d->bus, d->dev, d->fn);
-        if (flags & LSPCI_NUMERIC && !(flags & LSPCI_NAMES)) {
-            n += ksnprintf(l + n, sizeof l - n, "%02x%02x: %04x:%04x", d->class_code, d->subclass, d->vendor, d->device);
-        } else {
-            const char *vn = vendor_name(d->vendor), *dn = device_name(d->vendor, d->device);
-            n += ksnprintf(l + n, sizeof l - n, "%s", class_name(d->class_code, d->subclass));
-            if (flags & LSPCI_NUMERIC) n += ksnprintf(l + n, sizeof l - n, " [%02x%02x]", d->class_code, d->subclass);
-            if (vn) n += ksnprintf(l + n, sizeof l - n, ": %s ", vn);
-            else n += ksnprintf(l + n, sizeof l - n, ": Vendor %04x ", d->vendor);
-            if (dn) n += ksnprintf(l + n, sizeof l - n, "%s", dn);
-            else n += ksnprintf(l + n, sizeof l - n, "Device %04x", d->device);
-            n += ksnprintf(l + n, sizeof l - n, " [%04x:%04x]", d->vendor, d->device);
-        }
-        if (d->revision) n += ksnprintf(l + n, sizeof l - n, " (rev %02x)", d->revision);
-        if (d->prog_if && (flags & LSPCI_NUMERIC)) ksnprintf(l + n, sizeof l - n, " (prog-if %02x)", d->prog_if);
-        out(l, ctx);
-        if (!(flags & LSPCI_VERBOSE)) continue;
-        if (d->subsys_vendor) {
-            ksnprintf(l, sizeof l, "\tSubsystem: %04x:%04x", d->subsys_vendor, d->subsys_id);
-            out(l, ctx);
-        }
-        uint16_t cmd = pci_read16(d, 0x04);
-        n = ksnprintf(l, sizeof l, "\tFlags: %s", cmd & PCI_EN_MASTER ? "bus master" : "no bus master");
-        if (d->irq_pin) ksnprintf(l + n, sizeof l - n, ", IRQ %u", d->irq_line);
-        out(l, ctx);
-        for (int b = 0; b < 6; b++) {
-            if (!d->bar_size[b]) continue;
-            fmt_size(sz, sizeof sz, d->bar_size[b]);
-            if (d->bar_io[b])
-                ksnprintf(l, sizeof l, "\tRegion %d: I/O ports at %04llx [size=%s]", b, (unsigned long long)d->bar[b], sz);
-            else
-                ksnprintf(l, sizeof l, "\tRegion %d: Memory at %08llx (%s-bit, %sprefetchable) [size=%s]", b,
-                          (unsigned long long)d->bar[b], d->bar_64[b] ? "64" : "32",
-                          pci_read32(d, (uint16_t)(0x10 + 4 * b)) & 8 ? "" : "non-", sz);
-            out(l, ctx);
-        }
-        if ((d->header_type & 0x7F) == 1) {
-            uint32_t r = pci_read32(d, 0x18);
-            ksnprintf(l, sizeof l, "\tBus: primary=%02x, secondary=%02x, subordinate=%02x",
-                      r & 0xFF, (r >> 8) & 0xFF, (r >> 16) & 0xFF);
-            out(l, ctx);
-        }
-        if (pci_read16(d, 0x06) & 0x10) {
-            int off = pci_read8(d, 0x34) & 0xFC;
-            for (int k = 0; off >= 0x40 && k < 48; k++) {
-                uint8_t id = pci_read8(d, (uint16_t)off);
-                ksnprintf(l, sizeof l, "\tCapabilities: [%02x] %s (%02x)", off, cap_name(id), id);
-                out(l, ctx);
-                off = pci_read8(d, (uint16_t)(off + 1)) & 0xFC;
-            }
-        }
-        if (ecam_at(d->bus, d->dev, d->fn, 0x100)) {
-            int off = 0x100;
-            for (int k = 0; off >= 0x100 && k < 96; k++) {
-                uint32_t h = pci_read32(d, (uint16_t)off);
-                if (h == 0 || h == 0xFFFFFFFFu) break;
-                ksnprintf(l, sizeof l, "\tCapabilities: [%03x v%u] Extended capability %04x", off,
-                          (h >> 16) & 0xF, h & 0xFFFF);
-                out(l, ctx);
-                off = (int)(h >> 20) & 0xFFC;
-            }
-        }
-    }
-}
-
-static void lspci_out(const char *line, void *ctx)
-{
-    (void)ctx;
-    p_printf("%s\n", line);
-}
-
-static int lspci_main(int argc, char **argv)
-{
-    int flags = LSPCI_NAMES;
-    for (int i = 1; i < argc; i++) {
-        const char *a = argv[i];
-        if (a[0] != '-') { p_dprintf(2, "lspci: unexpected argument %s\n", a); return 2; }
-        if (!strcmp(a, "-nn")) { flags |= LSPCI_NUMERIC | LSPCI_NAMES; continue; }
-        for (int k = 1; a[k]; k++) {
-            if (a[k] == 'n') flags = (flags | LSPCI_NUMERIC) & ~LSPCI_NAMES;
-            else if (a[k] == 'v') flags |= LSPCI_VERBOSE;
-            else { p_dprintf(2, "lspci: invalid option -- '%c'\n", a[k]); return 2; }
-        }
-    }
-    pci_lspci(flags, lspci_out, 0);
-    return 0;
-}
-
-const struct proc_prog pci_lspci_prog = {
-    "lspci", lspci_main, "list PCI devices",
-    "Usage: lspci [-n|-nn] [-v]\n"
-    "List all PCI devices.\n"
-    "  -n   show numeric class and vendor/device codes\n"
-    "  -nn  show both names and numbers\n"
-    "  -v   verbose: subsystem, IRQ, BARs and capabilities\n",
-};

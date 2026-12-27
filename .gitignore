@@ -8,5 +8,5 @@ system/kernel/*.elf
 system/kernel/kernel.bin
 system/kernel/mod/
 system/kernel/kabi.h
-system/kernel/ksyms_data.c
+system/kernel/ksyms.bin
 system/kernel/panic_art.c

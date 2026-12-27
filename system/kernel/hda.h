@@ -1,5 +1,6 @@
-/* Not a contract: other packages use sound.h and devsnd.h. The output is one DMA ring of HDA_RING_FRAMES
- * stereo 16-bit frames at 48 kHz that the controller plays in a loop. The core owns the ring's memory
+/* the driver reaches it through the core's hooks, devhook.c) and the self-tests in hda_test.c. Not a
+ * contract: other packages use sound.h and devsnd.h. The output is one DMA ring of HDA_RING_FRAMES stereo
+ * 16-bit frames at 48 kHz that the controller plays in a loop. sound.ko owns the ring's memory
  * (sound_dma_ring: it is mapped into dv-sound, so it must outlive any driver instance); hda.c owns the
  * hardware; dv-sound decides what goes in. */
 #ifndef HDA_H
@@ -14,13 +15,10 @@
 #define HDA_RING_FRAMES   (HDA_BDL_ENTRIES * HDA_ENTRY_FRAMES)
 #define HDA_RING_BYTES    (HDA_RING_FRAMES * 4)
 
-/* ---- the driver interface (round 5: drivers are modules) ----
- * A sound driver (the module snd-hda, hda.c) plays sound_dma_ring() and
- * attaches its running stream.  On a reload with state the driver detaches
- * and the next instance attaches the same stream still playing (resumed =
- * 1): what dv-sound wrote ahead covers the gap.  A cold attach (resumed = 0)
- * is a new stream: the absolute frame count carries on where it stopped.
- * Every op is called through the driver module's guard (module.h). */
+/* On a reload with state the driver detaches and the next instance attaches the same stream still playing
+ * (resumed = 1): what dv-sound wrote ahead covers the gap. A cold attach (resumed = 0) is a new stream: the
+ * absolute frame count carries on where it stopped. Every op is called through the driver module's guard
+ * (module.h). */
 struct module;
 struct sound_drv {
     const char *name;                  /* "snd-hda" */
@@ -38,10 +36,16 @@ int16_t *sound_dma_ring(void);
 /* 0, -EBUSY (another driver is attached) or -EINVAL */
 int  sound_attach(const struct sound_drv *d, struct module *owner, int resumed);
 void sound_detach(const struct sound_drv *d);
-/* Write [p, p+n) of a ring back to RAM (the controller may not snoop). */
-void sound_flush(const void *p, size_t n);
+/* Write [p, p+n) of a ring back to RAM (the controller may not snoop the CPU's caches): clflush each line, then a fence. */
+static inline void sound_flush(const void *p, size_t n)
+{
+    uintptr_t a = (uintptr_t)p & ~(uintptr_t)63, e = (uintptr_t)p + n;
+    for (; a < e; a += 64)
+        __asm__ volatile("clflush (%0)" : : "r"(a) : "memory");
+    __asm__ volatile("mfence" : : : "memory");
+}
 
-/* ---- sound.c, for the self-tests ---- */
+/* ---- sound.ko, for the self-tests ---- */
 uint64_t sound_frames_played(void);    /* absolute frames the DMA has read since the first attach */
 int      sound_attached(void);
 int      sound_mixer_pid(void);        /* dv-sound's pid while it holds the ring, else 0 */

@@ -1,9 +1,10 @@
 /* panic.c -- what the kernel does when it cannot go on: panic(), failed asserts, unhandled ring-0 CPU
  * exceptions and the watchdog's NMI all end here (debug.h, "WHAT A PANIC DOES"). Order: interrupts off;
- * claim the panic (one CPU only; a second fault on the panicking CPU skips straight on to the reboot); stop
- * the other CPUs; the report into the log, from "kernel: PANIC: <what happened>" to "kernel: PANIC: end of
- * report"; net_panic_flush() sends the log to the PC; a countdown on the screen; power_reboot(). Nothing
- * here uses the heap, kloop, the window manager or a lock another CPU could hold. */
+ * claim the panic (one CPU only); stop the other CPUs; the report into the log, from "kernel: PANIC: <what
+ * happened>" to "kernel: PANIC: end of report"; the saved crash report (crashrec.c); the panic screen, which
+ * the add-on panic.ko draws straight into the framebuffer (panicops.h; net_panic_flush() sends the log to
+ * the PC; a countdown on the screen; power_reboot(). Every step runs once: a fault in one goes on with the
+ * next. Nothing here uses the heap, kloop, the window manager or a lock another CPU could hold. */
 #include "debug.h"
 #include "debug_int.h"
 #include "trywd.h"
@@ -13,16 +14,11 @@
 #include "io.h"
 #include "smp.h"
 #include "net.h"
-#include "vga.h"
-#include "panic_font.h"
-#include "bootinfo.h"
+#include "panicops.h"     /* the screen is the add-on panic.ko */
+#include "module.h"
+#include "modlive.h"      /* mod_addr_format, mod_has_code */
 #include "fanguard.h"
 #include "crashrec.h"     /* the report survives the restart */
-
-/* panic_font_body, panic_font_bold, panic_font_head: panic_font.h */
-extern const uint16_t panic_art_w, panic_art_h;
-extern const uint32_t panic_art_runs, panic_art_bytes;
-extern const uint8_t panic_art_rle[];
 
 /* ========================================================= the vectors */
 static const char *const vec_name[32] = {
@@ -146,9 +142,25 @@ static int stack_of(uint64_t a, uint64_t *lo, uint64_t *hi)
     return task_stack_range(a, lo, hi);
 }
 
+/* the kernel's own code (its constants too: harmless), or an add-on's.  By address, not by
+ * the symbol table: that may be missing  */
+extern const char __core_ro_end[];
 static int in_text(uint64_t a)
 {
-    return ksym_lookup(a, 0) != 0;
+    return (a >= (uint64_t)(uintptr_t)__kernel_start && a < (uint64_t)(uintptr_t)__core_ro_end) || mod_has_code(a);
+}
+
+/* an address as a name, an add-on's code too ("e1000:e_rx+0x12").  The digits only
+ * once naming one has faulted on this CPU (a broken module list): debug_fault_panic names
+ * the fault before panic_core counts it */
+static void name_of(uint64_t a, char *buf, size_t cap)
+{
+    static volatile uint8_t busy[SMP_MAX_CPUS];
+    volatile uint8_t *b = &busy[smp_cpu_index()];
+    if (*b) { ksnprintf(buf, cap, "0x%016llx", (unsigned long long)a); return; }
+    *b = 1;
+    mod_addr_format(a, buf, (int)cap);
+    *b = 0;
 }
 
 int debug_backtrace(uint64_t rbp, uint64_t *pcs, int max)
@@ -176,7 +188,7 @@ void debug_dump_stack(int level)
     klog(level, "backtrace:");
     for (int i = 0; i < n; i++) {
         char s[128];
-        ksym_format(pcs[i], s, sizeof s);
+        name_of(pcs[i], s, sizeof s);
         klog(level, "  #%d %s", i, s);
     }
 }
@@ -189,7 +201,7 @@ void debug_warn(const char *file, int line, const char *msg)
 
 /* ================================================================ state */
 static volatile int p_depth;
-static volatile int p_stage;            /* 0 report, 1 screen, 2 flush, 3 countdown */
+static volatile int p_stage;            /* the last step begun (go_on) */
 static struct dbg_regs p_regs;
 static int p_have_regs, p_vec, p_cpu, p_tid;
 static char p_what[256];
@@ -218,9 +230,12 @@ static void spin_ms(uint32_t ms)
 
 /* trywd.c restarts through it too */
 __attribute__((noreturn)) void panic_hard_reboot(void);
+void acpi_reset(void);
 void panic_hard_reboot(void)
 {
     trywd_off(0);                              /* no NMI timer into the firmware */
+    acpi_reset();                              /* devhook.c */
+    for (int i = 0; i < 100000; i++) inb(0x80);
     outb(0x64, 0xFE);
     for (int i = 0; i < 100000; i++) inb(0x80);
     outb(0xCF9, 0x02);
@@ -298,7 +313,7 @@ static void report(void)
         klog(KLOG_EMERG, "panic: backtrace:");
         for (int i = 0; i < p_npcs; i++) {
             char s[128];
-            ksym_format(p_pcs[i], s, sizeof s);
+            name_of(p_pcs[i], s, sizeof s);
             klog(KLOG_EMERG, "panic:   #%-2d %016llx %s", i, (unsigned long long)p_pcs[i], s);
         }
     } else {
@@ -314,314 +329,116 @@ static void report(void)
 }
 
 /* ============================================================ the screen */
-#define COL_RIGHT 0x14081Fu
-#define COL_TEXT  0xF2ECFFu
-#define COL_HEAD  0xFF5C8Au
-#define COL_DIM   0xB8AECBu
+static const struct panic_ops *ops;     /* panic.ko's, 0 without it */
+static struct module *ops_mod;
 
-static uint32_t *fb;
-static int W, H, S;            /* size, stride in pixels */
-static int rx, rw;             /* the right panel's text area */
-static int cw = 10, lh = 22;   /* body font cell */
-
-static void fb_setup(void)
+static void ops_gone(struct module *m, int handover)
 {
-    fb = vga_fb();
-    W = vga_w;
-    H = vga_h;
-    S = W;
-    const volatile struct bootinfo *bi = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
-    if (bi->magic == BOOTINFO_MAGIC && (bi->flags & BI_VBE) && bi->pitch >= W * 4) S = bi->pitch / 4;
-    if (W < 320 || H < 200 || W > 8192 || H > 8192) fb = 0;
+    (void)handover;
+    if (m == ops_mod) { ops = 0; ops_mod = 0; }
 }
 
-static void fill(int x, int y, int w, int h, uint32_t c)
+int panic_ops_register(struct module *self, const struct panic_ops *o)
 {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > W) w = W - x;
-    if (y + h > H) h = H - y;
-    for (int j = 0; j < h; j++) {
-        uint32_t *p = fb + (size_t)(y + j) * (size_t)S + x;
-        for (int i = 0; i < w; i++) p[i] = c;
-    }
+    static int hooked;
+    if (!self || o->size != sizeof *o) return -EINVAL;
+    if (!hooked) hooked = mod_on_gone(ops_gone) == 0;
+    if (!hooked) return -ENOSPC;
+    ops_mod = self;
+    ops = o;
+    return 0;
 }
 
-static uint32_t mix(uint32_t bg, uint32_t fg, int a, int amax)
+void crashrec_init(void)
 {
-    uint32_t r = 0;
-    for (int sh = 0; sh <= 16; sh += 8) {
-        int b = (int)(bg >> sh & 255), f = (int)(fg >> sh & 255);
-        r |= (uint32_t)(b + (f - b) * a / amax) << sh;
-    }
-    return r;
+    if (ops) mod_call(ops_mod, (const void *)(uintptr_t)ops->boot, 0, 0, 0, 0);
+    else klog(KLOG_WARN, "crashrec: panic.ko is not loaded: no look for the last boot's report, this boot's goes to RAM only");
 }
 
-/* one string at (x, top of line y), clipped to [x, xmax); returns the pen */
-static int text(const struct pfont *f, int x, int y, int xmax, const char *s, uint32_t fg, uint32_t bg)
+static const char *wait_text(char *b, size_t cap, int secs, int hold)
 {
-    uint32_t pal[16];
-    for (int i = 0; i < 16; i++) pal[i] = mix(bg, fg, i, 15);
-    for (; *s; s++) {
-        unsigned c = (unsigned char)*s;
-        if (c < f->first || c >= (unsigned)f->first + f->count) c = '?';
-        if (c < f->first || c >= (unsigned)f->first + f->count) continue;
-        const struct pfont_glyph *g = &f->g[c - f->first];
-        if (x + g->adv > xmax) break;
-        const uint8_t *a = f->a + g->off;
-        for (int j = 0; j < g->h; j++) {
-            int py = y + g->by + j;
-            if (py < 0 || py >= H) continue;
-            uint32_t *row = fb + (size_t)py * (size_t)S;
-            for (int i = 0; i < g->w; i++) {
-                int k = j * g->w + i;
-                int v = (a[k >> 1] >> ((k & 1) * 4)) & 15;
-                int px = x + g->bx + i;
-                if (v && px >= 0 && px < W) row[px] = pal[v];
-            }
-        }
-        x += g->adv;
-    }
-    return x;
+    if (hold) return "Stopped (panic=hold).";
+    ksnprintf(b, cap, "Restarting in %d s.", secs);
+    return b;
 }
 
-/* word-wrapped body text at y; returns the y after it; at most maxl lines */
-static int para(const struct pfont *f, int x, int y, int w, const char *s, uint32_t fg, int maxl, int ybot)
+/* the plain screen: 1 shown */
+static int plain_screen(void)
 {
-    int cols = w / cw;
-    char line[256];
-    int lines = 0;
-    while (*s && lines < maxl && y + lh <= ybot) {
-        int n = (int)strlen(s);
-        if (n > cols) {
-            n = cols;
-            int k = n;
-            while (k > cols / 2 && s[k] != ' ' && s[k - 1] != '/' && s[k - 1] != ',') k--;
-            if (k > cols / 2) n = k;
-        }
-        if (n > (int)sizeof line - 1) n = (int)sizeof line - 1;
-        memcpy(line, s, (size_t)n);
-        line[n] = 0;
-        text(f, x, y, x + w, line, fg, COL_RIGHT);
-        s += n;
-        while (*s == ' ') s++;
-        y += lh;
-        lines++;
+    char b[200], s[128];
+    if (!textscr_begin()) return 0;
+    textscr("DeviOS stopped", TEXTSCR_HEAD);
+    textscr(p_what, TEXTSCR_TEXT);
+    if (p_have_regs) { ksnprintf(b, sizeof b, "at %s", p_sym); textscr(b, TEXTSCR_TEXT); }
+    if (p_vec == 14) { ksnprintf(b, sizeof b, "address 0x%016llx, %s", (unsigned long long)p_regs.cr2, p_cr2); textscr(b, TEXTSCR_TEXT); }
+    ksnprintf(b, sizeof b, "CPU %d of %d, task %s, build %s", p_cpu, smp_cpus(), p_task, debug_build_id());
+    textscr(b, TEXTSCR_TEXT);
+    if (p_npcs) textscr("Backtrace", TEXTSCR_HEAD);
+    for (int i = 0; i < p_npcs && i < 12; i++) {
+        name_of(p_pcs[i], s, sizeof s);
+        ksnprintf(b, sizeof b, "#%-2d %s", i, s);
+        textscr(b, TEXTSCR_TEXT);
     }
-    return y;
+    textscr("Last log lines", TEXTSCR_HEAD);
+    for (int i = 0; i < p_ntail; i++) textscr(p_tail[i], TEXTSCR_DIM);
+    return 1;
 }
 
-static const uint8_t *art_p, *art_end;
-static uint32_t art_left;
-static int art_col;
-
-static uint32_t art_leb(void)
+/* ================================================================ the steps
+ * Each runs once.  A fault in one comes back here through panic_core and goes
+ * on with the next, so a broken screen still ends in a restart, with the
+ * report in the log and saved. */
+static __attribute__((noreturn)) void go_on(void)
 {
-    uint32_t v = 0;
-    int sh = 0;
-    while (art_p < art_end && sh < 32) {
-        uint8_t b = *art_p++;
-        v |= (uint32_t)(b & 0x7F) << sh;
-        sh += 7;
-        if (!(b & 0x80)) break;
-    }
-    return v;
-}
-
-static void art_row(uint8_t *bits, int w)
-{
-    memset(bits, 0, (size_t)(w + 7) / 8);
-    for (int x = 0; x < w; ) {
-        int guard = 0;
-        while (!art_left) {
-            if (art_p >= art_end || ++guard > 64) { art_left = (uint32_t)(w - x); art_col = 0; break; }
-            art_left = art_leb();
-            art_col ^= 1;
-        }
-        int n = art_left < (uint32_t)(w - x) ? (int)art_left : w - x;
-        if (art_col)
-            for (int i = x; i < x + n; i++) bits[i >> 3] |= (uint8_t)(1 << (i & 7));
-        x += n;
-        art_left -= (uint32_t)n;
-    }
-}
-
-static void draw_art(int x0, int y0, int half)
-{
-    static uint8_t r0[(740 + 7) / 8 + 1], r1[(740 + 7) / 8 + 1];
-    int w = panic_art_w, h = panic_art_h;
-    if (w > 740 || h > 4096) return;
-    art_p = panic_art_rle;
-    art_end = panic_art_rle + panic_art_bytes;
-    art_left = 0;
-    art_col = 1;
-    static const uint32_t grey[5] = { 0xFFFFFF, 0xBFBFBF, 0x808080, 0x404040, 0x000000 };
-    for (int y = 0; y + (half ? 1 : 0) < h; y += half ? 2 : 1) {
-        art_row(r0, w);
-        if (half) art_row(r1, w);
-        int py = y0 + (half ? y / 2 : y);
-        if (py < 0 || py >= H) continue;
-        uint32_t *row = fb + (size_t)py * (size_t)S;
-        if (!half) {
-            for (int x = 0; x < w; x++)
-                if (r0[x >> 3] >> (x & 7) & 1) { int px = x0 + x; if (px >= 0 && px < W) row[px] = 0; }
-        } else {
-            for (int x = 0; x + 1 < w; x += 2) {
-                int n = (r0[x >> 3] >> (x & 7) & 1) + (r0[(x + 1) >> 3] >> ((x + 1) & 7) & 1) +
-                        (r1[x >> 3] >> (x & 7) & 1) + (r1[(x + 1) >> 3] >> ((x + 1) & 7) & 1);
-                int px = x0 + x / 2;
-                if (n && px >= 0 && px < W) row[px] = grey[n];
-            }
-        }
-    }
-}
-
-static int fact_y;
-
-static void fact(const char *label, const char *value, int ybot)
-{
-    if (!value || !*value || fact_y + lh > ybot) return;
-    int lw = 9 * cw;
-    text(&panic_font_bold, rx, fact_y, rx + lw, label, COL_HEAD, COL_RIGHT);
-    fact_y = para(&panic_font_body, rx + lw, fact_y, rw - lw, value, COL_TEXT, 3, ybot);
-}
-
-static int bottom_y;
-
-static void bottom_line(int secs, int hold)
-{
-    char b[160];
-    const char *where = debug_console_seen() ? "The log has been sent to the PC." : "The log is on the serial port.";
-    if (hold) ksnprintf(b, sizeof b, "Stopped (panic=hold). %s", where);
-    else ksnprintf(b, sizeof b, "Restarting in %d s. %s", secs, where);
-    fill(rx, bottom_y, rw, lh * 2, COL_RIGHT);
-    para(&panic_font_body, rx, bottom_y, rw, b, COL_TEXT, 2, H);
-}
-
-static const char *plain_sentence(void)
-{
-    if (p_vec == -2 || !strncmp(p_what, "watchdog:", 9))
-        return "The kernel stopped responding, so the watchdog stopped it.";
-    if (!strncmp(p_what, "assertion failed", 16))
-        return "A check inside the kernel failed, so it stopped itself.";
-    if (p_vec >= 0) {
-        if (p_vec == 8 && strstr(p_what, "overflow")) return "The kernel ran out of stack space.";
-        return vec_sentence(p_vec);
-    }
-    return "The kernel found a problem it cannot recover from and stopped itself.";
-}
-
-static void draw_screen(void)
-{
-    fb_setup();
-    if (!fb) return;
-    int big = H >= 1000;
-    int aw = big ? panic_art_w : panic_art_w / 2, ah = big ? panic_art_h : panic_art_h / 2;
-    int margin = big ? 40 : 15;
-    int lw = aw + 2 * margin;
-    if (W - lw < 360) lw = W > 720 ? W - 360 : W / 2;
-    fill(0, 0, lw, H, 0xFFFFFF);
-    fill(lw, 0, W - lw, H, COL_RIGHT);
-    draw_art((lw - aw) / 2, (H - ah) / 2, !big);
-
-    int pad = big ? 56 : 18;
-    rx = lw + pad;
-    rw = W - rx - pad;
-    cw = panic_font_body.g['0' - panic_font_body.first].adv;
-    lh = panic_font_body.line_h;
-    int y = big ? 72 : 20;
-    bottom_y = H - (big ? 60 : 16) - 2 * lh;
-    int ybot = bottom_y - lh / 2;
-
-    text(&panic_font_head, rx, y, rx + rw, "DeviOS stopped", COL_HEAD, COL_RIGHT);
-    y += panic_font_head.line_h + (big ? 12 : 4);
-    y = para(&panic_font_body, rx, y, rw, plain_sentence(), COL_TEXT, 3, ybot);
-    y += big ? lh : lh / 2;
-
-    char cpu[48], up[32], ex[64];
-    fact_y = y;
-    fact("What", p_what, ybot);
-    if (p_vec >= 0) {
-        ksnprintf(ex, sizeof ex, "%d %s, %s", p_vec, vec_short[p_vec], vec_name[p_vec]);
-        fact("Fault", ex, ybot);
-    }
-    if (p_have_regs) fact("Where", p_sym, ybot);
-    if (p_have_regs && p_vec == 14) {
-        char a[200];
-        ksnprintf(a, sizeof a, "0x%016llx, %s", (unsigned long long)p_regs.cr2, p_cr2);
-        fact("Address", a, ybot);
-    }
-    if (p_have_regs && p_vec >= 0 && has_errcode(p_vec)) fact("Error", p_err, ybot);
-    ksnprintf(cpu, sizeof cpu, "%d of %d", p_cpu, smp_cpus());
-    fact("CPU", cpu, ybot);
-    fact("Task", p_task, ybot);
-    ksnprintf(up, sizeof up, "%u.%03u s", (unsigned)(p_up_ms / 1000), (unsigned)(p_up_ms % 1000));
-    fact("Uptime", up, ybot);
-    if (debug_build_number() > 0) {
-        static char bn[64];
-        ksnprintf(bn, sizeof bn, "%d (%s)", debug_build_number(), debug_build_id());
-        fact("Build", bn, ybot);
-    } else fact("Build", debug_build_id(), ybot);
-    y = fact_y + (big ? lh : lh / 2);
-
-    if (p_npcs && y + 2 * lh <= ybot) {
-        text(&panic_font_bold, rx, y, rx + rw, "Backtrace", COL_HEAD, COL_RIGHT);
-        y += lh;
-        for (int i = 0; i < p_npcs && y + lh <= ybot; ) {
-            char s[128], l[160];
-            int same = 1;
-            while (i + same < p_npcs && p_pcs[i + same] == p_pcs[i]) same++;
-            ksym_format(p_pcs[i], s, sizeof s);
-            if (same > 1) ksnprintf(l, sizeof l, "#%-2d %s (%d times)", i, s, same);
-            else ksnprintf(l, sizeof l, "#%-2d %s", i, s);
-            text(&panic_font_body, rx, y, rx + rw, l, COL_TEXT, COL_RIGHT);
-            y += lh;
-            i += same;
-        }
-        y += big ? lh : lh / 2;
-    }
-    if (p_ntail && y + 2 * lh <= ybot) {
-        text(&panic_font_bold, rx, y, rx + rw, "Last log lines", COL_HEAD, COL_RIGHT);
-        y += lh;
-        int room = (ybot - y) / lh;
-        int first = p_ntail > room ? p_ntail - room : 0;
-        for (int i = first; i < p_ntail; i++) {
-            char l[160];
-            const char *s = p_tail[i];
-            size_t k = 0;
-            if (*s == '[') { l[k++] = *s++; while (*s == ' ') s++; }   /* "[    6.5]" -> "[6.5]" */
-            strlcpy(l + k, s, sizeof l - k);
-            text(&panic_font_body, rx, y, rx + rw, l, COL_DIM, COL_RIGHT);
-            y += lh;
-        }
-    }
-    bottom_line(panic_reboot_secs(), hold_mode());
-    __asm__ volatile ("lock; addl $0, (%%rsp)" ::: "memory");
-}
-
-/* ================================================================ finish */
-static __attribute__((noreturn)) void finish(void)
-{
+    static volatile int shown;                  /* 1 panic.ko's screen, 2 the plain one */
+    char b[80];
     int hold = hold_mode();
-    if (p_stage < 2) {
-        p_stage = 2;
-        net_panic_flush(3000);
+    if (p_stage < 1) { p_stage = 1; report(); }
+    if (p_stage < 2) { p_stage = 2; crashrec_panic_save(p_what); }     /* RAM and the installed drive, for the next boot */
+    if (p_stage < 3) {
+        p_stage = 3;
+        static struct panic_info pi;
+        pi.what = p_what;
+        pi.vec = p_vec;
+        pi.vshort = panic_vector_short(p_vec);
+        pi.vname = debug_vector_name(p_vec);
+        pi.sentence = vec_sentence(p_vec);
+        pi.have_regs = p_have_regs;
+        pi.where = p_sym;
+        pi.addr = p_cr2;
+        pi.err = p_err;
+        pi.cr2 = p_regs.cr2;
+        pi.up_ms = p_up_ms;
+        pi.cpu = p_cpu;
+        pi.ncpus = smp_cpus();
+        pi.task = p_task;
+        pi.pcs = p_pcs;
+        pi.npcs = p_npcs;
+        pi.tail = (const char (*)[160])p_tail;
+        pi.ntail = p_ntail;
+        pi.secs = panic_reboot_secs();
+        pi.hold = hold;
+        pi.name = name_of;
+        if (ops && ops->screen(&pi)) shown = 1;
     }
-    p_stage = 3;
-    if (fb) bottom_line(panic_reboot_secs(), hold);
-    if (hold) {
-        trywd_off(0);                           /* holding is not being stuck */
-        klog(KLOG_EMERG, "panic: panic=hold: not restarting");
-        net_panic_flush(1000);
-        park();
-    }
+    if (p_stage < 4) { p_stage = 4; if (!shown && plain_screen()) shown = 2; }
+    if (p_stage < 5) { p_stage = 5; net_panic_flush(3000); }
+    if (p_stage > 5) shown = 0;                 /* its last line broke: no more of it */
+    p_stage = 6;
     int left = panic_reboot_secs();
     if (p_up_ms && clock_tsc_hz()) {            /* the time since the panic (the report, the flush) counts */
         uint64_t used = (clock_ms() - p_up_ms) / 1000;
         left = used >= (uint64_t)left ? 0 : left - (int)used;
     }
-    for (int s = left; s > 0; s--) {
-        if (fb) bottom_line(s, 0);
+    for (int s = hold ? 1 : left; s > 0; s--) {
+        if (shown == 1) ops->bottom(s, hold);
+        else if (shown) textscr_last(wait_text(b, sizeof b, s, hold));
+        if (hold) {
+            trywd_off(0);                       /* holding is not being stuck */
+            klog(KLOG_EMERG, "panic: panic=hold: not restarting");
+            net_panic_flush(1000);
+            park();
+        }
         spin_ms(1000);
     }
     klog(KLOG_EMERG, "panic: restarting");
@@ -638,12 +455,11 @@ void panic_core(const char *what, struct dbg_regs *r, int vec, uint64_t bt_rbp)
     int prev = __sync_val_compare_and_swap(&debug_panic_cpu, -1, me);
     if (prev >= 0 && prev != me) park();          /* someone else is reporting */
     if (prev == me) {                             /* a fault inside the panic path */
-        if (++p_depth > 1) panic_hard_reboot();
+        if (++p_depth > 6) panic_hard_reboot();
         klog_panic_mode();
         klog(KLOG_EMERG, "panic: a second fault while panicking (%s); going straight on", what);
-        if (p_stage == 1) p_stage = 2;            /* the screen broke: skip it */
-        crashrec_panic_save(what);                /* if it is not saved yet (once only) */
-        finish();
+        if (!p_what[0]) strlcpy(p_what, what, sizeof p_what);
+        go_on();
     }
     klog_panic_mode();
     p_ntail = klog_tail(p_tail, 12);
@@ -661,18 +477,14 @@ void panic_core(const char *what, struct dbg_regs *r, int vec, uint64_t bt_rbp)
     if (r) {
         p_regs = *r;
         p_have_regs = 1;
-        ksym_format(r->rip, p_sym, sizeof p_sym);
+        name_of(r->rip, p_sym, sizeof p_sym);
         if (vec >= 0 && has_errcode(vec)) decode_err(vec, r->err, p_err, sizeof p_err);
         if (vec == 14) decode_addr(r->cr2, p_cr2, sizeof p_cr2);
         p_npcs = 0;
         if (vec >= 0 || vec == -3) p_pcs[p_npcs++] = r->rip;
         p_npcs += debug_backtrace(bt_rbp, p_pcs + p_npcs, 32 - p_npcs);
     }
-    report();
-    crashrec_panic_save(p_what);                  /* RAM and the installed drive, for the next boot */
-    p_stage = 1;
-    draw_screen();
-    finish();
+    go_on();
 }
 
 /* ============================================================ the entries */
@@ -745,7 +557,7 @@ void debug_fault_panic(struct dbg_regs *r)
 {
     char what[256], sym[128];
     int v = (int)r->vec;
-    ksym_format(r->rip, sym, sizeof sym);
+    name_of(r->rip, sym, sizeof sym);
     uint64_t g = debug_guard_page();
     int overflow = g && ((r->rsp >= g - 64 && r->rsp < g + 4096 + 256) ||
                          (v == 14 && r->cr2 >= g && r->cr2 < g + 4096));

@@ -1,7 +1,7 @@
 /* wl_dmabuf.c -- zwp_linux_dmabuf_v1 (version 4), part of wl_server.c (which includes it).
  *
  * OpenGL and Vulkan programs that draw with the Radeon hand their frames over as dma-bufs of /dev/dri
- * (kernel/gpu_drm.c).  One plane, linear, XRGB8888 or ARGB8888: such a buffer is mapped like a wl_shm
+ * (kernel/addons/gpu/gpu_drm.c).  One plane, linear, XRGB8888 or ARGB8888: such a buffer is mapped like a wl_shm
  * pool's memory and copied at the commit the same way.  Unlike wl_shm the picture may still be in the
  * making when the commit arrives: the dma-buf polls readable once the GPU is done with it, and until then
  * the client's requests wait (dmabuf_hold), not the desktop.

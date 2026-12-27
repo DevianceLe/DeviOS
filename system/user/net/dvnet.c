@@ -1,10 +1,15 @@
-/* dvnet.c -- the network commands as one ring-3 program, /usr/bin/dvnet: ip, ifconfig, ping, host, nslookup,
- * ss, netstat (ntpdate is dv_ntp.c's, a package of its own, which includes this file for its DNS). They were
- * kernel built-ins (kernel/net_cmd.c) with the same output; now they use what any Linux program has (dvnet.h
- * lists it): the interface ioctls, /proc/net, ICMP sockets, UDP sockets for DNS, plus the device-private
- * ioctls for DHCP, link speed and the driver. /usr/bin/<command> is a two-line "#!/usr/bin/dvnet" script
- * (user/net/cmd-stub), so dvnet runs the command its script is named after (or the one argv[0] names, or
- * `dvnet COMMAND ...`). */
+/* dvnet.c -- the network commands as one ring-3 program,
+ * /usr/bin/dvnet: ip, ifconfig, ping, host, nslookup, ntpdate, ss, netstat.
+ * They were kernel built-ins (kernel/net_cmd.c) with the same output; now
+ * they use what any Linux program has (dvnet.h lists it): the interface
+ * ioctls, /proc/net, ICMP sockets, UDP sockets for DNS and NTP,
+ * clock_settime, plus the device-private ioctls for DHCP, link speed and the
+ * driver.  /usr/bin/<command> is a two-line "#!/usr/bin/dvnet" script
+ * (user/net/cmd-stub), so dvnet runs the command its script is named after
+ * (or the one argv[0] names, or `dvnet COMMAND ...`).
+ *
+ * Built like the other ring-3 programs: kernel/klib.c and kernel/clock.c's
+ * ring-3 half with user/libdvsys (mk/bootcheck.mk, build.dv step net). */
 #include <stdint.h>
 #include <stddef.h>
 #include "klib.h"
@@ -18,6 +23,7 @@ uint64_t dvsys_real_ms(void);    /* libdvsys: the wall clock in ms */
 #define NR_sendto 44
 #define NR_recvfrom 45
 #define NR_rt_sigaction 13
+#define NR_clock_settime 227
 #define AF_INET 2
 #define SOCK_DGRAM 2
 #define SOCK_RAW 3
@@ -256,6 +262,11 @@ static int ifconfig_main(int argc, char **argv)
         if (argc > 4 && !strcmp(argv[3], "netmask") && parse_ip(argv[4], &mask)) { out("ifconfig: bad netmask\n"); return 1; }
         return if_static(argv[1], ip, mask) ? 1 : 0;
     }
+    char why[1024];
+    int wf = dv_open("/proc/netwhy", O_RDONLY, 0);          /* what an interface that does not work waits for */
+    long wn = wf >= 0 ? dv_read(wf, why, sizeof why - 1) : 0;
+    if (wf >= 0) dv_close(wf);
+    why[wn > 0 ? wn : 0] = 0;
     for (int i = 0; if_get(i, &f) == 0; i++) {
         if (argc == 2 && strcmp(argv[1], f.name) && strcmp(argv[1], "-a")) continue;
         int up = f.admin_up, run = up && f.link_up;
@@ -271,6 +282,11 @@ static int ifconfig_main(int argc, char **argv)
         out("        TX errors %lu  dropped 0 overruns 0  carrier 0  collisions 0\n", (unsigned long)f.tx_errors);
         if (f.link_up) out("        link %d Mb/s %s duplex, driver %s (%04x:%04x)\n", f.mbps, f.full_duplex ? "full" : "half",
                            f.driver, f.pci_vendor, f.pci_device);
+        size_t nl = strlen(f.name);
+        for (char *l = why; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+            char *e = strchr(l, '\n');
+            if (!strncmp(l, f.name, nl) && l[nl] == ':' && strncmp(l + nl, ": works", 7)) out("        NOT WORKING%.*s\n", (int)((e ? e : l + strlen(l)) - l - (long)nl), l + nl);
+        }
         out("\n");
     }
     return 0;
@@ -511,6 +527,72 @@ static int ping_main(int argc, char **argv)
     return got ? 0 : 1;
 }
 
+/* ------------------------------------------------------------- ntpdate */
+static void ntp_default(char *srv, int cap)
+{
+    strlcpy(srv, "pool.ntp.org", (size_t)cap);
+    int fd = dv_open("/etc/devios/clock.conf", O_RDONLY, 0);
+    char b[1024];
+    long n = fd >= 0 ? dv_read(fd, b, sizeof b - 1) : -1;
+    if (fd >= 0) dv_close(fd);
+    if (n <= 0) return;
+    b[n] = 0;
+    for (char *p = b; p && *p; ) {
+        if (!strncmp(p, "ntp=", 4) && p[4] && p[4] != '\n') {
+            int k = 0;
+            while (k < cap - 1 && p[4 + k] && p[4 + k] != '\n') { srv[k] = p[4 + k]; k++; }
+            srv[k] = 0;
+            return;
+        }
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+}
+static int ntpdate_main(int argc, char **argv)
+{
+    char server[64];
+    ntp_default(server, sizeof server);
+    for (int i = 1; i < argc; i++) if (argv[i][0] != '-') strlcpy(server, argv[i], sizeof server);
+    struct clock_tm tm;
+    char when[32];
+    uint32_t ip = 0;
+    int rc = -ETIMEDOUT;
+    int64_t off = 0;
+    if (parse_ip(server, &ip)) {
+        int n = dns_query(server, dns_server(), 12);
+        ip = 0;
+        for (int i = 0; i < n && !ip; i++) if (rrs[i].type == 1) ip = rrs[i].a;
+    }
+    int fd = ip ? dv_socket(AF_INET, SOCK_DGRAM, 0) : -1;
+    for (int tries = 0; fd >= 0 && tries < 3 && rc; tries++) {
+        uint8_t q[48], r[256];
+        memset(q, 0, sizeof q);
+        q[0] = 0x23;                                    /* LI 0, version 4, client */
+        int64_t t1 = (int64_t)dvsys_real_ms();
+        uint64_t m1 = now_us();
+        if (sys_sendto(fd, q, 48, ip, 123) < 0) break;
+        if (wait_in(fd, 2500) <= 0) continue;
+        long l = sys_recvfrom(fd, r, sizeof r, 0);
+        if (l < 48 || (r[0] & 7) != 4 || !r[1]) continue;
+        int64_t rtt = (int64_t)((now_us() - m1) / 1000);
+        int64_t t3 = ((int64_t)get_be32(r + 40) - 2208988800ll) * 1000 + (int64_t)(((uint64_t)get_be32(r + 44) * 1000) >> 32);
+        off = t3 + rtt / 2 - (t1 + rtt);                /* the server's time when the answer came, minus ours */
+        int64_t ts[2];
+        int64_t nowms = (int64_t)dvsys_real_ms() + off;
+        ts[0] = nowms / 1000; ts[1] = nowms % 1000 * 1000000;
+        long e = dv_syscall(NR_clock_settime, 0, (long)ts, 0, 0, 0, 0);
+        rc = e < 0 ? (int)e : 0;
+    }
+    if (fd >= 0) dv_close(fd);
+    clock_localtime(clock_time(), &tm);
+    clock_strftime(when, sizeof when, "%e %b %H:%M:%S", &tm);
+    if (rc) { out("%s ntpdate: no server suitable for synchronization found (%s)\n", when, kstrerror(rc)); return 1; }
+    uint64_t ao = (uint64_t)(off < 0 ? -off : off);
+    out("%s ntpdate: step time server %s offset %s%lu.%03lu sec\n", when, server, off < 0 ? "-" : "+",
+        (unsigned long)(ao / 1000), (unsigned long)(ao % 1000));
+    return 0;
+}
+
 /* ----------------------------------------------------------- ss, netstat */
 static const char *const ss_st[] = { "UNCONN", "ESTAB", "SYN-SENT", "SYN-RECV", "FIN-WAIT-1", "FIN-WAIT-2", "TIME-WAIT",
                                      "UNCONN", "CLOSE-WAIT", "LAST-ACK", "LISTEN", "CLOSING" };
@@ -582,7 +664,6 @@ static int sockets_cmd(int argc, char **argv, int netstat)
     return 0;
 }
 
-#ifndef DVNET_NO_MAIN      /* dv_ntp.c wants only what is above */
 /* ------------------------------------------------------------------ main */
 static int host_main(int argc, char **argv) { return dns_cmd(argc, argv, 0); }
 static int nslookup_main(int argc, char **argv) { return dns_cmd(argc, argv, 1); }
@@ -596,6 +677,7 @@ static const struct cmd cmds[] = {
     { "ping", ping_main, "ping [-c count] [-i seconds] [-W timeout] host\n" },
     { "host", host_main, "host name\n" },
     { "nslookup", nslookup_main, "nslookup name\n" },
+    { "ntpdate", ntpdate_main, "ntpdate [server]\n" },
     { "ss", ss_main, "ss [-tuna]\n" },
     { "netstat", netstat_main, "netstat [-tuna]\n" },
 };
@@ -612,7 +694,7 @@ int main(int argc, char **argv)
     const char *me = argc > 0 ? base(argv[0]) : "dvnet";
     if (!strcmp(me, "dvnet")) {
         if (argc < 2) {
-            out("usage: dvnet COMMAND [ARGS] (commands: ip ifconfig ping host nslookup ss netstat)\n");
+            out("usage: dvnet COMMAND [ARGS] (commands: ip ifconfig ping host nslookup ntpdate ss netstat)\n");
             oflush();
             return 2;
         }
@@ -634,4 +716,3 @@ int main(int argc, char **argv)
     oflush();
     return 127;
 }
-#endif

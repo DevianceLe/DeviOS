@@ -1,17 +1,16 @@
 /* proc.c -- processes for the Unix terminal (proc.h). A process is a cooperative task (task.h) plus what
  * Unix gives a program: a pid, a parent, a process group and session, argv and environ, up to 32 file
- * descriptors (files, pipes, terminals), a working directory, signals and a Linux wait status. Native
- * programs are kernel functions registered with proc_register (they appear as /bin/NAME); ring-3 programs
- * are Linux ELF64 programs (linux.c; Signals are cooperative: sending one marks it pending and wakes the
- * target if it is blocked in a proc.c wait. The target acts on it at its next check point (p_read, p_write,
- * p_signal_pending, p_sleep_ms ...): stop signals stop it there; a fatal signal first makes the call return
- * -EINTR (so the program can clean up and return 128+sig), and kills it at the next check point if it
- * carries on. Its wait status says "killed by signal N" either way. */
+ * descriptors (files, pipes, terminals), a working directory, signals and a Linux wait status. Every program
+ * is a Linux ELF64 program in ring 3 (linux.c); Signals are cooperative: sending one marks it pending and
+ * wakes the target if it is blocked in a proc.c wait. The target acts on it at its next check point (p_read,
+ * p_write, p_signal_pending, p_sleep_ms ...): stop signals stop it there; a fatal signal first makes the
+ * call return -EINTR (so the program can clean up and return 128+sig), and kills it at the next check point
+ * if it carries on. Its wait status says "killed by signal N" either way. */
 #include "proc.h"
-#include "shells.h"
 #include "r3apps.h"
 #include "vfs.h"
 #include "task.h"
+#include "ux_int.h"
 #include "debug.h"
 #include "clock.h"
 #include "io.h"
@@ -58,7 +57,6 @@ struct proc {
     char **env;
     int nenv, capenv;
     uint32_t sigpend, sigign, sigcatch;
-    uint32_t sigdfl_child;        /* ignored here, but default in children (the interactive shell's) */
     uint32_t cloexec[PROC_FD_MAX / 32];   /* fds not inherited by children (bit per fd) */
     uint32_t umask;
     struct tty *ctty;
@@ -66,15 +64,10 @@ struct proc {
     uint64_t start_ms, slice_ms;
     struct waitq childq, contq, sleepq;
     struct waitq *blocked_on;
-    const struct proc_prog *prog;
-    int (*fn)(void *);
-    void *fnarg;
-    void (*fnfree)(void *);
     char *exe;                       /* ring 3: the binary's path */
     int argc;
     char **argv;
     struct uproc *ux;                /* a Linux program (linux.c) */
-    int elf;                         /* exe is an ELF to start */
     int ux_fork;                     /* a forked Linux process: ux has its image */
     struct proc *next;
 };
@@ -83,7 +76,6 @@ struct proc {
 #define CLOEX_CLR(p, fd) ((p)->cloexec[(fd) >> 5] &= ~(1u << ((fd) & 31)))
 static struct proc *plist;
 static int next_pid = 2;
-static int proc_ready;
 
 static struct proc *cur(void)
 {
@@ -96,114 +88,16 @@ static struct proc *pfind(int pid)
 }
 int proc_self(void) { struct proc *p = cur(); return p ? p->pid : 0; }
 int p_getpid(void) { return proc_self(); }
-int p_getppid(void) { struct proc *p = cur(); return p ? p->ppid : 0; }
 int p_getpgrp(void) { struct proc *p = cur(); return p ? p->pgid : 0; }
 int proc_alive(int pid) { struct proc *p = pfind(pid); return p && p->state != 'Z'; }
 int proc_count(void) { int n = 0; for (struct proc *p = plist; p; p = p->next) n++; return n; }
-
-/* ------------------------------------------------------------- registry */
-#define PROG_MAX 192
-static const struct proc_prog *progs[PROG_MAX];
-static struct module *prog_mod[PROG_MAX];   /* the module a program belongs to (0 = the core's) */
-static int nprogs;
-const struct proc_prog *const *proc_progs = progs;
-int proc_prog_count(void) { return nprogs; }
-const struct proc_prog *proc_prog_at(int i) { return i >= 0 && i < nprogs ? progs[i] : 0; }
-
-static ssize_t bin_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
-{
-    (void)flags;
-    const struct proc_prog *p = ctx;
-    char t[96];
-    int l = ksnprintf(t, sizeof t, "#!native %s\n", p->name);
-    if (off >= (uint64_t)l) return 0;
-    if (n > (size_t)l - off) n = (size_t)l - (size_t)off;
-    memcpy(buf, t + off, n);
-    return (ssize_t)n;
-}
-static uint64_t bin_size(void *ctx) { return strlen(((const struct proc_prog *)ctx)->name) + 10; }
-static const struct vfs_node_ops bin_ops = { .read = bin_read, .size = bin_size };
-
-static void proc_mod_gone(struct module *m, int handover);
-int proc_register(const struct proc_prog *p) { return proc_register_mod(p, 0); }
-int proc_register_mod(const struct proc_prog *p, struct module *owner)
-{
-    static int hooked;
-    if (proc_find_prog(p->name)) return -EEXIST;
-    if (nprogs >= PROG_MAX) return -ENOSPC;
-    if (owner && !hooked) hooked = mod_on_gone(proc_mod_gone) == 0;
-    prog_mod[nprogs] = owner;
-    progs[nprogs++] = p;
-    if (proc_ready) {
-        char path[64];
-        ksnprintf(path, sizeof path, "/bin/%s", p->name);
-        vfs_synth_node(path, S_IFREG | 0755, 0, &bin_ops, (void *)p);
-    }
-    return 0;
-}
-int proc_unregister(const struct proc_prog *p)
-{
-    for (int i = 0; i < nprogs; i++) {
-        if (progs[i] != p) continue;
-        for (int k = i + 1; k < nprogs; k++) { progs[k - 1] = progs[k]; prog_mod[k - 1] = prog_mod[k]; }
-        nprogs--;
-        if (proc_ready) {
-            char path[64];
-            ksnprintf(path, sizeof path, "/bin/%s", p->name);
-            vfs_synth_remove(path);
-        }
-        return 0;
-    }
-    return -ENOENT;
-}
-/* a module's commands go with it (unload, reload, crash) */
-static void proc_mod_gone(struct module *m, int handover)
-{
-    (void)handover;
-    for (int i = nprogs - 1; i >= 0; i--)
-        if (prog_mod[i] == m) proc_unregister(progs[i]);
-}
-/* a program's main; a module's runs through the module's guard (a crash in it ends the program, 139) */
-static int prog_main(const struct proc_prog *pg, int argc, char **argv)
-{
-    struct module *m = 0;
-    for (int i = 0; i < nprogs; i++) if (progs[i] == pg) m = prog_mod[i];
-    if (!m) return pg->main(argc, argv);
-    int rc = (int)mod_call(m, (const void *)(uintptr_t)pg->main, argc, (long)(uintptr_t)argv, 0, 0);
-    return rc == -EFAULT ? 139 : rc == -ENODEV ? 127 : rc;
-}
-const struct proc_prog *proc_find_prog(const char *name)
-{
-    for (int i = 0; i < nprogs; i++) if (!strcmp(progs[i]->name, name)) return progs[i];
-    return 0;
-}
 
 /* -------------------------------------------------------------- signals */
 static const char *const sig_names[32] = {
     0, "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE",
     "ALRM", "TERM", "STKFLT", "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ",
     "VTALRM", "PROF", "WINCH", "POLL", "PWR", "SYS" };
-static const char *const sig_desc[32] = {
-    0, "Hangup", "Interrupt", "Quit", "Illegal instruction", "Trace/breakpoint trap", "Aborted",
-    "Bus error", "Floating point exception", "Killed", "User defined signal 1", "Segmentation fault",
-    "User defined signal 2", "Broken pipe", "Alarm clock", "Terminated", "Stack fault", "Child exited",
-    "Continued", "Stopped (signal)", "Stopped", "Stopped (tty input)", "Stopped (tty output)",
-    "Urgent I/O condition", "CPU time limit exceeded", "File size limit exceeded",
-    "Virtual timer expired", "Profiling timer expired", "Window changed", "I/O possible",
-    "Power failure", "Bad system call" };
 const char *proc_signame(int s) { return s > 0 && s < 32 ? sig_names[s] : "?"; }
-const char *proc_sigdesc(int s) { return s > 0 && s < 32 ? sig_desc[s] : "Unknown signal"; }
-int proc_signum(const char *n)
-{
-    if (k_isdigit((uint8_t)*n)) {
-        char *e;
-        long v = kstrtol(n, &e, 10);
-        return *e || v < 0 || v > 31 ? -EINVAL : (int)v;
-    }
-    if (!strncasecmp(n, "SIG", 3)) n += 3;
-    for (int i = 1; i < 32; i++) if (!strcasecmp(n, sig_names[i])) return i;
-    return -EINVAL;
-}
 #define SIGBIT(s) (1u << (s))
 #define STOPSIGS (SIGBIT(SIGSTOP) | SIGBIT(SIGTSTP) | SIGBIT(21) | SIGBIT(22))
 #define DFL_IGNORE (SIGBIT(SIGCHLD) | SIGBIT(SIGCONT) | SIGBIT(23) | SIGBIT(28))
@@ -267,20 +161,6 @@ int proc_signal(int sig, int how)
     if (how == PROC_SIG_IGN) { p->sigign |= SIGBIT(sig); p->sigpend &= ~SIGBIT(sig); }
     if (how == PROC_SIG_CATCH) p->sigcatch |= SIGBIT(sig);
     return old;
-}
-void proc_sig_children_default(uint32_t mask)
-{
-    struct proc *p = cur();
-    if (p) p->sigdfl_child = mask;
-}
-int proc_sig_take(void)
-{
-    struct proc *p = cur();
-    if (!p) return 0;
-    uint32_t m = p->sigpend & p->sigcatch;
-    for (int s = 1; s < 32; s++)
-        if (m & SIGBIT(s)) { p->sigpend &= ~SIGBIT(s); return s; }
-    return 0;
 }
 
 static void proc_finish(struct proc *p, int wstatus) __attribute__((noreturn));
@@ -439,20 +319,6 @@ int p_abspath(const char *path, char *out, size_t cap)
     out[o] = 0;
     return 0;
 }
-/* /dev/fd/N, /dev/stdin, /dev/stdout, /dev/stderr: N, else -1 */
-static int dev_fd_num(const char *abs)
-{
-    if (!strcmp(abs, "/dev/stdin")) return 0;
-    if (!strcmp(abs, "/dev/stdout")) return 1;
-    if (!strcmp(abs, "/dev/stderr")) return 2;
-    if (strncmp(abs, "/dev/fd/", 8) || !abs[8]) return -1;
-    int n = 0;
-    for (const char *s = abs + 8; *s; s++) {
-        if (*s < '0' || *s > '9' || n >= PROC_FD_MAX) return -1;
-        n = n * 10 + (*s - '0');
-    }
-    return n;
-}
 int p_open(const char *path, int flags, uint32_t mode)
 {
     struct proc *p = cur();
@@ -460,15 +326,6 @@ int p_open(const char *path, int flags, uint32_t mode)
     int e = p_abspath(path, abs, sizeof abs);
     if (e) return e;
     if (!p) return -ENOSYS;
-    /* opening /dev/fd/N gives a new descriptor for the file fd N has open, at open time, as
-     * Linux does.  The nodes' read/write forward to fd N, which loops forever once fd N is that very node:
-     * bash's `exec 3< <(cmd)` opens /dev/fd/3 and moves the result to fd 3 (a kernel stack overflow
-     * that corrupted the heap: the panics in ux_cur) */
-    int dn = dev_fd_num(abs);
-    if (dn >= 0) {
-        if (dn >= PROC_FD_MAX || !getf(p, dn)) return -ENOENT;
-        return p_dup(dn);
-    }
     /* the fd number is taken only once the file is open. a number taken before it was free in the table
  * meanwhile, so another thread's open or socket got the same one and one file overwrote the other (Firefox:
  * EBADF reading fonts.conf, connecting to Wayland) */
@@ -724,17 +581,6 @@ int p_stat(const char *path, struct vfs_stat *st)
     int e = p_abspath(path, abs, sizeof abs);
     return e ? e : vfs_stat(abs, st);
 }
-int p_lstat(const char *path, struct vfs_stat *st)
-{
-    char abs[VFS_PATH_MAX];
-    int e = p_abspath(path, abs, sizeof abs);
-    return e ? e : vfs_lstat(abs, st);
-}
-int p_isatty(int fd)
-{
-    struct pfile *f = getf(cur(), fd);
-    return f && f->kind == PF_VFS && f->tty;
-}
 int proc_fd_kind(int fd)
 {
     struct pfile *f = getf(cur(), fd);
@@ -755,15 +601,6 @@ int p_chdir(const char *path)
     if ((e = vfs_stat(abs, &st))) return e;
     if (!S_ISDIR(st.mode)) return -ENOTDIR;
     if (p) strlcpy(p->cwd, abs, sizeof p->cwd);
-    return 0;
-}
-
-int proc_cwd_of(int pid, char *buf, size_t cap)
-{
-    struct proc *p = pfind(pid);
-    if (!p) return -ESRCH;
-    if (strlen(p->cwd) + 1 > cap) return -ERANGE;
-    strlcpy(buf, p->cwd, cap);
     return 0;
 }
 int p_getcwd(char *buf, size_t cap)
@@ -813,37 +650,6 @@ static int env_put(struct proc *p, char *kv)
     p->env[p->nenv] = 0;
     return 0;
 }
-int p_setenv(const char *name, const char *value, int overwrite)
-{
-    struct proc *p = cur();
-    if (!p || !*name || strchr(name, '=')) return -EINVAL;
-    if (!overwrite && env_find(p, name, strlen(name)) >= 0) return 0;
-    size_t a = strlen(name), b = strlen(value);
-    char *kv = kmalloc(a + b + 2);
-    if (!kv) return -ENOMEM;
-    memcpy(kv, name, a);
-    kv[a] = '=';
-    memcpy(kv + a + 1, value, b + 1);
-    return env_put(p, kv);
-}
-int p_unsetenv(const char *name)
-{
-    struct proc *p = cur();
-    if (!p) return -EINVAL;
-    int i = env_find(p, name, strlen(name));
-    if (i >= 0) {
-        kmfree(p->env[i]);
-        p->env[i] = p->env[--p->nenv];
-        p->env[p->nenv] = 0;
-    }
-    return 0;
-}
-char **p_environ(void)
-{
-    static char *empty[1];
-    struct proc *p = cur();
-    return p && p->env ? p->env : empty;
-}
 
 /* ------------------------------------------------------------- printing */
 int p_dprintf(int fd, const char *fmt, ...)
@@ -886,119 +692,8 @@ int p_printf(const char *fmt, ...)
     p_write(1, buf, (size_t)n);
     return n;
 }
-int out_str(int fd, const char *s) { return (int)p_write(fd, s, strlen(s)); }
-void cmd_err(const char *prog, const char *what, int err)
-{
-    if (what) p_dprintf(2, "%s: %s: %s\n", prog, what, kstrerror(err));
-    else p_dprintf(2, "%s: %s\n", prog, kstrerror(err));
-}
-int cmd_usage_err(const char *prog, const char *msg)
-{
-    p_dprintf(2, "%s: %s\nTry '%s --help' for more information.\n", prog, msg, prog);
-    return 2;
-}
-void lr_init(struct lr *r, int fd) { memset(r, 0, sizeof *r); r->fd = fd; }
-long lr_get(struct lr *r, int *had_nl)
-{
-    size_t l = 0;
-    if (had_nl) *had_nl = 0;
-    for (;;) {
-        if (r->pos >= r->len) {
-            if (r->eof) break;
-            if (!r->buf) { r->cap = 16384; r->buf = kmalloc(r->cap); if (!r->buf) return -1; }
-            ssize_t n = p_read(r->fd, r->buf, r->cap);
-            if (n <= 0) { r->eof = 1; break; }
-            r->len = (size_t)n;
-            r->pos = 0;
-        }
-        char *s = r->buf + r->pos, *e = memchr(s, '\n', r->len - r->pos);
-        size_t take = e ? (size_t)(e - s) : r->len - r->pos;
-        if (l + take + 1 > r->lcap) {
-            size_t nc = r->lcap ? r->lcap : 256;
-            while (nc < l + take + 1) nc *= 2;
-            char *nl = krealloc(r->line, nc);
-            if (!nl) return -1;
-            r->line = nl;
-            r->lcap = nc;
-        }
-        memcpy(r->line + l, s, take);
-        l += take;
-        r->pos += take;
-        if (e) { r->pos++; if (had_nl) *had_nl = 1; r->line[l] = 0; return (long)l; }
-    }
-    if (!l) return -1;
-    r->line[l] = 0;
-    return (long)l;
-}
-void lr_free(struct lr *r) { kmfree(r->buf); kmfree(r->line); r->buf = r->line = 0; }
-int bw_flush(struct bw *w)
-{
-    if (w->n && !w->err) {
-        ssize_t r = p_write(w->fd, w->buf, (size_t)w->n);
-        if (r < 0) w->err = (int)r;
-    }
-    w->n = 0;
-    return w->err;
-}
-void bw_put(struct bw *w, const void *s, size_t n)
-{
-    const char *c = s;
-    while (n) {
-        if (w->n == (int)sizeof w->buf) bw_flush(w);
-        size_t k = sizeof w->buf - (size_t)w->n;
-        if (k > n) k = n;
-        memcpy(w->buf + w->n, c, k);
-        w->n += (int)k;
-        c += k;
-        n -= k;
-    }
-}
-void bw_str(struct bw *w, const char *s) { bw_put(w, s, strlen(s)); }
-void bw_ch(struct bw *w, char c) { if (w->n == (int)sizeof w->buf) bw_flush(w); w->buf[w->n++] = c; }
-void bw_printf(struct bw *w, const char *fmt, ...)
-{
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = kvsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
-    bw_put(w, buf, (size_t)(n < (int)sizeof buf ? n : (int)sizeof buf - 1));
-}
 
 /* -------------------------------------------------------------- termios */
-int p_tcgetattr(int fd, struct p_termios *t)
-{
-    struct pfile *f = getf(cur(), fd);
-    if (!f) return -EBADF;
-    if (!f->tty) return -ENOTTY;
-    return vfs_ioctl(f->vf, TTY_TCGETS, t);
-}
-int p_tcsetattr(int fd, const struct p_termios *t)
-{
-    struct pfile *f = getf(cur(), fd);
-    if (!f) return -EBADF;
-    if (!f->tty) return -ENOTTY;
-    return vfs_ioctl(f->vf, TTY_TCSETS, (void *)t);
-}
-int p_winsize(int fd, int *rows, int *cols)
-{
-    struct pfile *f = getf(cur(), fd);
-    struct tty_winsize ws;
-    if (!f) return -EBADF;
-    if (!f->tty) return -ENOTTY;
-    int e = vfs_ioctl(f->vf, TTY_TIOCGWINSZ, &ws);
-    if (e) return e;
-    if (rows) *rows = ws.rows;
-    if (cols) *cols = ws.cols;
-    return 0;
-}
-int p_tcsetpgrp(int fd, int pgid)
-{
-    struct pfile *f = getf(cur(), fd);
-    if (!f) return -EBADF;
-    if (!f->tty) return -ENOTTY;
-    return vfs_ioctl(f->vf, TTY_TIOCSPGRP, &pgid);
-}
 int p_setpgid(int pid, int pgid)
 {
     struct proc *p = pid ? pfind(pid) : cur();
@@ -1016,20 +711,6 @@ int p_setsid(void)
     p->pgid = p->pid;
     p->ctty = 0;
     return p->pid;
-}
-int p_tty_name(int fd, char *buf, size_t cap)
-{
-    struct pfile *f = getf(cur(), fd);
-    if (!f || !f->tty) return -ENOTTY;
-    return tty_path(f->tty, buf, cap) < 0 ? -ENOTTY : 0;
-}
-int p_open_tty(void)
-{
-    struct proc *p = cur();
-    char path[32];
-    if (!p || !p->ctty) return -ENXIO;
-    tty_path(p->ctty, path, sizeof path);
-    return p_open(path, O_RDWR, 0);
 }
 
 /* ------------------------------------------------------------ processes */
@@ -1066,7 +747,6 @@ static void proc_free(struct proc *p)
 static int proc_poll(void *arg)
 {
     (void)arg;
-    shells_ready();                 /* once; after a live patch, on the first pass */
     for (struct proc *p = plist, *n; p; p = n) {
         n = p->next;
         if (p->tid < 0 && p->state == 'Z' && !task_alive(-p->tid)) proc_free(p);
@@ -1083,8 +763,6 @@ static void proc_finish(struct proc *p, int wstatus)
     p->argv = 0;
     kmfree(p->exe);
     p->exe = 0;
-    if (p->fnfree) p->fnfree(p->fnarg);
-    p->fnfree = 0;
     for (struct proc *c = plist, *n; c; c = n) {
         n = c->next;
         if (c->ppid == p->pid) {
@@ -1124,7 +802,7 @@ static struct proc *proc_new(struct proc *parent, const char *name)
     p->detached = !parent;
     p->umask = parent ? parent->umask : 022;
     p->ctty = parent ? parent->ctty : 0;
-    p->sigign = parent ? parent->sigign & ~parent->sigdfl_child : 0;
+    p->sigign = parent ? parent->sigign : 0;
     strlcpy(p->cwd, parent ? parent->cwd : "/", sizeof p->cwd);
     strlcpy(p->name, name, sizeof p->name);
     p->start_ms = clock_ms();
@@ -1167,38 +845,8 @@ static int setup_fds(struct proc *p, struct proc *parent, const struct proc_spaw
 static void proc_task_main(void *arg)
 {
     struct proc *p = arg;
-    int rc;
     p->slice_ms = clock_ms();
-    if (p->prog) {
-        if (p->argc > 1 && !strcmp(p->argv[1], "--help") && p->prog->usage) {
-            out_str(1, p->prog->usage);
-            rc = 0;
-        } else {
-            rc = prog_main(p->prog, p->argc, p->argv);
-        }
-    } else if (p->fn) {
-        rc = p->fn(p->fnarg);
-    } else if (p->ux_fork) {
-        rc = ux_fork_main(p);                       /* a forked Linux process */
-    } else if (p->elf) {
-        rc = ux_exec_main(p, p->exe, p->argv, p->env);   /* an ELF program */
-    } else {
-        rc = 126;                                   /* no flat i386 programs any more */
-    }
-    p_exit(rc);
-}
-/* built-in commands and Linux programs may run on an AP
- * (smp.tasks=1); i386 programs (CPU 0's TSS), p->fn jobs and the commands
- * that load modules, patch or restart the kernel or drive its CPUs stay on CPU 0 */
-static int proc_movable(const struct proc *p)
-{
-    static const char *const pinned[] = { "modload", "modunload", "modreload", "livepatch", "coreswap", "bootslot",
-                                          "powerplan", "reboot", "poweroff", "lptest", "blkfault", "netboot-once", 0 };
-    if (p->ux_fork || p->elf) return 1;
-    if (!p->prog || p->fn || !kcmdline_int("smp.progs", 1)) return 0;
-    for (int i = 0; pinned[i]; i++)
-        if (!strcmp(p->name, pinned[i])) return 0;
-    return 1;
+    p_exit(p->ux_fork ? ux_fork_main(p) : ux_exec_main(p, p->exe, p->argv, p->env));     /* linux.ko */
 }
 static int proc_start(struct proc *p, size_t stack)
 {
@@ -1206,22 +854,17 @@ static int proc_start(struct proc *p, size_t stack)
     if (tid < 0) return tid;
     p->tid = tid;
     task_set_user(tid, p);
-    task_set_movable(tid, proc_movable(p));
+    task_set_movable(tid, 1);        /* programs may run on any CPU (smp.tasks=1) */
     return 0;
 }
 
-/* Find what to run.  0 and *prog (native) or *path filled (a file);
- * -ENOENT, -EACCES. */
-static int resolve(const char *name, const char *pathvar, char *path, size_t cap, const struct proc_prog **prog)
+/* Find what to run: *path, a file.  0, -ENOENT, -EACCES. */
+static int resolve(const char *name, const char *pathvar, char *path, size_t cap)
 {
     struct vfs_stat st;
-    const struct vfs_node_ops *ops;
-    void *ctx;
-    *prog = 0;
     if (strchr(name, '/')) {
         int e = p_abspath(name, path, cap);
         if (e) return e;
-        if (vfs_synth_lookup(path, &ops, &ctx) == 0 && ops == &bin_ops) { *prog = ctx; return 0; }
         if ((e = vfs_stat(path, &st))) return e;
         if (S_ISDIR(st.mode) || !(st.mode & 0111)) return -EACCES;
         return 0;
@@ -1237,7 +880,6 @@ static int resolve(const char *name, const char *pathvar, char *path, size_t cap
         char cand[VFS_PATH_MAX * 2];
         ksnprintf(cand, sizeof cand, "%s/%s", dir, name);
         if (p_abspath(cand, path, cap) == 0) {
-            if (vfs_synth_lookup(path, &ops, &ctx) == 0 && ops == &bin_ops) { *prog = ctx; return 0; }
             if (vfs_stat(path, &st) == 0 && S_ISREG(st.mode)) {
                 if (st.mode & 0111) return 0;
                 denied = 1;
@@ -1301,45 +943,35 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
 {
     struct proc *parent = cur();
     char full[VFS_PATH_MAX];
-    const struct proc_prog *prog = 0;
     const char *pathvar = 0;
     if (envp) for (int i = 0; envp[i]; i++) if (!strncmp(envp[i], "PATH=", 5)) pathvar = envp[i] + 5;
     if (!envp && parent) pathvar = p_getenv("PATH");
-    int e = resolve(path, pathvar, full, sizeof full, &prog);
+    int e = resolve(path, pathvar, full, sizeof full);
     if (e) return e;
     char interp[128], iarg[128];
     char **av = 0;
-    int kind = 0, argc = 0;
+    int argc = 0;
     while (argv && argv[argc]) argc++;
-    if (!prog) {
-        kind = classify(full, interp, sizeof interp, iarg, sizeof iarg);
-        if (kind < 0) return kind;
-        if (kind == 1) {
-            char ipath[VFS_PATH_MAX];
-            e = resolve(interp, 0, ipath, sizeof ipath, &prog);
-            if (e) return e == -ENOENT ? -ENOENT : e;
-            if (!prog) {                          /* an ELF interpreter */
-                char x1[8], x2[8];
-                if (classify(ipath, x1, sizeof x1, x2, sizeof x2) != 3) return -ENOEXEC;   /* no chains */
-                strlcpy(interp, ipath, sizeof interp);
-                kind = 4;
-            }
-            av = kmalloc(sizeof(char *) * (size_t)(argc + 4));
-            if (!av) return -ENOMEM;
-            int k = 0;
-            av[k++] = interp;
-            if (iarg[0]) av[k++] = iarg;
-            av[k++] = full;
-            for (int i = 1; i < argc; i++) av[k++] = argv[i];
-            av[k] = 0;
-        }
+    int kind = classify(full, interp, sizeof interp, iarg, sizeof iarg);
+    if (kind < 0) return kind;
+    if (kind == 1) {
+        char ipath[VFS_PATH_MAX], x1[8], x2[8];
+        if ((e = resolve(interp, 0, ipath, sizeof ipath))) return e;
+        if (classify(ipath, x1, sizeof x1, x2, sizeof x2) != 3) return -ENOEXEC;   /* no chains */
+        strlcpy(interp, ipath, sizeof interp);
+        av = kmalloc(sizeof(char *) * (size_t)(argc + 4));
+        if (!av) return -ENOMEM;
+        int k = 0;
+        av[k++] = interp;
+        if (iarg[0]) av[k++] = iarg;
+        av[k++] = full;
+        for (int i = 1; i < argc; i++) av[k++] = argv[i];
+        av[k] = 0;
     }
     const char *base = strrchr(full, '/');
     base = base ? base + 1 : full;
-    struct proc *p = proc_new(parent, prog && kind != 1 ? prog->name : base);
+    struct proc *p = proc_new(parent, base);
     if (!p) { kmfree(av); return -ENOMEM; }
-    p->prog = prog;
-    if (kind == 3 || kind == 4) p->elf = 1;
     p->argv = copy_strv(av ? av : argv, &p->argc);
     proc_set_cmdline(p, av ? av : argv);
     kmfree(av);
@@ -1347,7 +979,7 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
     p->env = copy_strv(ev, &p->nenv);
     p->capenv = p->nenv + 1;
     if (!p->argv || !p->env) { proc_free(p); return -ENOMEM; }
-    if (!prog) p->exe = kstrdup(kind == 4 ? interp : full);
+    p->exe = kstrdup(kind == 1 ? interp : full);
     setup_fds(p, parent, opt);
     for (int i = 0; io && i < 3; i++) {                /* proc_spawn_io */
         if (!io[i] || p->fd[i]) continue;
@@ -1360,39 +992,9 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
         f->path = kstrdup(io[i]);
         p->fd[i] = f;
     }
-    if ((e = proc_start(p, prog ? 96 * 1024 : p->elf ? 160 * 1024 : 32 * 1024))) {
+    if ((e = proc_start(p, 160 * 1024))) {
         for (int i = 0; i < PROC_FD_MAX; i++) pf_put(p->fd[i]);
         free_strv(p->argv); free_strv(p->env);
-        proc_free(p);
-        return e;
-    }
-    return p->pid;
-}
-int proc_spawn_fn(const char *name, int (*fn)(void *), void *arg, void (*freefn)(void *),
-                  const struct proc_spawn_opts *opt)
-{
-    struct proc *parent = cur();
-    struct proc *p = proc_new(parent, name);
-    if (!p) { if (freefn) freefn(arg); return -ENOMEM; }
-    p->fn = fn;
-    p->fnarg = arg;
-    p->fnfree = freefn;
-    char *av[2] = { (char *)name, 0 };
-    p->argv = copy_strv(av, &p->argc);
-    if (parent) {
-        strlcpy(p->cmdline, parent->cmdline, sizeof p->cmdline);
-        p->sigcatch = 0;
-    } else {
-        strlcpy(p->cmdline, name, sizeof p->cmdline);
-    }
-    p->env = copy_strv(parent ? parent->env : 0, &p->nenv);
-    p->capenv = p->nenv + 1;
-    setup_fds(p, parent, opt);
-    int e = proc_start(p, 256 * 1024);
-    if (e) {
-        for (int i = 0; i < PROC_FD_MAX; i++) pf_put(p->fd[i]);
-        free_strv(p->argv); free_strv(p->env);
-        if (freefn) freefn(arg);
         proc_free(p);
         return e;
     }
@@ -1401,21 +1003,17 @@ int proc_spawn_fn(const char *name, int (*fn)(void *), void *arg, void (*freefn)
 int proc_spawn_on_tty(const char *path, char *const argv[], char *const envp[], const char *ttypath,
                       const char *cwd)
 {
-    const struct proc_prog *prog;
-    char full[VFS_PATH_MAX];
-    int e = resolve(path, 0, full, sizeof full, &prog);
+    char full[VFS_PATH_MAX], x1[8], x2[8];
+    int e = resolve(path, 0, full, sizeof full);
     if (e) return e;
-    if (!prog) {                                    /* a ring-3 ELF too (bash) */
-        char x1[8], x2[8];
-        e = classify(full, x1, sizeof x1, x2, sizeof x2);
-        if (e != 3) return e < 0 ? e : -ENOEXEC;
-    }
+    e = classify(full, x1, sizeof x1, x2, sizeof x2);
+    if (e != 3) return e < 0 ? e : -ENOEXEC;
     vfs_file *vf = vfs_open(ttypath, O_RDWR, 0, &e);
     if (!vf) return e;
     const char *base = strrchr(full, '/');
-    struct proc *p = proc_new(0, prog ? prog->name : base ? base + 1 : full);
+    struct proc *p = proc_new(0, base ? base + 1 : full);
     if (!p) { vfs_close(vf); return -ENOMEM; }
-    if (!prog) { p->elf = 1; p->exe = kstrdup(full); }
+    p->exe = kstrdup(full);
     struct pfile *f = pf_new(PF_VFS);
     f->vf = vf;
     f->flags = O_RDWR;
@@ -1424,7 +1022,6 @@ int proc_spawn_on_tty(const char *path, char *const argv[], char *const envp[], 
     p->fd[0] = p->fd[1] = p->fd[2] = f;
     p->sid = p->pgid = p->pid;
     p->ctty = f->tty;
-    p->prog = prog;
     p->argv = copy_strv(argv, &p->argc);
     proc_set_cmdline(p, argv);
     p->env = copy_strv(envp, &p->nenv);
@@ -1433,7 +1030,7 @@ int proc_spawn_on_tty(const char *path, char *const argv[], char *const envp[], 
     int pg = p->pgid;
     vfs_ioctl(vf, TTY_TIOCSCTTY, &pg);
     vfs_ioctl(vf, TTY_TIOCSPGRP, &pg);
-    if ((e = proc_start(p, prog ? 256 * 1024 : 160 * 1024))) {
+    if ((e = proc_start(p, 160 * 1024))) {
         pf_put(f); pf_put(f); pf_put(f);
         free_strv(p->argv); free_strv(p->env);
         proc_free(p);
@@ -1535,9 +1132,10 @@ static ssize_t null_write(void *c, const void *b, size_t n, uint64_t o, int f) {
 static ssize_t zero_read(void *c, void *b, size_t n, uint64_t o, int f) { (void)c; (void)o; (void)f; memset(b, 0, n); return (ssize_t)n; }
 static const struct vfs_node_ops null_ops = { .read = null_read, .write = null_write };
 static const struct vfs_node_ops zero_ops = { .read = zero_read, .write = null_write };
-static ssize_t std_read(void *c, void *b, size_t n, uint64_t o, int f) { (void)o; (void)f; return p_read((int)(uintptr_t)c, b, n); }
-static ssize_t std_write(void *c, const void *b, size_t n, uint64_t o, int f) { (void)o; (void)f; return p_write((int)(uintptr_t)c, b, n); }
-static const struct vfs_node_ops std_ops = { .read = std_read, .write = std_write };
+/* /bin is /usr/bin */
+static ssize_t bin_read(void *c, void *b, size_t n, uint64_t o, int f) { (void)c; (void)o; (void)f; if (n > 8) n = 8; memcpy(b, "/usr/bin", n); return (ssize_t)n; }
+static uint64_t bin_size(void *c) { (void)c; return 8; }
+static const struct vfs_node_ops bin_ops = { .read = bin_read, .size = bin_size };
 
 static int procf_text(int which, char *buf, size_t cap)
 {
@@ -1609,37 +1207,34 @@ void proc_init(void)
 {
     vfs_synth_node("/dev/null", S_IFCHR | 0666, 1 << 8 | 3, &null_ops, 0);
     vfs_synth_node("/dev/zero", S_IFCHR | 0666, 1 << 8 | 5, &zero_ops, 0);
-    vfs_synth_node("/dev/stdin", S_IFCHR | 0666, 0, &std_ops, (void *)0);
-    vfs_synth_node("/dev/stdout", S_IFCHR | 0666, 0, &std_ops, (void *)1);
-    vfs_synth_node("/dev/stderr", S_IFCHR | 0666, 0, &std_ops, (void *)2);
     static const char *const pf[] = { "uptime", "meminfo", "mounts", "cpuinfo", "version", "stat" };
     for (int i = 0; i < 6; i++) {
         char path[32];
         ksnprintf(path, sizeof path, "/proc/%s", pf[i]);
         vfs_synth_node(path, S_IFREG | 0444, 0, &procf_ops, (void *)(uintptr_t)i);
     }
-    /* the shell and the commands (sh_*.c, cmd_*.c) are the ring-3 dvsh now (user/term) */
-    proc_ready = 1;
-    for (int i = 0; i < nprogs; i++) {
-        char path[64];
-        ksnprintf(path, sizeof path, "/bin/%s", progs[i]->name);
-        vfs_synth_node(path, S_IFREG | 0755, 0, &bin_ops, (void *)progs[i]);
-    }
-    shells_ready();                                 /* /bin/dvsh, /bin/sh, /bin/bash, /dev/fd */
+    /* every command is a program in /usr/bin (dvsh's: user/term, the system's: user/sys, bash, ...) */
+    vfs_synth_node("/bin", S_IFLNK | 0777, 0, &bin_ops, 0);
     kloop_add("proc", proc_poll, 0);
     tty_init();
-    klog(KLOG_INFO, "proc: %d programs in /bin", nprogs);
 }
 
 /* ============================================ hooks for linux.c
  * (uproc.h).  Linux programs are processes like any other here; linux.c
  * keeps their threads and memory in p->ux. */
 int proc_alloc_pid(void) { return next_pid++; }
+int proc_count_plain(int (*is)(int tid))        /* ux_int.h */
+{
+    int n = 0;
+    for (struct proc *p = plist; p; p = p->next) if (!p->ux && p->state != 'Z' && p->tid > 0 && is(p->tid)) n++;
+    return n;
+}
 void proc_set_ux(struct proc *p, struct uproc *up) { p->ux = up; if (!up) p->ux_fork = 0; }
 struct uproc *proc_ux(struct proc *p) { return p ? p->ux : 0; }
 struct proc *proc_cur(void) { return cur(); }
 struct tty *proc_ctty(void) { struct proc *p = cur(); return p ? p->ctty : 0; }      /* the caller's terminal, or 0 */
 void proc_set_ctty(struct tty *t) { struct proc *p = cur(); if (p) p->ctty = t; }
+void proc_drop_ctty(struct tty *t) { for (struct proc *p = plist; p; p = p->next) if (p->ctty == t) p->ctty = 0; }   /* t's place is free for another */
 int proc_pid(struct proc *p) { return p->pid; }
 int proc_ppid(struct proc *p) { return p->ppid; }
 const char *proc_name(struct proc *p) { return p->name; }
@@ -1673,7 +1268,6 @@ struct proc *proc_fork_new(struct proc *parent)
     if (!p) return 0;
     p->sigign = parent->sigign;
     p->sigcatch = parent->sigcatch;
-    p->sigdfl_child = parent->sigdfl_child;
     strlcpy(p->cmdline, parent->cmdline, sizeof p->cmdline);
     p->argv = copy_strv(parent->argv, &p->argc);
     p->env = copy_strv(parent->env, &p->nenv);
@@ -1709,7 +1303,6 @@ int proc_start_task(struct proc *p, size_t stack)
 
 int proc_exec_kind(const char *path, char *full, size_t cap, char *interp, size_t icap, char *iarg, size_t acap)
 {
-    const struct proc_prog *prog;
     char *rel = 0;
     if (!strchr(path, '/')) {                       /* execve: no $PATH search */
         rel = kmalloc(strlen(path) + 3);
@@ -1718,10 +1311,9 @@ int proc_exec_kind(const char *path, char *full, size_t cap, char *interp, size_
         strlcpy(rel + 2, path, strlen(path) + 1);
         path = rel;
     }
-    int e = resolve(path, 0, full, cap, &prog);
+    int e = resolve(path, 0, full, cap);
     kmfree(rel);
     if (e) return e;
-    if (prog) return 0;
     return classify(full, interp, icap, iarg, acap);
 }
 
@@ -1740,29 +1332,6 @@ void proc_exec_reset(struct proc *p, const char *path, char *const argv[], char 
         if (CLOEX(p, i)) { pf_put(p->fd[i]); p->fd[i] = 0; }
     memset(p->cloexec, 0, sizeof p->cloexec);
     p->sigcatch = 0;
-    p->prog = 0;
-    p->fn = 0;
-}
-
-void proc_run_image(struct proc *p, int kind, const char *full)
-{
-    int rc;
-    p->ux = 0;
-    p->elf = 0;
-    p->ux_fork = 0;
-    if (kind == 0) {
-        const struct proc_prog *prog = 0;
-        char *tmp = kmalloc(VFS_PATH_MAX);
-        if (tmp) resolve(full, 0, tmp, VFS_PATH_MAX, &prog);
-        kmfree(tmp);
-        p->prog = prog;
-        if (!prog) p_exit(127);
-        if (p->argc > 1 && !strcmp(p->argv[1], "--help") && prog->usage) { out_str(1, prog->usage); rc = 0; }
-        else rc = prog_main(prog, p->argc, p->argv);
-    } else {
-        rc = 126;                                   /* no flat i386 programs any more */
-    }
-    p_exit(rc);
 }
 
 int proc_fd_poll(int fd)
@@ -1794,17 +1363,6 @@ int proc_fd_new_obj(const struct kobj_ops *ops, void *obj, int oflags, int cloex
     if (cloexec) CLOEX_SET(p, fd);
     return fd;
 }
-/* an open file for obj outside any process (the Wayland server's keymap
- * memfd): the caller owns the reference */
-struct pfile *proc_pfile_new_obj(const struct kobj_ops *ops, void *obj, int oflags)
-{
-    struct pfile *f = pf_new(PF_OBJ);
-    if (!f) return 0;
-    f->ops = ops;
-    f->obj = obj;
-    f->flags = oflags;
-    return f;
-}
 const struct kobj_ops *proc_fd_ops(int fd, void **obj)
 {
     struct pfile *f = getf(cur(), fd);
@@ -1834,8 +1392,8 @@ int proc_pfile_install(struct pfile *f, int cloexec)
     else CLOEX_CLR(p, fd);
     return fd;
 }
-void proc_pfile_get(struct pfile *f) { if (f) f->refs++; }
 void proc_pfile_put(struct pfile *f) { pf_put(f); }
+void proc_pfile_get(struct pfile *f) { if (f) f->refs++; }         /* ux_fence.c */
 int proc_pfile_poll(struct pfile *f)
 {
     if (!f) return 0x20;
@@ -1857,7 +1415,6 @@ int proc_pfile_kind(struct pfile *f)
 {
     return !f ? 0 : f->kind == PF_PIPE ? 2 : f->kind == PF_OBJ ? 4 : f->tty ? 3 : 1;
 }
-int proc_pfile_flags(struct pfile *f) { return f ? f->flags : 0; }
 uint32_t proc_pfile_seq(struct pfile *f, int out)
 {
     if (!f) return 0;
@@ -1894,12 +1451,6 @@ int proc_fd_pipe_avail(int fd)
     return f && f->kind == PF_PIPE && !f->wend ? (int)(f->pipe->w - f->pipe->r) : 0;
 }
 vfs_file *proc_pfile_vfs(struct pfile *f) { return f && f->kind == PF_VFS ? f->vf : 0; }
-int proc_fd_of(struct proc *p, struct pfile *f)
-{
-    if (!p) p = cur();
-    for (int i = 0; p && i < PROC_FD_MAX; i++) if (p->fd[i] == f) return i;
-    return -1;
-}
 int proc_fd_getflags(int fd)
 {
     struct pfile *f = getf(cur(), fd);

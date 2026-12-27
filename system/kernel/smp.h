@@ -12,7 +12,6 @@ int smp_init(void);
 
 /* CPUs online (boot CPU included) and how many the firmware listed. */
 int smp_cpus(void);
-int smp_listed(void);
 
 /* Run fn(part, parts, arg) on every online CPU at once, part = 0..parts-1
  * (the boot CPU does part 0), and return when all parts are done.  fn must

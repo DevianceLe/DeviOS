@@ -1,4 +1,5 @@
 /* update.c -- DeviOS updates itself from the PC's update
+ * feed (docs/update-contract.md).  The core, the devios-update
  * command and automatic mode; the Software Update app is update_app.c.
  *
  * An INSTALLED system updates from its disk (its root is XFS on the disk it
@@ -42,7 +43,8 @@
  * "update: restart offered [again] for <id>", "update: no input for <n> s;
  * the restart into <id> waits for you (offered, never forced)",
  * "update: rolled back to <id> from <id> restart <yes|no>", "update: kept
- * your <path>". */
+ * your <path>".
+ */
 #include "update.h"
 #include "update_int.h"
 #include "apk.h"
@@ -68,6 +70,11 @@
 #include "update_progress.h"   /* the update notification's progress */
 #ifdef UPD_RING3
 #include "sw_ring3.h"          /* dv-software, the updater in ring 3 */
+#include "sw_upd.h"            /* what it offers the window */
+#include "sw_eng.h"
+#endif
+#ifndef UPD_TRUST_ONLY
+#include "buildnum.h"
 #endif
 
 int blk_booted_from_disk(void);              /* blk.c (disk_int.h) */
@@ -86,10 +93,17 @@ static char last_fail[160];
 /* an update never holds the CPU for long. the watchdog's limit is 10 s). Every loop over a file's bytes
  * calls breathe(), which yields once 2 ms have passed since the last yield. */
 static uint64_t breathe_us;
+#ifdef UPD_RING3
+int upd_gentle;                              /* a check in the background (sw_check.c) */
+#endif
 static void breathe(void)
 {
     uint64_t t = clock_us();
     if (t - breathe_us < 2000) return;
+#ifdef UPD_RING3
+    if (upd_gentle) task_sleep_ms(t - breathe_us > 50000 ? 100 : (t - breathe_us) / 500);
+    else
+#endif
     task_yield();
     breathe_us = clock_us();
 }
@@ -117,13 +131,41 @@ static void bump(void)
     sw_status_set(&st);        /* the kernel's copy (the tray, Software, power-off) */
 #endif
     if (st.installed)
-        taskbar_set_update_badge(st.restart || st.core_pending ? 2 : (st.state == UPD_AVAILABLE || st.state == UPD_FETCHING ||
+        taskbar_set_update_badge(st.restart == 1 || st.core_pending ? 2 : (st.state == UPD_AVAILABLE || st.state == UPD_FETCHING ||
                                                    st.state == UPD_APPLYING) ? 1 : 0);
     update_app_refresh();
 }
 
+#ifdef UPD_RING3
+/* what really travels, and the whole run on one bar.
+ *
+ * The network: each byte of a file counts once it is here (wire_bytes, counted where the download is written), and the
+ * total is that plus what is still planned.  A delta that does not fit and the compressed copy that comes instead
+ * raise the total; a broken download that goes on where it stopped does not.
+ * The bar: downloading, unpacking and installing have the share of their work.  A byte over the network weighs
+ * BAR_WIRE times one that is unpacked or written.  The bar never goes back: not when the total grows, and not when
+ * the updater that went first hands over to the new one (bar_keep, bar_go_on). */
+static uint64_t wire_bytes;                 /* the bytes the feed sent for files */
+static struct {
+    int on, lo, hi, last;                   /* percent: this run's part of the bar, the last one shown */
+    int fi, nf;
+    uint64_t w0;                            /* wire_bytes at the start */
+    uint64_t cur, cur0, rem;                /* planned: this file, wire_bytes when it began, the files after it */
+    uint64_t before, after;                 /* the other part of the same update: here already, still to come */
+    uint64_t unp, nunp, inst;               /* bytes unpacked, to unpack, to install */
+    uint64_t told, unp_ms;
+} bar;
+static int going_on;                        /* this run is the rest of one the old updater began */
+static int run_away;                        /* the last run ended because nobody answered */
+static int bar_pct(int state, int pct);
+#endif
 static void stage(int state, int pct, const char *text)
 {
+#ifdef UPD_RING3
+    /* the whole run on one bar; */
+    if (going_on && bar.on && (state == UPD_CHECKING || state == UPD_AVAILABLE)) { state = UPD_FETCHING; text = 0; }
+    pct = bar_pct(state, pct);
+#endif
     st.state = state;
     st.pct = pct;
     if (text) strlcpy(st.stage, text, sizeof st.stage);
@@ -143,15 +185,21 @@ void upd_get_status(struct upd_status *out)
 #ifdef UPD_RING3
 /* this process's st from the kernel's copy (another process ran
  * since: the daemon, devios-update, Software) */
+static int rel_point(void);
 void upd_pull(void)
 {
     struct upd_status k;
-    if (busy || sw_status_get(&k) != 0) return;
+    if (busy || sw_status_get(&k) != 0 || (!k.build[0] && st.build[0])) return;      /* or one from before state_init (--fallback) */
     uint32_t g = st.gen;
     int on = st.auto_on;
+    if (!k.built[0] && !strcmp(k.build, st.build)) strlcpy(k.built, st.built, sizeof k.built);      /* a rollback leaves it out */
     st = k;
     st.gen = g;
     st.auto_on = on;
+    if (!upd_pt_there(&st)) {                       /* from a dv-software before point releases: these bytes were its notes */
+        upd_pt_set(&st, 1, st.number > 0 ? rel_point() : 0);
+        upd_pt_set(&st, 2, 0);
+    }
 }
 #endif
 
@@ -165,7 +213,8 @@ static int fail(struct uctx *c, int rc)
 #ifdef UPD_RING3
     if (rc == -ECANCELED) {
         klog(KLOG_NOTICE, "update: cancelled by the owner while downloading; nothing was changed");
-        sw_plain(rc, c->why, st.error, sizeof st.error);
+        if (c->target[0]) sw_back_plain(c, rc, st.error, sizeof st.error);
+        else sw_plain(rc, c->why, st.error, sizeof st.error);
         stage(st.latest[0] && strcmp(st.latest, st.build) ? UPD_AVAILABLE : UPD_UPTODATE, 0, "Cancelled");
         if (c->out >= 0) p_dprintf(2, "devios-update: cancelled; nothing was changed\n");
         return rc;
@@ -175,7 +224,8 @@ static int fail(struct uctx *c, int rc)
     if (!c->automatic || strcmp(last_fail, c->why)) klog(KLOG_ERR, "update: FAILED %s", c->why);
     strlcpy(last_fail, c->why, sizeof last_fail);
 #ifdef UPD_RING3
-    sw_plain(rc, c->why, st.error, sizeof st.error);     /* the window shows words, never a code */
+    if (c->target[0]) sw_back_plain(c, rc, st.error, sizeof st.error);
+    else sw_plain(rc, c->why, st.error, sizeof st.error);     /* the window shows words, never a code */
 #else
     strlcpy(st.error, c->why, sizeof st.error);
 #endif
@@ -183,6 +233,44 @@ static int fail(struct uctx *c, int rc)
     if (c->out >= 0) p_dprintf(2, "devios-update: %s\n", c->why);
     return rc < 0 ? rc : -EIO;
 }
+
+#ifdef UPD_RING3
+/* a server that sends a byte now and then held the updater for ever.  One answer has a minute, and a second more for each
+ * KB that came; Cancel ends it at once */
+#define FETCH_MS 60000
+static uint64_t lim_t0;
+static int lim_cancel(void)
+{
+    static uint64_t at;
+    static int was;
+    uint64_t now = clock_ms();
+    if (now - at >= 200) { at = now; was = sw_cancel_asked(); }
+    return was;
+}
+static int (*lim_fn)(void);                      /* only while something is downloaded: a look at the server has no Cancel, and an old one is not for it */
+static void lim_on(void) { lim_t0 = clock_ms(); lim_fn = st.state == UPD_CHECKING ? 0 : lim_cancel; task_limit(lim_t0 + FETCH_MS, lim_fn); }
+static int lim_off(int e)
+{
+    task_limit(0, 0);
+    return e == -EINTR ? (lim_fn && sw_cancel_asked() ? -ECANCELED : -ETIMEDOUT) : e;
+}
+/* nobody answered (the network or the server's computer is off): this computer is as it was, and so is
+ * the status; sw_away() tells it to the window.  The log, the command's words and its exit code are as before */
+static int gone_away(struct uctx *c, int rc)
+{
+    if (!c->automatic || strcmp(last_fail, c->why)) klog(KLOG_ERR, "update: FAILED %s", c->why);
+    strlcpy(last_fail, c->why, sizeof last_fail);
+    sw_away_set(1);
+    if (st.state == UPD_CHECKING) {
+        int s = c->was_state;
+        if (s == UPD_CHECKING || s == UPD_FETCHING || s == UPD_APPLYING || s == UPD_BUILDING)     /* a run that never ended */
+            s = st.restart || st.core_pending ? UPD_RESTART : st.checked ? UPD_UPTODATE : UPD_IDLE;
+        stage(s, c->was_pct, c->was_stage);
+    } else stage(UPD_AVAILABLE, 0, "An update is available");      /* while it was downloading: what is here stays here */
+    if (c->out >= 0) p_dprintf(2, "devios-update: %s\n", c->why);
+    return rc < 0 ? rc : -EIO;
+}
+#endif
 
 #endif /* !UPD_TRUST_ONLY */
 /* ============================================================= utilities */
@@ -472,20 +560,34 @@ static void inst_read(char *id, size_t cap)
     if (!id[0]) strlcpy(id, debug_build_id(), cap);
 }
 
+static int rel_point(void)
+{
+    void *d;
+    size_t n;
+    char v[16] = "";
+    if (vfs_read_all(P_REL, &d, &n, 4096)) return 0;
+    word_val(d, "point", v, sizeof v);
+    kmfree(d);
+    int p = (int)kstrtol(v, 0, 10);
+    return p > 0 && p < 1000000 ? p : 0;
+}
+
 /* ---- every update is a new build: whatever an update changes (a
  * core, a module, an app or only data), the release file names the release
  * just applied, and the running system shows it at once */
 
-/* build= and number= at the top of /etc/devios-release say this release,
- * whatever the feed's copy said (or none); its other lines (release=, core=)
- * are kept */
-static void release_stamp(const char *build, int number)
+/* build=, number= and point= at the top of /etc/devios-release say this
+ * release, whatever the feed's copy said (or none); its other lines
+ * (release=, core=) are kept.  point=N only for a point release (Build
+ * 289.1: the same kernel as 289); an old point= line goes when there is none */
+static void release_stamp(const char *build, int number, int point)
 {
     void *d = 0;
     size_t n = 0;
-    char head[96];
+    char head[112];
     if (!build || !*build) return;
-    int hl = number > 0 ? ksnprintf(head, sizeof head, "build=%s\nnumber=%d\n", build, number)
+    int hl = number > 0 && point > 0 ? ksnprintf(head, sizeof head, "build=%s\nnumber=%d\npoint=%d\n", build, number, point)
+           : number > 0 ? ksnprintf(head, sizeof head, "build=%s\nnumber=%d\n", build, number)
                         : ksnprintf(head, sizeof head, "build=%s\n", build);
     if (vfs_read_all(P_REL, &d, &n, 4096)) { d = 0; n = 0; }
     char *b = kmalloc((size_t)hl + n + 2);
@@ -495,14 +597,15 @@ static void release_stamp(const char *build, int number)
     for (const char *l = d; l && *l; ) {
         const char *x = strchr(l, '\n');
         size_t ll = x ? (size_t)(x - l) + 1 : strlen(l);
-        if (strncmp(l, "build=", 6) && strncmp(l, "number=", 7)) {
+        if (strncmp(l, "build=", 6) && strncmp(l, "number=", 7) && strncmp(l, "point=", 6)) {
             memcpy(b + k, l, ll);
             k += ll;
             if (!x) b[k++] = '\n';
         }
         l = x ? x + 1 : 0;
     }
-    if (k != n || memcmp(b, d, n)) vfs_write_all(P_REL, b, k);
+    int rc = k != n || memcmp(b, d, n) ? vfs_write_all(P_REL, b, k) : 0;
+    if (rc) klog(KLOG_ERR, "update: the release file could not be written: %s", kstrerror(rc));
     kmfree(b);
     kmfree(d);
 }
@@ -511,7 +614,7 @@ static void release_stamp(const char *build, int number)
  * release file (debug.c, core; updater.ko finds it by name, so it still
  * loads on a core from before it: that core's label then changes with its
  * core patch or at its next start) */
-static void build_now(const char *build, int number)
+static void build_now(const char *build, int number, int point)
 {
 #ifdef MODULE
     int (*f)(void) = (int (*)(void))(uintptr_t)mod_symbol("debug_build_reload");
@@ -519,17 +622,21 @@ static void build_now(const char *build, int number)
     int (*f)(void) = debug_build_reload;
 #endif
     if (f) f();
-    else if (number > 0) klog(KLOG_NOTICE, "update: now DeviOS Build %d (%s) on the disk; this core shows it after a restart", number, build);
+    else if (number > 0) {
+        char nb[24];
+        klog(KLOG_NOTICE, "update: now DeviOS Build %s (%s) on the disk; this core shows it after a restart", build_num(nb, sizeof nb, number, point), build);
+    }
     else klog(KLOG_NOTICE, "update: now DeviOS build %s on the disk; this core shows it after a restart", build);
 }
 
-static const char *blabel(char *out, size_t cap, const char *id, int number)
+static const char *blabel(char *out, size_t cap, const char *id, int number, int point)
 {
-    if (number > 0) ksnprintf(out, cap, "Build %d (%s)", number, id);
+    char nb[24];
+    if (number > 0) ksnprintf(out, cap, "Build %s (%s)", build_num(nb, sizeof nb, number, point), id);
     else ksnprintf(out, cap, "build %s", id);
     return out;
 }
-const char *upd_blabel(char *out, size_t cap, const char *id, int number) { return blabel(out, cap, id, number); }
+const char *upd_blabel(char *out, size_t cap, const char *id, int number, int point) { return blabel(out, cap, id, number, point); }
 
 /* ======================================================== configuration */
 /* restart=offer only offers it */
@@ -542,6 +649,7 @@ static void conf_load(char *url, size_t ucap)
     int on = 1;
     char v[16];
     url[0] = 0;
+    auto_restart = 1;
     if (!vfs_read_all(P_CONF, &d, &n, 8192)) {
         char *s = d;
         for (char *l = s; l && *l; ) {
@@ -621,6 +729,9 @@ static int feed_url(struct uctx *c)
         if (!net_gateway(&gw) && net_wait_configured(8000) == 0) net_gateway(&gw);
         if (!net_gateway(&gw)) {
             ksnprintf(c->why, sizeof c->why, "no network: the update server is found through the gateway");
+#ifdef UPD_RING3
+            c->away = 1;
+#endif
             return -ENETUNREACH;
         }
         ksnprintf(u, sizeof u, "http://%u.%u.%u.%u:%d/updates/", gw >> 24, gw >> 16 & 255, gw >> 8 & 255,
@@ -633,24 +744,86 @@ static int feed_url(struct uctx *c)
     return 0;
 }
 
+/* one line "key=value" of update.conf. the new file is complete before it takes the old one's place */
+static char *conf_line(char *l, const char *key)            /* the value when this line is key's, else 0 */
+{
+    size_t k = strlen(key);
+    while (*l == ' ' || *l == '\t') l++;
+    return !strncmp(l, key, k) && l[k] == '=' ? l + k + 1 : 0;
+}
+
+int upd_conf_get(const char *key, char *out, size_t cap)
+{
+    void *d;
+    size_t n;
+    int had = 0;
+    if (cap) out[0] = 0;
+    if (vfs_read_all(P_CONF, &d, &n, 8192)) return 0;
+    for (char *l = d; l && *l; ) {
+        char *e = strchr(l, '\n'), *v;
+        if (e) *e = 0;
+        if ((v = conf_line(l, key))) {
+            strlcpy(out, v, cap);
+            for (size_t i = strlen(out); i > 0 && k_isspace(out[i - 1]); i--) out[i - 1] = 0;
+            had = 1;
+        }
+        l = e ? e + 1 : 0;
+    }
+    kmfree(d);
+    return had;
+}
+
+int upd_conf_set(const char *key, const char *val)
+{
+    void *d = 0;
+    size_t n = 0, o = 0;
+    if (vfs_read_all(P_CONF, &d, &n, 8192)) d = 0;
+    size_t cap = n + strlen(key) + (val ? strlen(val) : 0) + 96;
+    char *b = kmalloc(cap);
+    int put = 0;
+    if (!b) { kmfree(d); return -ENOMEM; }
+    if (!d) o = (size_t)ksnprintf(b, cap, "# Software Update (devios-update and the Software app)\n");
+    for (char *l = d; l && *l; ) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        if (!conf_line(l, key)) o += (size_t)ksnprintf(b + o, cap - o, "%s\n", l);
+        else if (val && !put) { o += (size_t)ksnprintf(b + o, cap - o, "%s=%s\n", key, val); put = 1; }
+        l = e ? e + 1 : 0;
+    }
+    if (val && !put) o += (size_t)ksnprintf(b + o, cap - o, "%s=%s\n", key, val);
+    kmfree(d);
+    vfs_mkdir_p("/etc/devios", 0755);
+    int rc = vfs_write_all(P_CONF ".new", b, o);
+    if (!rc) rc = vfs_rename(P_CONF ".new", P_CONF);
+    if (rc) { vfs_unlink(P_CONF ".new"); rc = vfs_write_all(P_CONF, b, o); }
+    kmfree(b);
+    return rc;
+}
+
+int upd_restart_auto(void)
+{
+    char u[160];
+    int on = st.auto_on;
+    conf_load(u, sizeof u);
+    st.auto_on = on;
+    return auto_restart;
+}
+
+long upd_knob(const char *key, long dflt) { return knob(key, dflt); }
+
+/* nobody answered: the network, the server's computer or its program is not there now */
+int upd_net_err(int rc)
+{
+    return rc == -ETIMEDOUT || rc == -ECONNREFUSED || rc == -ECONNRESET || rc == -ECONNABORTED || rc == -EPIPE ||
+           rc == -ENETUNREACH || rc == -EHOSTUNREACH || rc == -ENETDOWN;
+}
+
 int upd_set_auto(int on)
 {
     long fr;
     if (UPD_FWD("set_auto", on, 0, 0, 0, &fr)) { st.auto_on = on; return (int)fr; }
-    char url[160], b[256];
     long a = kcmdline_int("update.auto", -1);
-    conf_load(url, sizeof url);
-    void *d;
-    size_t n;
-    int had = 0;
-    if (!vfs_read_all(P_CONF, &d, &n, 8192)) {        /* keep a url= line of the file only */
-        had = word_val(d, "url", url, sizeof url);
-        kmfree(d);
-    }
-    int k = ksnprintf(b, sizeof b, "# Software Update (devios-update and the Software Update app)\nauto=%d\n", on ? 1 : 0);
-    if (had && url[0]) ksnprintf(b + k, sizeof b - (size_t)k, "url=%s\n", url);
-    vfs_mkdir_p("/etc/devios", 0755);
-    int rc = vfs_write_all(P_CONF, b, strlen(b));
+    int rc = upd_conf_set("auto", on ? "1" : "0");
     st.auto_on = a >= 0 ? a != 0 : on;
     if (on) kick = 1;
     klog(KLOG_NOTICE, "update: auto %s", on ? "on" : "off");
@@ -673,41 +846,8 @@ static int b64v(int ch)
 /* /etc/devios/update-key.pem: a PEM SubjectPublicKeyInfo, EC P-256 */
 static int load_key(struct uctx *c)
 {
-    static const uint8_t oid_ec[] = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
-    static const uint8_t oid_p256[] = { 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 };
-    void *d;
-    size_t n;
-    /* names.h: a drive an older build installed may have it under the old name only */
-    if (vfs_read_all(P_KEY, &d, &n, 16384) && (!NAMES_MOVED || vfs_read_all(OLD_ETC_DIR "/update-key.pem", &d, &n, 16384))) {
-        ksnprintf(c->why, sizeof c->why, "no update key (%s)", P_KEY);
-        return -ENOENT;
-    }
-    char *b = strstr(d, "-----BEGIN PUBLIC KEY-----"), *e = b ? strstr(b + 26, "-----END PUBLIC KEY-----") : 0;
-    uint8_t der[160];
-    size_t dn = 0;
-    uint32_t acc = 0;
-    int bits = 0, rc = -EINVAL;
-    for (char *p = b ? b + 26 : 0; p && p < e; p++) {
-        int v = b64v(*p);
-        if (v < 0) continue;
-        acc = acc << 6 | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            if (dn < sizeof der) der[dn++] = (uint8_t)(acc >> bits);
-        }
-    }
-    struct asn1 a, spki, alg, oid, bs;
-    asn1_init(&a, der, dn);
-    if (e && !asn1_next(&a, ASN1_SEQUENCE, &spki, 0, 0, 0) && !asn1_next(&spki, ASN1_SEQUENCE, &alg, 0, 0, 0) &&
-        !asn1_next(&alg, ASN1_OID, &oid, 0, 0, 0) && asn1_oid_is(&oid, oid_ec, sizeof oid_ec) &&
-        !asn1_next(&alg, ASN1_OID, &oid, 0, 0, 0) && asn1_oid_is(&oid, oid_p256, sizeof oid_p256) &&
-        !asn1_next(&spki, ASN1_BITSTRING, &bs, 0, 0, 0) && bs.end - bs.p == 66 && bs.p[0] == 0 && bs.p[1] == 4) {
-        memcpy(c->pub, bs.p + 1, 65);
-        rc = 0;
-    } else ksnprintf(c->why, sizeof c->why, "the update key %s is not an EC P-256 public key", P_KEY);
-    kmfree(d);
-    return rc;
+    ksnprintf(c->why, sizeof c->why, "this edition takes no updates");
+    return -ENOENT;
 }
 
 static int sig_ok(struct uctx *c, const void *data, size_t n, const uint8_t *sig, size_t sn)
@@ -1023,6 +1163,13 @@ static int man_parse(struct uman *m, const char *s, size_t n, char *why, size_t 
                 if (jnum(&j, &x)) goto bad;
                 m->number = x < 1000000000 ? (int)x : 0;
             }
+#ifdef UPD_RING3
+            else if (!strcmp(k, "point")) {
+                if (jlit(&j, "null")) continue;
+                if (jnum(&j, &x)) goto bad;
+                m->point = x < 1000000 ? (int)x : 0;
+            }
+#endif
             else if (!strcmp(k, "notes")) {
                 if (!jc(&j, '[')) goto bad;
                 if (!jc(&j, ']')) {
@@ -1093,7 +1240,107 @@ static void mb(uint64_t b, char *out, size_t cap)
     else ksnprintf(out, cap, "%llu.%llu MB", (unsigned long long)(b / 1048576), (unsigned long long)(b % 1048576 * 10 / 1048576));
 }
 
+#ifdef UPD_RING3
+#define FW_DELTA  1                         /* ufile.way */
+#define FW_GZ     2
+#define FW_WHOLE  3
+#define FW_HERE   4                         /* it is in the download folder already */
+#define BAR_WIRE  40
+#define BAR_HOOKS (8u << 20)                /* the lists, programs that start again: like this many bytes */
+#define P_RUN     "/var/lib/dvpkg/run.txt"
+
+static uint64_t bar_wire(uint64_t *total)
+{
+    uint64_t w = wire_bytes - bar.w0, g = wire_bytes - bar.cur0;
+    *total = bar.before + w + (bar.cur > g ? bar.cur - g : 0) + bar.rem + bar.after;
+    return bar.before + w;
+}
+
+static int bar_pct(int state, int pct)
+{
+    if (!bar.on) return pct;
+    if (state != UPD_FETCHING && state != UPD_APPLYING) { bar.on = 0; return pct; }     /* the run ended */
+    uint64_t t, w = bar_wire(&t) - bar.before, d, all;
+    t -= bar.before + bar.after;
+    all = t * BAR_WIRE + bar.nunp + bar.inst;
+    if (state == UPD_APPLYING) d = t * BAR_WIRE + bar.nunp + bar.inst * (uint64_t)(pct > 100 ? 100 : pct < 0 ? 0 : pct) / 100;
+    else d = w * BAR_WIRE + (bar.unp < bar.nunp ? bar.unp : bar.nunp);
+    int p = bar.lo + (all ? (int)(d * (uint64_t)(bar.hi - bar.lo) / all) : 0);
+    if (p > bar.hi) p = bar.hi;
+    if (p > bar.last) bar.last = p;
+    return bar.last;
+}
+
+static void bar_new(void)
+{
+    memset(&bar, 0, sizeof bar);
+    bar.on = 1;
+    bar.hi = 100;
+    bar.w0 = bar.cur0 = wire_bytes;
+}
+
+/* the updater went first: the new one goes on from here */
+static void bar_keep(const char *build)
+{
+    char b[96];
+    uint64_t t, w = bar_wire(&t);
+    ksnprintf(b, sizeof b, "build=%s\nbytes=%llu\npct=%d\n", build, (unsigned long long)w, bar.last);
+    vfs_write_all(P_RUN, b, strlen(b));
+}
+static void bar_go_on(void)
+{
+    void *d;
+    size_t n;
+    char v[24];
+    if (vfs_read_all(P_RUN, &d, &n, 256)) return;          /* the updater before this one kept no such file */
+    bar_new();
+    for (char *s = d; *s; s++) if (*s == '\n') *s = ' ';
+    if (word_val(d, "bytes", v, sizeof v)) bar.before = (uint64_t)kstrtoull(v, 0, 10);
+    if (word_val(d, "pct", v, sizeof v)) bar.lo = bar.last = (int)kstrtol(v, 0, 10);
+    if (bar.lo < 0 || bar.lo > 90) bar.lo = bar.last = 0;
+    kmfree(d);
+    vfs_unlink(P_RUN);
+}
+
+/* "Downloading 2 of 6 files (310 KB of 998 KB)": over the network, both */
+static void fetch_stage(struct uctx *c, uint64_t got)
+{
+    char a[24], b[24], line[96];
+    uint64_t t, d = bar_wire(&t);
+    (void)got;
+    bar.told = clock_ms();
+    bar.fi = c->fi;
+    bar.nf = c->nf;
+    if (!t) { stage(UPD_FETCHING, 0, "Getting the files ready"); return; }
+    mb(d, a, sizeof a);
+    mb(t, b, sizeof b);
+    ksnprintf(line, sizeof line, "Downloading %d of %d files (%s of %s)", c->fi, c->nf, a, b);
+    stage(UPD_FETCHING, 0, line);
+    upr(UPR_DOWNLOAD, d, t, 0);
+}
+
+static void fprog(void *arg, size_t got, size_t total)
+{
+    struct uctx *c = arg;
+    (void)total;
+    if (c->fi && clock_ms() - bar.told >= 300) fetch_stage(c, got);
+}
+
+/* n more bytes of a file are unpacked */
+static void bar_unpacked(size_t n)
+{
+    char line[96];
+    uint64_t now = clock_ms();
+    bar.unp += n;
+    if (!bar.on || now - bar.told < 300) return;
+    bar.told = now;
+    if (now - bar.unp_ms < 900) { stage(UPD_FETCHING, 0, 0); return; }
+    ksnprintf(line, sizeof line, "Unpacking %d of %d files", bar.fi, bar.nf);
+    stage(UPD_FETCHING, 0, line);
+}
+#else
 /* "Downloading 2 of 6 files (310 KB of 998 KB)" and the bar */
+static uint64_t wire_bytes;                 /* the bytes the feed sent for files */
 static void fetch_stage(struct uctx *c, uint64_t got)
 {
     char a[24], b[24], line[96];
@@ -1109,10 +1356,14 @@ static void fprog(void *arg, size_t got, size_t total)
 {
     struct uctx *c = arg;
     (void)total;
+#ifdef UPD_RING3
+    task_limit(lim_t0 + FETCH_MS + got, lim_fn);
+#endif
     if (!c->fi || !c->total_bytes) return;
     int p = (int)((c->done_bytes + got) * 100 / c->total_bytes);
     if (p != st.pct && p <= 100) fetch_stage(c, got);
 }
+#endif
 
 static int get(struct uctx *c, const char *rel, size_t max, uint8_t **body, size_t *len)
 {
@@ -1126,7 +1377,16 @@ static int get(struct uctx *c, const char *rel, size_t max, uint8_t **body, size
     o.max_body = max;
     o.progress = fprog;
     o.progress_arg = c;
+#ifdef UPD_RING3
+    lim_on();
+#endif
     int e = br_fetch(url, &o, r);
+#ifdef UPD_RING3
+    e = lim_off(e);
+    c->away = upd_net_err(e);
+    if (e == -ECANCELED) ksnprintf(c->why, sizeof c->why, "cancelled");
+    else
+#endif
     if (e) ksnprintf(c->why, sizeof c->why, "can't reach the update server %s (%s)", c->url,
                      r->reason[0] ? r->reason : br_strerror(e));
     else if (r->status != 200) {
@@ -1359,17 +1619,86 @@ static void inst_built(struct uctx *c, char *out, size_t cap)
 
 /* ================================================================= check */
 /* 0 up to date, 1 an update is there (c->m), -errno */
+#ifdef UPD_RING3
+/* a fresh copy of DeviOS and a newer build on the feed: first the
+ * packages of the build that is here, from its own signed list (the feed keeps
+ * the last few), so Software shows its lists while the newer one downloads */
+static void adopt_installed(const char *url)
+{
+    char rel[64];
+    struct uctx *c = kzalloc(sizeof *c);
+    if (!c) return;
+    c->out = -1;
+    c->automatic = 1;
+    strlcpy(c->url, url, sizeof c->url);
+    inst_read(c->inst, sizeof c->inst);
+    ksnprintf(rel, sizeof rel, "builds/%s.json", c->inst);
+    int rc = load_key(c);
+    if (!rc) rc = man_fetch(c, rel, &c->m);
+    if (!rc && c->m.pkg_format == 1 && c->m.npk && !strcmp(c->m.build, c->inst)) rc = pkg_adopt(c);
+    if (rc) klog(KLOG_NOTICE, "update: no list of the installed build %s on the feed (%s)", c->inst, kstrerror(rc));
+    pkg_plan_free(c);
+    man_free(&c->m);
+    man_free(&c->old);
+    kmfree(c);
+}
+#endif
+
+#ifdef UPD_RING3
+/* nobody knows when the installed build was made (its list is damaged, and the server does not have it): its number in
+ * the release file, or the one of the build before it (previous/), says whether the one on offer is older.  Without any number
+ * the automatic mode leaves it alone: it once put an older release in, unasked */
+static int older_by_number(struct uctx *c)
+{
+    void *d = 0;
+    size_t n = 0;
+    char nb[16] = "", pb[16] = "", why[96], x[24], y[24];
+    int have = 0, hp = 0;
+    if (!vfs_read_all(P_REL, &d, &n, 4096)) {
+        word_val(d, "number", nb, sizeof nb);
+        word_val(d, "point", pb, sizeof pb);
+        have = (int)kstrtol(nb, 0, 10);
+        hp = have > 0 ? (int)kstrtol(pb, 0, 10) : 0;
+        kmfree(d);
+    }
+    struct uman *t = have > 0 ? 0 : kzalloc(sizeof *t);
+    if (t && !vfs_read_all(D_ENG "/previous/_release/installed.json", &d, &n, MAN_MAX)) {
+        if (!man_parse(t, d, n, why, sizeof why)) { have = t->number; hp = t->point; }
+        man_free(t);
+        kmfree(d);
+    }
+    kmfree(t);
+    if (have > 0 ? build_cmp(c->m.number, c->m.point, have, hp) >= 0 : !c->automatic) return 0;
+    if (have > 0) ksnprintf(c->why, sizeof c->why, "older build %s (Build %s) than the installed %s (Build %s)", c->m.build,
+                            build_num(x, sizeof x, c->m.number, c->m.point), c->inst, build_num(y, sizeof y, have, hp));
+    else ksnprintf(c->why, sizeof c->why, "nothing says whether build %s is older than the installed %s", c->m.build, c->inst);
+    return fail(c, -ERANGE);
+}
+#endif
+
 static int do_check(struct uctx *c)
 {
     char line[256], rel[64], ib[24], la[48], lb[48];
-    stage(UPD_CHECKING, 0, "Looking for updates");
-    int rc = feed_url(c);
+#ifdef UPD_RING3
+    c->looked = 1;
+    c->was_state = st.state;
+    c->was_pct = st.pct;
+    strlcpy(c->was_stage, st.stage, sizeof c->was_stage);
+    if (going_on) bar_go_on();
+#endif
+    stage(UPD_CHECKING, 0, c->target[0] || c->ready ? "Getting ready" : "Looking for updates");
+#ifdef UPD_RING3
+    int here = sw_kept_manifest(c);          /* the build that previous/ holds: no server needed */
+    int rc = here ? 0 : feed_url(c);
+#else
+    int here = 0, rc = feed_url(c);
+#endif
     if (!rc) rc = load_key(c);
     if (c->target[0]) ksnprintf(rel, sizeof rel, "builds/%s.json", c->target);
     else strlcpy(rel, "latest-full.json", sizeof rel);  /* see below */
     inst_read(c->inst, sizeof c->inst);
     strlcpy(st.build, c->inst, sizeof st.build);
-    if (!rc) {
+    if (!rc && !here) {
         ksnprintf(line, sizeof line, "Checking %s%s", c->url, rel);
         say(c, line);
         rc = man_fetch(c, rel, &c->m);
@@ -1386,14 +1715,28 @@ static int do_check(struct uctx *c)
 
     klog(KLOG_NOTICE, "update: check %s latest %s installed %s", c->url[0] ? c->url : "none", rc ? "unknown" : m->build,
          c->inst);
+#ifdef UPD_RING3
+    if (rc && c->away && !c->target[0]) return gone_away(c, rc);
+    if (!here) sw_away_set(rc && c->away);                   /* 0: it answered, whatever it said */
+    if (!rc) sw_notes_keep(m->build, m->notes);
+#endif
+#ifdef UPD_RING3
+    if (!rc && c->target[0] && strcmp(m->build, c->target)) {      /* a genuine list, but of another build than the one that was asked for */
+        ksnprintf(c->why, sizeof c->why, "the update server sent the signed list of build %s in place of %s: its signature does not match what was asked for", m->build, c->target);
+        rc = -EBADMSG;
+    }
+#endif
     if (rc) return fail(c, rc);
     last_fail[0] = 0;
-    st.checked = clock_time();
-    strlcpy(st.latest, m->build, sizeof st.latest);
-    strlcpy(st.latest_built, m->built, sizeof st.latest_built);
-    strlcpy(st.notes, m->notes, sizeof st.notes);
-    st.nnotes = m->nnotes;
-    st.latest_number = m->number;
+    if (!c->target[0]) {
+        st.checked = clock_time();
+        strlcpy(st.latest, m->build, sizeof st.latest);
+        strlcpy(st.latest_built, m->built, sizeof st.latest_built);
+        strlcpy(st.notes, m->notes, UPD_NOTES_MAX);          /* the bytes after it say the points (buildnum.h) */
+        st.nnotes = m->nnotes;
+        st.latest_number = m->number;
+        upd_pt_set(&st, 2, m->point);
+    }
     st.error[0] = 0;
     int pkgmode = m->pkg_format == 1 && m->npk > 0;         /* a package-aware feed */
     if (pkgmode && !strcmp(m->build, c->inst)) return pkg_check(c);   /* up to date, or adopting the packages */
@@ -1402,8 +1745,10 @@ static int do_check(struct uctx *c)
         st.bytes = 0;
         if (!st.built[0]) strlcpy(st.built, m->built, sizeof st.built);
         if (!st.number && m->number) st.number = m->number;
+        if (st.number == m->number) upd_pt_set(&st, 1, m->point);     /* this very build: its manifest says its point */
         st.latest_number = m->number;
-        ksnprintf(line, sizeof line, "DeviOS %s is up to date.", blabel(la, sizeof la, c->inst, st.number));
+        upd_pt_set(&st, 2, m->point);
+        ksnprintf(line, sizeof line, "DeviOS %s is up to date.", blabel(la, sizeof la, c->inst, st.number, UPD_POINT(&st)));
         say(c, line);
         stage(st.restart ? UPD_RESTART : UPD_UPTODATE, 100, "Up to date");
         return 0;
@@ -1414,6 +1759,11 @@ static int do_check(struct uctx *c)
                   m->build, m->built, c->inst, ib);
         return fail(c, -ERANGE);
     }
+#ifdef UPD_RING3
+    if (!c->target[0] && !ib[0] && (rc = older_by_number(c))) return rc;
+    if (c->target[0] && (rc = sw_back_look(c, ib))) return fail(c, rc);     /* older or newer, and can it be */
+    if (pkgmode && !pkg_known()) adopt_installed(c->url);
+#endif
     if (pkgmode) return pkg_check(c);
     c->have_list = list_load(&c->old) == 0;
     int n = 0;
@@ -1434,17 +1784,18 @@ static int do_check(struct uctx *c)
     st.nfiles = n;
     st.bytes = bytes;
     st.latest_number = m->number;
+    upd_pt_set(&st, 2, m->point);
     klog(KLOG_NOTICE, "update: available %s files %d fetch %llu", m->build, n, (unsigned long long)bytes);
     if (m->number)
-        klog(KLOG_NOTICE, "update: %s -> %s", blabel(la, sizeof la, c->inst, st.number), blabel(lb, sizeof lb, m->build, m->number));
+        klog(KLOG_NOTICE, "update: %s -> %s", blabel(la, sizeof la, c->inst, st.number, UPD_POINT(&st)), blabel(lb, sizeof lb, m->build, m->number, m->point));
     mb(bytes, rel, sizeof rel);
-    blabel(lb, sizeof lb, m->build, m->number);
+    blabel(lb, sizeof lb, m->build, m->number, m->point);
     lb[0] = 'B';
     ksnprintf(line, sizeof line, "%s (built %s) is available: %d changed files, %s to download.",
               lb, m->built[0] ? m->built : "?", n, rel);
     say(c, line);
     if (m->number) {
-        ksnprintf(line, sizeof line, "  %s -> %s", blabel(la, sizeof la, c->inst, st.number), blabel(lb, sizeof lb, m->build, m->number));
+        ksnprintf(line, sizeof line, "  %s -> %s", blabel(la, sizeof la, c->inst, st.number, UPD_POINT(&st)), blabel(lb, sizeof lb, m->build, m->number, m->point));
         say(c, line);
     }
     for (char *s = m->notes; s && *s; ) {
@@ -1467,14 +1818,84 @@ static int cached_ok(const char *path, struct ufile *f)
 
 /* files/<sha> streamed into the cache as it arrives */
 struct fsink { vfs_file *f; struct sha256_ctx s; int werr; };
-static uint64_t wire_bytes;                 /* the bytes the feed sent for files */
+#ifdef UPD_RING3
+static int wire_auto;                       /* the download is automatic mode's */
+static uint32_t wire_reqs, wire_port;
+static uint64_t own_queue(void)             /* bytes from the feed that arrived and are not read yet (/proc/net/tcp) */
+{
+    void *d = 0;
+    size_t n = 0;
+    uint64_t q = 0;
+    if (vfs_read_all("/proc/net/tcp", &d, &n, 65536)) return 0;
+    ((char *)d)[n] = 0;
+    for (char *l = strchr(d, '\n'); l && l[1]; l = strchr(l + 1, '\n')) {      /* "sl: local:port remote:port st tx:rx" */
+        char *r = strchr(l, ':');
+        for (int i = 0; r && i < 2; i++) r = strchr(r + 1, ':');              /* the remote port's colon */
+        if (!r || kstrtoull(r + 1, &r, 16) != wire_port || !(r = strchr(r, ':'))) continue;
+        q += kstrtoull(r + 1, 0, 16);
+    }
+    kmfree(d);
+    return q;
+}
+
+static uint64_t if_rx(void)                 /* bytes received by the whole system (/proc/net/dev, without lo) */
+{
+    void *d = 0;
+    size_t n = 0;
+    uint64_t rx = 0;
+    if (vfs_read_all("/proc/net/dev", &d, &n, 8192)) return 0;
+    ((char *)d)[n] = 0;
+    for (char *l = d; l && *l; ) {
+        char *e = strchr(l, '\n'), *c = strchr(l, ':');
+        while (*l == ' ') l++;
+        if (c && (!e || c < e) && strncmp(l, "lo:", 3)) rx += (uint64_t)kstrtoull(c + 1, 0, 10);
+        l = e ? e + 1 : 0;
+    }
+    kmfree(d);
+    return rx;
+}
+
+/* an automatic download makes room.  Between two files or pieces
+ * (1 MB), at most twice a second, it looks at what the other programs received
+ * meanwhile; if that is more than a trickle it leaves the line to them three
+ * times as long as it used it, so nobody waits for an update they did not ask
+ * for.  Update now and installs run at full speed */
+static uint64_t room_t0;                    /* the last look; 0: a new download */
+static void make_room(void)
+{
+    static uint64_t rx0, w0, told;
+    static uint32_t r0;
+    uint64_t now = clock_ms();
+    if (!wire_auto || now - room_t0 < 500) return;
+    uint64_t rx = if_rx(), dt = now - room_t0, w = wire_bytes + own_queue();
+    uint64_t own = (w > w0 ? w - w0 : 0) * 107 / 100 + (uint64_t)(wire_reqs - r0) * 900;     /* with the packets' headers */
+    uint64_t others = rx > rx0 + own ? (rx - rx0 - own) * 1000 / dt : 0;                     /* bytes/s */
+    if (room_t0 && rx && others > 12000) {
+        int n = dt * 3 < 2000 ? 20 : dt * 3 > 10000 ? 100 : (int)(dt * 3 / 100);
+        if (!told || now - told > 60000) {
+            klog(KLOG_NOTICE, "update: making room: other programs receive %llu KB/s", (unsigned long long)(others / 1024));
+            told = now;
+        }
+        for (int i = 0; i < n && !sw_cancel_asked(); i++) task_sleep_ms(100);
+        rx = if_rx();
+        w = wire_bytes + own_queue();
+    }
+    room_t0 = clock_ms();
+    rx0 = rx;
+    w0 = w;
+    r0 = wire_reqs;
+}
+#endif
 static int fsink_put(void *arg, const void *d, size_t n)
 {
     struct fsink *k = arg;
 #ifdef UPD_RING3
     if (sw_cancel_asked()) return k->werr = -ECANCELED;     /* Cancel, while downloading */
-#endif
     wire_bytes += n;
+    make_room();
+#else
+    wire_bytes += n;
+#endif
     for (size_t o = 0; o < n;) {
         ssize_t w = vfs_write(k->f, (const char *)d + o, n - o);
         if (w <= 0) return k->werr = w < 0 ? (int)w : -ENOSPC;
@@ -1508,6 +1929,9 @@ static int fetch_once(struct uctx *c, const char *rel, uint64_t size, const char
     memset(r, 0, sizeof *r);
     if (!(k->f = vfs_open(part, from ? O_WRONLY | O_APPEND : O_WRONLY | O_CREAT | O_TRUNC, 0644, &rc)) && !rc) rc = -EIO;
     if (rc) return rc;
+#ifdef UPD_RING3
+    wire_reqs++;
+#endif
     k->werr = 0;
     s.o.flags = BR_FETCH_RAWBODY | BR_FETCH_NOREDIR | BR_FETCH_SINK | (from ? BR_FETCH_RANGE : 0);
     s.o.max_body = (size_t)(size - from) + 16;
@@ -1517,7 +1941,13 @@ static int fetch_once(struct uctx *c, const char *rel, uint64_t size, const char
     s.arg = k;
     s.from = from;
     ksnprintf(url, sizeof url, "%s%s", c->url, rel);
+#ifdef UPD_RING3
+    lim_on();
+#endif
     int e = br_fetch(url, &s.o, r);
+#ifdef UPD_RING3
+    e = lim_off(e);
+#endif
     int ce = vfs_close(k->f);
     k->f = 0;
     if (k->werr) return k->werr;
@@ -1534,7 +1964,7 @@ static int fetch_blob(struct uctx *c, const char *name, const char *rel, uint64_
     uint8_t h[32];
     struct fsink k;
     struct br_resp *r = kzalloc(sizeof *r);
-    int rc = 0, restarted = 0;
+    int rc = 0, restarted = 0, silent = 0;
     uint64_t got = 0;
     int resumed = 0;
     if (!r) return -ENOMEM;
@@ -1588,9 +2018,16 @@ static int fetch_blob(struct uctx *c, const char *name, const char *rel, uint64_
             break;
         }
         if (!rc) rc = -ECONNRESET;              /* the body ended early */
-        if (rc == -ENOSPC || rc == -EROFS || tries >= 7) {
+#ifdef UPD_RING3
+        if (rc == -ECANCELED) { ksnprintf(c->why, sizeof c->why, "cancelled"); break; }
+#endif
+        silent = rc == -ETIMEDOUT && got == from ? silent + 1 : 0;     /* it takes the call and says nothing: twice is enough */
+        if (rc == -ENOSPC || rc == -EROFS || tries >= 7 || silent >= 2) {
             ksnprintf(c->why, sizeof c->why, "can't reach the update server %s (%s)", c->url,
                       r->reason[0] ? r->reason : br_strerror(rc));
+#ifdef UPD_RING3
+            c->away = upd_net_err(rc);
+#endif
             break;
         }
         klog(KLOG_NOTICE, "update: %s: the download broke at %llu of %llu bytes (%s); resuming when the network is back",
@@ -1617,14 +2054,11 @@ static int fetch_one(struct uctx *c, struct ufile *f, const char *cp)
     return fetch_blob(c, f->path, rel, f->size, f->sha, part, cp);
 }
 
-/* ============================================== smaller downloads
- * A feed may also have files/<sha>.gz (the file gzipped) and
- * files/<sha>.from-<old> (a gzipped dvdelta from the blob <old>; the format
- * is in ~/Desktop/osproj/tools/dvdelta.c).  Either is downloaded into the
- * cache, then inflated (and patched against the installed file) into
- * <sha>.part as it streams: 64 KiB buffers plus apk_gunzip's, whatever the
- * size.  The result counts only if its size and SHA-256 are the signed
- * manifest's; on any trouble the caller fetches the file whole. */
+/* ============================================== smaller downloads A feed may also have files/<sha>.gz (the
+ * file gzipped) and files/<sha>.from-<old> (a gzipped dvdelta from the blob <old>; Either is downloaded into
+ * the cache, then inflated (and patched against the installed file) into <sha>.part as it streams: 64 KiB
+ * buffers plus apk_gunzip's, whatever the size. The result counts only if its size and SHA-256 are the
+ * signed manifest's; on any trouble the caller fetches the file whole. */
 struct archrd { vfs_file *f; uint64_t off, end; };
 static long arch_rd(void *arg, uint8_t *buf, size_t cap)
 {
@@ -1658,6 +2092,9 @@ static int dd_flush(struct ddec *d)
         o += (size_t)w;
     }
     sha256_update(&d->s, d->ob, d->on);
+#ifdef UPD_RING3
+    bar_unpacked(d->on);
+#endif
     d->on = 0;
     breathe();
     return 0;
@@ -1833,7 +2270,13 @@ static const struct udelta *delta_for(struct uctx *c, struct ufile *f)
 static int fetch_small(struct uctx *c, struct ufile *f, const char *cp, int how)
 {
     char rel[160], dl[128], part[128];
+#ifdef UPD_RING3
+    const struct udelta *d = how != 1 ? 0 : !f->way ? delta_for(c, f) :        /* bar_plan has looked already */
+                             f->way == FW_DELTA ? &c->m.dl[f->d0 + f->dsel] : 0;
+    bar.unp_ms = clock_ms();
+#else
     const struct udelta *d = how == 1 ? delta_for(c, f) : 0;
+#endif
     if (how == 1 && !d) return -ENOENT;
     if (how == 2 && !f->gz) return -ENOENT;
     if (how == 1) ksnprintf(rel, sizeof rel, "files/%s.from-%s", f->sha, d->from);
@@ -1841,11 +2284,23 @@ static int fetch_small(struct uctx *c, struct ufile *f, const char *cp, int how)
     upd_cache_path(dl, sizeof dl, f->sha, how == 1 ? ".dl" : ".gz");
     upd_cache_path(part, sizeof part, f->sha, how == 1 ? ".dl.part" : ".gz.part");
     int rc = fetch_blob(c, f->path, rel, how == 1 ? d->size : f->gz, 0, part, dl);
+#ifdef UPD_RING3
+    bar.unp_ms = clock_ms();
+    uint64_t u0 = bar.unp;
+#endif
     if (!rc) rc = dd_unpack(f, dl, how == 1 ? f->path : 0, cp);
     vfs_unlink(dl);
-    if (rc)
+    if (rc && rc != -ECANCELED)
         klog(KLOG_NOTICE, "update: %s: the %s did not work (%s); fetching it %s", f->path, how == 1 ? "delta" : "compressed copy",
              kstrerror(rc), how == 1 && f->gz ? "compressed" : "whole");
+#ifdef UPD_RING3
+    if (rc) {                                   /* the way that comes next: its bytes are planned instead */
+        bar.unp = u0;
+        bar.cur = how == 1 && f->gz ? f->gz : f->size;
+        bar.cur0 = wire_bytes;
+        f->way = how == 1 && f->gz ? FW_GZ : FW_WHOLE;
+    }
+#endif
     return rc;
 }
 
@@ -1856,6 +2311,70 @@ uint64_t upd_xfer_size(const struct uman *m, const struct ufile *f)
         if (m->dl[f->d0 + i].size < b) b = m->dl[f->d0 + i].size;
     return b;
 }
+
+#ifdef UPD_RING3
+/* what f takes to download here.  from: the hash of the file this computer has at its path, 0: none */
+static uint64_t way_of(const struct uman *m, const struct ufile *f, const char *from, int *way, int *dsel)
+{
+    for (int i = 0; from && i < f->nd && f->d0 >= 0 && f->d0 + i < m->ndl; i++)
+        if (!strcmp(m->dl[f->d0 + i].from, from)) { *way = FW_DELTA; *dsel = i; return m->dl[f->d0 + i].size; }
+    *way = f->gz ? FW_GZ : FW_WHOLE;
+    return f->gz ? f->gz : f->size;
+}
+
+uint64_t upd_xfer_here(struct uctx *c, const struct ufile *f)
+{
+    char cp[128];
+    struct vfs_stat sb;
+    int way, dsel;
+    upd_cache_path(cp, sizeof cp, f->sha, 0);
+    if (!vfs_stat(cp, &sb) && sb.size == f->size) return 0;
+    if (sw_kept_has(c, f)) return 0;            /* the build before this one had it: previous/ (sw_kept_seed) */
+    struct ufile *o = c->old.n ? ufind(c->old.f, c->old.n, f->path) : 0;
+    return way_of(&c->m, f, o ? o->sha : 0, &way, &dsel);
+}
+
+/* before the first file: how each one comes, and the sums (the downloads that are here already are checked now) */
+static void bar_plan(struct uctx *c)
+{
+    char cp[128], h[65];
+    uint64_t sz;
+    if (!bar.on) bar_new();                     /* a package from the Software pages: no release's run began it */
+    bar.rem = bar.unp = bar.nunp = 0;
+    bar.inst = BAR_HOOKS;
+    for (int k = 0; k < c->m.n; k++) {
+        struct ufile *f = &c->m.f[k];
+        int here = 0, way, dsel = 0;
+        if (!f->chg) continue;
+        bar.inst += f->size;
+        upd_cache_path(cp, sizeof cp, f->sha, 0);
+        for (int i = 0; i < k && !here; i++)    /* the same file at two places comes once */
+            here = c->m.f[i].size == f->size && c->m.f[i].chg && !strcmp(c->m.f[i].sha, f->sha);
+        if (!here) here = !hash_file(cp, h, &sz) && sz == f->size && !strcmp(h, f->sha);
+        f->way = FW_HERE;
+        if (here) continue;
+        bar.rem += way_of(&c->m, f, f->nd && !hash_file(f->path, h, &sz) ? h : 0, &way, &dsel);
+        f->way = (uint8_t)way;
+        f->dsel = (int16_t)dsel;
+        if (way != FW_WHOLE) bar.nunp += f->size;
+    }
+    if (c->rest_wire || c->rest_size) {         /* the updater goes first: its share of the bar */
+        uint64_t a = bar.rem * BAR_WIRE + bar.nunp + bar.inst, b = c->rest_wire * BAR_WIRE + 2 * c->rest_size + BAR_HOOKS;
+        bar.after = c->rest_wire;
+        bar.hi = bar.lo + (int)(a * (uint64_t)(100 - bar.lo) / (a + b));
+        if (bar.hi < bar.lo + 2) bar.hi = bar.lo + 2;
+        if (bar.hi > 60 && bar.lo < 50) bar.hi = 60;
+    }
+}
+
+/* f is the file that comes now */
+static void bar_file(const struct uctx *c, const struct ufile *f)
+{
+    bar.cur = f->way == FW_DELTA ? c->m.dl[f->d0 + f->dsel].size : f->way == FW_GZ ? f->gz : f->way == FW_WHOLE ? f->size : 0;
+    bar.rem = bar.rem > bar.cur ? bar.rem - bar.cur : 0;
+    bar.cur0 = wire_bytes;
+}
+#endif
 
 /* ================================================== updater-archive repo */
 /* The feed may carry each package's files (and the unpackaged ones) as one
@@ -1999,6 +2518,12 @@ static int do_fetch(struct uctx *c)
     int n = 0, rc = 0, ndel = 0, ngz = 0;
     uint64_t wire0 = wire_bytes;
     uint64_t got = 0, t0 = clock_ms();
+#ifdef UPD_RING3
+    const char *hp = strstr(c->url, "://"), *pp = hp ? strchr(hp + 3, ':') : 0;
+    wire_port = pp ? (uint32_t)kstrtoull(pp + 1, 0, 10) : 80;
+    wire_auto = c->automatic;
+    room_t0 = 0;
+#endif
     struct vfs_statfs sf;
     c->total_bytes = c->done_bytes = 0;
     for (int k = 0; k < m->n; k++) {
@@ -2048,6 +2573,9 @@ static int do_fetch(struct uctx *c)
         }
     }
     vfs_mkdir_p(P_CACHE, 0755);
+#ifdef UPD_RING3
+    bar_plan(c);
+#endif
     c->fi = 0;
     c->nf = st.nfiles;
     /* updater-archive repo: pull the archives that cover the changed files first,
@@ -2095,14 +2623,24 @@ static int do_fetch(struct uctx *c)
         if (!f->chg) continue;
 #ifdef UPD_RING3
         if (sw_cancel_asked()) { rc = -ECANCELED; break; }
+        make_room();
 #endif
         c->fi++;
+#ifdef UPD_RING3
+        bar_file(c, f);
+#endif
         fetch_stage(c, 0);
         upd_cache_path(cp, sizeof cp, f->sha, 0);
         if (cached_ok(cp, f)) { c->done_bytes += f->size; continue; }
         /* a delta against the installed file, else the .gz, else whole */
         if (!fetch_small(c, f, cp, 1)) { ndel++; rc = 0; }
+#ifdef UPD_RING3
+        else if (c->away && !sw_cancel_asked()) rc = -ETIMEDOUT;       /* nobody answers: not twice more for the same file */
+#endif
         else if (!fetch_small(c, f, cp, 2)) { ngz++; rc = 0; }
+#ifdef UPD_RING3
+        else if (sw_cancel_asked()) rc = -ECANCELED;
+#endif
         else rc = fetch_one(c, f, cp);     /* streamed to the disk, no copy in memory */
         c->done_bytes += f->size;
         if (!rc) got += f->size;
@@ -2110,6 +2648,10 @@ static int do_fetch(struct uctx *c)
         if (!rc && c->out >= 0 && p_signal_pending()) { ksnprintf(c->why, sizeof c->why, "stopped"); rc = -EINTR; }
     }
     if (rc == -ECANCELED) ksnprintf(c->why, sizeof c->why, "cancelled");
+#ifdef UPD_RING3
+    if (rc && c->away && c->looked && !c->target[0]) return gone_away(c, rc);           /* no failure of this computer; a way back that did not happen is told */
+    bar.cur = bar.rem = 0;
+#endif
     if (rc) return fail(c, rc);
     uint64_t ms = clock_ms() - t0;
     klog(KLOG_NOTICE, "update: fetched %d files %llu bytes in %llu ms", n, (unsigned long long)got, (unsigned long long)ms);
@@ -2233,6 +2775,10 @@ static int boot_write(struct uctx *c)
     char sw[160];
     int rc = boot_files(c, &mbr, &lm, &s2, &ls, &k, &lk);
     bw_slot = 0;
+    /* the core below is on the drive at once, its add-ons and programs may still be in memory only: a power cut would start
+     * it without them (no Linux layer, no desktop) */
+    int sy = rc ? 0 : vfs_sync();
+    if (sy) klog(KLOG_WARN, "update: writing the new files out before the new core: %s", kstrerror(sy));
     if (!rc && !bootslot_usable(sw, sizeof sw)) {
         rc = install_update_bootcode(mbr, lm, s2, ls, c->why, sizeof c->why);
         if (!rc) rc = bootslot_write_core_id(k, lk, c->m.build[0] ? c->m.build : 0, c->why, sizeof c->why);
@@ -2309,11 +2855,12 @@ static int rollback_run(struct uctx *c, int undo)
         ksnprintf(c->why, sizeof c->why, "there is no earlier build to go back to");
         return undo ? -ENOENT : fail(c, -ENOENT);
     }
-    char nb[16] = "";
+    char nb[16] = "", pb[16] = "";
     word_val(d, "to", to, sizeof to);
     word_val(d, "from", from, sizeof from);
     word_val(d, "boot", bf, sizeof bf);
     word_val(d, "number", nb, sizeof nb);
+    word_val(d, "point", pb, sizeof pb);
     kmfree(d);
     int boot = bf[0] != '0';
     if (!undo) {
@@ -2347,6 +2894,7 @@ static int rollback_run(struct uctx *c, int undo)
     strlcpy(st.skip, from, sizeof st.skip);
     strlcpy(st.build, to, sizeof st.build);
     st.number = (int)kstrtol(nb, 0, 10);
+    upd_pt_set(&st, 1, st.number > 0 ? (int)kstrtol(pb, 0, 10) : 0);
     st.built[0] = 0;
     klog(KLOG_NOTICE, "update: rolled back to %s from %s restart %s", to, from, boot ? "yes" : "no");
     if (boot) {
@@ -2354,7 +2902,7 @@ static int rollback_run(struct uctx *c, int undo)
         strlcpy(st.restart_build, to, sizeof st.restart_build);
         applied_ms = clock_ms();
     }
-    if (!boot) build_now(to, st.number);               /* the desktop shows the earlier build again */
+    if (!boot) build_now(to, st.number, UPD_POINT(&st));     /* the desktop shows the earlier build again */
     ksnprintf(line, sizeof line, "Build %s is back%s", to, boot ? "; restart to finish." : ".");
     say(c, line);
     stage(boot ? UPD_RESTART : UPD_UPTODATE, 100, line);
@@ -2379,7 +2927,7 @@ static int do_apply(struct uctx *c)
     copy_file(P_LIST, P_RB "/update-files.txt");
     copy_file(P_INST, P_RB "/installed.json");
     copy_file(P_INSIG, P_RB "/installed.json.sig");
-    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=1\nnumber=%d\n", c->inst, m->build, st.number);
+    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=1\nnumber=%d\npoint=%d\n", c->inst, m->build, st.number, UPD_POINT(&st));
     if (!rc) rc = vfs_write_all(P_RB "/build", line, strlen(line));
     if (rc) ksnprintf(c->why, sizeof c->why, "cannot keep the old files for a rollback (%s)", kstrerror(rc));
     /* programs and data, then the /boot files */
@@ -2427,15 +2975,16 @@ static int do_apply(struct uctx *c)
             else changed++;
             if (r >= 0) cache_drop_last(m, f);
         } else if (!f) {
-            if (m->number) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\n", m->build, m->number);
+            if (m->number && m->point > 0) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\npoint=%d\n", m->build, m->number, m->point);
+            else if (m->number) ksnprintf(line, sizeof line, "build=%s\nnumber=%d\n", m->build, m->number);
             else ksnprintf(line, sizeof line, "build=%s\n", m->build);
             if ((rc = put_file(P_REL, line, strlen(line), &added))) ksnprintf(c->why, sizeof c->why, "cannot write %s", P_REL);
             else changed++;
         }
-        if (!rc) release_stamp(m->build, m->number);       /* every update is a new build */
+        if (!rc) release_stamp(m->build, m->number, m->point);   /* every update is a new build */
     }
     if (!rc && (rc = list_write(m))) ksnprintf(c->why, sizeof c->why, "cannot write the installed list (%s)", kstrerror(rc));
-    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=%d\nnumber=%d\n", c->inst, m->build, boot, st.number);
+    ksnprintf(line, sizeof line, "to=%s\nfrom=%s\nboot=%d\nnumber=%d\npoint=%d\n", c->inst, m->build, boot, st.number, UPD_POINT(&st));
     vfs_write_all(P_RB "/build", line, strlen(line));
     vfs_write_all(P_RB "/added", added.p ? added.p : "", added.n);
     kmfree(added.p);
@@ -2460,6 +3009,7 @@ static int do_apply(struct uctx *c)
     strlcpy(st.build, m->build, sizeof st.build);
     strlcpy(st.built, m->built, sizeof st.built);
     st.number = m->number;
+    upd_pt_set(&st, 1, m->point);
     st.nfiles = 0;
     st.bytes = 0;
     if (boot) {
@@ -2467,12 +3017,12 @@ static int do_apply(struct uctx *c)
         strlcpy(st.restart_build, m->build, sizeof st.restart_build);
         applied_ms = clock_ms();
     }
-    blabel(lb, sizeof lb, m->build, m->number);
+    blabel(lb, sizeof lb, m->build, m->number, m->point);
     lb[0] = 'B';
     ksnprintf(line, sizeof line, "%s is installed: %d files changed, %d removed%s%s.", lb, changed, removed,
               kept ? ", your own settings kept" : "", boot ? "; restart to finish (new kernel or boot code)" : "");
     say(c, line);
-    if (!boot) build_now(m->build, m->number);         /* the desktop shows the new build at once */
+    if (!boot) build_now(m->build, m->number, m->point);   /* the desktop shows the new build at once */
     stage(boot ? UPD_RESTART : UPD_UPTODATE, 100, boot ? "Restart to finish" : "Up to date");
     return 0;
 }
@@ -2489,13 +3039,19 @@ static struct uman trust_kept;    /* a kept module set's manifest (upd_module_tr
 static int trust_kept_state;
 static char trust_kept_list[96];
 #define P_FIRST_INST "/var/lib/dvpkg/first.json"
+/* No update writes it or takes it away; format as installed.json: format, build, files with the path that is
+ * loaded */
+static struct uman trust_here;
+static int trust_here_state;
+#define P_HERE "/etc/devios/addons.json"
 static void trust_reset(void)
 {
     man_free(&trust_man);
     man_free(&trust_prev);
     man_free(&trust_first);
     man_free(&trust_kept);
-    trust_state = trust_prev_state = trust_first_state = trust_kept_state = 0;
+    man_free(&trust_here);
+    trust_state = trust_prev_state = trust_first_state = trust_kept_state = trust_here_state = 0;
 }
 
 /* the release before the last update (pkg.c keeps its signed
@@ -2604,6 +3160,14 @@ int upd_module_trusted(const char *path, const void *data, size_t len, char *why
         klog(KLOG_NOTICE, "update: %s is the new release's updater, installed first (its signed manifest lists it)", path);
         return 1;
     }
+    size_t pl = strlen(path);
+    if (pl > 3 && !strcmp(path + pl - 3, ".ko") && signed_lists(P_HERE, &trust_here, &trust_here_state, path, hex)) {
+        klog(KLOG_NOTICE, "update: %s is this computer's own (" P_HERE ", signed, lists it)", path);
+        return 1;
+    }
+#ifdef UPD_TRUST_ONLY
+    if (own_lists(path, hex)) return 1;
+#endif
     ksnprintf(why, cap, f ? "its SHA-256 is not the one in the %s" : "it is not listed in the %s",
               trust_state == 1 ? "signed manifest of the installed build" : "installer's file list");
     return 0;
@@ -2697,6 +3261,11 @@ static void offer_restart(int again)
     if (!again) idle_noted = 0;
     klog(KLOG_NOTICE, "update: restart offered%s for %s", again ? " again" : "", st.restart_build);
     upr(UPR_DONE, 0, 1, st.restart_build);  /* the update toast, not a new one each time */
+#ifdef UPD_RING3
+    /* auto-update: no Software window after an update.  The restart by itself waits for its quiet time as before (sw_hold.c);
+     * a restart that only asks (Settings: "Restart by itself" off) still opens it, as that is the asking */
+    if (sw_apps_now() && sw_restart_auto()) { klog(KLOG_INFO, "update: the restart into %s waits quietly", st.restart_build); return; }
+#endif
     ktimer_start(1, offer_open, 0);
 }
 
@@ -2721,13 +3290,16 @@ static int try_begin(struct uctx *c)
     }
     if (prev >= 2 && c->automatic) {
         char a[48], b[48], msg[240];
-        blabel(a, sizeof a, c->m.build, c->m.number);
-        blabel(b, sizeof b, st.build, st.number);
+        blabel(a, sizeof a, c->m.build, c->m.number, c->m.point);
+        blabel(b, sizeof b, st.build, st.number, UPD_POINT(&st));
         klog(KLOG_ERR, "update: %s took the system down %d times while it was being installed; skipping it and staying "
              "on %s (the next build clears this; devios-update --to %s tries it by hand)", a, prev, b, c->m.build);
+        char x[24];
+        if (c->m.number > 0) ksnprintf(a, sizeof a, "Build %s", build_num(x, sizeof x, c->m.number, c->m.point)); else strlcpy(a, "The new build", sizeof a);
+        if (st.number > 0) ksnprintf(b, sizeof b, "Build %s", build_num(x, sizeof x, st.number, UPD_POINT(&st))); else strlcpy(b, "the build it has", sizeof b);
         ksnprintf(msg, sizeof msg, "%s could not be installed: the computer restarted %d times while installing it. "
-                  "DeviOS stays on %s and will take the next build.", a, prev, b);
-        ui_notify("Software Update", msg, UI_ICON_WARNING);
+                  "DeviOS stays on %s and takes the next one.", a, prev, b);
+        ui_notify("Software", msg, UI_ICON_WARNING);
         vfs_write_all(P_SKIP, c->m.build, strlen(c->m.build));
         strlcpy(st.skip, c->m.build, sizeof st.skip);
         vfs_unlink(P_TRY);
@@ -2743,7 +3315,6 @@ static int try_begin(struct uctx *c)
 }
 
 #ifdef UPD_RING3
-static char cancelled_build[32];     /* automatic mode leaves a build you cancelled (Update now takes it) */
 /* the history (sw_hist.c) after an update and after going back,
  * and the quiet notice: an automatic update that needs no restart says so
  * once ("Updated to Build N"); the toast's click opens Software on it */
@@ -2757,7 +3328,7 @@ static void history_update(struct uctx *c, const char *from, int from_n, uint64_
     h->from_n = from_n;
     strlcpy(h->to, c->m.build, sizeof h->to);
     h->to_n = c->m.number;
-    h->restart = st.restart || st.core_pending;
+    h->restart = st.restart == 1 || st.core_pending;       /* 2: only the desktop program waits, for no restart */
     h->by_auto = automatic;
     h->bytes = bytes;
     pkg_offer_parts(c->m.build, h->parts, sizeof h->parts);
@@ -2773,14 +3344,38 @@ static void history_update(struct uctx *c, const char *from, int from_n, uint64_
     }
     int fresh = sw_hist_add(h);
     sw_offer_drop();
-    if (fresh && automatic && !h->restart) {
-        char t[64];
-        if (c->m.number > 0) ksnprintf(t, sizeof t, "Updated to Build %d", c->m.number);
+    if (fresh && automatic && !h->restart && !sw_apps_now()) {     /* auto-update: quiet; Software has the notes when it is opened */
+        char t[64], x[24];
+        if (c->m.number > 0) ksnprintf(t, sizeof t, "Updated to Build %s", build_num(x, sizeof x, c->m.number, c->m.point));
         else ksnprintf(t, sizeof t, "Updated to build %s", c->m.build);
-        sw_notify(t, "No restart needed. Open Software to see what's new.", UI_ICON_INSTALLER);
+        sw_notify(t, st.restart == 2 ? "No restart needed. The new desktop program takes over when no window is open." :
+                  "No restart needed. Software, in the Start menu, tells what is new.", UI_ICON_INSTALLER);
         klog(KLOG_NOTICE, "software: notice %s, no restart needed", t);
     }
     kmfree(h);
+}
+
+static void history_went_back(struct uctx *c, const char *from, int from_n, uint64_t bytes, int automatic)
+{
+    struct sw_hist *h = kzalloc(sizeof *h);
+    if (!h) return;
+    h->kind = 'b';
+    strlcpy(h->from, from, sizeof h->from);
+    h->from_n = from_n;
+    strlcpy(h->to, c->m.build, sizeof h->to);
+    h->to_n = c->m.number;
+    h->restart = st.restart == 1 || st.core_pending;       /* 2: only the desktop program waits, for no restart */
+    h->by_auto = automatic;
+    h->bytes = bytes;
+    sw_hist_add(h);
+    sw_offer_drop();
+    kmfree(h);
+}
+
+void upd_history(struct uctx *c, const char *from, int from_n, uint64_t bytes, int automatic)
+{
+    if (c->back) history_went_back(c, from, from_n, bytes, automatic);
+    else history_update(c, from, from_n, bytes, automatic);
 }
 
 static void history_back(const char *from, int from_n, int automatic)
@@ -2804,8 +3399,49 @@ static void history_back(const char *from, int from_n, int automatic)
 }
 #endif
 
+#ifdef UPD_RING3
+/* One new core at a time: when a core does not start, the way back takes out the last update, and the core before it
+ * must find its own release then.  So the next release waits until a core that is put in was started, and until a started
+ * one has confirmed itself (a minute after the desktop).  1: it waits, *rc is the run's answer. */
+static int held;
+static int core_first(struct uctx *c, int *rc)
+{
+    static char told[32];                   /* automatic mode asks every 2 minutes: one log line for each build */
+    char a[48], b[48], line[200];
+    if (!installed() || c->back || !strcmp(c->m.build, c->inst)) return 0;       /* going back has its own rules (sw_back.c) */
+    if (c->automatic && ((st.skip[0] && !strcmp(st.skip, c->m.build)) || sw_stay_leaves(&c->m))) return 0;   /* it does not go in at all */
+    if (st.core_pending) {
+        ksnprintf(line, sizeof line, "DeviOS %s waits for a restart; %s goes in after it.",
+                  blabel(a, sizeof a, c->inst, st.number, UPD_POINT(&st)), blabel(b, sizeof b, c->m.build, c->m.number, c->m.point));
+        say(c, line);
+        if (strcmp(told, c->m.build)) klog(KLOG_INFO, "update: %s is held back: the core of %s waits for a restart", c->m.build, c->inst);
+        strlcpy(told, c->m.build, sizeof told);
+        stage(UPD_RESTART, 100, "Restart to finish");
+        *rc = 0;
+        return 1;
+    }
+    if (!upd_core_trial()) return 0;
+    if (strcmp(told, c->m.build)) klog(KLOG_INFO, "update: %s is held back: the core of %s has not confirmed itself yet", c->m.build, c->inst);
+    strlcpy(told, c->m.build, sizeof told);
+    held = 1;                               /* automatic mode looks again as soon as it has */
+    *rc = 0;
+    if (c->automatic) return 1;
+    ksnprintf(c->why, sizeof c->why, "build %s runs for the first time and is not confirmed yet; try again in a minute", c->inst);
+    *rc = fail(c, -EAGAIN);
+    return 1;
+}
+#endif
+
 static int run_here(int op, int out, const char *to, const char *url, int automatic)
 {
+#ifdef UPD_RING3
+    if (!sw_there()) {                       /* the add-on update.ko did not load (kernel/updmod.h) */
+        strlcpy(st.error, "This start cannot install updates\nThe part that installs them did not start. Restart the computer; "
+                "if that does not help, press F8 at the start.", sizeof st.error);
+        stage(UPD_FAILED, 0, 0);
+        return -ENODEV;
+    }
+#endif
     apk_init();                              /* `apk` after a live core patch brought it in (once) */
     if (!installed()) {
 
@@ -2828,6 +3464,9 @@ static int run_here(int op, int out, const char *to, const char *url, int automa
 #endif
         return -EBUSY;
     }
+#ifdef UPD_RING3
+    if (upd_fallback && !upd_try_current()) { upd_leave(); return -ECANCELED; }    /* another update went in meanwhile */
+#endif
 #endif
     busy = 1;
     struct uctx *c = kzalloc(sizeof *c);
@@ -2850,14 +3489,27 @@ static int run_here(int op, int out, const char *to, const char *url, int automa
         }
         else if (op == UPD_OP_SOURCE) rc = do_source(c);
         else {
+#ifdef UPD_RING3
+            c->ready = op == UPD_OP_APPLY && !automatic;      /* "Update now": the page says at once that it began */
+#endif
             rc = do_check(c);
+#ifdef UPD_RING3
+            if (rc == 1 && op == UPD_OP_APPLY && core_first(c, &rc)) ;
+            else
+#endif
             if (rc == 1 && op == UPD_OP_APPLY) {
                 if (automatic && st.skip[0] && !strcmp(st.skip, c->m.build)) rc = 0;     /* rolled back from it */
 #ifdef UPD_RING3
-                else if (automatic && cancelled_build[0] && !strcmp(cancelled_build, c->m.build)) rc = 0;   /* you cancelled it */
+                else if (automatic && sw_stay_leaves(&c->m)) rc = 0;       /* you went back to an older one */
+                else if (automatic && sw_cancelled(c->m.build)) rc = 0;    /* you cancelled it (Update now takes it) */
 #endif
                 else if (try_begin(c)) rc = 0;                                            /* crashed on it twice */
                 else {
+                    int newer = strcmp(c->m.build, c->inst) != 0;     /* else parts this build lacks: no update */
+#ifdef UPD_RING3
+                    if (!newer && c->plan) pkg_now_write(c);
+                    else pkg_now_clear();
+#endif
                     /* one notification for the whole run, updated in place
                      * (update_progress.c): the build, its notes, the bar and the stage */
                     size_t lb = strlen(c->m.build), ln = c->m.notes ? strlen(c->m.notes) : 0;
@@ -2868,55 +3520,85 @@ static int run_here(int op, int out, const char *to, const char *url, int automa
                         if (ln) memcpy(bl + lb + 1, c->m.notes, ln);
                         bl[lb + 1 + ln] = 0;
                     }
-                    upr(UPR_BEGIN, (uint64_t)(c->m.number > 0 ? c->m.number : 0), 0, bl ? bl : c->m.build);
+                    if (newer) upr(UPR_BEGIN, (uint64_t)(c->m.number > 0 ? c->m.number : 0), 0, bl ? bl : c->m.build);
                     kmfree(bl);
 #ifdef UPD_RING3
-                    if (!automatic) cancelled_build[0] = 0;
+                    if (!automatic) sw_cancelled_set(0);
                     sw_cancel_clear();           /* a Cancel from before this run is not for it */
                     char h_from[32];             /* the history's "from" */
                     int h_from_n = st.number;
                     uint64_t h_bytes = st.bytes;
                     strlcpy(h_from, c->inst[0] ? c->inst : st.build, sizeof h_from);
+                    if (!bar.on) bar_new();      /* one bar from here to the end */
+                    if (c->back) {               /* the window looks for this line, as of pkg_rollback_all */
+                        char bt[64];
+                        ksnprintf(bt, sizeof bt, "Going back to build %s", c->m.build);
+                        stage(UPD_FETCHING, 0, bt);
+                    }
+                    if (c->plan) sw_kept_seed(c);       /* what previous/ has is not downloaded again */
+                    rc = 0;
+                    if (c->here && !c->url[0] && st.bytes && (rc = feed_url(c))) fail(c, rc);
+                    if (!rc)
 #endif
                     rc = do_fetch(c);
 #ifdef UPD_RING3
+                    if (!rc) { uint64_t t; h_bytes = bar_wire(&t); }     /* what really came */
                     /* the switch-over: a Cancel asked now still leaves the old version (nothing is written yet) */
                     if (!rc && sw_cancel_asked()) { ksnprintf(c->why, sizeof c->why, "cancelled"); rc = fail(c, -ECANCELED); }
-                    if (rc == -ECANCELED) strlcpy(cancelled_build, c->m.build, sizeof cancelled_build);
+                    if (rc == -ECANCELED) sw_cancelled_set(c->m.build);
+                    if (rc == -ECANCELED && !newer) pkg_leave_out(c);
                     sw_cancel_clear();
 #endif
                     if (!rc) rc = do_apply(c);
-                    if (!rc) upr(UPR_DONE, 0, st.restart || st.core_pending ? 1 : 0, c->m.build);
+                    if (!rc && newer) upr(UPR_DONE, 0, st.restart == 1 || st.core_pending ? 1 : 0, c->m.build);
 #ifdef UPD_RING3
-                    else if (rc == UPD_RERUN)            /* the updater went first: progress, not a failure */
+                    else if (rc == UPD_RERUN) {          /* the updater went first: progress, not a failure */
+                        bar_keep(c->m.build);
                         upr(UPR_CORE, 0, 0, "Software updated itself; finishing the update\xE2\x80\xA6");
-                    else {                               /* the toast: the headline in words */
+                    } else {                             /* the toast: the headline in words */
                         char pl[200], hd[100], tx[160];
-                        sw_plain(rc, c->why, pl, sizeof pl);
+                        if (c->target[0]) sw_back_plain(c, rc, pl, sizeof pl);
+                        else sw_plain(rc, c->why, pl, sizeof pl);
                         sw_plain_split(pl, hd, sizeof hd, tx, sizeof tx);
                         upr(UPR_FAILED, 0, 0, hd);
                     }
-                    if (!rc) history_update(c, h_from, h_from_n, h_bytes, automatic);
+                    if (!rc && newer) upd_history(c, h_from, h_from_n, h_bytes, automatic);
+                    sw_jr_close(rc);                     /* only now is the run over */
+                    if (rc < 0 && newer && rc != -ECANCELED && rc != -EINTR && !c->away)     /* History says that it failed */
+                        sw_hist_failed(h_from, h_from_n, c->m.build, c->m.number, st.error, automatic);
+                    pkg_now_clear();
 #else
                     else upr(UPR_FAILED, 0, 0, c->why[0] ? c->why : kstrerror(rc));
 #endif
                     vfs_unlink(P_TRY);                  /* the run ended */
-                    if (!rc && automatic && (st.restart || st.core_pending)) offer_restart(0);   /* or a new core waits */
+                    if (!rc && automatic && (st.restart == 1 || st.core_pending)) offer_restart(0);   /* or a new core waits */
                 }
             }
+#ifdef UPD_RING3
+            else if (rc < 0 && rc != -ERANGE && rc != -EBUSY && op == UPD_OP_APPLY && !c->away && c->m.build[0] && strcmp(c->m.build, c->inst))
+                sw_hist_failed(c->inst, st.number, c->m.build, c->m.number, st.error, automatic);    /* its parts did not fit */
+#endif
         }
+#ifdef UPD_RING3
+        run_away = c->away;
+#endif
         pkg_plan_free(c);
         man_free(&c->m);
         man_free(&c->old);
         kmfree(c);
     }
 #ifdef UPD_RING3
+    bar.on = 0;
     upd_leave();
 #else
     busy = 0;
 #endif
     return rc;
 }
+
+#ifdef UPD_RING3
+int upd_man_fetch(struct uctx *c, const char *rel, struct uman *m) { return man_fetch(c, rel, m); }
+#endif
 
 /* every update runs here.  In the core: through the updater
  * package when it runs (updmod.c), else the core's own updater, which
@@ -2926,6 +3608,25 @@ static int run_here(int op, int out, const char *to, const char *url, int automa
  * once this one has returned (it cannot reload itself while it runs). */
 #ifdef UPD_MODULE
 static struct { int set; struct upd_runargs a; char to[32], url[160]; } um_pending;
+#endif
+#ifdef UPD_RING3
+/* a run that the power (or a crash of this program) stopped is finished before anything else (sw_back.c).
+ * 0: there is none, or not any more */
+static int journal_run(void)
+{
+    if (upd_fallback || !sw_jr_open()) return 0;
+    if (upd_enter()) return -EBUSY;
+    busy = 0;
+    upd_pull();
+    busy = 1;
+    apk_init();
+    int r = sw_jr_run();
+    bar.on = 0;
+    if (r == 1) offer_restart(0);
+    upd_leave();
+    bump();
+    return !sw_jr_open() ? 0 : r < 0 ? r : -EAGAIN;
+}
 #endif
 static int run(int op, int out, const char *to, const char *url, int automatic)
 {
@@ -2943,11 +3644,26 @@ static int run(int op, int out, const char *to, const char *url, int automatic)
     /* a run that put the updater (app-software) first goes on in
      * the new dv-software: this process becomes it (sw_main.c), with the
      * same run; when the exec fails, this one does the rest */
-    int rc = run_here(op, out, to, url, automatic);
+    /* "go back" is an install of the build that previous/ holds: it checks every file, can be stopped by
+     * a power cut, and what runs changes with it.  A core that did not start goes back the short way */
+    char kb[32];
+    int rc = journal_run(), rb = op == UPD_OP_ROLLBACK && !upd_fallback && sw_kept_build(kb, sizeof kb);
+    if (rc) {
+        if (out >= 0 && rc != -EBUSY) p_dprintf(2, "devios-update: the run before this one was interrupted and is not finished yet; try again in a minute\n");
+        return rc;
+    }
+    if (rb) { op = UPD_OP_APPLY; to = kb; }
+    rc = run_here(op, out, to, url, automatic);
+    if (rb && rc < 0 && run_away) {          /* a file of it is not here any more, and nobody answers: the old way */
+        klog(KLOG_NOTICE, "update: build %s is not here whole and the server is away: going back with what is here", kb);
+        rc = run_here(UPD_OP_ROLLBACK, out, 0, url, automatic);
+    }
     if (rc == UPD_RERUN) {
         sw_rerun(op, to, url, automatic);
+        going_on = 1;
         rc = run_here(op, out, to, url, automatic);
     }
+    going_on = 0;
     if (rc == UPD_RERUN) {          /* it went first twice: never a code on the screen */
         klog(KLOG_ERR, "update: FAILED the updater went first again for %s; trying again at the next check", st.latest);
         strlcpy(st.error, "Software updated itself\nBut it could not finish the update yet. It tries again by itself in a few minutes.",
@@ -2971,6 +3687,9 @@ static int run(int op, int out, const char *to, const char *url, int automatic)
 }
 
 int upd_run(int op, int out_fd) { return run(op, out_fd, 0, 0, 0); }
+#ifdef UPD_RING3
+int upd_run_to(const char *id, int out) { return run(UPD_OP_APPLY, out, id, 0, 0); }
+#endif
 
 /* /lib/modules/<abi>/updater.ko, the updater package's file */
 int upd_is_updater_file(const char *p)
@@ -3016,8 +3735,9 @@ void upd_restart(void)
 #ifdef UPD_RING3
     /* the kernel says "update: restarting into" and swaps the core or restarts */
     upd_pull();
-    sw_req(DVU_RESTART, st.restart_build[0] ? st.restart_build : st.build,
-           strlen(st.restart_build[0] ? st.restart_build : st.build) + 1, 0, 0);
+    if (sw_req(DVU_RESTART, st.restart_build[0] ? st.restart_build : st.build,
+               strlen(st.restart_build[0] ? st.restart_build : st.build) + 1, 0, 0) < 0)
+        power_request(1);                   /* update.ko is gone: a plain restart */
     return;
 #endif
     klog(KLOG_NOTICE, "update: restarting into %s", st.restart_build[0] ? st.restart_build : st.build);
@@ -3061,36 +3781,70 @@ void update_net_back(void)
  * waited for them restarts live once none is left (up to a minute), and the
  * update is finished without a restart when nothing else waits */
 int session_app_restart(const char *app_id, const char *from, const char *to);   /* sw_kapi.c: /dev/dvupdate */
-static void finish_waiting(void)
+static void finish_waiting(int tries)                          /* tries, a second apart */
 {
     struct sw_wait *w = kcalloc(16, sizeof *w);
     char build[40];
     if (!w) return;
     if (upd_enter()) { kmfree(w); klog(KLOG_NOTICE, "update: finish: another update runs; later"); return; }
-    int n = sw_wait_load(build, sizeof build, w, 16), k = 0, done = 0, core = 0;
+    int n = sw_wait_load(build, sizeof build, w, 16), k = 0, done = 0, core = 0, left = 0;
     for (int i = 0; i < n; i++) {
-        if (w[i].kind != 'a') { core |= w[i].kind == 'c'; w[k++] = w[i]; continue; }
+        int rs = !strcmp(w[i].id, "dvcomp") && sw_core_version() < 186;       /* as in pkg.c, kind_program */
+        if (w[i].kind != 'a' || rs) { core |= w[i].kind == 'c' || w[i].kind == 'x' || rs; w[k++] = w[i]; continue; }
         int r = -EBUSY;
-        for (int t = 0; t < 60 && r == -EBUSY; t++) {
+        for (int t = 0; t < tries && r == -EBUSY; t++) {
+            if (t) task_sleep_ms(1000);
             r = session_app_restart(w[i].id, w[i].from, w[i].to);
-            if (r == -EBUSY) task_sleep_ms(1000);
         }
         klog(r ? KLOG_WARN : KLOG_NOTICE, "update: finish: %s %s -> %s %s", w[i].id, w[i].from, w[i].to,
              r ? "still waits (programs are open)" : "restarted live");
-        if (r) w[k++] = w[i];
+        if (r) { w[k++] = w[i]; left = 1; }
         else done++;
     }
+    if (!done && !left && st.restart == 2) done = 1;       /* the list is gone: nothing waits */
     sw_wait_write(build, w, k);
-    if (done && !k && !core && !st.core_pending) {
+    if (done && !left && !core && !st.core_pending) {      /* a driver in use waits for no restart */
         st.restart = 0;
         st.restart_build[0] = 0;
         stage(UPD_UPTODATE, 100, "Up to date");
         sw_hist_set_restart(build, 2);
-        build_now(st.build, st.number);
+        build_now(st.build, st.number, UPD_POINT(&st));
         klog(KLOG_NOTICE, "update: finished %s with no restart", build);
     }
     upd_leave();
     kmfree(w);
+}
+
+/* only the desktop program waits (restart 2): nobody has to do anything about it.  When no window is open
+ * and nobody has touched the computer for a moment (the screen goes blank while the new one starts), it takes over */
+static void desktop_turn(void)
+{
+    static uint64_t next;
+    uint64_t now = clock_ms();
+    struct sw_openapp o[16];
+    if (st.restart != 2 || st.core_pending || busy || restarting || now < next ||
+        now - last_input_ms < (uint64_t)knob("update.desktop_s", 20) * 1000) return;
+    next = now + 5000;
+    int no = sw_open_apps(o, 16);
+    if (no > 0 && sw_apps_now() && now - last_input_ms >= (uint64_t)knob("update.restart_idle_s", 120) * 1000) {
+        /* auto-update: nobody is at the computer: the programs with windows close (the session's normal quit), the new desktop
+         * program takes over, and they open again.  Not while one of them has work that is not saved */
+        int i;
+        for (i = 0; i < no && !sw_app_unsaved(o[i].id); i++) ;
+        if (i < no) { next = now + 30000; return; }
+        next = now + 60000;
+        klog(KLOG_NOTICE, "update: nobody is at the computer: %d program%s close for the new desktop program and open again", no,
+             no == 1 ? "" : "s");
+        for (i = 0; i < no; i++) sw_app_quit(o[i].id);
+        finish_waiting(30);
+        for (i = 0; i < no; i++) sw_app_launch(o[i].id);
+        klog(KLOG_NOTICE, "update: restarted %d program%s and the desktop program (0 waited for unsaved work)", no, no == 1 ? "" : "s");
+        return;
+    }
+    if (no > 0) return;
+    next = now + 60000;
+    klog(KLOG_NOTICE, "update: no window is open and nobody is at the computer: the new desktop program takes over");
+    finish_waiting(1);
 }
 
 /* the daemon's share of each second: the status another process
@@ -3111,8 +3865,10 @@ static void r3_events(void)
         if (!strncmp(l, "run ", 4)) {
             int op = (int)kstrtol(l + 4, 0, 10);
             if (op >= UPD_OP_CHECK && op <= UPD_OP_SOURCE) run(op, -1, 0, 0, 0);
-        } else if (!strcmp(l, "later")) upd_restart_later();
-        else if (!strcmp(l, "finish")) finish_waiting();     /* Software closed the programs it waited for */
+        } else if (!strncmp(l, "to ", 3)) { if (id_ok(l + 3)) run(UPD_OP_APPLY, -1, l + 3, 0, 0); }     /* sw_build_go */
+        else if (!strncmp(l, "check-files ", 12)) sw_check_daemon(l[12] == '1');
+        else if (!strcmp(l, "later")) upd_restart_later();
+        else if (!strcmp(l, "finish")) finish_waiting(60);   /* Software closed the programs it waited for */
         else if (!strcmp(l, "kick")) update_net_back();
         else if (!strcmp(l, "core-state")) {     /* a live patch changed the running core */
             char *v = 0;
@@ -3126,7 +3882,10 @@ static void r3_events(void)
             kmfree(v);
         }
         else if (!strncmp(l, "try-failed ", 11)) upd_core_try_failed(l + 11);
-        else if (!strncmp(l, "confirmed ", 10)) upd_core_confirmed(l + 10);
+        else if (!strncmp(l, "confirmed ", 10)) {
+            upd_core_confirmed(l + 10);
+            if (held) { held = 0; kick = 1; }
+        }
         else if (!strncmp(l, "pkg-rollback ", 13)) {
             char f[24] = "", t[24] = "";
             int r = pkg_rollback(l + 13, f, t, sizeof f);
@@ -3135,7 +3894,34 @@ static void r3_events(void)
         l = e ? e + 1 : 0;
     }
     kmfree(ev);
-    if (!busy) sw_daemon_idle();             /* a new dv-software: this process becomes it */
+    if (!busy && !sw_check_busy()) sw_daemon_idle();             /* a new dv-software: this process becomes it */
+}
+#endif
+
+#ifdef UPD_RING3
+/* it does not look at the server by itself: said once, in the marker's words. */
+static void no_look(const char *why)
+{
+    static const char *said;
+    if (said != why && why) klog(KLOG_NOTICE, "update: check put off: %s", why);
+    said = why;
+}
+#endif
+
+#ifdef UPD_RING3
+static void tell_newer(void)                     /* once for each build, also over a restart */
+{
+    void *d = 0;
+    size_t n = 0;
+    char t[64], x[24];
+    if (st.state != UPD_AVAILABLE || !st.latest[0] || !strcmp(st.latest, st.build) || !strcmp(st.latest, st.skip) || sw_went_back()) return;
+    int told = !vfs_read_all(D_ENG "/told.txt", &d, &n, 64) && n && !strcmp(d, st.latest);
+    kmfree(d);
+    if (told || vfs_write_all(D_ENG "/told.txt", st.latest, strlen(st.latest))) return;
+    if (st.latest_number > 0) ksnprintf(t, sizeof t, "Build %s is ready", build_num(x, sizeof x, st.latest_number, UPD_LPOINT(&st)));
+    else strlcpy(t, "A new build is ready", sizeof t);
+    sw_notify(t, "It waits for you: Software has Update now.", UI_ICON_INSTALLER);
+    klog(KLOG_NOTICE, "software: notice %s, automatic updates are off", t);
 }
 #endif
 
@@ -3143,57 +3929,132 @@ static void auto_task(void *arg)
 {
     uint64_t next = 0, every = (uint64_t)knob("update.every_s", 115) * 1000;   /* 2 minutes, less the time a check takes */
     (void)arg;
+#ifdef UPD_RING3
+    int left_seen = 0;
+#endif
     for (;;) {
         task_sleep_ms(1000);
 #ifdef UPD_RING3
         r3_events();
+        static uint64_t jr_at;                       /* a run that was stopped: at once, then once a minute */
+        if (!busy && !upd_fallback && clock_ms() >= jr_at && sw_jr_open()) {
+            journal_run();
+            jr_at = clock_ms() + 60000;
+            continue;
+        }
+        if (!left_seen) { left_seen = 1; upd_try_left(); if (upd_core_trial() && !vfs_write_all(P_SHOWN, st.build, strlen(st.build))) vfs_sync(); }
+#endif
+#ifdef UPD_RING3
+        if (!busy && pkg_queue_run()) continue;      /* what Software asked for, one after the other */
+        if (!busy) sw_apps_tick();                   /* auto-update: programs that waited for their work to be saved */
+        desktop_turn();
 #endif
         uint64_t now = clock_ms(), quiet = last_input_ms > applied_ms ? last_input_ms : applied_ms;
-        if ((st.restart || st.core_pending) && !restarting && !idle_noted &&
+        int need = st.restart == 1 || st.core_pending;          /* not for the desktop program alone */
+        if (need && !restarting && !idle_noted &&
             now - quiet >= (uint64_t)knob("update.idle_s", 300) * 1000) {
-            idle_noted = 1;                 /* round 4 restarted here; now it only says so */
+            idle_noted = 1;                 /* now it only says so */
             klog(KLOG_NOTICE, "update: no input for %llu s; the restart into %s waits for you (offered, never forced)",
                  (unsigned long long)((now - quiet) / 1000), st.restart_build);
         }
-        if ((st.restart || st.core_pending) && !restarting && !busy && offered_ms && auto_restart &&
-            now - offered_ms >= (uint64_t)knob("update.restart_s", 20) * 1000 &&
-            now - last_input_ms >= (uint64_t)knob("update.restart_idle_s", 120) * 1000) {
+#ifdef UPD_RING3
+        /* a restart that waits since another process installed something ("Update now" in a Terminal), or
+         * since before this daemon was the new one: it counts as offered from now on */
+        if (need && !restarting && !busy && !offered_ms) offered_ms = now;
+        /* and nothing runs that it would cut off, and the notice was there for a minute (sw_hold.c) */
+        int due = sw_restart_tick(need && !restarting && !busy && offered_ms, now - offered_ms, now - last_input_ms, st.restart_build);
+#else
+        int due = need && !restarting && !busy && offered_ms && auto_restart &&
+                  now - offered_ms >= (uint64_t)knob("update.restart_s", 20) * 1000 &&
+                  now - last_input_ms >= (uint64_t)knob("update.restart_idle_s", 120) * 1000;
+#endif
+        if (due) {
             klog(KLOG_NOTICE, "update: restarting by itself into %s (restart=auto, no input for %llu s)", st.restart_build,
                  (unsigned long long)((now - last_input_ms) / 1000));
             upd_restart();
             continue;
         }
-        if ((st.restart || st.core_pending) && !restarting && !busy && offered_ms &&
+        if (need && !restarting && !busy && offered_ms &&
+#ifdef UPD_RING3
+            !sw_restart_in() &&
+#endif
             now - offered_ms >= (uint64_t)knob("update.remind_s", 3600) * 1000)
             offer_restart(1);
         if (busy || (now < next && !kick) || !net_gateway(0)) continue;
         char u[160];
         conf_load(u, sizeof u);
+#ifdef UPD_RING3
+        if (!st.auto_on) {
+            /* "Software tells you about a new build, and waits for Update now": so it looks, and says it once.  Not with
+             * update.auto=0 on the command line, which is for tests: that one asks no server at all */
+            if (kcmdline_int("update.auto", -1) == 0 || sw_pause_get()) no_look("automatic updates are off");
+            else { kick = 0; next = now + every; no_look(0); run(UPD_OP_CHECK, -1, 0, 0, 1); tell_newer(); continue; }
+        }
+#endif
         if (!st.auto_on) { next = now + every; continue; }
+#ifdef UPD_RING3
+        if (sw_pause_get()) { no_look("automatic updates are paused"); kick = 0; next = now + every; continue; }      /* "Update now" works all the same */
+        no_look(0);
+#endif
         kick = 0;
         next = now + every;                     /* from the start of a check */
         run(UPD_OP_APPLY, -1, 0, 0, 1);
+#ifdef UPD_RING3
+        if (!busy) sw_progs_daily();
+#endif
     }
 }
 
 /* ============================================================== command */
+#ifdef UPD_RING3
+static const char *when_text(int64_t at, char *t, size_t cap)
+{
+    struct clock_tm tm;
+    clock_localtime(at, &tm);
+    clock_strftime(t, cap, "%Y-%m-%d %H:%M", &tm);
+    return t;
+}
+
+/* --pause day|week|off */
+static int pause_cmd(const char *v)
+{
+    char t[40];
+    int64_t s = !strcmp(v, "day") ? 86400 : !strcmp(v, "week") ? 7 * 86400 : !strcmp(v, "off") ? 0 : -1;
+    if (s < 0) { p_dprintf(2, "devios-update: --pause takes day, week or off\n"); return 2; }
+    int rc = sw_pause_set(s ? clock_time() + s : 0);
+    if (rc) { p_dprintf(2, "devios-update: cannot write %s (%s)\n", P_CONF, kstrerror(rc)); return 1; }
+    if (s) p_printf("Automatic updates are paused until %s.\n", when_text(clock_time() + s, t, sizeof t));
+    else p_printf("Automatic updates go on.\n");
+    return 0;
+}
+#endif
 static void status_print(void)
 {
     char t[40];
     struct clock_tm tm;
     char lb[48];
-    p_printf("Installed:   DeviOS %s%s%s%s\n", blabel(lb, sizeof lb, st.build, st.number), st.built[0] ? ", built " : "",
+    p_printf("Installed:   DeviOS %s%s%s%s\n", blabel(lb, sizeof lb, st.build, st.number, UPD_POINT(&st)), st.built[0] ? ", built " : "",
              st.built, "");
     p_printf("Update feed: %s\n", st.url[0] ? st.url : "(the network's gateway, port 8010)");
     if (st.checked) {
         clock_localtime(st.checked, &tm);
         clock_strftime(t, sizeof t, "%Y-%m-%d %H:%M", &tm);
-        p_printf("Last check:  %s: newest %s%s\n", t, blabel(lb, sizeof lb, st.latest, st.latest_number),
+        p_printf("Last check:  %s: newest %s%s\n", t, blabel(lb, sizeof lb, st.latest, st.latest_number, UPD_LPOINT(&st)),
                  !strcmp(st.latest, st.build) ? " (installed)" : "");
     } else p_printf("Last check:  none yet\n");
     p_printf("Automatic:   %s\n", st.auto_on ? "on (checks every 2 minutes)" : "off");
-    if (st.restart || st.core_pending)
+#ifdef UPD_RING3
+    if (sw_pause_get()) p_printf("Paused:      until %s\n", when_text(sw_pause_get(), t, sizeof t));
+    int64_t tried = 0;
+    int aw = sw_away(&tried);
+    if (aw) p_printf("Server:      no answer at %s%s\n", when_text(tried, t, sizeof t), aw == 2 ? ", for more than a day" : "");
+    if (st.state == UPD_FETCHING || st.state == UPD_APPLYING || st.state == UPD_BUILDING)
+        p_printf("Now:         %s (%d%% of all)\n", st.stage, st.pct);
+#endif
+    if (st.restart == 1 || st.core_pending)
         p_printf("Waiting:     a restart into build %s (devios-update --restart)\n", st.restart_build);
+    else if (st.restart)
+        p_printf("Waiting:     the new desktop program takes over when no window is open\n");
     if (st.pkg_mode)
         p_printf("Packages:    on%s\n", st.core_pending ? " (a new core waits for a restart)" : "");
     if (st.skip[0]) p_printf("Skipped:     build %s (rolled back from it)\n", st.skip);
@@ -3241,6 +4102,10 @@ static int upd_main(int argc, char **argv)
 #endif
     int op = UPD_OP_CHECK, opset = 0, restart = 0, status = 0;
     const char *to = 0, *url = 0, *autov = 0;
+#ifdef UPD_RING3
+    const char *pausev = 0;
+    int builds = 0, files = 0, repair = 0;
+#endif
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--check") || !strcmp(a, "-c")) { op = UPD_OP_CHECK; opset = 1; }
@@ -3252,6 +4117,12 @@ static int upd_main(int argc, char **argv)
         else if (!strcmp(a, "--to") && i + 1 < argc) { to = argv[++i]; op = UPD_OP_APPLY; opset = 1; }
         else if (!strcmp(a, "--url") && i + 1 < argc) url = argv[++i];
         else if (!strcmp(a, "--auto") && i + 1 < argc) autov = argv[++i];
+#ifdef UPD_RING3
+        else if (!strcmp(a, "--pause") && i + 1 < argc) pausev = argv[++i];
+        else if (!strcmp(a, "--builds")) builds = 1;
+        else if (!strcmp(a, "--check-files")) files = 1;
+        else if (!strcmp(a, "--repair")) repair = files = 1;
+#endif
         else if (!strcmp(a, "--unpack-test") && i + 4 < argc) return unpack_test(argv + i + 1);
         else if (!strcmp(a, "--guard-test") && i + 2 < argc) return guard_test(argv[i + 1], argv[i + 2]);
         else {
@@ -3266,6 +4137,14 @@ static int upd_main(int argc, char **argv)
         p_printf("Automatic updates are %s.\n", on ? "on" : "off");
         if (!opset && !restart && !status) return 0;
     }
+#ifdef UPD_RING3
+    if (pausev) {
+        int r = pause_cmd(pausev);
+        if (r || (!opset && !restart && !status)) return r;
+    }
+    if (builds) return sw_builds_print();
+    if (files) return sw_check_print(repair);
+#endif
     if (status) { status_print(); if (!opset && !restart) return 0; }
     if (restart && !opset) {
         if (!st.restart && !st.core_pending) { p_printf("No update is waiting for a restart.\n"); return 0; }
@@ -3276,10 +4155,11 @@ static int upd_main(int argc, char **argv)
     int rc = run(op, 1, to, url, 0);
 #ifdef UPD_RING3
     if (rc == -EBUSY) p_dprintf(2, "devios-update: another update is running (see the Software app)\n");
+    if (rc == -ENODEV && !sw_there()) p_dprintf(2, "devios-update: this start cannot install updates: the add-on update.ko is not loaded (dmesg says why)\n");
 #endif
     if (rc >= 0 && (st.restart || st.core_pending)) {
         if (restart) { upd_restart(); return 0; }
-        if (op != UPD_OP_CHECK || st.state == UPD_RESTART)
+        if ((st.restart == 1 || st.core_pending) && (op != UPD_OP_CHECK || st.state == UPD_RESTART))
             p_printf("Restart to finish: devios-update --restart, or Restart now in Software Update.\n");
     }
     return rc < 0 ? 1 : 0;
@@ -3288,7 +4168,8 @@ static int upd_main(int argc, char **argv)
 static const struct proc_prog upd_prog = {
     "devios-update", upd_main, "update DeviOS from the update feed",
     "Usage: devios-update [--check | --apply | --to ID | --rollback | --from-source] [--restart]\n"
-    "                       [--status] [--auto on|off] [--url URL]\n"
+    "                       [--status] [--auto on|off] [--pause day|week|off] [--url URL]\n"
+    "                       [--builds] [--check-files [--repair]]\n"
     "  --check        look for a newer build on the update feed (the default)\n"
     "  --apply        download and install the newest build: programs and data at once;\n"
     "                 a new kernel or boot code needs a restart\n"
@@ -3298,6 +4179,10 @@ static const struct proc_prog upd_prog = {
     "  --from-source  rebuild DeviOS here from its source (devios-rebuild)\n"
     "  --status       the installed build, the feed, automatic mode\n"
     "  --auto on|off  turn automatic updates on or off (/etc/devios/update.conf)\n"
+    "  --pause day|week|off  no automatic update for that long (off: they go on)\n"
+    "  --builds       the builds this computer can go to (--to ID)\n"
+    "  --check-files  compare DeviOS's files with the signed list of the installed build;\n"
+    "                 with --repair the damaged ones are fetched again\n"
     "  --url URL      use this update feed for this run\n",
 };
 
@@ -3322,8 +4207,8 @@ int  upd_mkparent(const char *path) { return mkparent(path); }
 int  upd_rm_tree(const char *p) { return rm_tree(p, 0); }
 int  upd_dir_names(const char *dir, char **out) { return dir_names(dir, out); }
 int  upd_copy_file(const char *from, const char *to) { return copy_file(from, to); }
-void upd_release_stamp(const char *build, int number) { release_stamp(build, number); }
-void upd_build_now(const char *build, int number) { build_now(build, number); }
+void upd_release_stamp(const char *build, int number, int point) { release_stamp(build, number, point); }
+void upd_build_now(const char *build, int number, int point) { build_now(build, number, point); }
 int  upd_copy_hashed(const char *from, const char *to, char *hex, uint64_t *size) { return copy_hashed(from, to, hex, size); }
 #ifdef UPD_MODULE
 /* the module loader asks the core's copy (upd_module_trusted), so it reads again too */
@@ -3348,20 +4233,26 @@ int  upd_enter(void)
 {
     long fr;
     if (UPD_FWD("enter", 0, 0, 0, 0, &fr)) return (int)fr;
-    if (busy) return -EBUSY;
 #ifdef UPD_RING3
-    if (sw_lock()) return -EBUSY;             /* the kernel's lock, for every process */
-#endif
+    /* of two threads one gets it (the kernel's lock is this process's: it says yes to both) */
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQ_REL)) return -EBUSY;
+    if (sw_lock()) { busy = 0; return -EBUSY; }      /* the kernel's lock, for every process */
+#else
+    if (busy) return -EBUSY;
     busy = 1;
+#endif
     return 0;
 }
 void upd_leave(void)
 {
     long fr;
     if (UPD_FWD("leave", 0, 0, 0, 0, &fr)) return;
-    busy = 0;
 #ifdef UPD_RING3
-    sw_unlock();
+    bar.on = 0;
+    sw_unlock();                             /* before busy: else another thread's lock would go with it */
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+#else
+    busy = 0;
 #endif
 }
 
@@ -3393,6 +4284,7 @@ static int state_init(void)
     st.installed = installed();
     inst_read(st.build, sizeof st.build);
     st.number = debug_build_number();
+    upd_pt_set(&st, 1, st.number > 0 ? rel_point() : 0);
     if (!st.installed)
         st.state = UPD_NETBOOT;   /* netboot media: still bring the updater up */
     void *d;
@@ -3453,13 +4345,18 @@ int upd_ring3_daemon(int argc, char **argv)
     upd_ring3_init();
     klog(KLOG_NOTICE, "update: ready build %s auto %s (updater %s, dv-software pid %d)", st.build,
          st.auto_on ? "on" : "off", UPD_VERSION, dv_getpid());
-    if (st.number) klog(KLOG_NOTICE, "update: installed is DeviOS Build %d", st.number);
+    if (st.number) { char x[24]; klog(KLOG_NOTICE, "update: installed is DeviOS Build %s", build_num(x, sizeof x, st.number, UPD_POINT(&st))); }
     sw_req(DVU_CHECKIN, UPD_VERSION, sizeof UPD_VERSION, 0, 0);
+    pkg_now_clear();                          /* a run the last shutdown ended */
     bump();
+    sw_hold_init();                           /* no countdown, no half run from before */
     if (r3_rerun.set) {                       /* the run the old updater handed over (sw_rerun) */
         r3_rerun.set = 0;
+        going_on = 1;
         run(r3_rerun.op, -1, r3_rerun.to[0] ? r3_rerun.to : 0, r3_rerun.url[0] ? r3_rerun.url : 0, r3_rerun.automatic);
     }
+    sw_rerun_over();
+    vfs_unlink(P_RUN);
     auto_task(0);
     return 0;
 }
@@ -3476,8 +4373,9 @@ void upd_ring3_set_rerun(int op, const char *to, const char *url, int automatic)
 /* devios-update in the new dv-software: the rest of the run the old one began */
 int upd_rerun_main(int op, const char *to, const char *url, int automatic, int out)
 {
+    going_on = 1;
     int rc = run(op, out, to, url, automatic);
-    if (rc >= 0 && (st.restart || st.core_pending) && op != UPD_OP_CHECK)
+    if (rc >= 0 && (st.restart == 1 || st.core_pending) && op != UPD_OP_CHECK)
         p_printf("Restart to finish: devios-update --restart, or Restart now in Software Update.\n");
     return rc < 0 ? 1 : 0;
 }
@@ -3492,7 +4390,7 @@ void update_init(void)
     state_init();                           /* returns 1 even on netboot media now */
     input_add_filter(idle_filter, 0);
     klog(KLOG_NOTICE, "update: ready build %s auto %s (updater %s)", st.build, st.auto_on ? "on" : "off", UPD_VERSION);
-    if (st.number) klog(KLOG_NOTICE, "update: installed is DeviOS Build %d", st.number);
+    if (st.number) { char x[24]; klog(KLOG_NOTICE, "update: installed is DeviOS Build %s", build_num(x, sizeof x, st.number, UPD_POINT(&st))); }
     if (!auto_spawned) { auto_spawned = 1; task_spawn("update-auto", auto_task, 0, 64 * 1024); }
 }
 #endif

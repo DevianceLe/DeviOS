@@ -31,7 +31,6 @@ static const struct vfs_node_ops dev_rng_ops = {
     .write = dev_rng_write,
 };
 
-/* ------------------------------------------------------ replay engine */
 static int st_rng(void)
 {
     const size_t total = 1024 * 1024;

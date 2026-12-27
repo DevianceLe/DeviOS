@@ -194,8 +194,6 @@ static void th_tick(void)
 
 void fanguard_tick(void)
 {
-    static int pd;                         /* powerd starts here, so a live patch starts it too */
-    if (!pd) { pd = 1; powerd_init(); }
     th_tick();
     if (fg_armed && clock_ms() - fg_beat_ms > 10000) fanguard_restore("the sensors module stopped its watch", 0);
 }

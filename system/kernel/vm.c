@@ -1,40 +1,24 @@
-/* vm.c -- page frames for programs, address spaces, page faults,
- * copy-on-write, and copying to and from program memory.  See uproc.h.
- *
- * FRAMES.  Program pages and their page tables come from 2 MiB chunks taken
- * from the RAM arenas (kalloc_big) on demand, as long as the arenas keep
- * vm.reserve_mb (default 96) for the kernel.  Every frame has a struct
- * frame: a reference count (copy-on-write sharing) and, for a program page,
- * its owner (mm id, address), which is how swap.c finds the page-table entry
- * of a frame it wants to page out.  pm_lock covers the free frames; mm->lock
- * covers an address space's VMAs and page tables (taken first when both are
- * needed).
- *
- * free frames are a bitmap per chunk, so that frames in a row are
- * found again after a program filled the RAM and ended (windows, the Start
- * menu: pm_alloc_contig).  Program pages (FR_ANON: they can move) and frames
- * that stay where they are (page tables, caches, buffers) come from chunks of
- * their own as long as there are chunks for both; a whole free chunk is opened
- * last.  When no frames in a row are free, pm_alloc_row moves program pages
- * out of the way.
- *
- * ADDRESS SPACES.  A PML4 per process: slots 0-255 the program's (user
- * pages: P|US, RW when writable and not shared copy-on-write), slot 511 the
- * entry area (uentry.c).  VMAs are a sorted list.  Not-present entries carry
- * swap state (uproc.h PTE_SWAP / PTE_IOOUT / PTE_IOIN).
- *
- * FAULTS.  vm_fault runs on any CPU.  On an AP it never blocks: when it would
- * need a free frame it cannot get, or swap I/O, it says -EAGAIN and the
- * thread goes to CPU 0, where the K task retries with can_block (frames are
- * reserved before mm->lock is taken, since a task holding a spinlock must
- * not block). */
+/* vm.c -- page frames for programs, address spaces, page faults, copy-on-write, and copying to and from
+ * program memory. See uproc.h. FRAMES. Program pages and their page tables come from 2 MiB chunks taken from
+ * the RAM arenas (kalloc_big) on demand, as long as the arenas keep vm.reserve_mb (default 96) for the
+ * kernel. pm_lock covers the free frames; mm->lock covers an address space's VMAs and page tables (taken
+ * first when both are needed). free frames are a bitmap per chunk, so that frames in a row are found again
+ * after a program filled the RAM and ended (windows, the Start menu: pm_alloc_contig). Program pages
+ * (FR_ANON: they can move) and frames that stay where they are (page tables, caches, buffers) come from
+ * chunks of their own as long as there are chunks for both; a whole free chunk is opened last. When no
+ * frames in a row are free, pm_alloc_row moves program pages out of the way. ADDRESS SPACES. A PML4 per
+ * process: slots 0-255 the program's (user pages: P|US, RW when writable and not shared copy-on-write), slot
+ * 511 the entry area (uentry.c). VMAs are a sorted list. Not-present entries carry swap state (uproc.h
+ * PTE_SWAP / PTE_IOOUT / PTE_IOIN). FAULTS. vm_fault runs on any CPU. On an AP it never blocks: when it
+ * would need a free frame it cannot get, or swap I/O, it says -EAGAIN and the thread goes to CPU 0, where
+ * the K task retries with can_block (frames are reserved before mm->lock is taken, since a task holding a
+ * spinlock must not block). */
 #include "uproc.h"
 #include "mem.h"
 #include "debug.h"
 #include "clock.h"
 
 extern uint64_t pt_pml4[];
-int swap_exhausted(void);                  /* swap.c  */
 int task_bkl_owner(void);                  /* task.c: the CPU that holds the kernel lock */
 
 #define CHUNK_BYTES 0x200000ull
@@ -914,10 +898,7 @@ struct mm *mm_fork(struct mm *src)
     return 0;
 }
 
-/* -------------------------------------------------------------- swap.c's side */
-struct victim { struct mm *mm; uint64_t va, pa; };
-static uint64_t hand;
-
+/* -------------------------------------------------------------- swap.ko's side (swap.c) */
 uint64_t vm_pte_bits(uint32_t prot) { return pte_bits(prot); }
 
 void vm_set_owner(uint64_t pa, struct mm *mm, uint64_t va) { set_owner(pa, mm, va); }
@@ -931,109 +912,6 @@ int vm_pool_low(void)
  * focused window's process and its descendants); reclaim leaves them alone
  * while anything else can give memory back */
 uint8_t vm_mm_prot[MM_MAX];
-
-/* mm->lock held: take the page at va (frame pa) out of its table for a
- * swap write; 0 when it is not a candidate (or was used lately: its accessed
- * bit is cleared, a second chance) */
-static int take_victim(struct mm *mm, uint64_t va, uint64_t pa, struct frame *f)
-{
-    uint64_t *pte = pte_walk(mm, va, 0);
-    if (!pte || !(*pte & PTE_P) || (*pte & PTE_ADDR) != pa || f->mmid != mm->id || f->va != va) return 0;
-    if (!(f->flags & FR_ANON) || (f->flags & (FR_PT | FR_BUSY)) || f->ref != 1) return 0;
-    struct vma *v = mm_vma(mm, va);
-    if (!v || (v->flags & VM_SHARED)) return 0;
-    if (*pte & PTE_A) {
-        __atomic_and_fetch(pte, ~PTE_A, __ATOMIC_SEQ_CST);
-        return 0;
-    }
-    *pte = pa | PTE_IOOUT;
-    f->flags |= FR_BUSY;
-    mm->io++;                                       /* keeps mm alive until vm_swapout_done */
-    return 1;
-}
-
-/* CPU 0 task: choose up to max anonymous pages not used lately (a clock
- * over the frames: a page with its accessed bit set gets a second chance),
- * take them out of their page tables (PTE_IOOUT) and return them sorted by
- * address space and address.  pass 0 skips the foreground app's
- * pages; each page picked brings the idle pages after it in the same table
- * (up to 16), so that neighbours get neighbouring slots and a fault reads
- * them back in one go. */
-int vm_pick(struct victim *out, int max, int pass)
-{
-    int n = 0;
-    uint64_t total = nslots * 512;
-    if (!total) return 0;
-    for (uint64_t steps = 0; steps < 2 * total && n < max; steps++) {
-        uint64_t idx = hand++ % total;
-        struct chunk *c = chunk_of[idx >> 9];
-        if (!c) { hand = (idx | 511) + 1; steps += 511 - (idx & 511); continue; }
-        struct frame *f = &c->fr[idx & 511];
-        if (!(f->flags & FR_ANON) || (f->flags & (FR_PT | FR_BUSY)) || f->ref != 1 || !f->mmid) continue;
-        if (!pass && f->mmid < MM_MAX && vm_mm_prot[f->mmid]) continue;
-        struct mm *mm = mm_by_id(f->mmid);
-        if (!mm) continue;
-        uint64_t pa = c->base + (idx & 511) * PAGE_SIZE, va = f->va;
-        kspin_lock(&mm->lock);
-        if (take_victim(mm, va, pa, f)) {
-            out[n].mm = mm; out[n].va = va; out[n].pa = pa; n++;
-            for (int k = 1; k < 16 && n < max; k++) {
-                uint64_t a = va + (uint64_t)k * PAGE_SIZE;
-                if ((a >> 21) != (va >> 21)) break;
-                uint64_t *q = pte_walk(mm, a, 0);
-                if (!q || !(*q & PTE_P) || (*q & PTE_A)) break;
-                uint64_t qa = *q & PTE_ADDR;
-                struct frame *g = pm_frame(qa);
-                if (!g || !take_victim(mm, a, qa, g)) break;
-                out[n].mm = mm; out[n].va = a; out[n].pa = qa; n++;
-            }
-        }
-        kspin_unlock(&mm->lock);
-    }
-    for (int i = 1; i < n; i++) {                   /* by (mm id, va): neighbours get neighbouring slots */
-        struct victim t = out[i];
-        int j = i;
-        while (j > 0 && (out[j - 1].mm->id > t.mm->id || (out[j - 1].mm == t.mm && out[j - 1].va > t.va))) {
-            out[j] = out[j - 1];
-            j--;
-        }
-        out[j] = t;
-    }
-    /* no CPU may still write through an old TLB entry once the copy starts */
-    for (int i = 0; i < n; i++)
-        if (!i || out[i - 1].mm != out[i].mm) tlb_shootdown(out[i].mm);
-    return n;
-}
-
-/* the write of v's page to slot ended (ok) or failed */
-void vm_swapout_done(struct victim *v, uint64_t slot, int ok)
-{
-    struct mm *mm = v->mm;
-    struct frame *f = pm_frame(v->pa);
-    int free_frame = 0, keep_slot = 0;
-    kspin_lock(&mm->lock);
-    uint64_t *pte = pte_walk(mm, v->va, 0);
-    f->flags &= (uint8_t)~FR_BUSY;
-    if (pte && *pte == (v->pa | PTE_IOOUT)) {
-        if (ok) {
-            *pte = (slot << 12) | PTE_SWAP;
-            if (mm->rss) mm->rss--;
-            mm->swapped++;
-            f->mmid = 0;
-            free_frame = 1;
-            keep_slot = 1;
-        } else {
-            struct vma *vm = mm_vma(mm, v->va);
-            *pte = v->pa | (vm ? pte_bits(vm->prot) : PTE_P | PTE_US) | PTE_A;
-        }
-    } else if (!f->mmid) {
-        free_frame = 1;                                 /* unmapped while it was written */
-    }
-    mm->io--;
-    kspin_unlock(&mm->lock);
-    if (free_frame) pm_free(v->pa);
-    if (!keep_slot) swap_free_slot(slot);
-}
 
 /* madvise(MADV_DONTNEED) on private memory: drop the pages (they read as zero) */
 int mm_discard(struct mm *mm, uint64_t start, uint64_t len)
@@ -1356,41 +1234,6 @@ int vm_drop_file(int want, int pass)
     return freed;
 }
 
-/* what one address space has in RAM, by kind (a page-table walk, mm->lock
- * held meanwhile); pss_b: its proportional share in bytes (a shared page
- * counts 1/N to each of its N users) */
-void vm_mm_usage(struct mm *mm, struct vm_use *u)
-{
-    memset(u, 0, sizeof *u);
-    kspin_lock(&mm->lock);
-    for (struct vma *v = mm->vmas; v; v = v->next) {
-        int cache = v->file && v->file->ops == vm_vfile_clean;
-        for (uint64_t a = v->start; a < v->end; a += PAGE_SIZE) {
-            uint64_t *pte = pte_walk(mm, a, 0);
-            if (!pte) { a = (a | 0x1FFFFF) - (PAGE_SIZE - 1); continue; }   /* no table: the next 2 MiB */
-            uint64_t e = *pte;
-            if (!(e & PTE_P)) continue;
-            struct frame *f = pm_frame(e & PTE_ADDR);
-            u->rss++;
-            if (!f) { u->device++; continue; }
-            uint32_t users = f->ref ? f->ref : 1;
-            if (f->flags & FR_ANON) {
-                if (users == 1) u->priv++;
-                else u->cow++;
-            } else {
-                if (cache && users > 1) users--;    /* the cache's own reference */
-                if (cache) u->file++;
-                else u->shm++;
-                if (users == 1) u->priv++;
-            }
-            u->pss_b += PAGE_SIZE / users;
-        }
-    }
-    u->swapped = mm->swapped;
-    u->ptpages = mm->ptpages;
-    kspin_unlock(&mm->lock);
-}
-
 /* the frame pool by kind (a walk over every frame: a few ms with 8 GiB) */
 void vm_frame_counts(struct vm_frames *c)
 {
@@ -1411,4 +1254,45 @@ void vm_frame_counts(struct vm_frames *c)
     c->arena_free = mem_arena_free();
     c->reserve = reserve;
     c->pool_full = pm_full;
+}
+
+/* -------------------------------------------------------------- totals */
+void vm_mem_summary(struct vm_summary *s)
+{
+    struct vm_frames c;
+    uint64_t st, sf;
+    vm_frame_counts(&c);
+    swap_totals(&st, &sf);
+    memset(s, 0, sizeof *s);
+    uint64_t cache = vm_cache_pages();
+    if (cache > c.other) cache = c.other;
+    s->total = (uint64_t)mem_total_mb() << 20;
+    s->free = c.free * 4096 + c.arena_free;
+    if (s->free > s->total) s->free = s->total;
+    s->used = s->total - s->free;
+    s->programs = (c.total - c.free) * 4096;
+    s->kernel = s->used > s->programs ? s->used - s->programs : 0;
+    s->anon = c.anon * 4096;
+    s->cache = cache * 4096;
+    s->shm = (c.other - cache) * 4096;
+    s->ptables = c.ptables * 4096;
+    uint64_t spare = c.arena_free > c.reserve ? c.arena_free - c.reserve : 0;
+    s->avail = c.free * 4096 + (c.pool_full ? 0 : spare) + s->cache;
+    s->swap_total = st * 4096;
+    s->swap_free = sf * 4096;
+}
+
+int vm_meminfo_text(char *b, size_t cap)
+{
+    struct vm_summary s;
+    vm_mem_summary(&s);
+#define KB(x) (unsigned long long)((x) >> 10)
+    return ksnprintf(b, cap,
+        "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\nBuffers:               0 kB\n"
+        "Cached:         %8llu kB\nSwapCached:            0 kB\nAnonPages:      %8llu kB\nMapped:         %8llu kB\n"
+        "Shmem:          %8llu kB\nKernel:         %8llu kB\nPageTables:     %8llu kB\nSwapTotal:      %8llu kB\n"
+        "SwapFree:       %8llu kB\nCommitLimit:    %8llu kB\n",
+        KB(s.total), KB(s.free), KB(s.avail), KB(s.cache), KB(s.anon), KB(s.cache), KB(s.shm), KB(s.kernel),
+        KB(s.ptables), KB(s.swap_total), KB(s.swap_free), KB(s.total / 2 + s.swap_total));
+#undef KB
 }

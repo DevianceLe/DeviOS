@@ -34,10 +34,8 @@ void mem_init(void);
 void mem_cpu_init(void);
 
 /* Low arena: size bytes, 16-byte aligned, below 4 GiB; 0 when the arena is
- * exhausted. */
+ * exhausted.  Never given back. */
 void *kalloc(uint32_t size);
-/* No-op: low-arena memory is never given back. */
-void kfree(void *p);
 
 /* Kernel-only memory, 4 KiB aligned, from RAM above 4 GiB when there is any
  * (else from the top of the low arena).
@@ -51,6 +49,7 @@ void *kalloc_big_aligned(uint64_t size, uint64_t align);
  * the identity map. */
 uint64_t mem_arena_free(void);
 uint64_t mem_top(void);
+uint64_t mem_fb_high(void);     /* image-root (fbinfo.h): the picture's memory above 4 GiB, mapped for the kernel; 0: none */
 
 /* Usable RAM per E820, in MB. */
 uint32_t mem_total_mb(void);

@@ -4,7 +4,6 @@
  *
  *  - The screen: the kernel's back buffer, mmap of /dev/fb (offset 0); a
  *    frame's rectangles go to the screen in one FBIO_PRESENTV (the kernel
- *    copies or flips them with the display driver, its copy engine
  *    included, as it did for its own compositor).  The pointer's shape:
  *    FBIO_CURSOR (the kernel draws and moves it).
  *  - smp_run: the bands of a big frame on helper threads (one per CPU but
@@ -272,10 +271,30 @@ uint64_t memfd_size(struct memfd *m)
     return sz > 0 ? (uint64_t)sz : 0;
 }
 
+/* an ordinary client's pictures are read where they lie, and it can make their memory shorter while we read.
+ * That read (a bus error) then finds zeros and we go on; every other fault ends this program as before. */
+static volatile uint64_t rd_lo, rd_hi;                        /* what memfd_ptr gave out last; only the main thread reads there */
+__asm__(".globl comp_restorer\ncomp_restorer:\n\tmovl $15, %eax\n\tsyscall\n");
+void comp_restorer(void);
+static void bus_action(uint64_t handler)
+{
+    uint64_t sa[4] = { handler, 0x04000004u, (uint64_t)(uintptr_t)comp_restorer, 0 };   /* SA_RESTORER | SA_SIGINFO */
+    dv_syscall(13, 7, (long)sa, 0, 8, 0, 0);                  /* rt_sigaction(SIGBUS) */
+}
+static void on_bus(int sig, const uint64_t *info, void *uc)
+{
+    (void)sig; (void)uc;
+    uint64_t at = info[2], lo = rd_lo, hi = rd_hi;            /* si_addr */
+    if (at >= lo && at < hi && dv_syscall(9, (long)lo, (long)(hi - lo), DV_PROT_READ, 0x32, -1, 0) == (long)lo) return;   /* PRIVATE FIXED ANONYMOUS */
+    bus_action(0);
+}
+
 const void *memfd_ptr(struct memfd *m, uint64_t off, uint64_t n)
 {
     if (off + n > m->len && m_map(m, off + n)) return 0;     /* the pool grew: map it again */
     if (off + n > m->len) return 0;
+    rd_lo = (uint64_t)(uintptr_t)m->map;
+    rd_hi = rd_lo + m->len;
     return (const uint8_t *)m->map + off;
 }
 
@@ -285,6 +304,47 @@ int memfd_read(struct memfd *m, uint64_t off, void *dst, uint64_t n)
     if (!p) return -EFAULT;
     memcpy(dst, p, (size_t)n);
     return 0;
+}
+
+struct memfd *memfd_unmapped(struct pfile *f)
+{
+    if (!f || dv_fcntl(f->fd, 1034, 0) < 0) return 0;    /* F_GET_SEALS: only a memfd has an answer */
+    f->m.fd = f->fd;
+    return &f->m;
+}
+/* rows of len bytes, step bytes from one to the next in the memfd (step >= len) and dstep in dst; what is not there is zeros.
+ * Many rows in one call: a call costs some 50 us whatever it brings, and with one for each row a picture of 1600x900 took 50 ms */
+void memfd_rows(struct memfd *m, uint64_t off, uint64_t step, void *dst, uint64_t dstep, uint64_t len, int rows)
+{
+    static struct { void *p; uint64_t n; } v[512];
+    static uint8_t skip[32768];                           /* what lies between two rows goes here */
+    uint8_t *d = dst;
+    uint64_t gap = step - len, last = len;
+    if (rows <= 0 || !len) return;
+    if (!gap && dstep == len) {                           /* nothing between them, here nor there: pieces of 64 KB, the most the kernel gives at once */
+        uint64_t all = len * (uint64_t)rows;
+        step = dstep = len = 65536;
+        rows = (int)((all + 65535) / 65536);
+        last = all - (uint64_t)(rows - 1) * 65536;
+    }
+    for (int y = 0; y < rows; ) {
+        int n = 0, y0 = y;
+        uint64_t want = 0;
+        do {
+            v[n].p = d + (uint64_t)y * dstep;
+            v[n].n = y == rows - 1 ? last : len;
+            want += v[n++].n;
+            y++;
+            if (!gap || y == rows) continue;
+            if (gap > sizeof skip || n == 511) break;
+            v[n].p = skip;
+            v[n++].n = gap;
+            want += gap;
+        } while (y < rows && n < 512);
+        long r = dv_syscall(295, m->fd, (long)v, n, (long)(off + (uint64_t)y0 * step), 0, 0);   /* preadv */
+        if (r == (long)want) continue;
+        for (int k = y0 + (r > 0 ? (int)((uint64_t)r / step) : 0); k < y; k++) memset(d + (uint64_t)k * dstep, 0, k == rows - 1 ? last : len);
+    }
 }
 
 struct pfile *memfd_kernel(const char *name, const void *data, size_t n)
@@ -302,9 +362,10 @@ struct pfile *memfd_kernel(const char *name, const void *data, size_t n)
 }
 
 /* ------------------------------------------------------------------ usock: the Wayland sockets */
-struct usock { int fd; int listening; };
+struct usock { int fd; int listening; int who; };         /* who: the process that wrote what was read last */
 
 int usock_fd(struct usock *s) { return s ? s->fd : -1; }
+int usock_writer(struct usock *s) { return s->who; }
 
 struct usock *usock_listen_unix(const char *path, int backlog, int *err)
 {
@@ -318,6 +379,8 @@ struct usock *usock_listen_unix(const char *path, int backlog, int *err)
     long r = dv_syscall(49, fd, (long)&a, (long)(2 + strlen(path) + 1), 0, 0, 0);
     if (r >= 0) r = dv_syscall(50, fd, backlog, 0, 0, 0, 0);
     if (r < 0) { dv_close(fd); *err = (int)r; return 0; }
+    int on = 1;                                       /* SO_PASSCRED, for every connection made here: what is read says who wrote it */
+    dv_syscall(54, fd, 1, 16, (long)&on, sizeof on, 0);
     struct usock *s = kzalloc(sizeof *s);
     if (!s) { dv_close(fd); *err = -ENOMEM; return 0; }
     s->fd = fd;
@@ -338,7 +401,7 @@ struct usock *usock_accept(struct usock *l)
 long usock_recv(struct usock *s, void *buf, size_t n, struct pfile **fds, int *nfds, int max)
 {
     struct dv_iovec iov = { buf, n };
-    uint64_t cbuf[(sizeof(struct dv_cmsghdr) + 4 * 32 + 7) / 8 + 1];
+    uint64_t cbuf[(2 * sizeof(struct dv_cmsghdr) + 16 + 4 * 32 + 7) / 8 + 1];       /* the writer, the files */
     struct dv_msghdr m;
     memset(&m, 0, sizeof m);
     m.iov = &iov;
@@ -346,6 +409,7 @@ long usock_recv(struct usock *s, void *buf, size_t n, struct pfile **fds, int *n
     m.control = cbuf;
     m.controllen = sizeof cbuf;
     *nfds = 0;
+    s->who = 0;
     long r = dv_recvmsg(s->fd, &m, DV_MSG_DONTWAIT | DV_MSG_CMSG_CLOEXEC);
     if (r < 0) return r == -11 ? -EAGAIN : r;
     if (m.controllen >= sizeof(struct dv_cmsghdr)) {
@@ -353,6 +417,7 @@ long usock_recv(struct usock *s, void *buf, size_t n, struct pfile **fds, int *n
         while (cp + sizeof(struct dv_cmsghdr) <= end) {
             const struct dv_cmsghdr *h = (const void *)cp;
             if (h->len < sizeof *h || cp + h->len > end) break;
+            if (h->level == DV_SOL_SOCKET && h->type == 2 && h->len >= sizeof *h + 4) s->who = *(const int *)(cp + sizeof *h);   /* SCM_CREDENTIALS */
             if (h->level == DV_SOL_SOCKET && h->type == DV_SCM_RIGHTS) {
                 const int *fp = (const int *)(cp + sizeof *h);
                 int k = (int)((h->len - sizeof *h) / 4);
@@ -524,4 +589,4 @@ void comp_sess_event(const uint8_t *p, uint32_t len)
     }
 }
 
-void comp_sys_init(void) { }
+void comp_sys_init(void) { bus_action((uint64_t)(uintptr_t)on_bus); }

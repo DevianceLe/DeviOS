@@ -3,13 +3,11 @@
  * pm.asm's _start calls kern_main in 64-bit long mode, with the kernel GDT,
  * TSS and IDT loaded and stage 2's boot page tables still in CR3.  kern_main
  * sets up memory (E820, the final page tables, the arenas), brings up the
- * true-color framebuffer, shows the "DeviOS" loading screen,
- * initialises the ATA disk driver, runs the ring-3 self-test, starts the
- * other CPUs and then the GUI desktop.
+ * true-color framebuffer, shows the "DeviOS" loading screen, starts the other
+ * CPUs, the disks and the root file system, the add-ons and then the desktop.
  */
 #include "net.h"
 #include "clock.h"         /* clock_init, delay_us */
-#include "ata.h"
 #include "desktop.h"
 #include "vga.h"
 #include "io.h"
@@ -18,26 +16,22 @@
 #include "klib.h"
 #include "debug.h"         /* log, panic, the fault path */
 #include "debug_int.h"     /* debug_nmi */
-#include "task.h"          /* task_init, irq_unmask */
+#include "task.h"          /* task_init */
 #include "proc.h"          /* proc_init */
 #include "uproc.h"         /* uentry_init, ux_init */
 #include "pci.h"           /* pci_scan */
 #include "blk.h"
-#include "livepatch.h"     /* livepatch_init */
+#include "livepatch.h"     /* DV_NOPATCH */
 #include "handover.h"      /* a core swap skips the intro (the screen is held) */
 #include "vfs.h"
 #include "input.h"
-#include "sound.h"
 void rng_dev_init(void);   /* rngdev.c (the TLS client left the kernel) */
 #include "recovery.h"
 #include "module.h"        /* module_init, mod_fault */
 #include "bootmods.h"      /* mod_boot_init */
 #include "trywd.h"         /* the watch over a new core's try */
-extern const struct proc_prog pci_lspci_prog;   /* pci.c (USB is the module usbcore) */
 void install_init(void);   /* install.c */
-void apps_init(void);
-void selfbuild_init(void);
-void devupd_init(void);    /* the updater is the ring-3 dv-software; devupd.c starts it */
+#include "updmod.h"        /* writing updates is the add-on update.ko; its hooks, and the new core's half of a swap */
 
 /* ---------------- boot splash ---------------- */
 
@@ -69,6 +63,7 @@ void kern_main(void)
     clock_init();
     debug_init();
     trywd_log_ready();
+    mod_boot_load("panic");      /* the panic screen (the core has plain text without it) */
     uentry_init();               /* the entry area, syscall MSRs, the FPU (after the IDT and TSS) */
 
     /* true-color framebuffer + loading screen first, so "DeviOS" is
@@ -79,38 +74,7 @@ void kern_main(void)
 
     pci_scan();                  /* every PCI function, "pci:" lines */
 
-    /* initialise the ATA disk driver (probes the data disk first) */
-    if (!ata_init()) {
-        dbg_print("kernel: no ATA disk found\n");
-    } else {
-        dbg_print("kernel: ATA disk at ");
-        dbg_hex(ata_base());
-        dbg_print("\n");
-    }
     intro_progress(150, "disk");
-
-    /* channel sanity check: read the boot medium's real first sector through
-     * the path that serves it.  The old check read LBA 0 through the legacy
-     * hook, which on this machine can never succeed -- the RAM disk starts at
-     * MANIFEST_LBA and a disk boot leaves the legacy ports unprobed because
-     * the drive is on the bus controller -- so it printed rc=0xffffffff on
-     * every boot and was misread as "the installed drive's read fails". */
-    {
-        uint8_t t[512];
-        int rc = disk_read_boot_first(t);
-        dbg_print("kernel: boot first-sector read rc=");
-        dbg_hex((uint32_t)rc);
-        if (rc == 0) {
-            dbg_print(" (medium readable, b0=");
-            dbg_hex(t[0]);
-            dbg_print(")");
-        } else if (rc == -19) {
-            dbg_print(" (no legacy medium: the boot disk is on the bus controller, probed at blk_init)");
-        } else {
-            dbg_print(" (READ FAILED after retries)");
-        }
-        dbg_print("\n");
-    }
 
     dbg_print("kernel: starting desktop\n");
 
@@ -158,32 +122,24 @@ void kern_main(void)
 
     intro_progress(420, "net");
 
-    /* the firmware's and the PCI bus's facts as read-only /sys files (hwfacts.c);
-     * the "hw:" report is the ring-3 /usr/bin/hwinfo --log, a boot job  */
-    { void hwfacts_init(void); hwfacts_init(); }
+    /* (the hardware facts, sound, swap and power are the modules hwfacts, sound,
+     * swap and acpi; module_init below loads them first; devhook.h) */
     intro_progress(500, "hw");
 
-    blk_init();                  /* AHCI, IDE and the RAM disk -> sdX/hdX/ram0 */
-    proc_register(&pci_lspci_prog); /* lspci; USB (xHCI, devices) is the module usbcore: autoload, after the root */
-    mod_boot_init();             /* the boot image's modules (XFS: the installed root) */
+    blk_init();                  /* AHCI, IDE and the RAM disk -> sdX/hdX/ram0 (add-ons in the core's image) */
+    mod_boot_init();             /* the rest of the image's add-ons (XFS: the installed root) */
     vfs_init();                  /* the root, /dev, /tmp; reads /etc/devios-release */
     { void crashrec_init(void); crashrec_init(); }   /* a crash report kept from the last boot; arm the next */
     recovery_init();             /* a normal start, a safe one or Recovery */
     intro_caption(recovery_caption(debug_build_label()));
-    sound_init();                /* the mixer, the UI sounds (the HDA driver is a module) */
+    handover_init();
+    updhook_init();              /* the add-on update.ko's hooks (updhook.c), /proc/cmdline */
     module_init();               /* driver modules for the PCI devices (NIC, HDA, GPU) from /lib/modules */
     rng_dev_init();              /* the RNG, /dev/random, /dev/urandom (rngdev.c) */
     proc_init();                 /* /bin, ttys */
-    ux_init();                   /* Linux programs' /proc files, swapon/swapoff, swap at boot */
-    livepatch_init();            /* the base release, `livepatch`, "core: running" */
-    coreswap_init();             /* `coreswap`, "boot: core swap build" */
-    /* the Radeon driver  is the module amdgpu since round 5: module_init loads it */
-    power_init();                /* the power button and `poweroff` (power.c) */
-    apps_init();                 /* Terminal, Editor, Settings */
+    ux_init();                   /* the Linux program layer, linux.ko */
+
     install_init();              /* the auto-installer (only with /etc/devios/autoinstall) */
-    selfbuild_init();            /* the OS building itself (selfbuild=1, devios-rebuild) */
-    devupd_init();               /* /dev/dvupdate and the update daemon (dv-software, app-software) */
-    { void bootslot_init(void); bootslot_init(); }  /* the kernel slots (bootslot.h), `bootslot` */
 
     /* start the GUI desktop (never returns) */
     desktop_run();
@@ -270,24 +226,11 @@ void fault_report(struct dbg_regs *r)
         debug_nmi(r);
         return;
     }
+    if (debug_panic_cpu >= 0) debug_fault_panic(r);   /* in a panic nothing goes back into a guarded call */
     if (mod_fault(r))                              /* a fault inside a guarded module call */
         return;                                    /* fault_common irets to the guard's return point */
     if (uxc_fault(r))                              /* a crash in linux.ko (uxcore.c): the call */
         return;                                    /* is unwound to its gate and runs again on the next version */
     debug_fault_panic(r);
-}
-
-/* task.h: let a device's 8259 line wake the idle hlt (the stubs EOI) */
-void irq_unmask(int irq)
-{
-    if (irq < 0 || irq > 15 || irq == 2) return;
-    uint64_t f = kirq_save();
-    if (irq < 8) {
-        outb(0x21, (uint8_t)(inb(0x21) & ~(1u << irq)));
-    } else {
-        outb(0xA1, (uint8_t)(inb(0xA1) & ~(1u << (irq - 8))));
-        outb(0x21, (uint8_t)(inb(0x21) & ~(1u << 2)));
-    }
-    kirq_restore(f);
 }
 

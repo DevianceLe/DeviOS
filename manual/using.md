@@ -243,8 +243,8 @@ Terminal, by writing one line to `/proc/devctl`:
 The time zone starts as New York. The clock itself comes from your computer. There are more
 [words for `/proc/devctl`](programs.md#proc-and-sys).
 
-**Internet Time** sets the clock from a time server. It is not installed at first. `internet-time install` adds it, and
-`internet-time remove` takes it away again. In the browser your computer's clock is already the source, so you don't need it.
+**Internet Time** sets the clock from a time server. It is off at first. `internet-time install` switches it on, and
+`internet-time remove` off again. In the browser your computer's clock is already the source, so you don't need it.
 
 ## Doom
 

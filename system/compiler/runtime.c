@@ -1,31 +1,20 @@
 /* runtime.c -- the OS runtime for a ring-3 program on DeviOS.
  *
- * Two programs link this file:
+ *     OS program), and the other toolchain programs (as, ld, ...), which are
+ *     written against rt.h.  This is the ONLY file that knows which
+ *     system-call ABI is underneath.  Two variants:
  *
- *     compiler as an OS program), and the other toolchain programs (as, ld,
- *     ...), which are written against rt.h.  This is the ONLY file that knows
- *     which system-call ABI is underneath.  Two variants:
- *
- *     RT_ABI_LINUX (the default since the round-4 merge: the Makefile's and
+ *     RT_ABI_LINUX (the default since the merge: the Makefile's and
  *     syscall instruction; the program is a static ELF64 linked at 0x400000
  *     (ld -static -e _start), a real process.  _start is a 16-byte stub plus
  *     a pointer to _start_c (argc/argv from the initial stack).
  *
- *     without it (PROG_FORMAT=flat, kept for reference): the round-3 int 0x80
+ *     without it (PROG_FORMAT=flat, kept for reference): the int 0x80
  *     ABI, a flat image at 0x01000000 (compiler/linker.ld) entered in
  *     compatibility mode (CS 0x1B); its first 32 bytes are i386 code that
  *     far-returns into the 64-bit user code segment 0x2B and calls _start64.
- *     on a merged kernel (it double-faults): build with the default.
- *
- *   i386 (Stage 0, unchanged): compiler/cc.bin, the F1 compiler, and the flat
- *     images it builds.  Built with gcc -m32 exactly as before, so cc.bin
- *     stays byte-identical.
- *
- * Both are selected by the compiler's own target macro (__x86_64__), which
- * gcc and the OS compiler both define for 64-bit code. */
+ *     on a merged kernel (it double-faults): build with the default. */
 #include "cc.h"
-
-#ifdef __x86_64__
 #include "rt.h"
 
 /* ------------------------------------------------------------------ */
@@ -42,7 +31,7 @@
 #define SYS_GETDENTS64 217
 #define SYS_EXIT_GROUP 231
 
-static char **rt_envp;          /* (round 5) the environment (set by _start_c), for rt_run's children */
+static char **rt_envp;
 
 static long rt_sys(long nr, long a, long b, long c)
 {
@@ -154,7 +143,7 @@ void *rt_alloc(unsigned long n)
 
 void rt_free(void *p) { (void)p; }
 
-/* the compiler's interface (cc.h) */
+/* the compiler's interface (cc.h has heap_alloc; nobody calls the others any more) */
 void  heap_init(void) { }
 void *heap_alloc(uint32_t size) { return rt_alloc(size); }
 void  heap_free(void *p) { (void)p; }
@@ -715,193 +704,3 @@ void _start64(void)
 }
 
 #endif /* RT_ABI_LINUX */
-
-#else /* ------------------------------------------------ i386 (Stage 0) */
-
-/* ------------------------------------------------------------------ */
-/* syscall wrappers.  "=a"(ret) reads the return value; "0"(nr) ties the call
- * number into the same eax register; "b"/"c"/"d" load the argument registers.
- * The kernel's stub preserves every register across int 0x80 except eax, so
- * only memory + flags need to be declared clobbered. */
-
-uint32_t syscall_print(const char *s)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)0), "b"((uint32_t)(uintptr_t)s)
-                      : "memory", "cc");
-    return ret;
-}
-
-uint32_t syscall_read_file(const char *path, char *buf, uint32_t *len)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)1),
-                        "b"((uint32_t)(uintptr_t)path),
-                        "c"((uint32_t)(uintptr_t)buf),
-                        "d"((uint32_t)(uintptr_t)len)
-                      : "memory", "cc");
-    return ret;
-}
-
-int syscall_list_dir(const char *dir, char names[][64], int max)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)2),
-                        "b"((uint32_t)(uintptr_t)dir),
-                        "c"((uint32_t)(uintptr_t)names),
-                        "d"((uint32_t)(uint32_t)max)
-                      : "memory", "cc");
-    return (int)ret;
-}
-
-void *syscall_alloc(uint32_t size)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)3), "b"(size)
-                      : "memory", "cc");
-    return (void *)(uintptr_t)ret;
-}
-
-void syscall_free(void *p)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)4), "b"((uint32_t)(uintptr_t)p)
-                      : "memory", "cc");
-    (void)ret;
-}
-
-void syscall_exit(int code)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)5), "b"((uint32_t)(uint32_t)code)
-                      : "memory", "cc");
-    (void)ret;
-    for (;;) { }   /* exit never returns; spin so a bad unwind is obvious */
-}
-
-/* write_file(path, buf, len): create or replace a file (the kernel's
- * fat32_writefile, RAM-backed for now).  0 on success, -1 on failure -- also
- * on a kernel without syscall 6, which answers 0xFFFFFFFF. */
-int syscall_write_file(const char *path, const void *buf, uint32_t len)
-{
-    uint32_t ret;
-    __asm__ volatile ("int $0x80"
-                      : "=a"(ret)
-                      : "0"((uint32_t)6),
-                        "b"((uint32_t)(uintptr_t)path),
-                        "c"((uint32_t)(uintptr_t)buf),
-                        "d"(len)
-                      : "memory", "cc");
-    return (int)ret;
-}
-
-/* ------------------------------------------------------------------ */
-/* Contract A: program arguments.  At ring-3 entry the kernel may leave two
- * words at [esp]: the magic ARGS_MAGIC ("ARGS") and a pointer to the
- * NUL-terminated command line (the arguments only, at most 255 bytes).  No
- * magic means an empty command line. */
-#define ARGS_MAGIC 0x53475241u
-
-const char *cc_cmdline = "";
-
-/* the command line from the two entry-stack words at entry[0], entry[1] */
-const char *cc_args_from_entry(const uint32_t *entry)
-{
-    if (entry[0] != ARGS_MAGIC || entry[1] == 0) return "";
-    return (const char *)(uintptr_t)entry[1];
-}
-
-/* _start -- the flat-binary entry point.  The loader (kernel/loader.c) enters
- * here with esp already pointing at a fresh ring-3 stack, so there is nothing
- * to set up: zero .bss, read the command line, call main, then exit with its
- * return code.
- *
- * The flat binary carries no .bss bytes (ld emits only the PROGBITS sections),
- * and neither fat32_readfile nor loader_run zeroes the region, so the
- * zero-initialized globals (the codegen buffers, symbol tables, the heap
- * cursor) would hold whatever garbage was in that RAM.  __bss_start/__bss_end
- * come from compiler/linker.ld and bracket the section; we clear it here before
- * main runs.  The section attribute + used keep _start at the front of .text
- * (the entry point) even though nothing references it by name.
- *
- * Nothing calls _start, so after its prologue (push ebp; mov ebp, esp -- the
- * build keeps frame pointers) the entry [esp] sits at ebp+4 and [esp+4] at
- * ebp+8: frame word 1 and 2. */
-extern int main(void);
-extern char __bss_start[], __bss_end[];
-
-__attribute__((section(".text._start"), used))
-void _start(void)
-{
-    const uint32_t *frame = (const uint32_t *)__builtin_frame_address(0);
-    for (char *p = __bss_start; p < __bss_end; p++) *p = 0;
-    cc_cmdline = cc_args_from_entry(frame + 1);
-    int code = main();
-    syscall_exit(code);
-}
-
-/* cc_run_image -- run a flat image the compiler just built, in place, on this
- * stack.  Its exit (int 0x80 nr 5) unwinds straight back to the ring-0 caller
- * that started the compiler, so this returns only if the image returns. */
-int cc_run_image(uint8_t *img, uint32_t size)
-{
-    (void)size;
-    ((void (*)(void))img)();
-    return 0;
-}
-
-/* ------------------------------------------------------------------ */
-/* heap over syscall_alloc (kalloc).  A bump allocator: hand out contiguous
- * chunks and never reclaim (kalloc's kfree is a no-op).  When the current
- * chunk is exhausted, grab another from the kernel.  A request bigger than a
- * chunk gets a dedicated allocation of its own (rounded) size, and the
- * current chunk stays in use for the requests after it.
- * (test/stage1_tool.sh unit-tests this section on the host: keep it last.) */
-#define HEAP_CHUNK (256u * 1024u)
-
-static uintptr_t heap_ptr;
-static uintptr_t heap_end;
-
-void heap_init(void)
-{
-    uintptr_t chunk = (uintptr_t)syscall_alloc(HEAP_CHUNK);
-    heap_ptr = chunk;
-    heap_end = chunk ? chunk + HEAP_CHUNK : 0;
-}
-
-void *heap_alloc(uint32_t size)
-{
-    if (!heap_end) heap_init();          /* lazy init on first use */
-    if (size > 0xFFFFFF00u) return (void *)0;
-    size = (size + 3u) & ~3u;            /* keep 4-byte alignment */
-    if (size > HEAP_CHUNK)               /* oversized: a chunk of its own */
-        return syscall_alloc(size);
-    if (!heap_end || size > heap_end - heap_ptr) {
-        uintptr_t chunk = (uintptr_t)syscall_alloc(HEAP_CHUNK);
-        if (!chunk) return (void *)0;    /* out of memory */
-        heap_ptr = chunk;
-        heap_end = chunk + HEAP_CHUNK;
-    }
-    void *p = (void *)heap_ptr;
-    heap_ptr += size;
-    return p;
-}
-
-void heap_free(void *p)
-{
-    (void)p;   /* no-op: kalloc never reclaims */
-}
-
-#endif /* __x86_64__ */

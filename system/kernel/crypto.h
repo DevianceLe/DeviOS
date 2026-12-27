@@ -1,8 +1,9 @@
-/* 64x64->128 bit products use unsigned __int128 multiplication (gcc emits `mul`; no libgcc call); nothing
- * divides 128-bit values. Everything that touches secret data (AES, GHASH, ChaCha20, Poly1305, X25519, the
- * DRBG) is constant-time: no secret-dependent branches or table indices. Signature VERIFICATION (RSA, ECDSA)
- * works on public data and is not constant-time. sha256_* is in tls.h (a contract name), the rest carries
- * the crypto_ prefix. */
+/* Integer-only portable C: it builds in the kernel (-mgeneral-regs-only, no libc, no libgcc) and on the host
+ * (test/tls/host). 64x64->128 bit products use unsigned __int128 multiplication (gcc emits `mul`; no libgcc
+ * call); nothing divides 128-bit values. Everything that touches secret data (AES, GHASH, ChaCha20,
+ * Poly1305, X25519, the DRBG) is constant-time: no secret-dependent branches or table indices. Signature
+ * VERIFICATION (RSA, ECDSA) works on public data and is not constant-time. sha256_* is in tls.h (a contract
+ * name), the rest carries the crypto_ prefix. */
 #ifndef CRYPTO_H
 #define CRYPTO_H
 #include <stdint.h>

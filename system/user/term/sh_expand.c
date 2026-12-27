@@ -506,7 +506,7 @@ static const char *param_value(struct sh *sh, const char *name, char *tmp, int *
     if (!name[1] || k_isdigit((uint8_t)name[0])) {
         switch (name[0]) {
         case '?': ksnprintf(tmp, 24, "%d", sh->status); return tmp;
-        case '$': ksnprintf(tmp, 24, "%d", sh->pgid ? sh->pgid : p_getpid()); return tmp;
+        case '$': ksnprintf(tmp, 24, "%d", sh->pid ? sh->pid : p_getpid()); return tmp;
         case '!': if (!sh->lastbg) { *set = 0; return 0; } ksnprintf(tmp, 24, "%d", sh->lastbg); return tmp;
         case '#': ksnprintf(tmp, 24, "%d", sh->npos); return tmp;
         case '-': {

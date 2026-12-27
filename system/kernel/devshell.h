@@ -70,7 +70,6 @@
  *           op: 1 focus (and raise; a           u32 id, app_tag, flags, i32 icon, u32 state,
  *           minimised one is restored),         char title[64], i32 x, y (frame), cw, ch,
  *           2 minimise, 3 restore,              top (content top), z (stacking, higher is
- *           4 maximise (x = 1 on, 0 off),       above), mb_h, u32 owner id, deco_rev,
  *           5 close (asks the app), 6 move      i32 min_w, min_h
  *           the frame to x, y, 7 frame      114 WINPTR u32 win, part, i32 fx, fy (frame),
  *           x, y, w, h (unmaximises),           sx, sy, u32 buttons, changed, clicks, mods

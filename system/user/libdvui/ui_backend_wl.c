@@ -1,4 +1,4 @@
-/* ui_backend_wl.c -- libdvui's backend: the toolkit (kernel/ui_*.c, built
+/* ui_backend_wl.c -- libdvui's backend: the toolkit (lib/ui, built
  * -DUI_BACKEND_WAYLAND) as a Wayland client in ring 3 .  It is the
  * ring-3 replacement for wm.c and desktop.c: windows, layers, timers, input
  * or any Wayland compositor) doing the frames, stacking and the screen.
@@ -55,10 +55,17 @@
 #define WATCH_MAX 16
 #define RESTORE_MAX 8
 
+/* a layer's pixels and the shm buffers are real size (gfx_px of the logical rect), the gc over them scales
+ * (ui_gfx.c). The surface tells the compositor its logical size with a wp_viewport destination (or
+ * buffer_scale at 200 % without a viewporter); input and configure sizes come in logical pixels. At 100 %
+ * every size below is the logical one. */
+#define SP(v) gfx_px(v)
+
 /* ------------------------------------------------------------------ state */
 static struct dvwl_conn *C;
 static struct dvwl_obj *g_reg, *g_comp, *g_shm, *g_wmb, *g_deco, *g_seat, *g_ptr, *g_kbd, *g_out, *g_ddm;
 static struct dvwl_obj *g_sess, *g_shell;
+static struct dvwl_obj *g_vp;                  /* wp_viewporter (display scale) */
 static uint32_t seat_ver;
 static int out_w = 1280, out_h = 800;
 static char app_id[64] = "app";
@@ -90,6 +97,8 @@ struct wsurf {
     int configured, mapped, dormant;
     int cfg_w, cfg_h, cfg_max, cfg_full, cfg_act;
     int want_frame;
+    struct dvwl_obj *vp;            /* display scale: its wp_viewport (destination = the logical size) */
+    int vp_w, vp_h, bscale;
     struct wbuf buf[NBUF];
     struct ui_rect dmg[NDMG];
     int ndmg;
@@ -175,7 +184,7 @@ uint64_t wm_now(void) { return clock_ms(); }
 int wm_anim_ms(int ms) { return ui_cur_theme.animations ? ms * ui_anim_scale : 0; }
 int wm_screen_w(void) { return VIRT_BIG; }
 int wm_work_h(void) { return VIRT_BIG; }
-void ui_screen_size(int *w, int *h) { if (w) *w = out_w; if (h) *h = out_h; }
+void ui_screen_size(int *w, int *h) { if (w) *w = gfx_lx(out_w); if (h) *h = gfx_lx(out_h); }
 void wm_damage(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 void wm_damage_all(void) { }
 int  wm_animating(void) { return 0; }
@@ -194,14 +203,12 @@ void ui_toast_tick(void) { }
 
 ui_color ui_title_c0(int active)
 {
-    if (!active) return ui_cur_theme.dark ? UI_HEX(0x142B29) : UI_HEX(0xDEF2F1);
-    return ui_cur_theme.dark ? UI_HEX(0x084643) : UI_HEX(0x378D89);
+    return ui_tint(active ? UI_T_TITLE_ACT0 : UI_T_TITLE_IN0);       /* appearance: from the accent */
 }
 
 ui_color ui_title_c1(int active)
 {
-    if (!active) return ui_cur_theme.dark ? UI_HEX(0x193433) : UI_HEX(0xE9F7F6);
-    return ui_cur_theme.accent;
+    return ui_tint(active ? UI_T_TITLE_ACT1 : UI_T_TITLE_IN1);
 }
 
 static void rect_add(struct ui_rect *list, int *n, struct ui_rect r)
@@ -254,13 +261,13 @@ struct ui_layer *wm_layer_new(int kind, int x, int y, int w, int h, int argb)
     memset(l, 0, sizeof *l);
     struct wsurf *s = SURF(l);
     memset(s, 0, sizeof *s);
-    l->px = kzalloc((size_t)w * (size_t)h * 4);
+    l->px = kzalloc((size_t)SP(w) * (size_t)SP(h) * 4);
     if (!l->px) return 0;
     l->used = 1;
     l->kind = kind;
     l->band = kind;
     l->x = x; l->y = y; l->w = w; l->h = h;
-    l->pw = w; l->ph = h;
+    l->pw = SP(w); l->ph = SP(h);
     l->argb = argb;
     l->opacity = 256;
     l->dr.x = x; l->dr.y = y; l->dr.w = w; l->dr.h = h;
@@ -290,8 +297,9 @@ int wm_layer_resize(struct ui_layer *l, int w, int h)
 {
     if (w < 1) w = 1;
     if (h < 1) h = 1;
-    if (w > l->pw || h > l->ph) {
-        int nw = w > l->pw ? (w + 255) & ~255 : l->pw, nh = h > l->ph ? (h + 127) & ~127 : l->ph;
+    int rw = SP(w), rh = SP(h);
+    if (rw > l->pw || rh > l->ph) {
+        int nw = rw > l->pw ? (rw + 255) & ~255 : l->pw, nh = rh > l->ph ? (rh + 127) & ~127 : l->ph;
         uint32_t *p = kzalloc((size_t)nw * (size_t)nh * 4);
         if (!p) return -ENOMEM;
         kmfree(l->px);
@@ -310,7 +318,19 @@ int wm_layer_resize(struct ui_layer *l, int w, int h)
 void wm_layer_move(struct ui_layer *l, int x, int y) { l->x = x; l->y = y; l->dr.x = x; l->dr.y = y; }
 void wm_layer_show(struct ui_layer *l, int on) { if (l) l->visible = on; }
 void wm_layer_raise(struct ui_layer *l) { (void)l; }
-void wm_layer_gc(struct ui_layer *l, ui_gc *g) { gfx_gc_init(g, l->px, l->pw, l->w, l->h, l->argb); }
+void wm_layer_gc(struct ui_layer *l, ui_gc *g) { gfx_gc_init(g, l->px, l->pw, SP(l->w), SP(l->h), l->argb); }
+
+/* the surface's real size (its logical rect of the layer, mapped) */
+static int surf_rw(const struct wsurf *s) { return SP(s->ox + s->w) - SP(s->ox); }
+static int surf_rh(const struct wsurf *s) { return SP(s->oy + s->h) - SP(s->oy); }
+/* a logical surface rect -> real pixels of the buffer */
+static struct ui_rect surf_rr(const struct wsurf *s, struct ui_rect r)
+{
+    if (gfx_draw_pct == 100) return r;
+    int x0 = SP(s->ox + r.x) - SP(s->ox), y0 = SP(s->oy + r.y) - SP(s->oy);
+    struct ui_rect o = { x0, y0, SP(s->ox + r.x + r.w) - SP(s->ox) - x0, SP(s->oy + r.y + r.h) - SP(s->oy) - y0 };
+    return o;
+}
 
 void wm_layer_animate(struct ui_layer *l, int kind, int dur, struct ui_rect from, struct ui_rect to,
                       int a_from, int a_to, void (*done)(struct ui_layer *))
@@ -326,7 +346,8 @@ void wm_layer_animate(struct ui_layer *l, int kind, int dur, struct ui_rect from
 /* ------------------------------------------------------------------ shm buffers */
 static int buf_make(struct wsurf *s, struct wbuf *b)
 {
-    size_t stride = (size_t)s->w * 4, size = stride * (size_t)s->h;
+    int rw = surf_rw(s), rh = surf_rh(s);
+    size_t stride = (size_t)rw * 4, size = stride * (size_t)rh;
     int fd = dv_shm_create("dvui", size);
     if (fd < 0) return fd;
     void *p = dv_mmap(0, size, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_SHARED, fd, 0);
@@ -334,13 +355,13 @@ static int buf_make(struct wsurf *s, struct wbuf *b)
     struct dvwl_obj *pool = dvwl_send(g_shm, WL_SHM_CREATE_POOL, fd, (int32_t)size);
     dv_close(fd);
     if (!pool) { dv_munmap(p, size); return -EPIPE; }
-    b->b = dvwl_send(pool, WL_SHM_POOL_CREATE_BUFFER, 0, s->w, s->h, (int32_t)stride,
+    b->b = dvwl_send(pool, WL_SHM_POOL_CREATE_BUFFER, 0, rw, rh, (int32_t)stride,
                      (uint32_t)(s->argb ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888));
     dvwl_send(pool, WL_SHM_POOL_DESTROY);
     dvwl_forget(pool);
     b->px = p;
     b->size = size;
-    b->w = s->w; b->h = s->h;
+    b->w = rw; b->h = rh;
     b->busy = 0;
     b->all_stale = 1;
     b->nstale = 0;
@@ -376,17 +397,19 @@ static uint32_t premul(uint32_t c, int a)
 static void buf_copy(struct ui_layer *l, struct wsurf *s, struct wbuf *b, struct ui_rect r)
 {
     struct ui_rect all = { 0, 0, b->w, b->h };
+    r = surf_rr(s, r);
     if (!ui_rect_isect(&r, &r, &all)) return;
-    const uint8_t *T = l->radius > 0 ? gfx_corner(l->radius) : 0;
+    int rad = gfx_pw(l->radius);
+    const uint8_t *T = rad > 0 ? gfx_corner(rad) : 0;
     for (int j = r.y; j < r.y + r.h; j++) {
-        const uint32_t *src = l->px + (size_t)(s->oy + j) * (size_t)l->pw + s->ox + r.x;
+        const uint32_t *src = l->px + (size_t)(SP(s->oy) + j) * (size_t)l->pw + SP(s->ox) + r.x;
         uint32_t *dst = b->px + (size_t)j * (size_t)b->w + r.x;
         if (!s->argb) { memcpy(dst, src, (size_t)r.w * 4); continue; }
         for (int i = 0; i < r.w; i++) {
             uint32_t c = src[i];
             int a = l->argb ? (int)(c >> 24) : 255;
             if (T) {
-                int cov = rr_cov(T, l->radius, b->w, b->h, r.x + i, j);
+                int cov = rr_cov(T, rad, b->w, b->h, r.x + i, j);
                 if (cov < 255) a = a * cov / 255;
             }
             dst[i] = premul(c & 0xFFFFFF, a);
@@ -422,7 +445,7 @@ static int surf_commit(struct ui_layer *l)
     struct wbuf *b = 0;
     for (int i = 0; i < NBUF; i++) {
         struct wbuf *c = &s->buf[i];
-        if (c->b && !c->busy && (c->w != s->w || c->h != s->h)) buf_free(c);
+        if (c->b && !c->busy && (c->w != surf_rw(s) || c->h != surf_rh(s))) buf_free(c);
     }
     for (int i = 0; i < NBUF && !b; i++) if (s->buf[i].b && !s->buf[i].busy) b = &s->buf[i];
     for (int i = 0; i < NBUF && !b; i++) {
@@ -447,9 +470,27 @@ static int surf_commit(struct ui_layer *l)
         for (int k = 0; k < s->ndmg; k++) rect_add(o->stale, &o->nstale, s->dmg[k]);
     }
     dvwl_send(s->s, WL_SURFACE_ATTACH, b->b, 0, 0);
-    if (!s->mapped) dvwl_send(s->s, WL_SURFACE_DAMAGE_BUFFER, 0, 0, s->w, s->h);
-    else for (int i = 0; i < s->ndmg; i++)
-        dvwl_send(s->s, WL_SURFACE_DAMAGE_BUFFER, s->dmg[i].x, s->dmg[i].y, s->dmg[i].w, s->dmg[i].h);
+    if (gfx_draw_pct != 100) {                /* the logical size, for a buffer at the display scale */
+        if (g_vp && !s->vp) s->vp = dvwl_send(g_vp, WP_VIEWPORTER_GET_VIEWPORT, s->s);
+        if (s->vp && (s->vp_w != s->w || s->vp_h != s->h)) {
+            dvwl_send(s->vp, WP_VIEWPORT_SET_DESTINATION, s->w, s->h);
+            s->vp_w = s->w; s->vp_h = s->h;
+        } else if (!s->vp && gfx_draw_pct % 100 == 0 && s->bscale != gfx_draw_pct / 100) {
+            dvwl_send(s->s, WL_SURFACE_SET_BUFFER_SCALE, gfx_draw_pct / 100);
+            s->bscale = gfx_draw_pct / 100;
+        }
+    } else if (s->vp && s->vp_w) {            /* back at 100 % */
+        dvwl_send(s->vp, WP_VIEWPORT_SET_DESTINATION, -1, -1);
+        s->vp_w = s->vp_h = 0;
+    } else if (s->bscale > 1) {
+        dvwl_send(s->s, WL_SURFACE_SET_BUFFER_SCALE, 1);
+        s->bscale = 1;
+    }
+    if (!s->mapped) dvwl_send(s->s, WL_SURFACE_DAMAGE_BUFFER, 0, 0, b->w, b->h);
+    else for (int i = 0; i < s->ndmg; i++) {
+        struct ui_rect d = surf_rr(s, s->dmg[i]);
+        dvwl_send(s->s, WL_SURFACE_DAMAGE_BUFFER, d.x, d.y, d.w, d.h);
+    }
     s->ndmg = 0;
     if (!unpaced) {
         s->cb = dvwl_send(s->s, WL_SURFACE_FRAME);
@@ -510,6 +551,8 @@ static void surf_destroy(struct ui_layer *l)
     if (s->pop) { dvwl_send(s->pop, XDG_POPUP_DESTROY); dvwl_forget(s->pop); }
     if (s->top) { dvwl_send(s->top, XDG_TOPLEVEL_DESTROY); dvwl_forget(s->top); }
     if (s->xs) { dvwl_send(s->xs, XDG_SURFACE_DESTROY); dvwl_forget(s->xs); }
+    if (s->vp) { dvwl_send(s->vp, WP_VIEWPORT_DESTROY); dvwl_forget(s->vp); s->vp = 0; s->vp_w = s->vp_h = 0; }
+    s->bscale = 0;
     if (s->s) { dvwl_send(s->s, WL_SURFACE_DESTROY); dvwl_forget(s->s); }
     for (int i = 0; i < NBUF; i++) buf_free(&s->buf[i]);
     s->s = s->xs = s->top = s->pop = s->deco = 0;
@@ -1185,7 +1228,7 @@ static void paint_window(struct ui_window *w)
     if (w->mb_h != e->last_mb) send_min_size(w);
     if (w->frame_dirty && w->mb_h) {
         wm_layer_gc(L, &g);
-        gfx_gc_clip(&g, 0, top - w->mb_h, w->cw, w->mb_h);
+        gfx_gc_clip_l(&g, 0, top - w->mb_h, w->cw, w->mb_h);
         ui_push(&g, 0, top - w->mb_h, w->cw, w->mb_h);
         ui_menubar_paint(w, &g);
         ui_pop(&g);
@@ -1197,7 +1240,7 @@ static void paint_window(struct ui_window *w)
         w->has_dirty = 0;
         wm_layer_gc(L, &g);
         ui_push(&g, 0, top, w->cw, w->ch);
-        gfx_gc_clip(&g, g.ox + d.x, g.oy + d.y, d.w, d.h);
+        gfx_gc_clip_l(&g, d.x, d.y, d.w, d.h);
         if (w->flags & UI_WIN_TRANSLUCENT) {
             for (int y = g.clip.y; y < g.clip.y + g.clip.h; y++)
                 for (int x = g.clip.x; x < g.clip.x + g.clip.w; x++) g.px[y * g.stride + x] = 0;
@@ -1253,19 +1296,20 @@ void wm_theme_changed(void)
         win_invalidate_all(w);
     }
     if (!theme_remote && g_shell) {
-        char b[32];
-        dvwl_send(g_shell, DV_SHELL_V1_SET_THEME, ui_cur_theme.dark ? "dusk" : "lilac");
-        ksnprintf(b, sizeof b, "accent=#%06X", ui_cur_theme.accent & 0xFFFFFF);
-        dvwl_send(g_shell, DV_SHELL_V1_SET_THEME, b);
-        dvwl_send(g_shell, DV_SHELL_V1_SET_THEME, ui_cur_theme.animations ? "animations=1" : "animations=0");
-        /* the wallpaper too (dv-settings), when it changed */
+        /* appearance: ONE request with every field ("theme=..\naccent=#..\nanimations=..[\nwallpaper=..]"); one a
+         * field made the compositor set (and the kernel save and every window paint) the old accent first */
+        char b[64 + sizeof ui_cur_theme.wallpaper];
         static char wp_sent[sizeof ui_cur_theme.wallpaper];
         static int wp_once;
-        if (!wp_once || strcmp(wp_sent, ui_cur_theme.wallpaper)) {
+        ksnprintf(b, sizeof b, "theme=%s\naccent=#%06X\nanimations=%d", ui_cur_theme.dark ? "dusk" : "lilac",
+                  ui_cur_theme.accent & 0xFFFFFF, ui_cur_theme.animations ? 1 : 0);
+        if (!wp_once || strcmp(wp_sent, ui_cur_theme.wallpaper)) {     /* the wallpaper when it changed */
             wp_once = 1;
             strlcpy(wp_sent, ui_cur_theme.wallpaper, sizeof wp_sent);
-            dvwl_send(g_shell, DV_SHELL_V1_SET_WALLPAPER, ui_cur_theme.wallpaper);
+            strlcat(b, "\nwallpaper=", sizeof b);
+            strlcat(b, ui_cur_theme.wallpaper, sizeof b);
         }
+        dvwl_send(g_shell, DV_SHELL_V1_SET_THEME, b);
     }
 }
 
@@ -1705,6 +1749,7 @@ static void keyboard_ev(void *data, struct dvwl_obj *o, uint32_t op, const union
     case WL_KEYBOARD_EV_ENTER: {
         struct ui_layer *l = layer_of_surface(a[1].o);
         last_serial = a[0].u;
+        rep_code = 0;           /* a window that closed with a key down (Enter in "Save as") gets no "leave", and the key's release is nobody's: it repeated for ever in the window below */
         if (l && l->kind == LK_WINDOW && l->owner) { input_win = l->owner; win_focus(l->owner); }
         break;
     }
@@ -1897,6 +1942,8 @@ static void registry_ev(void *data, struct dvwl_obj *o, uint32_t op, const union
         seat_ver = v < 7 ? v : 7;
         g_seat = dvwl_send(o, WL_REGISTRY_BIND, name, &dvwl_iface_wl_seat, seat_ver);
         dvwl_set_dispatch(g_seat, seat_ev, 0);
+    } else if (!strcmp(n, "wp_viewporter") && !g_vp) {
+        g_vp = dvwl_send(o, WL_REGISTRY_BIND, name, &dvwl_iface_wp_viewporter, 1u);
     } else if (!strcmp(n, "wl_output") && !g_out) {
         g_out = dvwl_send(o, WL_REGISTRY_BIND, name, &dvwl_iface_wl_output, v < 2 ? v : 2u);
         dvwl_set_dispatch(g_out, output_ev, 0);
@@ -2038,6 +2085,28 @@ void wm_tick(void)
 
 static int conn_dead;
 
+/* the display scale changed (Settings): every layer gets pixels of its new real size and is drawn again; the
+ * logical sizes stay, so nothing moves.  Checked on any wake-up of the loop, at most once a second. */
+static void scale_changed(void)
+{
+    for (int i = 0; i < LAYER_MAX; i++) {
+        struct ui_layer *l = &layers[i];
+        if (!l->used) continue;
+        int rw = SP(l->w), rh = SP(l->h);
+        if (rw > l->pw || rh > l->ph || rw * 2 < l->pw) {
+            uint32_t *p = kzalloc((size_t)rw * (size_t)rh * 4);
+            if (!p) continue;
+            kmfree(l->px);
+            l->px = p;
+            l->pw = rw; l->ph = rh;
+        }
+        for (int k = 0; k < NBUF; k++) surfs[i].buf[k].all_stale = 1;
+        surf_damage(l, 0, 0, l->w, l->h);
+    }
+    for (int i = 0; i < WIN_MAX; i++) if (wins[i].used && !wins[i].closing) win_invalidate_all(&wins[i]);
+    ui_mk("ui: scale %d", ui_scale());
+}
+
 void desktop_iterate(void)
 {
     if (!C || conn_dead) return;
@@ -2074,6 +2143,7 @@ void desktop_iterate(void)
             if (watches[k].cb) watches[k].cb(watches[k].fd, p[i].revents, watches[k].arg);
         }
     key_repeat_tick();
+    if (ui_scale_poll()) scale_changed();
     wm_tick();
     wm_compose();
     dvwl_flush(C);
@@ -2089,8 +2159,27 @@ int ui_run(void)
         }
     }
     if (C) { dvwl_flush(C); }
+    ui_app_set_unsaved(0);                    /* auto-update: an app that ends has nothing that waits */
     ui_mk("ui: run done %s (%d commits)", app_id, commits);
     return conn_dead ? 1 : 0;
+}
+
+/* auto-update: "this app has unsaved work": a file /run/dv-unsaved/<pid> with the app id, there while it is so.  dv-software
+ * restarts an updated app only when its file is gone (or its process is): nothing that is not saved is lost */
+#define UNSAVED_DIR "/run/dv-unsaved"
+void ui_app_set_unsaved(int on)
+{
+    static int was;
+    char p[64];
+    on = on ? 1 : 0;
+    if (on == was) return;
+    was = on;
+    ksnprintf(p, sizeof p, UNSAVED_DIR "/%d", dv_getpid());
+    if (!on) { dv_unlink(p); ui_mk("ui: %s has no unsaved work", app_id); return; }
+    dv_mkdir(UNSAVED_DIR, 01777);
+    int fd = dv_open(p, DV_O_WRONLY | DV_O_CREAT | DV_O_TRUNC | DV_O_CLOEXEC, 0644);
+    if (fd >= 0) { dv_write(fd, app_id, strlen(app_id)); dv_close(fd); }
+    ui_mk("ui: %s has unsaved work%s", app_id, fd < 0 ? " (not marked)" : "");
 }
 
 int ui_init(int argc, char **argv, const char *id)
@@ -2126,6 +2215,7 @@ int ui_init(int argc, char **argv, const char *id)
         if (l && l < sizeof restore_keys[0]) { memcpy(restore_keys[nrestore], e, l); restore_keys[nrestore][l] = 0; nrestore++; }
         e = *c ? c + 1 : c;
     }
+    ui_set_scale(ui_scale_read());           /* display scale: before the first window */
     ui_theme_init();
     ui_fonts_load();
     for (int r = 1; r <= 18; r++) gfx_corner(r);
@@ -2133,5 +2223,6 @@ int ui_init(int argc, char **argv, const char *id)
     cursor_init();
     ui_mk("ui: init %s output %dx%d seat v%u%s%s%s", app_id, out_w, out_h, seat_ver,
           g_deco ? " ssd" : "", g_sess ? " session" : "", unpaced ? " unpaced" : "");
+    if (ui_scale() != 100) ui_mk("ui: scale %d%s", ui_scale(), g_vp ? " viewport" : "");
     return 0;
 }

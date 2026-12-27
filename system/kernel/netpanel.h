@@ -14,5 +14,5 @@ void netpanel_refresh(void);                       /* once a second while shown 
 void netpanel_paint(ui_gc *g);                     /* the headings */
 int  netpanel_event(const struct ui_event *ev);    /* 1 when it was the page's */
 void netpanel_closed(void);
-int  netpanel_wifi_signal(void);                   /* kernel/netd.c : 0 = no Wi-Fi link, else dBm */
+int  netpanel_wifi_signal(void);                   /* kernel/addons/net/netd.c : 0 = no Wi-Fi link, else dBm */
 #endif

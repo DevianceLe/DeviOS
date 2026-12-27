@@ -1,4 +1,4 @@
-/* blk.h -- round-3 contract: block devices, /dev/sdX naming, partitions and
+/* blk.h -- block devices, /dev/sdX naming, partitions and
  * the write gate.
  *
  *           parsing).
@@ -7,6 +7,8 @@
  *   sda, sdb ...   AHCI disks (by controller, then port), then USB disks
  *   hda, hdb ...   legacy IDE/ATA disks driven by ata.c (QEMU's boot disk)
  *   ram0           the RAM disk stage 2 copied from the netboot image
+ *   nvme0n1 ...    NVMe drives (nvme.ko): controller 0, namespace 1; its
+ *                  partitions are nvme0n1p1 ...
  *   <disk>N        partitions (sda1 ...), from an MBR or a GPT
  * partition /dev/sda1.  In QEMU the boot disk is /dev/hda and an extra
  * AHCI scratch disk is /dev/sda.
@@ -25,6 +27,17 @@
  *      command line holds "selfbuild=1" AND the model starts with "QEMU"
  *      Since stage 9 the self-build is a ring-3 program: the first write to
  *      a disk's /dev node under selfbuild=1 asks for this rule (blk.c).
+ *      allowed that volume's serial in Settings (/etc/devios/ntfs-write),
+ *      not an EFI system partition, not on a drive DeviOS starts from; open
+ *      only until ntfs.ko unmounts it ("ntfs-off").  blk.c says the rest.
+ *      "drive MODEL|SERIAL" line in /etc/devios/storage.conf (Settings >
+ *      Storage, `storage make|keep`); never the drive DeviOS starts from,
+ *      the running root's, or one with an EFI system partition, Windows'
+ *      recovery partition, an active MBR partition or a DeviOS install.
+ *      blk.c says the rest.
+ * never the disk we booted from (rule 2) and never the installer's target
+ * (rule 1), whatever is written on it; only rule 4 (QEMU) opens it, rule 6
+ * gave that very drive to DeviOS for storage.
  * The netboot RAM disk and the QEMU/website boot disk (hda) are never
  * written.  There is no manual installer and no other way in: a terminal
  * command that wants to write a fixed disk gets -EPERM.  Every enable logs
@@ -47,6 +60,7 @@
 #define BLK_BUS_USB   2
 #define BLK_BUS_ATA   3
 #define BLK_BUS_RAM   4
+#define BLK_BUS_NVME  5         /* nvme.ko: names its disks itself (nvme0n1), partitions nvme0n1p1 */
 
 #define BLK_REMOVABLE 0x01
 #define BLK_READONLY  0x02      /* the medium itself is read-only (RAM disk, write-protected stick) */
@@ -60,6 +74,8 @@ struct blk_ops {
     int (*read)(blk_dev *d, uint64_t lba, uint32_t count, void *buf);
     int (*write)(blk_dev *d, uint64_t lba, uint32_t count, const void *buf);
     int (*flush)(blk_dev *d);             /* may be 0 */
+
+    int (*panic_write)(blk_dev *d, uint64_t lba, uint32_t count, const void *buf);
 };
 struct blk_dev {
     char     name[16];                    /* set by blk_register: "sda" */

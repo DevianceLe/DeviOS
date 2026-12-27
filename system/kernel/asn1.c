@@ -9,6 +9,7 @@ void asn1_init(struct asn1 *a, const uint8_t *p, size_t len)
     a->end = p + len;
 }
 
+#ifndef CRYPTO_CORE        /* certificates (x509.c) are the ring-3 programs'; the core reads one public key and signatures */
 int asn1_left(const struct asn1 *a)
 {
     return a->p < a->end ? (int)(a->end - a->p) : 0;
@@ -18,6 +19,8 @@ int asn1_peek(const struct asn1 *a)
 {
     return a->p < a->end ? a->p[0] : -1;
 }
+
+#endif
 
 int asn1_next(struct asn1 *a, int tag, struct asn1 *in, int *got,
               const uint8_t **tlv, size_t *tlvlen)
@@ -67,6 +70,7 @@ int asn1_next(struct asn1 *a, int tag, struct asn1 *in, int *got,
     return 0;
 }
 
+#ifndef CRYPTO_CORE
 int asn1_skip_if(struct asn1 *a, int tag)
 {
     if (asn1_peek(a) != tag)
@@ -74,11 +78,14 @@ int asn1_skip_if(struct asn1 *a, int tag)
     return asn1_next(a, tag, 0, 0, 0, 0) ? -1 : 1;
 }
 
+#endif
+
 int asn1_oid_is(const struct asn1 *oid, const uint8_t *val, size_t len)
 {
     return (size_t)(oid->end - oid->p) == len && !memcmp(oid->p, val, len);
 }
 
+#ifndef CRYPTO_CORE
 int64_t asn1_days_from_civil(int y, int m, int d)
 {
     /* days since 1970-01-01 (proleptic Gregorian), H. Hinnant's algorithm */
@@ -127,3 +134,4 @@ int asn1_time(const struct asn1 *t, int tag, int64_t *out)
     *out = asn1_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s;
     return 0;
 }
+#endif

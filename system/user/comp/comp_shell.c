@@ -1,7 +1,7 @@
 /* comp_shell.c -- dv-shell's window half, in dv-compositor (it
  * was the kernel's devshell.c).
  *
- * dv-shell still talks to the kernel's /dev/shell (kernel/devshell.c, the
+ * dv-shell still talks to the kernel's /dev/shell (kernel/addons/desk/devshell.c, the
  * protocol is devshell.h): the kernel answers its system requests and relays
  * the window ones here (WME_SHREQ), and what we have for the shell goes back
  * through the kernel (WMQ_SHEV).  Here:
@@ -327,6 +327,21 @@ void comp_shell_state(uint32_t st, uint32_t pr)
 }
 
 void comp_shell_tick(void) { decos_tick(); }
+
+/* the display scale changed: the title-bar buffers have a new height (SH_DECO_ROWS follows UI_TITLE_H), so they
+ * are made again and announced to the shell; every frame is drawn again */
+void comp_shell_rescale(void)
+{
+    klog(KLOG_INFO, "comp: display scale %d%%", ui_scale());
+    decos_free_all();
+    for (int i = 0; ; i++) {
+        struct ui_window *w = wm_win_by_index(i);
+        if (!w) break;
+        if (w->L && !w->closing && !(w->flags & UI_WIN_FULLSCREEN)) wm_layer_resize(w->L, w->cw, wm_content_top(w) + w->ch);
+        w->frame_dirty = 1;
+    }
+    wm_damage_all();
+}
 
 /* ------------------------------------------------------------------ pointer and keys for the shell */
 static struct ui_layer *shell_layer_at(int x, int y, uint32_t *id)

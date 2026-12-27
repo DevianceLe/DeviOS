@@ -171,6 +171,7 @@ struct sh *sh_clone(struct sh *sh)
     c->lineno = sh->lineno;
     c->subshell = 1;
     c->pgid = sh->pgid;
+    c->pid = sh->pid;
     c->tty_fd = -1;
     c->func_depth = sh->func_depth;
     c->loop_depth = sh->loop_depth;
@@ -231,6 +232,9 @@ static int sub_main(void *a)
 {
     struct sub *s = a;
     struct sh *sh = s->sh;
+    struct sh_node *n = s->node;
+    while (n && n->type == N_PIPE && n->nkids == 1 && !n->bang) n = n->kids[0];
+    if (n && n->type == N_SUBSHELL) n->type = N_GROUP;      /* `( ... ) &`: this process is the subshell; one more would live on after `kill $!` */
     if (s->src) sh_run_string(sh, s->src, (int)strlen(s->src), sh->lineno);
     else sh_exec(sh, s->node);
     sh_exit(sh, sh->status);
@@ -273,19 +277,36 @@ int sh_cmdsub(struct sh *sh, const char *src, char **out)
 }
 
 /* ----------------------------------------------------------------- jobs */
+int sh_job_finished(const struct sh_job *j)              /* a background job that ended and was not asked about yet */
+{
+    if (!j->used || j->fg || !j->npids) return 0;
+    for (int i = 0; i < j->npids; i++) if (!j->done[i]) return 0;
+    return 1;
+}
+void sh_job_drop(struct sh *sh, struct sh_job *j)       /* `wait $!` still knows how the last one ended */
+{
+    int k = j->npids - 1;
+    if (k >= 0 && j->done[k] && j->pids[k] == sh->lastbg) { sh->lastbg_st = j->st[k]; sh->lastbg_done = 1; }
+    j->used = 0;
+}
 static struct sh_job *job_new(struct sh *sh, int pgid, const char *cmd)
 {
-    for (int i = 0; i < JOB_MAX; i++) {
-        struct sh_job *j = &sh->jobs[i];
-        if (j->used) continue;
-        memset(j, 0, sizeof *j);
-        j->used = 1;
-        j->id = i + 1;
-        j->pgid = pgid;
-        strlcpy(j->cmd, cmd ? cmd : "", sizeof j->cmd);
-        return j;
+    struct sh_job *j = 0;
+    for (int i = 0; i < JOB_MAX && !j; i++) if (!sh->jobs[i].used) j = &sh->jobs[i];
+    if (!j) {                                           /* full: the place of the one that has been finished longest */
+        sh_check_jobs(sh, 0);
+        for (int i = 0; i < JOB_MAX; i++)
+            if (sh_job_finished(&sh->jobs[i]) && (!j || (int)(sh->jobs[i].seq - j->seq) < 0)) j = &sh->jobs[i];
     }
-    return 0;
+    if (!j) return 0;
+    if (j->used) sh_job_drop(sh, j);
+    memset(j, 0, sizeof *j);
+    j->used = 1;
+    j->id = (int)(j - sh->jobs) + 1;
+    j->seq = ++sh->job_seq;
+    j->pgid = pgid;
+    strlcpy(j->cmd, cmd ? cmd : "", sizeof j->cmd);
+    return j;
 }
 static void job_add_pid(struct sh_job *j, int pid) { if (j && j->npids < 16) { j->pids[j->npids++] = pid; } }
 static int job_done(struct sh_job *j)
@@ -336,7 +357,7 @@ int sh_wait_job(struct sh *sh, struct sh_job *j)
         if (sig == SIGINT) { if (sh->interactive) p_dprintf(2, "\n"); }
         else if (sig != SIGPIPE) p_dprintf(2, "%s\n", proc_sigdesc(sig));
     }
-    j->used = 0;
+    sh_job_drop(sh, j);
     return sh_status_of(st);
 }
 void sh_check_jobs(struct sh *sh, int report)
@@ -351,12 +372,10 @@ void sh_check_jobs(struct sh *sh, int report)
             if (r == j->pids[k]) {
                 if (PROC_WIFSTOPPED(st)) { if (!j->stopped) { j->stopped = 1; j->notified = 0; } }
                 else { j->done[k] = 1; j->st[k] = st; }
-            } else if (r < 0) j->done[k] = 1;
+            } else if (r < 0) { j->done[k] = 1; j->st[k] = 127 << 8; }
         }
         if (job_done(j)) {
-            if (report && sh->interactive) sh_job_report(sh, j, 0);
-            if (j->pids[j->npids - 1] == sh->lastbg) { sh->lastbg_st = j->st[j->npids - 1]; sh->lastbg_done = 1; }
-            j->used = 0;
+            if (report && sh->interactive) { sh_job_report(sh, j, 0); sh_job_drop(sh, j); }
         } else if (j->stopped && !j->notified && report && sh->interactive) {
             sh_job_report(sh, j, 0);
             j->notified = 1;
@@ -366,25 +385,17 @@ void sh_check_jobs(struct sh *sh, int report)
 struct sh_job *sh_find_job(struct sh *sh, const char *spec)
 {
     struct sh_job *best = 0;
-    if (!spec || !strcmp(spec, "%%") || !strcmp(spec, "%+") || !strcmp(spec, "%")) {
-        for (int i = JOB_MAX - 1; i >= 0; i--) if (sh->jobs[i].used) { best = &sh->jobs[i]; break; }
-        return best;
+    int cur = !spec || !strcmp(spec, "%%") || !strcmp(spec, "%+") || !strcmp(spec, "%"), num = !cur && spec[0] == '%' && k_isdigit((uint8_t)spec[1]);
+    long n = num ? kstrtol(spec + 1, 0, 10) : cur || spec[0] == '%' ? 0 : kstrtol(spec, 0, 10);
+    for (int i = 0; i < JOB_MAX; i++) {                 /* one that still runs before a finished one, then the newest (process numbers come round again) */
+        struct sh_job *j = &sh->jobs[i];
+        int hit = j->used && (cur || (num ? j->id == n : spec[0] == '%' && !strncmp(j->cmd, spec + 1, strlen(spec + 1))));
+        if (j->used && !cur && spec[0] != '%') for (int k = 0; k < j->npids; k++) hit |= j->pids[k] == n;
+        if (!hit) continue;
+        int fj = sh_job_finished(j), fb = best && sh_job_finished(best);
+        if (!best || fj < fb || (fj == fb && (int)(j->seq - best->seq) > 0)) best = j;
     }
-    if (spec[0] == '%') {
-        if (k_isdigit((uint8_t)spec[1])) {
-            long n = kstrtol(spec + 1, 0, 10);
-            if (n >= 1 && n <= JOB_MAX && sh->jobs[n - 1].used) return &sh->jobs[n - 1];
-            return 0;
-        }
-        for (int i = 0; i < JOB_MAX; i++)
-            if (sh->jobs[i].used && !strncmp(sh->jobs[i].cmd, spec + 1, strlen(spec + 1))) return &sh->jobs[i];
-        return 0;
-    }
-    long pid = kstrtol(spec, 0, 10);
-    for (int i = 0; i < JOB_MAX; i++)
-        for (int k = 0; k < sh->jobs[i].npids; k++)
-            if (sh->jobs[i].used && sh->jobs[i].pids[k] == pid) return &sh->jobs[i];
-    return 0;
+    return best;
 }
 
 /* --------------------------------------------------------- redirections */
@@ -1180,6 +1191,7 @@ int sh_main(int argc, char **argv)
     if (!sh) return 2;
     sh->tty_fd = -1;
     sh->pgid = p_getpgrp();
+    sh->pid = p_getpid();
     import_env(sh);
     char cwd[VFS_PATH_MAX];
     p_getcwd(cwd, sizeof cwd);

@@ -23,7 +23,7 @@ whole numbers: the compiler gets `-mgeneral-regs-only`. The start of each file s
 | Physical memory | [mem.c](../system/kernel/mem.c) | Maps the first 4 GiB one to one in 2 MiB pages. Hands out large pieces, below and above 4 GiB |
 | Kernel heap | [heap.c](../system/kernel/heap.c) | `kmalloc`. Takes 32 MiB pieces. Small objects up to 2 KiB come from size classes, larger ones are runs of pages. A separate 16 MiB pool is for hardware that reads memory itself |
 | Program memory | [vm.c](../system/kernel/vm.c) | Address spaces, pages on demand, copy on write after `fork`, mapped files |
-| Swap | [swap.c](../system/kernel/swap.c) | One swap file or disk. Without swap and without free memory, a program in the background is ended |
+| Swap | an add-on of the full system ([`os/`](../os)), not in the page | Without swap and without free memory, a program in the background is ended |
 
 A program owns the lower half of the address space, up to `0x0000800000000000`. Its stack can grow to 8 MiB. The kernel keeps a
 reserve of memory that programs don't get: 96 MB.
@@ -53,8 +53,8 @@ processor, so there everything shares it.
 |---|---|
 | Process table, files, signals, the kernel's own commands | [proc.c](../system/kernel/proc.c) |
 | Entering programs, system call entry, scheduling threads | [uentry.c](../system/kernel/uentry.c) |
-| ELF files | [elf.c](../system/kernel/elf.c) |
-| System calls | [linux.c](../system/kernel/linux.c), [linux_fs.c](../system/kernel/linux_fs.c), [ux_event.c](../system/kernel/ux_event.c), [ux_sock.c](../system/kernel/ux_sock.c), [ux_memfd.c](../system/kernel/ux_memfd.c) |
+| ELF files | [elf.c](../system/kernel/addons/linux/elf.c) |
+| System calls | [linux.c](../system/kernel/addons/linux/linux.c), [linux_fs.c](../system/kernel/addons/linux/linux_fs.c), [ux_event.c](../system/kernel/addons/linux/ux_event.c), [ux_sock.c](../system/kernel/addons/linux/ux_sock.c), [ux_memfd.c](../system/kernel/addons/linux/ux_memfd.c) |
 | Terminals | [tty.c](../system/kernel/tty.c) |
 
 - A process can have 256 open files.
@@ -80,32 +80,33 @@ counts.
 ## Disks and file systems
 
 [blk.c](../system/kernel/blk.c) is the disk layer. Every disk starts read-only; a mount must ask for permission to write.
-[part.c](../system/kernel/part.c) reads MBR and GPT partitions. [ata.c](../system/kernel/ata.c) and
-[ahci.c](../system/kernel/ahci.c) are the drivers. In the browser there is one disk, `ram0`, in memory.
+[part.c](../system/kernel/part.c) reads MBR and GPT partitions. [ata.c](../system/kernel/addons/disk/ata.c) is the driver; in the browser it
+finds one disk, `ram0`, in memory, which the page hands over.
 
 [vfs.c](../system/kernel/vfs.c) joins the file systems into one tree:
 
 | File system | Source | Use |
 |---|---|---|
-| Media | [mediafs.c](../system/kernel/mediafs.c) | The root here. Reads a list of files from the disk at sector 4000000. Changes stay in memory on top |
+| Media | [mediafs.c](../system/kernel/addons/disk/mediafs.c) | The root here. Reads a list of files from the disk at sector 4000000. Changes stay in memory on top |
 | `tmpfs` | [ramfs.c](../system/kernel/ramfs.c) | Files in memory: `/tmp`, `/media` |
 | Devices | [devfs.c](../system/kernel/devfs.c) | `/dev` |
-| XFS | [xfs.c](../system/kernel/xfs.c), [xfs_cache.c](../system/kernel/xfs_cache.c), [xfs_alloc.c](../system/kernel/xfs_alloc.c), [xfs_write.c](../system/kernel/xfs_write.c) | Version 5, read and write. For drives of installed systems; no such drive here |
 
-`/proc`, `/sys` and `/run` are made by the kernel from its own state. There is no FAT and no ext4 driver:
-[fat32.c](../system/kernel/fat32.c) is only an old name for calls to the file tree. There are no hard links.
+`/proc`, `/sys` and `/run` are made by the kernel from its own state. There are no hard links. The file systems of real drives (XFS,
+ext4, FAT, NTFS) are add-ons of the full system in [`os/`](../os); the page has no drive, so they are not in it.
 
 ## Modules
 
-A module is a kernel part in a file of its own, `NAME.ko`. The loader is [module.c](../system/kernel/module.c), the interface is
+A module (an add-on) is a kernel part in a file of its own, `NAME.ko`, in [kernel/addons/](../system/kernel/addons/). The loader is [module.c](../system/kernel/module.c), the interface is
 [module.h](../system/kernel/module.h).
 
 | Module | Source | Content |
 |---|---|---|
-| `xfs` | [xfs_mod.c](../system/kernel/xfs_mod.c) | XFS. Inside `kernel.bin`, because a root disk may need it |
-| `net` | [net_mod.c](../system/kernel/net_mod.c) | IP, TCP, UDP, sockets |
-| `e1000` | [e1000.c](../system/kernel/e1000.c) | Driver for Intel gigabit cards |
-| `linux` | [linux_mod.c](../system/kernel/linux_mod.c) | System calls, sockets, events, shared memory |
+| `panic`, `ata`, `ps2`, `mediafs`, `rescue`, `intro` | [addons/boot/](../system/kernel/addons/boot/), [addons/disk/](../system/kernel/addons/disk/) | The panic screen, the disk in memory, keyboard and mouse, the root file system, the rescue console and the boot animation. Inside `kernel.bin`: the start needs them before there are files |
+| `net` | [net_mod.c](../system/kernel/addons/net/net_mod.c) | IP, TCP, UDP, sockets |
+| `e1000` | [e1000.c](../system/kernel/addons/net/e1000.c) | Driver for Intel gigabit cards |
+| `linux` | [linux_mod.c](../system/kernel/addons/linux/linux_mod.c) | System calls, sockets, events, shared memory |
+| `desktop` | [desk_mod.c](../system/kernel/addons/desk/desk_mod.c) | The kernel's half of the desktop: the screen, the pointer, the links to the compositor, the shell and the session |
+| `acpi` | [acpi_mod.c](../system/kernel/addons/power/acpi_mod.c) | Switching off and restarting |
 
 **The hash.** The files are in `/lib/modules/<hash>/`. The hash is calculated from the kernel functions that modules may use, and the
 types these need. [kabi.py](../system/tools/kabi.py) makes it. A module with another hash is refused. When you change that
@@ -125,7 +126,7 @@ most 3 times in 10 minutes. If it crashes within a minute of a reload, the versi
 
 ### A small module
 
-Save this as `system/kernel/hello_mod.c`:
+Save this as `system/kernel/addons/hello/hello_mod.c`:
 
 ```c
 #include "module.h"
@@ -152,8 +153,16 @@ MOD_INFO_END
 
 Add it in two places:
 
-- [system/Makefile](../system/Makefile): append `kernel/mod/hello.ko` to the line that starts with `kernel/mod/outputs.txt:`
-- [system/mkimg.py](../system/mkimg.py): add `'hello.ko'` to the list with `'linux.ko', 'net.ko', 'e1000.ko'`
+- [system/Makefile](../system/Makefile): a rule like the other add-ons' (the indented line starts with a tab), and `kernel/mod/hello.ko` at the
+  end of the line that starts with `kernel/mod/outputs.txt:`
+
+  ```make
+  kernel/mod/hello.ko: kernel/addons/hello/hello_mod.c $(HDRS)
+  	@mkdir -p kernel/mod
+  	cd kernel && $(CC) $(K) $(M) -c addons/hello/hello_mod.c -o mod/hello.ko
+  ```
+
+- [system/mkimg.py](../system/mkimg.py): add `hello` to the list `MODS`
 
 Build with `make -C system page`, start it, and try:
 
@@ -163,27 +172,27 @@ modunload hello
 dmesg | grep hello:
 ```
 
-A driver also has `.npci`, `.pci`, `.probe` and `.remove`. [e1000.c](../system/kernel/e1000.c) is a complete example.
+A driver also has `.npci`, `.pci`, `.probe` and `.remove`. [e1000.c](../system/kernel/addons/net/e1000.c) is a complete example.
 
 ## Input
 
-[ps2.c](../system/kernel/ps2.c) reads the keyboard and mouse. [input.c](../system/kernel/input.c) turns everything into one kind of
+[ps2.c](../system/kernel/addons/boot/ps2.c) reads the keyboard and mouse. [input.c](../system/kernel/input.c) turns everything into one kind of
 event, with USB key codes. It holds the keyboard layout (only `us`) and repeats held keys: after 500 ms, 25 times a second,
 unless `/etc/devios/input.conf` says otherwise.
 
 The queue has room for 512 events. A letter needs two, a capital four. The web page sends pasted text in small
 portions, so that it fits.
 
-[devin.c](../system/kernel/devin.c) passes the events to the compositor through `/dev/input`.
+[devin.c](../system/kernel/addons/desk/devin.c) passes the events to the compositor through `/dev/input`.
 
 ## Display
 
 [vga.c](../system/kernel/vga.c) knows the screen: a block of memory with 32 bits for each pixel.
-[devfb.c](../system/kernel/devfb.c) is `/dev/fb`. The compositor maps the screen through it and tells it which parts changed.
-[kcursor.c](../system/kernel/kcursor.c) draws the mouse pointer, so it moves even when the compositor is busy.
+[devfb.c](../system/kernel/addons/desk/devfb.c) is `/dev/fb`. The compositor maps the screen through it and tells it which parts changed.
+[kcursor.c](../system/kernel/addons/desk/kcursor.c) draws the mouse pointer, so it moves even when the compositor is busy.
 
-[kdisp.c](../system/kernel/kdisp.c) looks after the compositor. If it isn't up after 20 seconds, or ends too often (3 restarts in a
-minute), the kernel shows the rescue screen ([rescue.c](../system/kernel/rescue.c)): the last log lines and a shell. Ctrl+Alt+Shift+T
+[kdisp.c](../system/kernel/addons/desk/kdisp.c) looks after the compositor. If it isn't up after 20 seconds, or ends too often (3 restarts in a
+minute), the kernel shows the rescue screen ([rescue.c](../system/kernel/addons/boot/rescue.c)): the last log lines and a shell. Ctrl+Alt+Shift+T
 shows it at any time. If even the shell can't start, it has a few commands of its own: `help`, `ls`, `cat`, `dmesg`,
 `ps`, `kill`, `desktop`, `sh`, `reboot`, `poweroff`.
 
@@ -191,7 +200,7 @@ F8 during the start asks for Recovery. That app is not on this disk, so you get 
 
 ## Services
 
-[svc.c](../system/kernel/svc.c) keeps the background programs running. One that ends starts again after 1 second; the wait doubles
+[svc.c](../system/kernel/addons/linux/svc.c) keeps the background programs running. One that ends starts again after 1 second; the wait doubles
 up to 60 seconds. If its file changes while it runs, it is ended and started again.
 
 ## The log
@@ -283,7 +292,6 @@ These exist in the source, and need `fw_cfg` or a change of the default in the c
 | Desktop | `ui.theme`, `ui.noanim`, `ui.anim_scale` (1), `intro.hold`, `shell.fb` (0), `rescue.builtin`, `wl.run`, `browser.open=URL` |
 | Session | `session.restore`, `session.crash_max` (3), `session.crash_window_s` (600), `session.ghost_hold_ms` (0) |
 | Compositor | `comp.bands`, `wl.debug` (0), `wl.log_titles` (0), `wm.statlog` (0), `wm.worker_present` (0) |
-| XFS | `xfs.cache_mb`, `xfs.fsync` (0), `xfs.journal` (1) |
 | Tests | `debug.trigger=KIND` (debug kernels) |
 
 More options belong to parts that have nothing to do here: `ahci.*`, `sensors.*`, `sound.*`, `crashrec*`, `coreswap*`, `bootslot.*`,

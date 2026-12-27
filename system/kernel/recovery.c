@@ -1,7 +1,7 @@
 /* recovery.c -- the core's part of the recovery mode
+ * (docs/recovery.md).  It decides, before any driver module is
  * loaded, whether this start is a normal one, a safe start or Recovery, and
  * starts the Recovery program (dv-recovery, user/recovery/: everything the
- * owner sees and every repair is there).
  *
  * Files in REC_DIR, on an installed drive only:
  *   want      written by "Restart into Recovery" and by "Safe start": the
@@ -124,13 +124,23 @@ void recovery_worked(void)
 }
 
 /* ------------------------------------------------------------------ this start */
+/* the add-ons whose installed file failed or crashed in this start ("held NAME..." in /proc/recovery):
+ * dv-recovery --keep must not put such a file in the place of a good copy */
+static char held[64] = " ";
+void recovery_keep_not(const char *name)
+{
+    char w[MOD_NAME_MAX + 3];
+    ksnprintf(w, sizeof w, " %s ", name);
+    if (!strstr(held, w) && strlen(held) + strlen(w) <= sizeof held) strlcat(held, w + 1, sizeof held);
+}
+
 static ssize_t proc_read(void *ctx, void *b, size_t n, uint64_t off, int f)
 {
     (void)ctx; (void)f;
-    char t[160];
-    int l = ksnprintf(t, sizeof t, "mode %s\nwhy %s\nstarts %d\nworks %d\nabi %s\n",
+    char t[200];
+    int l = ksnprintf(t, sizeof t, "mode %s\nwhy %s\nstarts %d\nworks %d\nabi %s\nheld%s\n",
                       mode == M_SAFE ? "safe" : mode == M_RECOVERY ? "recovery" : "normal", why[0] ? why : "-", count, worked,
-                      KABI_HASH);
+                      KABI_HASH, held[1] ? held : " -");
     if (off >= (uint64_t)l) return 0;
     n = KMIN(n, (size_t)l - (size_t)off);
     memcpy(b, t + off, n);
@@ -146,7 +156,10 @@ void recovery_init(void)
     if (install_active()) return;
     input_add_filter(on_input, 0);
     if (!handover_active() && bios_f8()) { key = 1; klog(KLOG_NOTICE, "recovery: F8 (pressed before the kernel started)"); }
-    disk = vfs_root_kind() != VFS_ROOT_MEDIA && !vfs_mkdir_p(REC_DIR, 0755);
+    /* vfs_init got the root read-only only: nothing can work but the check of the drive.  Then REC_DIR may be missing too (the first start of a new drive) */
+    struct vfs_mountinfo r;
+    int ro = vfs_mounts(&r, 1) > 0 && !strcmp(r.target, "/") && (r.flags & VFS_MNT_RDONLY);
+    disk = vfs_root_kind() != VFS_ROOT_MEDIA && (!vfs_mkdir_p(REC_DIR, 0755) || ro);
     if (disk) {
         if (!vfs_read_all(F_WANT, &d, &n, 64) && d) {
             if (!strncmp(d, "safe", 4)) { mode = M_SAFE; why = "asked"; }
@@ -169,6 +182,7 @@ void recovery_init(void)
         starts_write("drivers");
         if (mode == M_NORMAL) klog(KLOG_INFO, "recovery: normal start (%d unfinished before it)", before);
     }
+    if (disk && mode == M_NORMAL && ro) { mode = M_RECOVERY; why = "drive"; }
     if (key) { mode = M_RECOVERY; why = "key"; }
     if (mode == M_SAFE) klog(KLOG_NOTICE, "recovery: safe start: only the add-ons for the disk, the keyboard and the network");
     if (mode == M_RECOVERY) klog(KLOG_NOTICE, "recovery: wanted (%s)", why);
@@ -187,8 +201,8 @@ const char *recovery_caption(const char *build)
 /* ------------------------------------------------------------------ the modules */
 int recovery_module_ok(const char *name)
 {
-    static const char *const need[] = { "linux", "net", "xfs", "usbcore", "usb-hid", "usb-storage", "vfat", "e1000", "rtl81xx",
-                                        "r8152", "ath10k" };
+    static const char *const need[] = { "linux", "net", "desktop", "update", "xfs", "usbcore", "usb-hid", "usb-storage", "vfat", "e1000",
+                                        "rtl81xx", "r8152", "ath10k", "acpi" };
     if (mode == M_NORMAL) return 1;
     for (size_t i = 0; i < KARRAY_SIZE(need); i++) if (!strcmp(name, need[i])) return 1;
     klog(KLOG_INFO, "recovery: module %s left out", name);
@@ -201,6 +215,13 @@ const char *recovery_kept_dir(void)
 {
     struct vfs_stat st;
     return mode == M_RECOVERY && disk && !vfs_stat(KEPT KABI_HASH, &st) ? KEPT KABI_HASH : 0;
+}
+
+/* the same copies in any start (module.c: an installed file that does not load), "" when there are none */
+const char *recovery_kept_files(void)
+{
+    struct vfs_stat st;
+    return disk && !vfs_stat(KEPT KABI_HASH, &st) ? KEPT KABI_HASH : "";
 }
 
 /* ------------------------------------------------------------------ the program */

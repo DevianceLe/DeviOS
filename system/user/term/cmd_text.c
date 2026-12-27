@@ -678,12 +678,43 @@ static int tr_main(int argc, char **argv)
 }
 
 /* ---------------------------------------------------------------- grep */
+/* -A, -B, -C: the lines after and before a match, "--" between groups that do not touch */
+static long g_after, g_before;
+static int g_ctx;                                      /* one of them was given (GNU: -A0 separates the groups too) */
+static struct { char *s; long l; } g_ring[64];         /* the last lines that were not printed */
+static long g_shown;                                   /* the last line printed of this file */
+static int g_any;                                      /* a group was printed (of any file) */
+static void grep_line(struct bw *w, const char *name, int num, long no, char sep, const char *s, long l)
+{
+    if (name) bw_printf(w, "%s%c", name, sep);
+    if (num) bw_printf(w, "%ld%c", no, sep);
+    bw_put(w, s, (size_t)l);
+    bw_ch(w, '\n');
+    g_shown = no;
+}
+/* before the matching line `no`: "--" and the lines kept for -B */
+static void grep_before(struct bw *w, const char *name, int num, long no)
+{
+    long from = no - g_before;
+    if (from <= g_shown) from = g_shown + 1;
+    if (g_any && g_ctx && from > g_shown + (g_shown ? 1 : 0)) bw_put(w, "--\n", 3);
+    g_any = 1;
+    for (long k = from; k < no; k++) if (g_ring[k & 63].s) grep_line(w, name, num, k, '-', g_ring[k & 63].s, g_ring[k & 63].l);
+}
+static void grep_keep(long no, const char *s, long l)
+{
+    if (!g_before) return;
+    kmfree(g_ring[no & 63].s);
+    g_ring[no & 63].s = kstrndup(s, (size_t)l);
+    g_ring[no & 63].l = l;
+}
 static int grep_file(int fd, const char *name, struct regex **rx, int nrx, int flags, int show_name, struct bw *w, int *matched)
 {
     int inv = flags & 1, num = flags & 2, cnt = flags & 4, lst = flags & 8, only = flags & 16, quiet = flags & 32, word = flags & 64, lmiss = flags & 128;
     struct lr r;
     lr_init(&r, fd);
-    long l, lineno = 0, count = 0;
+    long l, lineno = 0, count = 0, tail = 0;
+    g_shown = 0;
     while ((l = lr_get(&r, 0)) >= 0) {
         lineno++;
         if ((lineno & 255) == 0 && cmd_intr()) { lr_free(&r); return 130; }
@@ -720,16 +751,19 @@ static int grep_file(int fd, const char *name, struct regex **rx, int nrx, int f
             if (from > l) break;
         }
         (void)printed;
-        if (hit == inv) continue;
+        if (hit == inv) {
+            if (tail > 0 && !quiet && !lst && !cnt && !only) { tail--; grep_line(w, show_name ? name : 0, num, lineno, '-', r.line, l); }
+            else grep_keep(lineno, r.line, l);
+            continue;
+        }
         count++;
         *matched = 1;
         if (quiet) { lr_free(&r); return 0; }
         if (lst) break;
         if (cnt || only) continue;
-        if (show_name) bw_printf(w, "%s:", name);
-        if (num) bw_printf(w, "%ld:", lineno);
-        bw_put(w, r.line, (size_t)l);
-        bw_ch(w, '\n');
+        grep_before(w, show_name ? name : 0, num, lineno);
+        grep_line(w, show_name ? name : 0, num, lineno, ':', r.line, l);
+        tail = g_after;
     }
     lr_free(&r);
     if (cnt) { if (show_name) bw_printf(w, "%s:", name); bw_printf(w, "%ld\n", count); }
@@ -779,7 +813,7 @@ static int grep_main(int argc, char **argv)
     const char *pats[16];
     int npat = 0;
     struct cmd_opt o = {0};
-    while ((c = cmd_getopt(&o, argc, argv, "ivnclLrREFwoqHhse:")) != -1) {
+    while ((c = cmd_getopt(&o, argc, argv, "ivnclLrREFwoqHhse:A:B:C:")) != -1) {
         switch (c) {
         case 'i': icase = 1; break;
         case 'v': flags |= 1; break;
@@ -797,6 +831,15 @@ static int grep_main(int argc, char **argv)
         case 'h': nonames = 1; break;
         case 's': nosmsg = 1; break;
         case 'e': if (npat < 16) pats[npat++] = o.arg; break;
+        case 'A': case 'B': case 'C': {
+            char *end;
+            long n = kstrtol(o.arg, &end, 10);
+            if (*end || end == o.arg || n < 0) { p_dprintf(2, "grep: %s: invalid context length argument\n", o.arg); return 2; }
+            g_ctx = 1;
+            if (c != 'B') g_after = n;
+            if (c != 'A') g_before = n > 63 ? 63 : n;
+            break;
+        }
         default: return 2;
         }
     }
@@ -1657,13 +1700,19 @@ static int sha256sum_main(int argc, char **argv)
         if (fd < 0) { rc = 1; continue; }
         struct sha256_ctx ctx;
         sha256_init(&ctx);
-        char buf[8192];
+        size_t cap = 1u << 20;                            /* storage: 1 MiB reads, for disk images of many GB */
+        char small[8192], *buf = kmalloc(cap);
+        if (!buf) { buf = small; cap = sizeof small; }
+        int stop = 0, bad = 0;
         for (;;) {
-            ssize_t r = p_read(fd, buf, sizeof buf);
-            if (r == -EINTR) return 130;
-            if (r <= 0) break;
+            ssize_t r = p_read(fd, buf, cap);
+            if (r == -EINTR) { stop = 1; break; }
+            if (r <= 0) { if (r < 0) { p_dprintf(2, "sha256sum: %s: %s\n", name, kstrerror((int)r)); rc = bad = 1; } break; }
             sha256_update(&ctx, buf, (size_t)r);
         }
+        if (buf != small) kmfree(buf);
+        if (stop) return 130;
+        if (bad) { if (fd) p_close(fd); continue; }       /* a read error: no sum of half a file */
         uint8_t h[32];
         sha256_final(&ctx, h);
         char hex[65];
@@ -1899,7 +1948,7 @@ static const struct proc_prog text_progs[] = {
     { "cut", cut_main, "remove sections from each line", "Usage: cut -f LIST [-d DELIM] [-s] | -c LIST [FILE]...\n" },
     { "paste", paste_main, "merge lines of files", "Usage: paste [-s] [-d LIST] [FILE]...\n" },
     { "tr", tr_main, "translate or delete characters", "Usage: tr [-cds] SET1 [SET2]\n" },
-    { "grep", grep_main, "print lines that match patterns", "Usage: grep [-ivnclLrEFwoqHhs] [-e PATTERN] PATTERN [FILE]...\n" },
+    { "grep", grep_main, "print lines that match patterns", "Usage: grep [-ivnclLrEFwoqHhs] [-A N] [-B N] [-C N] [-e PATTERN] PATTERN [FILE]...\n" },
     { "sed", sed_main, "stream editor", "Usage: sed [-n] [-E] [-i] [-e script] [script] [FILE]...\nCommands: s/re/rep/[gpNI] p d q = a i c y h H g G x n N { }\n" },
     { "tee", tee_main, "copy input to files and output", "Usage: tee [-a] [FILE]...\n" },
     { "xargs", xargs_main, "build command lines from input", "Usage: xargs [-0] [-n N] [-I REPL] [COMMAND [ARG]...]\n" },

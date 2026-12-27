@@ -7,7 +7,7 @@
 <p align="center">
   Its own kernel, desktop, apps and web browser, all written from scratch,<br>
   so that you can open a browser inside an operating system inside your browser.<br>
-  1.69 MB, plus 1.5 MB for Doom. Nothing to install.
+  1.84 MB, plus 1.5 MB for Doom. Nothing to install.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://deviancele.github.io/DeviOS/"><img src="docs/pictures/tour.gif" alt="A tour of DeviOS: the start menu, Terminal, Browser and Doom" width="800"></a>
+  <a href="https://deviancele.github.io/DeviOS/"><img src="docs/pictures/tour.gif" alt="A tour of DeviOS: the start, the start menu, Terminal, Browser and Doom" width="800"></a>
 </p>
 
 <p align="center"><b>Have fun with it, and do whatever you want with it.</b><br>
@@ -44,8 +44,8 @@ Play with it, break it, change it, share it, build your own thing from it.</p>
 
 **Fun facts**
 
-- The moving picture at the top is almost as big as the whole operating system.
-- It misses fitting on a floppy disk by about 300 KB. So close.
+- The moving picture at the top is almost half as big as the whole operating system.
+- It misses fitting on a floppy disk by about 450 KB. So close.
 - There is a complete PC in the page, made of JavaScript: a processor, memory, a network card. DeviOS has no idea.
 - Your fast computer works hard to pretend to be a much slower one.
 

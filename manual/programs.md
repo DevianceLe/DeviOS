@@ -45,7 +45,7 @@ int main(int argc, char **argv)
 }
 ```
 
-**2.** In [system/Makefile](../system/Makefile), add this line after the other `$(eval $(call program,...))` lines:
+**2.** In [system/Makefile](../system/Makefile), add this line under `# your own programs:`
 
 ```make
 $(eval $(call program,hello,$(INC),user/hello/hello kernel/klib $(SYS)))
@@ -128,7 +128,7 @@ X-DeviOS-Restore=none
 In `mkimg.py`, add `clicks` to `APPS`, and to the list of names that starts with `about browser`. Build again. You find Clicks in the start
 menu, or start it with `app launch clicks`. The id in `ui_init` must be the name of the `.desktop` file.
 
-[kernel/apps.c](../system/kernel/apps.c) (About DeviOS) is a larger example. [desktop.md](desktop.md#ui-toolkit) describes the toolkit.
+[kernel/apps.c](../system/user/about/apps.c) (About DeviOS) is a larger example. [desktop.md](desktop.md#ui-toolkit) describes the toolkit.
 
 ## Adding files without changing the source
 
@@ -181,8 +181,8 @@ A small Wayland client for programs that draw everything themselves. The main ca
 ## System calls
 
 These are all the calls that the kernel handles. Any other number returns `ENOSYS`, and the log gets one line about it. The tables come
-from the `switch` statements in [linux.c](../system/kernel/linux.c), [linux_fs.c](../system/kernel/linux_fs.c),
-[ux_event.c](../system/kernel/ux_event.c) and [ux_sock.c](../system/kernel/ux_sock.c).
+from the `switch` statements in [linux.c](../system/kernel/addons/linux/linux.c), [linux_fs.c](../system/kernel/addons/linux/linux_fs.c),
+[ux_event.c](../system/kernel/addons/linux/ux_event.c) and [ux_sock.c](../system/kernel/addons/linux/ux_sock.c).
 
 "Accepted" means: returns success, does nothing.
 

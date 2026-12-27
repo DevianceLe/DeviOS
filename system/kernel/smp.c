@@ -91,7 +91,6 @@ static inline uint32_t lapic_read(uint32_t reg) { return lapic[reg / 4]; }
 static inline void lapic_write(uint32_t reg, uint32_t v) { lapic[reg / 4] = v; }
 
 int smp_cpus(void) { return ready; }
-int smp_listed(void) { return listed; }
 
 /* ------------------------------------------------------------ ACPI */
 static int bytes_eq(const volatile uint8_t *p, const char *s, int n)
@@ -201,6 +200,34 @@ void smp_ap_poll_job(int idx)
     ap_take_job(idx);
 }
 
+/* one round of ap_main's loop, which itself is the old one until the restart.  It is in use at every stop,
+ * but not for long: a change of it goes in with DV_INUSE_OK */
+DV_NOPATCH(ap_round);
+static __attribute__((noinline)) void ap_round(int idx)
+{
+    __asm__ volatile ("cli");
+    void (*fn)(void *) = ap_fn[idx];                 /* a smp_spawn_ap job */
+    if (fn) {
+        sched_ap_away(idx, 1);                       /* no program threads during it */
+        fn(ap_arg[idx]);
+        sched_ap_away(idx, 0);
+        ap_fn[idx] = 0;
+        __atomic_store_n(&ap_busy[idx], 0, __ATOMIC_RELEASE);
+        return;
+    }
+    if (job_gen == ap_seen[idx]) {                   /* nothing new */
+        if (sched_ap_run(idx, ap_has_job))           /* program threads */
+            return;
+        if (task_ap_run(idx))                        /* kernel tasks CPU 0 offered */
+            return;
+        uint64_t t0 = clock_us();
+        __asm__ volatile ("sti\n\thlt\n\tcli");       /* sleep */
+        sched_ap_idle_time(idx, clock_us() - t0);
+        return;
+    }
+    ap_take_job(idx);
+}
+
 DV_NOPATCH(ap_main);
 void ap_main(int idx)
 {
@@ -217,29 +244,7 @@ void ap_main(int idx)
     __atomic_add_fetch(&online, 1, __ATOMIC_SEQ_CST);
 
     ap_seen[idx] = job_gen;
-    for (;;) {
-        __asm__ volatile ("cli");
-        void (*fn)(void *) = ap_fn[idx];             /* a smp_spawn_ap job */
-        if (fn) {
-            sched_ap_away(idx, 1);                   /* no program threads during it */
-            fn(ap_arg[idx]);
-            sched_ap_away(idx, 0);
-            ap_fn[idx] = 0;
-            __atomic_store_n(&ap_busy[idx], 0, __ATOMIC_RELEASE);
-            continue;
-        }
-        if (job_gen == ap_seen[idx]) {               /* nothing new */
-            if (sched_ap_run(idx, ap_has_job))       /* program threads */
-                continue;
-            if (task_ap_run(idx))                    /* kernel tasks CPU 0 offered */
-                continue;
-            uint64_t t0 = clock_us();
-            __asm__ volatile ("sti\n\thlt\n\tcli");   /* sleep */
-            sched_ap_idle_time(idx, clock_us() - t0);
-            continue;
-        }
-        ap_take_job(idx);
-    }
+    for (;;) ap_round(idx);
 }
 
 DV_NOPATCH(smp_run);
@@ -384,11 +389,6 @@ int smp_cpu_index(void)
         return (int)(aux & 0xFF);
     }
     return 0;
-}
-
-int smp_cpu_apic_id(int cpu)
-{
-    return cpu >= 0 && cpu < SMP_MAX_CPUS ? cpu_apic[cpu] : -1;
 }
 
 /* a fixed-vector or NMI IPI to one CPU (physical destination) */

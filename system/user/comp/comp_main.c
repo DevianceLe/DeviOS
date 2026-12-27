@@ -18,6 +18,9 @@
 #include "dvseat.h"
 #include "input.h"
 #include "comp.h"
+#include "lock.h"
+#include "comp_sess.h"
+#include "machcolor.h"                                       /* machine-color: the computer's own colour */
 
 int comp_wm_fd = -1, comp_fb_fd = -1;
 static int in_fd = -1;
@@ -90,7 +93,8 @@ struct ckw {
     char app[48];
 };
 static struct ckw kws[KW_MAX];
-static char cls[64][48];         /* a Wayland window's app id, by our slot */
+static char cls[64][48];         /* a Wayland window's app id, by our slot, */
+static char prog[64][48];        /* and its program in the core's list: the name of its .desktop file ("": it has none) */
 
 static struct ckw *kw_of_kid(uint32_t kid)
 {
@@ -110,13 +114,6 @@ uint32_t comp_ext_handle(struct ui_window *w)
     return k ? k->kid : (uint32_t)(uintptr_t)h;
 }
 
-const char *comp_win_app(struct ui_window *w)
-{
-    ui_window *h = wm_handle(w);
-    struct ckw *k = h ? kw_of_h(h) : 0;
-    return k ? k->app : "";
-}
-
 void *comp_int_handle(uint32_t h)
 {
     if (!(h & WM_KID)) return (void *)(uintptr_t)h;
@@ -124,10 +121,41 @@ void *comp_int_handle(uint32_t h)
     return k ? k->h : 0;
 }
 
+/* most app ids are the file's name; else the file names them (StartupWMClass=), or only the capitals differ */
+static void program_of(const char *id, char *b, size_t cap)
+{
+    static const char dir[] = "/usr/share/applications";
+    char p[128];
+    struct vfs_stat st;
+    struct ui_dent *v;
+    size_t idl = strlen(id);
+    b[0] = 0;
+    if (!idl || strchr(id, '/')) return;
+    ksnprintf(p, sizeof p, "%s/%s.desktop", dir, id);
+    if (!vfs_stat(p, &st)) { strlcpy(b, id, cap); return; }
+    int n = ui_dir_read(dir, &v);
+    for (int i = 0; i < n && !b[0]; i++) {
+        size_t l = strlen(v[i].name), len = 0;
+        void *d = 0;
+        if (v[i].dir || l <= 8 || l - 8 >= cap || strcmp(v[i].name + l - 8, ".desktop")) continue;
+        ksnprintf(p, sizeof p, "%s/%s", dir, v[i].name);
+        v[i].name[l - 8] = 0;
+        if (!strcasecmp(v[i].name, id)) strlcpy(b, v[i].name, cap);
+        else if (!vfs_read_all(p, &d, &len, 65536)) {
+            const char *q = strstr(d, "\nStartupWMClass=");
+            if (q && !strncasecmp(q + 16, id, idl) && (unsigned char)q[16 + idl] <= ' ') strlcpy(b, v[i].name, cap);
+            kmfree(d);
+        }
+    }
+    if (n > 0) kmfree(v);
+}
+
 void comp_set_class(void *h, const char *app_id)
 {
     int slot = (int)((uintptr_t)h & 0xFF) - 1;
-    if (slot >= 0 && slot < 64) strlcpy(cls[slot], app_id ? app_id : "", sizeof cls[slot]);
+    if (slot < 0 || slot >= 64) return;
+    strlcpy(cls[slot], app_id ? app_id : "", sizeof cls[slot]);
+    program_of(cls[slot], prog[slot], sizeof prog[slot]);
 }
 
 static void kev(struct ckw *k, uint32_t kind, int a, int b, int c, int d, int e, int f, int g)
@@ -356,6 +384,7 @@ static void wins_send(void)
         r.st = (w->maximized ? WMR_MAX : 0) | (w->minimized ? WMR_MIN : 0) | (w == f ? WMR_FOCUSED : 0) |
                (w->closing ? WMR_CLOSING : 0) | (w->L && !w->L->visible && !w->minimized ? WMR_HIDDEN : 0) |
                ((uint32_t)(w->ghost & 0xFF) << 8);
+        if (csess_hides(w)) r.st = (r.st & ~(uint32_t)(WMR_MIN | WMR_FOCUSED)) | WMR_HIDDEN;   /* another account's: no task button */
         r.seq = w->seq;
         r.z = wm_z_index(w);
         r.top = wm_content_top(w);
@@ -364,9 +393,12 @@ static void wins_send(void)
         struct ui_window *o = wm_win(w->owner);
         r.owner = o ? comp_ext_handle(o) : 0;
         r.deco_rev = comp_shell_deco_rev(w);
-        if (k) strlcpy(r.app, k->app, sizeof r.app);
         int slot = (int)((uintptr_t)h & 0xFF) - 1;
-        if (!k && slot >= 0 && slot < 64) strlcpy(r.cls, cls[slot], sizeof r.cls);
+        if (k) strlcpy(r.app, k->app, sizeof r.app);
+        else if (slot >= 0 && slot < 64) {                /* its program too: the shell has the picture for it */
+            strlcpy(r.app, prog[slot], sizeof r.app);
+            strlcpy(r.cls, cls[slot], sizeof r.cls);
+        }
         strlcpy(r.title, w->title, sizeof r.title);
         memcpy(b + 8 + n * sizeof r, &r, sizeof r);
         n++;
@@ -380,6 +412,47 @@ static void wins_send(void)
     comp_send(WMQ_WINS, b, len);
 }
 
+/* ------------------------------------------------------------------ machine-color
+ * The computer's colour (kernel/machcolor.h) is looked at once a second (/etc/devios/machine-color and /etc/hostname):
+ * when it changes and the look on the screen follows it (its accent is the old colour), the kernel is asked for the
+ * same look in the new colour (it saves it as the computer's again and sends it to everybody), so the desktop, its
+ * wallpaper and every window change without a restart.  An account's own accent stays. */
+static uint32_t mc_now;
+static uint64_t mc_sig;
+
+static uint64_t mc_files(void)
+{
+    static const char *const f[2] = { MC_FILE, MC_HOSTNAME };
+    uint64_t s = 1469598103934665603ull;
+    for (int i = 0; i < 2; i++) {
+        struct vfs_stat st;
+        if (vfs_stat(f[i], &st)) memset(&st, 0, sizeof st);
+        s = (s ^ (uint64_t)st.mtime) * 1099511628211ull;
+        s = (s ^ st.size ^ st.ino << 20) * 1099511628211ull;
+    }
+    return s;
+}
+
+static void mc_tick(void)
+{
+    static uint64_t t;
+    uint64_t now = clock_ms();
+    if (t && now - t < 1000) return;
+    t = now;
+    uint64_t sig = mc_files();
+    if (sig == mc_sig) return;
+    mc_sig = sig;
+    int from = 0;
+    uint32_t c = mc_machine(&from), was = mc_now;
+    mc_now = c;
+    if (c == was || !hello) return;
+    klog(KLOG_INFO, "comp: the computer's colour is #%06X now (%s)", (unsigned)c, from == 1 ? "machine-color" : from == 2 ? "its name" : "the name's hash");
+    if ((ui_cur_theme.accent & 0xFFFFFF) != was) return;          /* the account chose its own */
+    struct ui_theme th = ui_cur_theme;
+    th.accent = UI_HEX(c);
+    comp_theme_request(&th);
+}
+
 /* ------------------------------------------------------------------ events from the kernel */
 static void theme_apply(const uint8_t *p, uint32_t len)
 {
@@ -388,8 +461,11 @@ static void theme_apply(const uint8_t *p, uint32_t len)
     memcpy(&t, p, sizeof t);
     t.wallpaper[sizeof t.wallpaper - 1] = 0;
     int dark_changed = t.dark != ui_cur_theme.dark;
+    int accent_changed = ((t.accent ^ ui_cur_theme.accent) & 0xFFFFFF) != 0;
     ui_theme_apply(&t);                              /* the palette, wm_theme_changed */
-    if (dark_changed && !wm_wallpaper_is_image()) wm_wallpaper_gradient();
+    if ((dark_changed || accent_changed) && !wm_wallpaper_is_image()) wm_wallpaper_gradient();
+    /* appearance: the built-in picture follows the accent (ui_wallpaper_apply turns it), so decode it again */
+    else if (accent_changed && wp_want[0] && ui_wallpaper_is_builtin(wp_want)) ui_wallpaper_apply(wp_want);
 }
 
 static void ev_one(uint32_t op, const uint8_t *p, uint32_t len)
@@ -400,7 +476,9 @@ static void ev_one(uint32_t op, const uint8_t *p, uint32_t len)
         if (!hello) klog(KLOG_INFO, "comp: hello from the kernel (suspended %u)", rd32(p + 8));
         hello = 1;
         suspended = (int)rd32(p + 8);
+        lock_suspend(suspended);
         restart = len >= 16 && rd32(p + 12);
+        if (restart) lock_restarted();
         wm_present_enable(!suspended);
         wm_damage_all();
         wins_dirty = 1;
@@ -413,8 +491,8 @@ static void ev_one(uint32_t op, const uint8_t *p, uint32_t len)
         while (k < len && k + 1 < sizeof path && p[k]) { path[k] = (char)p[k]; k++; }
         path[k] = 0;
         memcpy(wp_want, path, sizeof wp_want);
-        if (!restart) ui_wallpaper_apply(wp_want);   /* at boot the intro waits for it: "wp: bmp WxH path" */
-        else wp_due = 1;                             /* a restart: the desktop first, the picture after the frame */
+        if (!restart && !lock_on()) ui_wallpaper_apply(wp_want);   /* at boot the intro waits for it: "wp: bmp WxH path" */
+        else wp_due = 1;                             /* a restart, or the login screen: that first, the picture after the frame */
         break;
     }
     case WME_SHELL: if (len >= 8) comp_shell_state(rd32(p), rd32(p + 4)); break;
@@ -428,6 +506,7 @@ static void ev_one(uint32_t op, const uint8_t *p, uint32_t len)
         wm_present_enable(!suspended);
         if (!suspended) wm_damage_all();
         else wl_input_suspend();
+        lock_suspend(suspended);
         break;
     }
 }
@@ -465,7 +544,7 @@ static int seat_write(const char *c, int n)
     if (r < 0 && !told++) klog(KLOG_WARN, "comp: %s: %ld", DVSEAT_DEV, r);
     return r < 0 ? (int)r : 0;
 }
-void comp_active(void) { seat_write("awake", 5); }
+void comp_active(void) { seat_write("awake", 5); lock_activity(); }
 void comp_ptr_put(void) { put_want = 1; }
 int comp_ptr_moving(void) { return put_want || puts_out; }
 
@@ -489,6 +568,7 @@ static int put_event(struct input_event *e)
 {
     if (e->type != INPUT_MOUSE) return 0;
     if (e->source == DVSEAT_SRC) {
+        if (e->mouse.wheel == DVSEAT_KEYS) lock_keys();
         if (e->mouse.wheel == DVSEAT_PUT && puts_out && !--puts_out) wm_cursor_update();
         return 1;
     }
@@ -510,7 +590,9 @@ static void input_events(void)
         int k = (int)(n / (long)sizeof ev[0]);
         for (int i = 0; i < k; i++) {
             if (ev[i].type == INPUT_KEY) comp_input_key_mods(ev[i].key.mods);
-            if (!put_event(&ev[i]) && !suspended) wm_route(&ev[i]);
+            if (put_event(&ev[i])) continue;
+            lock_activity();
+            if (!suspended) wm_route(&ev[i]);
         }
         if (k < 64) return;
     }
@@ -535,11 +617,13 @@ void desktop_iterate(void)
     int np = 0;
     pf[np].fd = comp_wm_fd; pf[np].events = DV_POLLIN; pf[np].revents = 0; np++;
     pf[np].fd = in_fd; pf[np].events = DV_POLLIN; pf[np].revents = 0; np++;
+    np += lock_poll_fds(pf + np, 80 - np);
     np += wl_poll_fds(pf + np, 80 - np);
     uint32_t wl_ms = 1000;
     int work = wl_step(&wl_ms);
     int ms = (int)wm_next_timer_ms();
     if (ms < 0 || ms > (int)wl_ms) ms = (int)wl_ms;
+    if (ms > lock_wait_ms()) ms = lock_wait_ms();
     if (wm_animating()) ms = 8;
     if (work) ms = 0;
     put_flush();
@@ -550,13 +634,17 @@ void desktop_iterate(void)
     wl_step(&wl_ms);
     put_flush();
     wm_tick();
+    if (ui_scale_poll()) comp_shell_rescale();       /* Settings changed the display scale */
     comp_shell_tick();
-    if (!suspended) wm_compose();
+    lock_tick();
+    if (!suspended && lock_ready()) wm_compose();   /* the first picture is the sign-in screen's: the intro fades into it */
+    wm_clear_tick();
     if (wm_build_requested) { wm_build_requested = 0; comp_send(WMQ_BUILD, 0, 0); }
     if (wins_dirty) { wins_dirty = 0; wins_send(); }
     else { static uint64_t t; uint64_t now = clock_ms(); if (now - t > 250) { t = now; wins_send(); } }
     stats_send();
-    if (wp_due) {                                    /* after the frame: the screen is ours already */
+    mc_tick();
+    if (wp_due && lock_drawn()) {                                    /* after the frame: the screen is ours already */
         wp_due = 0;
         ui_wallpaper_apply(wp_want);                 /* decodes it here: "wp: bmp WxH path" */
     }
@@ -572,10 +660,16 @@ int main(int argc, char **argv)
     in_fd = dv_open("/dev/input", DV_O_NONBLOCK | DV_O_CLOEXEC, 0);
     if (in_fd < 0) { klog(KLOG_ERR, "comp: no /dev/input (%d)", in_fd); return 2; }
     dv_syscall(16, in_fd, DVIN_GRAB, 1, 0, 0, 0);   /* the kernel's own desktop gets no events while we run */
+    ui_scale_draws = 0;                               /* display scale: our coordinates are screen pixels */
+    ui_set_scale(ui_scale_read());
     ui_theme_init();
     ui_fonts_load();
+    ui_wallpaper_make = comp_wallgen;                 /* machine-color: the built-in picture is the intro's horizon, in the accent */
+    mc_sig = mc_files();
+    mc_now = mc_machine(0);
     wm_init();
     comp_band_init();
+    lock_start();                                     /* before anything can show: login screen, locked, or open */
     uint8_t hb[4];
     wr32(hb, WM_PROTO);
     comp_send(WMQ_HELLO, hb, sizeof hb);
@@ -586,5 +680,6 @@ int main(int argc, char **argv)
     wl_server_start();
     comp_send(WMQ_LISTEN, 0, 0);
     klog(KLOG_INFO, "comp: up %dx%d", vga_w, vga_h);
+    if (ui_scale() != 100) klog(KLOG_INFO, "comp: display scale %d%%", ui_scale());
     for (;;) desktop_iterate();
 }

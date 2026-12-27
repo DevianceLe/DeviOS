@@ -1,5 +1,5 @@
 /* sessctl.h -- /dev/dvsessctl, the link between the kernel's
- * session relay (kernel/sessrelay.c) and the ring-3 session manager
+ * session relay (kernel/addons/desk/sessrelay.c) and the ring-3 session manager
  * dv-session (user/session/, package pkg-session).
  *
  * dv-session decides: the app manifests' launch rules, restarts in place

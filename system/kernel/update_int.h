@@ -11,6 +11,7 @@
 #define P_KEY   "/etc/devios/update-key.pem"
 #define P_CONF  "/etc/devios/update.conf"
 #define P_REL   "/etc/devios-release"
+#define P_SHOWN "/var/lib/dvpkg/first-start.txt"   /* the build whose new core showed the desktop and is not confirmed yet */
 #define P_VAR   "/var/lib/devios"
 #define P_LIST  "/var/lib/devios/update-files.txt"
 #define P_INST  "/var/lib/devios/installed.json"
@@ -39,6 +40,10 @@ struct ufile {
     uint64_t gz;
     int32_t d0;
     uint8_t nd;
+#ifdef UPD_RING3
+    uint8_t way;                  /* how it comes (update.c, bar_plan): FW_*; 0: not decided */
+    int16_t dsel;                 /* FW_DELTA: which of its deltas */
+#endif
 };
 
 /* one "delta" of a manifest entry: files/<sha>.from-<from>, size bytes */
@@ -64,6 +69,9 @@ struct upkref {
 struct uman {                     /* a manifest (or the installed list: f, n, raw) */
     char build[32], built[24];
     int number;
+#ifdef UPD_RING3
+    int point;                    /* 0: none (the core's copy has no point) */
+#endif
     struct ufile *f;
     int n;
     char *pool, *notes;
@@ -75,7 +83,7 @@ struct uman {                     /* a manifest (or the installed list: f, n, ra
     int has_src;
     uint64_t src_size;
     char src_sha[65];
-    /* the package keys (absent in a round-4 feed: pkg_format 0) */
+    /* the package keys (absent in a feed: pkg_format 0) */
     uint64_t release, pkg_format;
     struct upkref *pk;
     int npk;
@@ -105,6 +113,20 @@ struct uctx {
     struct pkg_plan *plan;        /* package mode (m.pkg_format 1) */
     int restart_now;              /* devios-update --apply --restart: "restart yes" */
     int first_only;               /* this run installs only the updater package (UPD_RERUN) */
+#ifdef UPD_RING3
+    int away;                     /* the last request got no answer at all */
+    int ready;
+    int looked;                   /* do_check began: */
+    int was_state, was_pct;       /* ... the status before it, which stays when nobody answers */
+    char was_stage[96];
+    uint64_t rest_wire, rest_size;    /* first_only: what the rest of this update downloads, and its files' bytes */
+    /* sw_back.c: */
+    int back;                     /* target is an older build than the installed one: the updater itself goes last */
+    int here;                     /* ... whose signed manifest this computer had (previous/_release) */
+    int resume;                   /* an interrupted run goes on: 1 nothing was changed yet, 2 files were */
+    char nw_id[32], nw_built[24]; /* the newest build that is known: the automatic mode leaves everything up to it */
+    int nw_number;
+#endif
 };
 
 /* the updater as a package (sys-updater: the module updater.ko).
@@ -136,6 +158,14 @@ int  upd_fail(struct uctx *c, int rc);
 void upd_say(struct uctx *c, const char *s);
 void upd_stage(int state, int pct, const char *text);
 void upd_bump(void);
+#ifdef UPD_RING3
+
+int  pkg_known(void);                 /* 1: there is a package database */
+int  pkg_adopt(struct uctx *c);       /* c->m is the installed build's list: its complete packages go in */
+void pkg_now_write(struct uctx *c);
+void pkg_now_clear(void);
+void pkg_leave_out(struct uctx *c);   /* cancelled: the default parts it was to add stay away */
+#endif
 int  upd_get(struct uctx *c, const char *rel, size_t max, uint8_t **body, size_t *len);
 int  upd_feed_url(struct uctx *c);
 int  upd_load_key(struct uctx *c);
@@ -144,6 +174,8 @@ int  upd_man_parse(struct uman *m, const char *s, size_t n, char *why, size_t wc
 void upd_man_free(struct uman *m);
 /* the bytes a changed file should take to fetch (its smallest delta, its .gz, or whole) */
 uint64_t upd_xfer_size(const struct uman *m, const struct ufile *f);
+/* the same for this computer: the delta from the file it has (c->old), nothing for what is already here */
+uint64_t upd_xfer_here(struct uctx *c, const struct ufile *f);
 struct ufile *upd_ufind(struct ufile *v, int n, const char *path);
 int  upd_list_load(struct uman *l);
 int  upd_list_load_from(struct uman *l, const char *path);   /* another list (previous/_release) */
@@ -156,8 +188,8 @@ int  upd_copy_file(const char *from, const char *to);
 /* every update is a new build: build= and number= on the release file say this
  * release (other lines kept); after an apply with no restart, the running
  * build follows it (debug_build_reload; "update: now DeviOS Build N (id)") */
-void upd_release_stamp(const char *build, int number);
-void upd_build_now(const char *build, int number);
+void upd_release_stamp(const char *build, int number, int point);
+void upd_build_now(const char *build, int number, int point);
 /* streamed copy (1 MiB steps) with the SHA-256 (hex, 65) and size of what was copied */
 int  upd_copy_hashed(const char *from, const char *to, char *hex, uint64_t *size);
 /* P_CACHE/<2 hex>/<sha><suf> (suf may be 0) */
@@ -165,7 +197,7 @@ void upd_cache_path(char *out, size_t cap, const char *sha, const char *suf);
 void upd_trust_reset(void);
 void upd_trust_reset_core(void);     /* the core's copy (the updater package calls it) */
 
-const char *upd_blabel(char *out, size_t cap, const char *id, int number);
+const char *upd_blabel(char *out, size_t cap, const char *id, int number, int point);
 int  upd_is_home(const char *p);
 int  upd_is_conf(const char *p);
 int  upd_path_ok(const char *p);
@@ -188,5 +220,13 @@ int  pkg_check(struct uctx *c);    /* after a package-mode latest.json: plan; 0 
 int  pkg_apply(struct uctx *c);    /* the plan: 0 or -errno */
 int  pkg_rollback_all(struct uctx *c);   /* devios-update --rollback in package mode; 1 = no package rollback here */
 void pkg_plan_free(struct uctx *c);
+#ifdef UPD_RING3
+
+int  upd_man_fetch(struct uctx *c, const char *rel, struct uman *m);   /* a signed manifest from the feed */
+int  pkg_plan_release(struct uctx *c);        /* the plan alone, nothing said and nothing written: 0 or -errno */
+void pkg_plan_sum(struct uctx *c, uint64_t *bytes, int *files, int *kernel, int *compositor);
+void pkg_in_place(struct uctx *c, int done);  /* an interrupted run: what it had written needs no download (0), and counts as done (1) */
+int  pkg_undo(struct uctx *c, int own_core);  /* ... or everything back as it was before it */
+#endif
 
 #endif /* UPDATE_INT_H */

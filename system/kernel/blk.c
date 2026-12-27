@@ -1,17 +1,21 @@
 /* blk.c -- block devices (blk.h): the registry, Linux-like names, bounds- checked I/O, the write gate, /dev
- * nodes, and lsblk/blkid. Names are handed out at blk_register: sd<x> for AHCI and USB disks, hd<x> for
- * ata.c's IDE disks, ram0 for the stage-2 RAM disk, <disk>N for the partitions part.c finds. Every disk
- * starts read-only here; */
+ * nodes, and /proc/disks (lsblk, blkid and blkfault are user/sys/disks.c). Names are handed out at
+ * blk_register: sd<x> for AHCI and USB disks, hd<x> for ata.c's IDE disks, ram0 for the stage-2 RAM disk,
+ * <disk>N for the partitions part.c finds. Every disk starts read-only here; */
 #include "blk.h"
 #include "vfs.h"
 #include "klib.h"
 #include "debug.h"
-#include "proc.h"
 #include "bootinfo.h"
+#include "bootarea.h"
+#include "livepatch.h"   /* DV_INUSE_OK */
 #include "disk_int.h"
 #include "names.h"
 #include "uproc.h"       /* ucopy_in (the block ioctls) */
 #include "mkfs_xfs.h"
+#include "ptext.h"
+#include "module.h"      /* mod_on_gone */
+#include "bootmods.h"    /* mod_boot_load, mod_holds */
 
 #define BLK_MAX 48
 static blk_dev *devs[BLK_MAX];
@@ -34,6 +38,16 @@ blk_dev *blk_find(const char *name)
 }
 
 static blk_dev *whole(blk_dev *d) { return d->parent ? d->parent : d; }
+static void ntfs_rw_forget(const blk_dev *d);         /* rule 6 of the write gate (blk_allow_write) */
+static const char *storage_never(blk_dev *w);         /* rule 7 */
+static int storage_listed(const blk_dev *w);
+
+/* The one place that decides this; the drive as a whole is foreign too. */
+static int foreign(blk_dev *d)
+{
+    const struct area_info *a = area_info();
+    return a && (whole(d)->flags & BLK_BOOT) && d->start_lba != a->area_lba && d->start_lba != a->root_lba;
+}
 
 static void boot_info(void)
 {
@@ -48,7 +62,7 @@ int blk_booted_from_disk(void) { boot_info(); return boot_from_disk; }
 static const char *bus_name(int bus)
 {
     return bus == BLK_BUS_AHCI ? "ahci" : bus == BLK_BUS_USB ? "usb" :
-           bus == BLK_BUS_ATA ? "ata" : "ram";
+           bus == BLK_BUS_ATA ? "ata" : bus == BLK_BUS_NVME ? "nvme" : "ram";
 }
 
 /* /dev nodes: byte-addressed reads and writes through the sector API */
@@ -124,6 +138,8 @@ static uint32_t dev_rdev(blk_dev *d)
     int idx = w->name[2] - 'a';
     if (w->bus == BLK_BUS_RAM) return 1 << 8;
     if (w->bus == BLK_BUS_ATA) return (uint32_t)(3 << 8 | (idx * 64 + d->part_no));
+    if (w->bus == BLK_BUS_NVME)                       /* nvme<c>n<n>: 32 numbers for each of its first two namespaces */
+        return (uint32_t)(259 << 8 | (((w->name[4] - '0') * 64 + (w->name[6] - '1') * 32 + d->part_no) & 0xFF));
     return (uint32_t)(8 << 8 | ((idx * 16 + d->part_no) & 0xFF));
 }
 
@@ -155,7 +171,7 @@ int blk_add_partition(blk_dev *disk, int no, uint64_t start, uint64_t count, uin
 {
     blk_dev *p = kzalloc(sizeof *p);
     if (!p) return -ENOMEM;
-    ksnprintf(p->name, sizeof p->name, "%s%d", disk->name, no);
+    ksnprintf(p->name, sizeof p->name, "%s%s%d", disk->name, blk_part_sep(disk), no);
     p->bus = disk->bus;
     p->flags = BLK_PARTITION | (disk->flags & (BLK_REMOVABLE | BLK_READONLY | BLK_BOOT | BLK_WRITABLE));
     p->sector_size = 512;
@@ -178,11 +194,21 @@ static void drop_partitions(blk_dev *disk)
             char path[32];
             ksnprintf(path, sizeof path, "/dev/%s", devs[i]->name);
             if (vfs_up) vfs_synth_remove(path);
+            ntfs_rw_forget(devs[i]);
             kmfree(devs[i]);
             for (int j = i; j < ndev - 1; j++) devs[j] = devs[j + 1];
             ndev--;
         } else i++;
     }
+}
+
+/* the root is open for writing on the drive we started from: one that turns up now is another one, whatever is written on it
+ * (a copy of ours that is plugged in).  Asked for shared drives only */
+static int ours_is_open(void)
+{
+    for (int i = 0; i < ndev; i++)
+        if (!devs[i]->parent && (devs[i]->flags & (BLK_BOOT | BLK_WRITABLE)) == (BLK_BOOT | BLK_WRITABLE)) return 1;
+    return 0;
 }
 
 int blk_register(blk_dev *d)
@@ -195,6 +221,7 @@ int blk_register(blk_dev *d)
     }
     if (d->bus == BLK_BUS_RAM) strlcpy(d->name, "ram0", sizeof d->name);
     else if (d->bus == BLK_BUS_ATA) ksnprintf(d->name, sizeof d->name, "hd%c", 'a' + next_hd++);
+    else if (d->bus == BLK_BUS_NVME) { if (!d->name[0] || blk_find(d->name)) return -EINVAL; }   /* the driver's: nvme0n1 */
     else {      /* the lowest free letter (a stick back after modreload usb-storage is sda again) */
         char nm[8];
         int k = 0;
@@ -211,10 +238,11 @@ int blk_register(blk_dev *d)
     d->start_lba = 0;
     /* the boot medium: a disk booted through the DISKBOOT stage 2 is found by
      * its MBR disk signature; otherwise the drivers flag it (hda, ram0) */
-    if (boot_from_disk && d->bus != BLK_BUS_RAM) {
-        uint8_t *s = kmalloc(512);
-        if (s && d->ops->read(d, 0, 1, s) == 0 && get_le16(s + 510) == 0xAA55 &&
-            get_le32(s + 440) == boot_sig && boot_sig)
+    if (boot_from_disk && d->bus != BLK_BUS_RAM && d->bus != BLK_BUS_NVME) {      /* a copy of our drive on an NVMe one is not it */
+        const struct area_info *a = area_info();      /* a shared drive: our boot partition's first sector stands for the MBR */
+        uint8_t *s = a && (a->bus || ours_is_open()) ? 0 : kmalloc(512);     /* a->bus: nvme.ko says which one it is */
+        if (s && (!a || a->area_lba < d->sectors) && d->ops->read(d, a ? a->area_lba : 0, 1, s) == 0 && get_le16(s + 510) == 0xAA55 &&
+            get_le32(s + 440) == boot_sig && boot_sig && (!a || !memcmp(s + offsetof(struct area_id, uuid), a->uuid, 16)))
             d->flags |= BLK_BOOT;
         kmfree(s);
     }
@@ -227,6 +255,16 @@ int blk_register(blk_dev *d)
     part_scan(d);
     if ((d->flags & BLK_REMOVABLE) && vfs_up) vfs_automount(d);
     return 0;
+}
+
+/* a driver's module that goes without taking its disks along (a crash, a start that failed
+ * half way): they go with it, and what is mounted from them gives errors */
+static void blk_mod_gone(struct module *m, int handover)
+{
+    (void)handover;
+    for (int i = 0; i < ndev;)
+        if (!devs[i]->parent && mod_holds(m, devs[i]->ops)) { blk_unregister(devs[i]); i = 0; }
+        else i++;
 }
 
 void blk_unregister(blk_dev *d)
@@ -254,6 +292,12 @@ int blk_rescan(blk_dev *disk)
     part_scan(disk);
     return 0;
 }
+
+/* the disk driver's commands (ahci.ko adds to them) and the time
+ * spent waiting on them, for linux.ko's cpu0 log.  ahci_spin_us
+ * is every microsecond a CPU spun on the disk (a command's wait, a busy port),
+ * ahci_sleep_us the time tasks slept on it (the CPU was free meanwhile) */
+uint64_t ahci_cmds, ahci_wait_us, ahci_spin_us, ahci_sleep_us;
 
 /* ---- disk trouble, and the update check's test faults */
 static volatile uint32_t trouble;
@@ -306,42 +350,61 @@ static int faults_allowed(blk_dev *d)
     return 0;
 }
 
-static int blkfault_main(int argc, char **argv)
+/* /proc/disks (ptext.h): one line a device for lsblk, blkid and blkfault (user/sys/disks.c), then "trouble N MODE" */
+static void disks_text(struct ptext *t)
 {
-    blk_dev *d = argc >= 3 ? blk_find(argv[1]) : 0;
-    long n = argc >= 4 ? kstrtol(argv[3], 0, 10) : 0, min = argc >= 5 ? kstrtol(argv[4], 0, 10) : 1;
-    if (argc == 2 && !strcmp(argv[1], "status")) {
-        p_dprintf(1, "disk trouble since this start: %u; test fault: %s\n", trouble,
-                  !flt.mode ? "none" : flt.mode == 1 ? "reset" : flt.mode == 2 ? "lose" : "reset (after a loss)");
-        return 0;
+    for (int i = 0; i < ndev; i++) {
+        blk_dev *d = devs[i];
+        uint32_t rd = dev_rdev(d);
+        char mp[128];
+        vfs_dev_mountpoint(d, mp, sizeof mp);
+        ptext_printf(t, "%s %s %u %u %d %llu %d %s\n", d->name, d->parent ? "part" : "disk", rd >> 8, rd & 0xFF,
+                     !!(d->flags & BLK_REMOVABLE), (unsigned long long)d->sectors, !(whole(d)->flags & BLK_WRITABLE) || foreign(d), mp);
     }
-    if (!d || (strcmp(argv[2], "off") && (argc < 4 || argc > 5 || n < 1 || min < 1 ||
-                                          (strcmp(argv[2], "reset") && strcmp(argv[2], "lose"))))) {
-        p_dprintf(2, "Usage: blkfault status | DISK reset N [MIN] | DISK lose N [MIN] | DISK off\n");
-        return 2;
-    }
-    if (!faults_allowed(d)) {
-        p_dprintf(2, "blkfault: only on a QEMU disk with blk.faults=1 on the fw_cfg command line\n");
-        return 1;
-    }
-    flt.d = whole(d);
-    flt.n = (uint32_t)n;
-    flt.min = (uint32_t)min;
-    flt.mode = !strcmp(argv[2], "off") ? 0 : !strcmp(argv[2], "reset") ? 1 : 2;
-    klog(KLOG_NOTICE, "blk: test fault armed on %s: %s at write command %ld from now (of %ld sectors or more)",
-         flt.d->name, argv[2], n, min);
-    return 0;
+    ptext_printf(t, "trouble %u %d\n", trouble, flt.mode);
 }
 
-static const struct proc_prog prog_blkfault = {
-    "blkfault", blkfault_main, "test faults for the update check (QEMU only)",
-    "Usage: blkfault status | DISK reset N [MIN] | DISK lose N [MIN] | DISK off\n"
-    "reset N: the Nth write command from now fails once; the driver resets the port.\n"
-    "lose N:  the Nth write command is acknowledged but never written, then the next\n"
-    "         one fails once (a drive that lost its write cache in a reset).\n"
-    "MIN:     count only write commands of at least MIN sectors (file data).\n"
-    "Only with blk.faults=1 on QEMU's fw_cfg command line, on a QEMU disk.\n",
-};
+/* "probe NAME": what is on it;  "fault NAME reset|lose|off N MIN": the update check's test fault;
+ * "info NAME" (storage, user/sys/storage.c), one line split by tabs, to the reader only (the serial number never goes to the log):
+ *   disk  BUS MODEL SERIAL SECTORS yes|can|<why never>     yes: a storage drive, open to the write gate's rule 7; can: it may become one
+ *   part  DISK NUMBER START SECTORS GPT-TYPE|- MBR-TYPE    GPT-TYPE: the 16 bytes as they lie on the drive, in hex */
+static int disks_cmd(struct ptext *t, char *line)
+{
+    char *w[5], info[160];
+    int rc = -EINVAL;
+    ptext_words(line, w, 5);
+    blk_dev *d = blk_find(w[1]);
+    if (!d) return -ENODEV;
+    if (!strcmp(w[0], "probe")) {
+        rc = vfs_probe_describe(d, info, sizeof info);
+        if (!rc) ptext_printf(t, "%s\n", info);
+    } else if (!strcmp(w[0], "info")) {
+        if (d->parent) {
+            char g[40] = "-";
+            static const uint8_t none[16];
+            if (memcmp(d->gpt_type, none, 16))
+                for (int i = 0; i < 16; i++) ksnprintf(g + 2 * i, 3, "%02x", d->gpt_type[i]);
+            ptext_printf(t, "part\t%s\t%d\t%llu\t%llu\t%s\t%02x\n", d->parent->name, d->part_no, (unsigned long long)d->start_lba,
+                         (unsigned long long)d->sectors, g, d->mbr_type);
+        } else {
+            const char *no = storage_never(d);
+            ptext_printf(t, "disk\t%s\t%s\t%s\t%llu\t%s\n", bus_name(d->bus), d->model, d->serial, (unsigned long long)d->sectors,
+                         no ? no : storage_listed(d) ? "yes" : "can");
+        }
+        rc = 0;
+    } else if (!strcmp(w[0], "fault")) {
+        if (!faults_allowed(d)) return -EPERM;
+        flt.d = whole(d);
+        flt.n = (uint32_t)kstrtoul(w[3], 0, 10);
+        flt.min = (uint32_t)kstrtoul(w[4], 0, 10);
+        flt.mode = w[2][0] == 'r' ? 1 : w[2][0] == 'l' ? 2 : 0;
+        klog(KLOG_NOTICE, "blk: test fault armed on %s: %s at write command %u from now (of %u sectors or more)",
+             flt.d->name, w[2], flt.n, flt.min);
+        rc = 0;
+    }
+    return rc;
+}
+static struct ptext_file disks_file = { .path = "/proc/disks", .text = disks_text, .cmd = disks_cmd, .own_task = 1 };
 
 int blk_read(blk_dev *d, uint64_t lba, uint32_t count, void *buf)
 {
@@ -352,12 +415,141 @@ int blk_read(blk_dev *d, uint64_t lba, uint32_t count, void *buf)
     return io_rc(d, d->ops->read(w, lba + d->start_lba, count, buf), "a read failed");
 }
 
+/* the volume mounted for changes.  blk_allow_write(part, "ntfs") opens it only when
+ *   - it is a partition (an NTFS volume without a partition table stays read only), on a disk that is not the one
+ *     DeviOS started from (rule 2's disks never get here) and not one shared with it (foreign());
+ *   - it is not an EFI system partition (GPT type, or MBR type 0xEF);
+ *     /etc/devios/ntfs-write): the switch is checked here too, not only in the add-on.
+ * unclean log) and closes the partition again with blk_allow_write(part, "ntfs-off") when it unmounts.  Only that
+ * partition is open: its disk and the disk's other partitions stay as they were (no BLK_WRITABLE is set). */
+#define NTFS_RW_MAX 8
+static blk_dev *ntfs_rw[NTFS_RW_MAX];
+
+static int ntfs_rw_open(const blk_dev *d)
+{
+    for (int i = 0; i < NTFS_RW_MAX; i++) if (ntfs_rw[i] && ntfs_rw[i] == d) return 1;
+    return 0;
+}
+
+static void ntfs_rw_forget(const blk_dev *d)
+{
+    for (int i = 0; i < NTFS_RW_MAX; i++) if (ntfs_rw[i] == d) ntfs_rw[i] = 0;
+}
+
+static const uint8_t esp_type[16] = { 0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B };
+
+/* rule 6's checks: 0, or -EPERM */
+static int ntfs_rw_ok(blk_dev *d)
+{
+    if (!d->parent || !memcmp(d->gpt_type, esp_type, 16) || d->mbr_type == 0xEF) return -EPERM;
+    uint8_t *s = kmalloc(512);
+    if (!s) return -ENOMEM;
+    int rc = blk_read(d, 0, 1, s);
+    if (!rc && (memcmp(s + 3, "NTFS    ", 8) || get_le16(s + 510) != 0xAA55)) rc = -EPERM;
+    char want[20];
+    ksnprintf(want, sizeof want, "%016llx", (unsigned long long)get_le64(s + 72));
+    kmfree(s);
+    if (rc) return rc;
+    char *b = 0;
+    size_t n = 0;
+    if (vfs_read_all("/etc/devios/ntfs-write", (void **)&b, &n, 16384) < 0 || !b) return -EPERM;
+    rc = -EPERM;
+    for (char *l = b; l && *l && rc;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        if (!strncmp(l, "allow", 5)) {
+            char *v = l + 5;
+            while (*v == ' ' || *v == '\t') v++;
+            int i = 0;
+            for (; i < 16 && v[i]; i++) if ((v[i] >= 'A' && v[i] <= 'F' ? v[i] + 32 : v[i]) != want[i]) break;
+            if (i == 16 && (!v[16] || v[16] == ' ' || v[16] == '\t' || v[16] == '\r')) rc = 0;
+        }
+        l = e ? e + 1 : 0;
+    }
+    kmfree(b);
+    return rc;
+}
+
+/* (Settings > Storage "Use this drive for storage", or `storage make` / `storage keep` in a terminal), which writes the
+ * line "drive MODEL|SERIAL" to /etc/devios/storage.conf.  blk_allow_write opens such a drive, as a whole, for any caller
+ * but the installer and ntfs.ko (those have their own rules), only when
+ *   - it is a SATA (AHCI) or NVMe drive, not removable, not read only, with a serial number, and its model and serial
+ *     number stand on such a line (a drive put into the same place later is another one);
+ *   - it is not the drive DeviOS started from (BLK_BOOT, shared or not) and the running root is not on it;
+ *   - none of its partitions is an EFI system partition or Windows' recovery partition (GPT types; MBR 0xEF, 0x27),
+ *     and no MBR partition on it is marked active: a drive that starts a computer, Windows' above all, never opens;
+ *     nor one that DeviOS is installed on (a boot area, or the installer's partition 1 at 32 MiB), started from or not.
+ * Windows' C: itself is found in ring 3 (user/sys/storage.c looks for its folders), and the add-on's NTFS switch
+ * (rule 6) still decides about every NTFS volume's files.  The serial number never goes to the log. */
+static const uint8_t area_type[16] = AREA_TYPE_GUID;
+static const uint8_t winre_type[16] = { 0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC };
+
+/* why the whole drive w can never be a storage drive; 0 when it can */
+static const char *storage_never(blk_dev *w)
+{
+    if (w->parent) return "a partition, not a drive";
+    if (w->bus != BLK_BUS_AHCI && w->bus != BLK_BUS_NVME) return "not an internal drive";
+    if (w->flags & BLK_REMOVABLE) return "a removable drive";
+    if ((w->flags & BLK_READONLY) || !w->ops || !w->ops->write) return "it cannot be written";
+    if ((w->flags & BLK_BOOT) || foreign(w)) return "DeviOS starts from it";
+    if (!w->serial[0]) return "it reports no serial number";
+    const char *why = 0;
+    struct vfs_mountinfo *m = kmalloc(sizeof *m * 16);
+    int n = m ? vfs_mounts(m, 16) : 0;
+    for (int i = 0; i < n && i < 16 && !why; i++) {
+        blk_dev *r = strcmp(m[i].target, "/") ? 0 : blk_find(m[i].source);
+        if (r && whole(r) == w) why = "the running system is on it";
+    }
+    kmfree(m);
+    for (int i = 0; i < ndev && !why; i++) {
+        blk_dev *p = devs[i];
+        if (p->parent != w) continue;
+        if (!memcmp(p->gpt_type, esp_type, 16) || p->mbr_type == 0xEF) why = "it has an EFI system partition (a computer starts from it)";
+        else if (!memcmp(p->gpt_type, winre_type, 16) || p->mbr_type == 0x27) why = "it has Windows' recovery partition";
+        else if (!memcmp(p->gpt_type, area_type, 16) || p->mbr_type == AREA_TYPE_MBR || (p->part_no == 1 && p->mbr_type == 0x83 && p->start_lba == 65536))
+            why = "DeviOS is installed on it";      /* its boot area (bootarea.h), or an installer's drive of before (partition 1 at 32 MiB) */
+    }
+    uint8_t *s = why ? 0 : kmalloc(512);
+    if (s && !blk_read(w, 0, 1, s) && get_le16(s + 510) == 0xAA55)
+        for (int i = 0; i < 4 && !why; i++)
+            if (s[446 + 16 * i] == 0x80 && s[446 + 16 * i + 4] != 0xEE) why = "a partition on it is marked to start a computer";
+    kmfree(s);
+    return why;
+}
+
+/* its "drive MODEL|SERIAL" line stands in /etc/devios/storage.conf */
+static int storage_listed(const blk_dev *w)
+{
+    char *b = 0, want[72];
+    size_t n = 0;
+    if (!w->serial[0] || vfs_read_all("/etc/devios/storage.conf", (void **)&b, &n, 65536) < 0 || !b) return 0;
+    ksnprintf(want, sizeof want, "%s|%s", w->model, w->serial);
+    int yes = 0;
+    for (char *l = b; l && *l && !yes;) {
+        char *e = strchr(l, '\n');
+        if (e) *e = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        if (!strncmp(l, "drive", 5) && (l[5] == ' ' || l[5] == '\t')) {
+            char *v = l + 6;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t k = strlen(v);
+            while (k && (v[k - 1] == ' ' || v[k - 1] == '\t' || v[k - 1] == '\r')) v[--k] = 0;
+            yes = k && !strcmp(v, want);
+        }
+        l = e ? e + 1 : 0;
+    }
+    kmfree(b);
+    return yes;
+}
+
 static int refusals;
+DV_INUSE_OK(blk_write, "on a drive shared with others only our own partitions; elsewhere nothing changes");
 int blk_write(blk_dev *d, uint64_t lba, uint32_t count, const void *buf)
 {
     if (!d || !d->ops) return -ENODEV;
     blk_dev *w = whole(d);
-    if (!(w->flags & BLK_WRITABLE) || !d->ops->write || (w->flags & BLK_READONLY)) {
+    if (!((w->flags & BLK_WRITABLE) || ntfs_rw_open(d)) || !d->ops->write || (w->flags & BLK_READONLY) || foreign(d)) {
         if (refusals++ < 32)
             klog(KLOG_WARN, "blk: write refused on %s (not write-enabled)", d->name);
         return -EROFS;
@@ -371,7 +563,7 @@ int blk_flush(blk_dev *d)
 {
     if (!d) return -ENODEV;
     blk_dev *w = whole(d);
-    if (!(w->flags & BLK_WRITABLE) || !w->ops->flush) return 0;
+    if (!((w->flags & BLK_WRITABLE) || ntfs_rw_open(d)) || !w->ops->flush) return 0;
     return io_rc(d, w->ops->flush(w), "a cache flush failed");
 }
 
@@ -456,8 +648,9 @@ int blk_allow_write(blk_dev *d, const char *who)
     const char *why = 0;
     struct vfs_stat st;
     boot_info();
-    if (w->flags & BLK_WRITABLE) return 0;
-    if ((w->flags & BLK_READONLY) || !w->ops->write) why = 0;
+    if (who && !strcmp(who, "ntfs-off")) { ntfs_rw_forget(d); return 0; }      /* 6: ntfs.ko unmounted it */
+    if ((w->flags & BLK_WRITABLE) && !foreign(d)) return 0;
+    if ((w->flags & BLK_READONLY) || !w->ops->write || foreign(d)) why = 0;
     else if (w->flags & BLK_BOOT) {
         /* 2: our own root, booted from this very disk */
         if (boot_from_disk && who && !strcmp(who, "root")) why = "root";
@@ -467,11 +660,23 @@ int blk_allow_write(blk_dev *d, const char *who)
         if ((vfs_stat("/etc/devios/autoinstall", &st) == 0 || vfs_stat(OLD_ETC_DIR "/autoinstall", &st) == 0) &&
             blk_install_target(&t) == 0 && t == w)
             why = "install";
+    } else if (who && !strcmp(who, "ntfs")) {
+
+        if (ntfs_rw_ok(d) == 0) {
+            int slot = -1;
+            for (int i = 0; i < NTFS_RW_MAX && slot < 0; i++) if (!ntfs_rw[i] || ntfs_rw[i] == d) slot = i;
+            if (slot >= 0) {
+                ntfs_rw[slot] = d;
+                klog(KLOG_NOTICE, "blk: writes enabled on %s by ntfs (this partition only)", d->name);
+                return 0;
+            }
+        }
     } else if (w->flags & BLK_REMOVABLE) why = who ? who : "removable";      /* 3 */
     else if (scratch_named(w->name) && !strncmp(w->model, "QEMU", 4)) why = "scratch";   /* 4 */
     else if (who && !strcmp(who, "selfbuild") && selfbuild_fwcfg() && !strncmp(w->model, "QEMU", 4) &&
              !w->parent)
         why = "selfbuild";      /* 5 : the self-build's OUT disk, QEMU's fw_cfg only */
+    else if (!storage_never(w) && storage_listed(w)) why = "storage";      /* 7: a data drive given to DeviOS (above) */
     if (!why) {
         klog(KLOG_WARN, "blk: write refused on %s (%s)", d->name, who ? who : "?");
         return -EPERM;
@@ -482,70 +687,13 @@ int blk_allow_write(blk_dev *d, const char *who)
     return 0;
 }
 
-/* ------------------------------------------------------------- commands */
-/* lsblk's SIZE the way util-linux writes it: powers of 1024, one decimal
- * rounded to the nearest tenth and left out when it is 0 ("465.8G", "40G") */
-static void human(uint64_t bytes, char *b, size_t cap)
-{
-    static const char u[] = "BKMGTPE";
-    int i = 0;
-    while (i < 6 && bytes >> (10 * (i + 1))) i++;
-    uint64_t whole_ = bytes >> (10 * i), frac = i ? bytes & ((1ull << (10 * i)) - 1) : 0;
-    if (frac) {
-        frac = frac >= ~0ull / 1000 ? ((frac >> 10) * 1000) >> (10 * i - 10) : (frac * 1000) >> (10 * i);
-        frac = (frac + 50) / 100;
-        if (frac == 10) { whole_++; frac = 0; }
-    }
-    if (frac) ksnprintf(b, cap, "%llu.%llu%c", (unsigned long long)whole_, (unsigned long long)frac, u[i]);
-    else ksnprintf(b, cap, "%llu%c", (unsigned long long)whole_, u[i]);
-}
-
-static int lsblk_main(int argc, char **argv)
-{
-    (void)argc; (void)argv;
-    p_printf("NAME    MAJ:MIN RM   SIZE RO TYPE MOUNTPOINTS\n");
-    for (int i = 0; i < ndev; i++) {
-        blk_dev *d = devs[i];
-        char sz[16], mp[128];
-        uint32_t rd = dev_rdev(d);
-        human(d->sectors * 512, sz, sizeof sz);
-        vfs_dev_mountpoint(d, mp, sizeof mp);
-        int ro = !(whole(d)->flags & BLK_WRITABLE);
-        p_printf("%s%-*s %3u:%-3u %2d %6s %2d %-4s %s\n", d->parent ? "`-" : "",
-                 d->parent ? 5 : 7, d->name, rd >> 8, rd & 0xFF, !!(d->flags & BLK_REMOVABLE), sz, ro,
-                 d->parent ? "part" : "disk", mp);
-    }
-    return 0;
-}
-
-static int blkid_main(int argc, char **argv)
-{
-    int found = 0;
-    for (int i = 0; i < ndev; i++) {
-        blk_dev *d = devs[i];
-        if (argc > 1 && strcmp(argv[1], d->name) && strcmp(argv[1] + (strncmp(argv[1], "/dev/", 5) ? 0 : 5), d->name))
-            continue;
-        char info[160];
-        if (vfs_probe_describe(d, info, sizeof info) == 0) {
-            p_printf("/dev/%s: %s\n", d->name, info);
-            found++;
-        }
-    }
-    return found ? 0 : 2;
-}
-
-static const struct proc_prog prog_lsblk = { "lsblk", lsblk_main, "list block devices", "Usage: lsblk\n" };
-static const struct proc_prog prog_blkid = { "blkid", blkid_main, "show file system types, labels and UUIDs",
-                                             "Usage: blkid [/dev/NAME]\n" };
-
 void blk_init(void)
 {
     boot_info();
-    proc_register(&prog_lsblk);
-    proc_register(&prog_blkid);
-    proc_register(&prog_blkfault);
-    ata_blk_register();
-    ahci_init();
+    ptext_add(&disks_file, 0);
+    mod_on_gone(blk_mod_gone);
+    mod_boot_load("ata");       /* the disks' drivers are in the core's image (bootmods.h) */
+    mod_boot_load("ahci");
     klog(KLOG_INFO, "blk: %d devices%s", ndev, boot_from_disk ? " (booted from disk)" : "");
 }
 

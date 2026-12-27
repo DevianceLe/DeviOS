@@ -27,7 +27,6 @@ struct tty_winsize { uint16_t rows, cols, xpix, ypix; };
 struct tty *tty_pty_open(int *index);
 void   tty_master_close(struct tty *t);       /* the window went away: SIGHUP, EOF */
 int    tty_master_read(struct tty *t, char *buf, int n);   /* never blocks */
-int    tty_master_pending(struct tty *t);
 /* A reader (the shell at its prompt) is blocked on the terminal with no
  * input queued and the output drained; *gen counts every time a reader
  * blocked (so "idle again after I typed" is gen != the gen at typing). */
@@ -68,7 +67,7 @@ int  proc_fd_dupfrom(int fd, int minfd);       /* F_DUPFD */
 int  proc_fd_cloexec(int fd, int on);          /* FD_CLOEXEC: children do not inherit it (unless mapped to 0-2) */
 int  p_getpgrp(void);
 int  p_setpgid(int pid, int pgid);
-int  p_setsid(void);         /* (round 5) a new session/group, no controlling tty */
+int  p_setsid(void);
 int  p_getppid(void);
 uint32_t p_umask(uint32_t m);                  /* sets, returns the old one */
 int  p_tty_name(int fd, char *buf, size_t cap);   /* "/dev/pts/0" */
@@ -78,7 +77,7 @@ const char *proc_signame(int sig);             /* "INT" */
 int  proc_signum(const char *name);            /* "INT", "SIGINT", "2" -> 2; -EINVAL */
 const char *proc_sigdesc(int sig);             /* "Interrupt", "Segmentation fault" */
 int  proc_count(void);
-extern const struct proc_prog *const *proc_progs;   /* the registry, for help/completion */
+extern const struct proc_prog *const *proc_progs;   /* ring 3 (dvsh): its commands, for help/completion */
 int  proc_prog_count(void);
 const struct proc_prog *proc_prog_at(int i);
 
@@ -145,12 +144,14 @@ const char *rx_error(void);
 int  sh_fnmatch(const char *pat, const char *s, int flags);   /* 0 = match */
 
 /* --------------------------------------------------------------- the apps */
-void apps_init(void);                          /* registers Terminal, Editor, Settings */
+void apps_start(void);                         /* kui.c, once: registers Terminal; apps.autostart= */
+void apps_tick(uint64_t now);                  /* kui.c: the desktop's loop */
 int  term_launch_cmd(const char *cmdline);     /* new Terminal running a command */
 void term_rescue_open(void);                   /* the kernel's Rescue Terminal (Ctrl+Alt+Shift+T) */
 void editor_launch(const char *path);
 int  apps_open_path(const char *path);              /* by type: text -> Editor */
 void settings_launch(const char *page);
+void devctl_init(int first);                    /* devctl.c, in linux.ko; first: not a new version of it */
 extern int apps_autorun_done;
 
 #endif

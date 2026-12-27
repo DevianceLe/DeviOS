@@ -113,6 +113,19 @@ ssize_t net_recvfrom(net_sock s, void *buf, size_t n, int flags, uint32_t timeou
 int net_close(net_sock s) { return dv_close(s); }
 
 /* ------------------------------------------------------------- files */
+/* what dv-netd compares to see that a settings file is another one: its number, size and time (Linux' struct stat) */
+int vfs_stat(const char *path, struct vfs_stat *st)
+{
+    uint64_t l[32];
+    memset(l, 0, sizeof l);
+    long r = dv_syscall(4, (long)path, (long)l, 0, 0, 0, 0);
+    if (r < 0) return (int)r;
+    memset(st, 0, sizeof *st);
+    st->ino = l[1];
+    st->size = l[6];
+    st->mtime = (int64_t)l[11];
+    return 0;
+}
 int vfs_read_all(const char *path, void **data, size_t *len, size_t max)
 {
     int fd = dv_open(path, DV_O_CLOEXEC, 0);

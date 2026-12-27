@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """mkmanifest.py -- write the OSDESK manifest + file data into the disk image.
 
-The kernel's minimal FAT32 driver (kernel/fat32.c) reads a small manifest
+The kernel's media root (kernel/addons/disk/mediafs.c) reads a small manifest
 from a free region of the bootable disk plus the raw file data behind it.
 This script builds that manifest so the desktop can browse and load them, and
 so the Stage-0 loader can read program images.
@@ -13,7 +13,7 @@ The file set is the union of:
     not live in the source tree (e.g. the loader stub, the cross-compiled
     compiler binary, hello.c, stdint.h).
 
-Caps (the kernel's, see kernel/fat32.h): at most 128 entries, a manifest of
+Caps: at most 128 entries, a manifest of
 at most 16384 bytes, paths of at most 63 bytes, no path twice.  Everything is
 checked before the image is touched: a refused run writes nothing and exits 1.
 
@@ -21,8 +21,8 @@ Packed trees: when the files do not fit those caps
 (the ported libraries' headers, Python's standard library), whole
 directories are packed into one entry each.  Such an entry's path ends in
 "/" (e.g. "/usr/include/") and its data is a ustar of the files under it
-(regular files only, mode 0755 or 0644, every member's data 512-aligned);
-kernel/mediafs.c shows each member as a file under that directory.  The
+(regular files only, mode 0755, 0644 or 0600, every member's data 512-aligned);
+kernel/addons/disk/mediafs.c shows each member as a file under that directory.  The
 directories are chosen here: first an ancestor of every path over 63 bytes,
 then, while there are more than 128 entries, the directory (two or more
 levels deep, else one) that saves the most entries.  --list and --extract
@@ -37,9 +37,6 @@ Usage:
       copy one file's data out of the image
 
 Examples:
-  python3 tools/mkmanifest.py osproj.img data
-  python3 tools/mkmanifest.py osproj.img data /usr/bin/devios-bootcheck=build/apps/bootcheck
-  python3 tools/mkmanifest.py --list osproj.img
 """
 import io
 import os
@@ -49,9 +46,9 @@ import tarfile
 
 MANIFEST_LBA = 4000000
 DATA_LBA = 4001000
-MAX_ENTRIES = 128         # kernel/fat32.h FAT32_MAX_ENTRIES
-MANIFEST_CAP = 16384      # kernel/fat32.h FAT32_MANIFEST_BYTES (32 sectors)
-PATH_MAX = 63             # kernel/fat32.h FAT32_PATH_MAX
+MAX_ENTRIES = 128         # the kernel's first reader had room for these
+MANIFEST_CAP = 16384      # kernel/addons/disk/mediafs.c MAN_BYTES (32 sectors)
+PATH_MAX = 63             # an entry's path field
 MAGIC = b"OSDESKMT"
 
 def walk_data(src):
@@ -172,7 +169,7 @@ def pack_tree(d, members):
             st = os.stat(host)
             ti = tarfile.TarInfo(rel)
             ti.size, ti.mtime = st.st_size, 0
-            ti.mode = 0o755 if st.st_mode & 0o111 else 0o644
+            ti.mode = 0o600 if not st.st_mode & 0o077 else 0o755 if st.st_mode & 0o111 else 0o644
             with open(host, "rb") as hf:
                 t.addfile(ti, hf)
     return buf.getvalue()
@@ -234,6 +231,11 @@ def cmd_write(img, src, extra_args):
         if packs is None:
             packs = set()
             problems.append("%d files do not fit the %d-entry cap even packed" % (len(files_src), MAX_ENTRIES))
+    # a private file (mode 600 on the host) stays one: only a packed tree has modes, so its directory is packed
+    for m, h in files_src:
+        d = m.rsplit("/", 1)[0]
+        if not problems and d and not os.stat(h).st_mode & 0o077 and not any(m.startswith(p + "/") for p in packs):
+            packs = {p for p in packs if not p.startswith(d + "/")} | {d}
     entries_src = []        # (manifest path, host path or None, tree members or None)
     for d in sorted(packs):
         entries_src.append((d + "/", None, [(m[len(d) + 1:], h) for m, h in files_src if m.startswith(d + "/")]))

@@ -29,15 +29,25 @@
 #include "vga.h"
 
 /* ------------------------------------------------------------ metrics */
+#ifdef DV_COMPOSITOR                  /* display scale: dv-compositor works in screen pixels, so its frame grows */
+#define UI_TITLE_H     UI_SPX(40)
+#define UI_WIN_RADIUS  UI_SPX(12)
+#else
 #define UI_TITLE_H     40
-#define UI_MENUBAR_H   30
 #define UI_WIN_RADIUS  12
+#endif
+#define UI_MENUBAR_H   30
 #define UI_TB_H        52
 #define UI_CTRL_H      32
 #define UI_CTRL_R      6
 #define UI_SB_W        12      /* scrollbar thickness */
+#ifdef DV_COMPOSITOR
+#define UI_GRIP        UI_SPX(18)
+#define UI_EDGE        UI_SPX(5)
+#else
 #define UI_GRIP        18      /* the resize corner */
 #define UI_EDGE        5       /* resize edges inside the frame */
+#endif
 #define UI_MENU_ROW    30
 #define UI_MENU_SEP    9
 #define UI_MENU_R      10
@@ -82,6 +92,19 @@ void gfx_check(ui_gc *g, int x, int y, int s, ui_color c);       /* a check mark
 void gfx_chevron(ui_gc *g, int cx, int cy, int s, int dir, ui_color c);   /* dir 0 down 1 up 2 right 3 left */
 const uint8_t *gfx_corner(int r);                   /* r x r coverage of a quarter disc (top-left) */
 int  gfx_text_n(ui_gc *g, const struct font *f, int x, int y, const char *s, int n, ui_color c);
+
+/* scaling (ring 3, lib/ui/ui_gfx.c): the scale a gc draws at.  A gc's ox, oy and clip stay in target (screen)
+ * pixels; the ui_* calls take logical coordinates and map them with gfx_px.  gfx_gc_init's w, h are the target's
+ * real size.  ui_gc_pixels gives target pixels: a custom painter converts with gfx_px / gfx_lx.  In dv-compositor
+ * gfx_draw_pct stays 100 (ui_scale_draws = 0 before ui_set_scale): it works in screen pixels. */
+extern int gfx_draw_pct;             /* 100 = no scaling */
+extern int ui_scale_draws;           /* 1 (default): ui_set_scale also sets gfx_draw_pct */
+int  gfx_px(int v);                  /* logical -> target pixels (floor), for edges */
+int  gfx_lx(int p);                  /* target -> logical pixels (floor), for input and sizes */
+int  gfx_pw(int v);                  /* a thickness or radius: v scaled and rounded, at least 1 when v >= 1 */
+void gfx_gc_clip_l(ui_gc *g, int x, int y, int w, int h);   /* gfx_gc_clip of a rect in gc (logical) coordinates */
+const struct font *ui_font_hi(const struct font *f);   /* the face f is drawn with at gfx_draw_pct (f itself at 100) */
+const struct font *ui_font_px(int role);               /* a role's face with screen-pixel metrics at ui_scale() */
 
 /* icons, decoded at start-up (ARGB, sizes 16 24 32 48) */
 void gfx_icons_init(void);
@@ -439,11 +462,17 @@ int  ui_app_scan_manifests(void);
 struct ui_app_rec *ui_app_rec_mut(int i);
 extern struct ui_theme ui_cur_theme;
 extern ui_color ui_pal[UI_C_COUNT];
+extern ui_color ui_tints[UI_T_COUNT];         /* appearance: UI_T_* (ui_tint) */
+int ui_wallpaper_is_builtin(const char *path); /* appearance: the default picture, tinted to the accent */
 void ui_theme_init(void);                 /* defaults, then /etc/devios/ui.conf */
 void ui_theme_apply(const struct ui_theme *t);   /* apply without saving (a theme the compositor sent) */
 int  ui_backend_launch(const char *id, const char *arg);
 void ui_fonts_load(void);                 /* /usr/share/fonts/devios-ui.dvf */
 int  ui_wallpaper_apply(const char *path);   /* "" = built-in */
+struct image;
+/* machine-color: who draws the built-in picture in an accent (dv-compositor: comp_wallgen.c, the boot intro's horizon,
+ * kept in /var/cache/devios/wallpaper); 0 and img (kmalloc'd), the file's name in name; else the shipped picture, turned */
+extern int (*ui_wallpaper_make)(uint32_t accent, struct image *img, char *name, size_t cap);
 ui_color ui_title_c0(int active);
 ui_color ui_title_c1(int active);
 extern int ui_anim_scale;
@@ -454,7 +483,7 @@ void taskbar_update(void);                /* windows / focus / titles changed */
 void taskbar_tick(void);                  /* the clock */
 int  taskbar_mouse(const struct input_event *ev, int x, int y);   /* 1 consumed */
 void taskbar_button_rect(struct ui_window *w, struct ui_rect *r);
-int  taskbar_hit(int x, int y);       /* taskbar-islands: (x, y) on one of the taskbar's pieces */
+int  taskbar_hit(int x, int y);       /* (x, y) on one of the taskbar's pieces */
 void start_menu_toggle(void);
 int  start_menu_open(void);
 void start_menu_close(void);
@@ -467,9 +496,6 @@ int  files_open(const char *path);
 void apps_register(void);                 /* apps.c */
 void gallery_register(void);              /* ui_gallery.c */
 void ui_selftests_register(void);         /* desktop.c */
-
-/* ------------------------------------------------------------ intro */
-int  intro_active(void);
 
 /* ------------------------------------------------------------ helpers */
 #define UI_MKR_MAX 200

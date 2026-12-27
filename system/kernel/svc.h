@@ -1,7 +1,7 @@
 /* svc.h -- the kernel keeps its ring-3 daemons running
  * (svc.c).  One small supervisor for programs the core needs but does not
- * contain: dv-session (sessrelay.c), dv-power (powerd.c); others may move
- * onto it (netd.c, devupd.c, devsnd.c have their own today).
+ * contain: dv-session (sessrelay.c), dv-power (powerd.c), dv-sound (sound.c);
+ * others may move onto it (netd.c, devupd.c have their own today).
  *
  * A daemon is started from the kernel's main loop (never a child of any
  * process), at once or once the desktop is up ("wm: desktop up"), with
@@ -34,8 +34,14 @@ struct svc_def {
     const char *out;             /* stdout and stderr: "/dev/kmsg", "/dev/applog" */
     int after_desktop;           /* 1: not before "wm: desktop up" */
 };
+/* the table and these calls are the core's (deskhook.c), so a daemon may be asked for before
+ * svc.c is there; svc.c (in linux.ko) starts and watches what is in it. */
+#define SVC_MAX 8
+struct svc { struct svc_def d; int used, pid; };
+extern struct svc svc_tab[SVC_MAX];
 struct svc *svc_add(const struct svc_def *d);   /* 0 when the table is full */
 int  svc_pid(struct svc *s);                    /* the running daemon's pid, 0 */
 void svc_kill(struct svc *s, const char *why);  /* end it (SIGKILL); it starts again at once */
+void svc_init(void);                            /* svc.c: linux.ko's init */
 
 #endif /* SVC_H */

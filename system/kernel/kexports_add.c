@@ -33,6 +33,12 @@
 #include "disk_int.h"                    /* blk_pread (vfat) */
 #include "input.h"
 #include "image.h"                       /* the uvc self-test decodes a JPEG */
+#include "ptext.h"                       /* text and command files in /proc */
+#include "trywd.h"
+#include "updmod.h"
+#include "debug_int.h"                   /* the stacks */
+#include "modlive.h"                     /* mod_addr_format */
+#include "modset.h"                      /* mod_core_id */
 
 #define KXA(s) { #s, (const void *)&s },
 
@@ -40,36 +46,21 @@ static const struct kexport kx_add[] = {
     KXA(kexports_add)                     /* always there: the table is never empty */
     /* oldest first; an entry is never removed or changed (kexports_add.h) */
 #if defined(LPTEST_V) && LPTEST_V >= 2
-    KXA(lptest_export_probe)              /* the live-patch tests (test/coreswap/exptest.py) */
+    KXA(lptest_export_probe)
 #endif
     KXA(fanguard_beat)                    /* the sensors module's fan control */
     KXA(vfs_write_all)                    /* its /etc/devios/sensors.conf */
     /* the powerplan module (per-CPU P-states, the screen, power.conf); vfs_write_all is above */
     KXA(smp_run) KXA(backlight_get) KXA(backlight_set)
-    KXA(vga_set_blitter) KXA(vga_blitter)                          /* gpu.compose_sdma */
     KXA(vfs_open) KXA(vfs_write) KXA(vfs_close) KXA(vfs_mkdir_p)
     KXA(update_progress)                  /* the updater's progress (updater.ko: mod_symbol) */
 
-    KXA(asn1_init)
-    KXA(asn1_next)
-    KXA(asn1_oid_is)
     KXA(blk_booted_from_disk)
     KXA(blk_trouble)
-    KXA(bootslot_check_armed)
-    KXA(bootslot_disarm)
-    KXA(bootslot_usable)
-    KXA(bootslot_write_core_id)
     KXA(clock_localtime)
-    KXA(clock_strftime)
     KXA(clock_time)
-    KXA(coreswap_request)
-    KXA(crypto_ecdsa_verify)
     KXA(debug_build_id)
     KXA(debug_build_number)
-    KXA(install_boot_compare)
-    KXA(install_boot_room)
-    KXA(install_update_boot)
-    KXA(install_update_bootcode)
     KXA(kqsort)
     KXA(kstrtoull)
     KXA(ktimer_start)
@@ -118,15 +109,14 @@ static const struct kexport kx_add[] = {
     KXA(netp_add_if)
 
     /* no module used them but updater.ko */
-
-    KXA(crypto_hmac_init) KXA(crypto_hmac_update) KXA(crypto_hmac_final) KXA(crypto_sha1_desc)
+    /* the ath10k module's keys, the DRBG and wifi status (the HMAC and SHA-1 left the core) */
     KXA(crypto_wipe) KXA(crypto_memneq) KXA(rng_bytes) KXA(net_format_ip)
     /* every update is a new build: the running build follows the release file (updater.ko: mod_symbol) */
     KXA(debug_build_reload)
     /* device interrupts (irq.h); e1000.ko and rtl81xx.ko look them up with mod_symbol */
-    KXA(irq_request) KXA(irq_free) KXA(irq_kind) KXA(irq_count)
+    KXA(irq_request) KXA(irq_free)
     /* power management's core side (powerd.c); the modules look them up with mod_symbol */
-    KXA(powerd_post) KXA(powerd_daemon_up) KXA(thermal_sample) KXA(thermal_throttled)
+    KXA(thermal_sample) KXA(thermal_throttled)
     /* the ath10k module's /dev/wifi (dv-wifi's device: a blocking read, one client process) */
     KXA(proc_block) KXA(proc_self)
 
@@ -135,10 +125,22 @@ static const struct kexport kx_add[] = {
     KXA(vfs_fstype_open_files) KXA(vfs_mount) KXA(vfs_umount) KXA(vfs_mounts)
     /* the xfs module (the boot image's: xfs_mod.c) -- block writes, the disk-wait locks, mkfs */
     KXA(blk_write) KXA(blk_flush) KXA(blk_find) KXA(blk_allow_write) KXA(blk_rescan) KXA(kmutex_lock)
-    KXA(kmutex_unlock) KXA(task_disk_locks) KXA(task_io_wait) KXA(rng_u32) KXA(strnlen) KXA(vfs_dev_busy)
+    KXA(kmutex_unlock) KXA(task_disk_locks) KXA(task_io_wait) KXA(rng_u32) KXA(strnlen)
     KXA(vfs_probe_describe)
     /* the usbcore module (usbcore.c): drivers for interfaces nobody took, its gone hook */
     KXA(mod_check_usb_intf) KXA(mod_on_gone)
+
+    KXA(ptext_add) KXA(ptext_printf) KXA(ptext_words)
+
+    KXA(upd_enter) KXA(upd_leave) KXA(upd_get_status) KXA(bootslot_shutdown) KXA(pkg_rollback) KXA(coreswap_desktop_up)
+    KXA(handover_active) KXA(trywd_off) KXA(trywd_watching)
+    /* the live patcher (livepatch.ko) */
+    KXA(livepatch_core) KXA(livepatch_provide) KXA(livepatch_code_add) KXA(livepatch_effective)
+    KXA(mod_patch_info) KXA(mod_patch_import) KXA(mod_sec_layout) KXA(mod_op_begin) KXA(mod_op_end) KXA(mod_addr_format)
+    KXA(ksym_find) KXA(task_stack_ranges) KXA(smp_ap_running) KXA(smp_send_nmi) KXA(debug_ist_cpu)
+    KXA(ap_stack_lo) KXA(ap_stack_hi) KXA(__stack_top) KXA(mod_core_id) KXA(pkg_state_core)
+
+    KXA(upd_module_trusted)
     { 0, 0 }
 };
 

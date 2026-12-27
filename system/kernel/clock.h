@@ -1,4 +1,4 @@
-/* clock.h -- round-3 contract: time.  A monotonic clock for everybody, the
+/* clock.h -- time.  A monotonic clock for everybody, the
  * wall clock (RTC, NTP), time zones and calendar formatting.
  *
  *           kern.c and desk_ms/desk_tsc_* users move here).
@@ -48,17 +48,14 @@ void     delay_us(uint32_t us);
 #define CLOCK_SRC_USER  3
 int64_t  clock_time(void);          /* UNIX seconds (UTC) now */
 uint64_t clock_time_ms(void);       /* UNIX milliseconds (UTC) now */
-int      clock_time_source(void);   /* CLOCK_SRC_* of the last set */
 /* Set the wall clock (date -s, Settings).  Also writes the RTC.  0 or -errno. */
 int      clock_set_time(int64_t unix_sec, int source);
-void     clock_set_rtc_local(int local);   /* 1: the RTC holds local time */
 
 /* SNTP (RFC 4330) from a task: query `server` (name or dotted quad; 0 =
  * the configured one, default "pool.ntp.org"), set the clock.  Returns 0
  * and the applied offset in *offset_ms, or -errno (-ETIMEDOUT, -ENOENT).
  * Logs "ntp: synced to <server> offset <n> ms". */
 int      clock_ntp_sync(const char *server, uint32_t timeout_ms, int64_t *offset_ms);
-int      clock_ntp_synced(void);    /* 1 after a successful sync this boot */
 /* SNTP runs in dv-netd (user/netd): it syncs after the first
  * address and hourly; clock_ntp_sync asks it (-EAGAIN without dv-netd). */
 
@@ -98,7 +95,7 @@ int64_t     clock_tz_next(const struct clock_tzrule *z, int64_t t, int *dst_now)
 int         clock_set_timezone(const char *tz);     /* ring 3 only (the table is not in the kernel) */
 const char *clock_timezone(void);                       /* the name as set */
 int         clock_timezone_list(const char **names, int max);
-/* clock-et: the zone nobody picked is America/New_York (EST/EDT).  Settings
+/* the zone nobody picked is America/New_York (EST/EDT).  Settings
  * picks with clock_choose_timezone, which also marks it chosen (clock.conf
  * tzset=1), so a picked UTC stays UTC. */
 int         clock_choose_timezone(const char *tz);

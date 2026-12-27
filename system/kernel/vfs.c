@@ -18,11 +18,16 @@
 #include "clock.h"
 #include "names.h"
 #include "drvmod.h"         /* file systems as modules (vfat) */
+#include "bootmods.h"       /* mod_holds */
+#include "trywd.h"          /* trywd_failed */
+#include "bootarea.h"       /* area_info: a drive shared with other systems */
+#include "modlive.h"        /* a live module's nodes outlast its versions */
 struct vfs_mnt;
 static void mnt_release(struct vfs_mnt *m);
 
 #define MNT_MAX 16
 static struct vfs_mnt mnts[MNT_MAX];
+static const char *log_path(const char *t, char *buf, size_t cap);      /* storage: what the log says of a mount point */
 static int mnt_ids = 1;
 static int root_kind;
 void devfs_init(void);
@@ -41,8 +46,9 @@ struct synth {
     struct synth *mnext;            /* the list of module nodes */
     int opens, unlinked;
     int busy;                       /* module calls running (any CPU) */
+    uint64_t away_ms, int_ms;       /* mod == SYN_AWAY: since when; a crash was told as -EINTR last */
 };
-static struct synth synth_root = { 0, 0, 0, "", S_IFDIR | 0755, 0, 0, 0, 0, 0, 0, 0, 0 };
+static struct synth synth_root = { 0, 0, 0, "", S_IFDIR | 0755, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 static struct synth *synth_mods;
 
 /* the ops of a node whose module went away */
@@ -61,12 +67,32 @@ static long syn_rw_call(struct syn_rw *a)
     return a->wr ? (long)a->ops->write(a->ctx, a->buf, a->n, a->off, a->flags)
                  : (long)a->ops->read(a->ctx, a->buf, a->n, a->off, a->flags);
 }
+/* a live module's node (modlive.h) between two instances of its module is AWAY: a call waits for
+ * the next one, up to 3 s (a crash: a second), then it fails until the module is loaded again.  fn may be the
+ * old instance's: its code stays in memory and the data is shared. */
+#define SYN_AWAY ((struct module *)(uintptr_t)1)
+static int syn_here(const struct synth *s) { return s->mod != SYN_AWAY && mod_live_state(s->mod) != 2; }
+static int syn_soon(const struct synth *s) { return s->mod != SYN_AWAY || clock_ms() - s->away_ms < 3000; }
+static __attribute__((noinline)) int syn_wait(const struct synth *s)
+{
+    for (int i = 0; i < 400 && !syn_here(s); i++) {
+        if (task_in_main() || !syn_soon(s)) return 0;
+        task_sleep_ms(10);
+    }
+    return syn_here(s);
+}
 static long syn_go(struct synth *s, const void *fn, long a, long b, long c, long d)
 {
+    if (!syn_here(s) && !syn_wait(s)) return -ENODEV;
     __atomic_add_fetch(&s->busy, 1, __ATOMIC_SEQ_CST);
     long r = mod_call(s->mod, fn, a, b, c, d);
     __atomic_sub_fetch(&s->busy, 1, __ATOMIC_SEQ_CST);
-    return r;
+    /* the live module crashed in this call: "interrupted", so the program asks its next instance again
+     * (dv-compositor does, and the windows stay).  Once a minute: a request that always crashes fails. */
+    uint64_t now = r == -EFAULT && !syn_here(s) ? clock_ms() : 0;
+    if (!now || (s->int_ms && now - s->int_ms < 60000)) return r;
+    s->int_ms = now;
+    return -EINTR;
 }
 static ssize_t syn_read(struct synth *s, void *ctx, void *buf, size_t n, uint64_t off, int flags)
 {
@@ -109,7 +135,9 @@ static int syn_ioctl(struct synth *s, void *ctx, uint32_t req, void *arg)
 static int syn_poll(struct synth *s, void *ctx)
 {
     if (!s->mod) return s->ops->poll(ctx);
-    return (int)syn_go(s, (const void *)(uintptr_t)s->ops->poll, (long)(uintptr_t)ctx, 0, 0, 0);
+    if (!syn_here(s) && syn_soon(s)) return 0;       /* nothing yet; a poll never waits here */
+    int r = (int)syn_go(s, (const void *)(uintptr_t)s->ops->poll, (long)(uintptr_t)ctx, 0, 0, 0);
+    return r < 0 ? sg_poll(0) : r;
 }
 static uint64_t syn_size(struct synth *s)
 {
@@ -128,8 +156,12 @@ static void synth_free(struct synth *s)
 /* a module went away (unload, reload, crash): its nodes leave the tree; open files get -ENODEV */
 static void synth_mod_gone(struct module *m, int handover)
 {
-    (void)handover;
     int n = 0;
+    if (mod_live_state(m) && (handover || mod_live_state(m) == 2)) {     /* its next instance takes them over */
+        for (struct synth *s = synth_mods; s; s = s->mnext)
+            if (s->mod == m) { s->mod = SYN_AWAY; s->away_ms = clock_ms(); }
+        return;
+    }
     for (struct synth *s = synth_mods; s; s = s->mnext) {
         if (s->mod != m) continue;
         s->ops = &synth_gone_ops;
@@ -385,6 +417,13 @@ static int writable(struct vfs_mnt *m)
     return (m->flags & VFS_MNT_RDONLY) ? -EROFS : 0;
 }
 
+/* a file system that keeps a deleted file until its last close (ext4: the hooks "opened" and "closed") hears of both */
+static void mnt_tell(struct vfs_mnt *m, uint64_t ino, const char *what)
+{
+    const void *h = m->owner && !m->dead ? mod_hook(m->owner, what) : 0;
+    if (h) mod_call(m->owner, h, (long)(uintptr_t)m, (long)ino, 0, 0);
+}
+
 vfs_file *vfs_open(const char *path, int flags, uint32_t mode, int *err)
 {
     struct vres *r = kmalloc(sizeof *r);
@@ -429,6 +468,7 @@ vfs_file *vfs_open(const char *path, int flags, uint32_t mode, int *err)
             goto bad;
         f->m->nopen++;
         ramfs_file_open(f->m, f->ino);          /* ramfs keeps an open node past unlink */
+        mnt_tell(f->m, f->ino, "opened");
     }
     if ((flags & O_DIRECTORY) && !f->isdir) { rc = -ENOTDIR; goto bad; }
     if (f->s) f->s->opens++;
@@ -448,6 +488,7 @@ int vfs_close(vfs_file *f)
     if (!f) return -EBADF;
     if (f->m) {
         ramfs_file_close(f->m, f->ino);         /* a node unlinked while open goes now */
+        mnt_tell(f->m, f->ino, "closed");
         f->m->nopen--;
         if (f->m->dead && f->m->nopen <= 0 && f->m->used) mnt_release(f->m);   /* its last file */
     } else if (f->s && f->s->ops) syn_close(f->s, FCTX(f));
@@ -738,16 +779,6 @@ ssize_t vfs_readlink(const char *path, char *buf, size_t cap)
     return n;
 }
 
-int vfs_realpath(const char *path, char *out, size_t cap)
-{
-    struct vres *r = kmalloc(sizeof *r);
-    if (!r) return -ENOMEM;
-    int rc = walk(path, 0, r);
-    if (!rc && strlcpy(out, r->path, cap) >= cap) rc = -ENAMETOOLONG;
-    kmfree(r);
-    return rc;
-}
-
 int vfs_read_all(const char *path, void **data, size_t *len, size_t max)
 {
     int rc;
@@ -846,8 +877,10 @@ static int synth_dir(const char *path)
 /* ------------------------------------------- file systems from modules (drvmod.h) */
 #define FSTYPE_MAX 8
 static struct { const struct vfs_fstype *t; struct module *owner; } fstypes[FSTYPE_MAX];
-static const char *const fs_modules[] = { "xfs", "vfat" };   /* tried when a removable disk shows up
+static const char *const fs_modules[] = { "xfs", "ext4", "vfat" };   /* tried when a removable disk shows up
                                                              * (XFS is a module too) */
+/* the two an installed DeviOS runs from (new installs are ext4) */
+static int fs_is_drive(const char *t) { return !strcmp(t, "xfs") || !strcmp(t, "ext4"); }
 
 static void fstype_mod_gone(struct module *m, int handover)
 {
@@ -858,7 +891,8 @@ static void fstype_mod_gone(struct module *m, int handover)
         if (mnts[i].used && mnts[i].owner == m) {
             mnts[i].owner = 0;
             mnts[i].dead = 1;
-            klog(KLOG_WARN, "vfs: %s (%s) lost its file system driver: its files give errors", mnts[i].target,
+            char lp[48];
+            klog(KLOG_WARN, "vfs: %s (%s) lost its file system driver: its files give errors", log_path(mnts[i].target, lp, sizeof lp),
                  mnts[i].fstype);
             if (!mnts[i].nopen) mnts[i].used = 0;
         }
@@ -916,7 +950,8 @@ static int fstype_load(const char *name)
  * devupd.c's check after disk trouble (the format is ring 3's: mkfs_xfs.h). */
 int xfs_check_disk(uint32_t *checked, char *why, size_t cap)
 {
-    struct module *m = mod_find("xfs");
+    struct vfs_mnt *r = root_mnt();                     /* the driver the root has, XFS or ext4 */
+    struct module *m = r && fs_is_drive(r->fstype) ? r->owner : mod_find("xfs");
     const void *h = m ? mod_hook(m, "check_disk") : 0;
     *checked = 0;
     if (!h) return 0;                                   /* no XFS driver: no XFS mounted to check */
@@ -936,6 +971,15 @@ int vfs_fstype_open_files(const char *name)
     for (int i = 0; i < MNT_MAX; i++)
         if (mnts[i].used && !strcmp(mnts[i].fstype, name)) n += mnts[i].nopen;
     return n;
+}
+
+/* a device's own name (the automount's /media/sdb1) and the installer's /mnt/install-* stay as they are */
+static const char *log_path(const char *t, char *buf, size_t cap)
+{
+    const char *rest = !strncmp(t, "/media/", 7) ? t + 7 : !strncmp(t, "/mnt/", 5) ? t + 5 : 0;
+    if (!rest || !*rest || blk_find(rest) || !strncmp(rest, "install-", 8)) return t;
+    ksnprintf(buf, cap, "%.*s(a volume)", (int)(rest - t), t);
+    return buf;
 }
 
 /* a mount slot is free again: its file system module is not held any more */
@@ -972,22 +1016,23 @@ int vfs_mount(const char *source, const char *target, const char *fstype, uint32
     if (!strcmp(fstype, "ramfs") || !strcmp(fstype, "tmpfs")) rc = ramfs_mount(m);
     else if (!strcmp(fstype, "devfs") || !strcmp(fstype, "proc") || !strcmp(fstype, "synth")) rc = synth_dir(t);
     else if (!dev) rc = -ENODEV;
-    else if (!strcmp(fstype, "media")) rc = mediafs_mount(m, dev);
     else {                                             /* a module's (vfat) */
         int k = fstype_load(fstype);
         if (k < 0) rc = -ENODEV;
         else {
             m->flags |= fstypes[k].t->flags;
-            rc = fstypes[k].t->mount(m, dev);
+            rc = (int)mod_call(fstypes[k].owner, (const void *)(uintptr_t)fstypes[k].t->mount,    /* a crash in it: */
+                               (long)(uintptr_t)m, (long)(uintptr_t)dev, 0, 0);                   /* not mounted, no panic */
             if (!rc && (m->owner = fstypes[k].owner)) mod_get(m->owner);
         }
     }
     if (rc) goto out;
     m->id = mnt_ids++;
     m->used = 1;
-    klog(KLOG_INFO, "vfs: mounted %s on %s type %s (%s)", m->source, m->target, m->fstype,
+    char lp[48];
+    klog(KLOG_INFO, "vfs: mounted %s on %s type %s (%s)", m->source, log_path(m->target, lp, sizeof lp), m->fstype,
          m->flags & VFS_MNT_RDONLY ? "ro" : "rw");
-    if (!strcmp(fstype, "xfs")) klog(KLOG_INFO, "xfs: mounted %s on %s", m->source, m->target);
+    if (fs_is_drive(fstype)) klog(KLOG_INFO, "%s: mounted %s on %s", m->fstype, m->source, log_path(m->target, lp, sizeof lp));
 out:
     kmfree(t);
     return rc;
@@ -1009,13 +1054,14 @@ int vfs_umount(const char *target)
             (mnts[i].target[l] == '/' || l == 1))
             return -EBUSY;
     if (m->ops && m->ops->unmount && (rc = m->ops->unmount(m))) return rc;
-    klog(KLOG_INFO, "vfs: unmounted %s", m->target);
+    char lp[48];
+    klog(KLOG_INFO, "vfs: unmounted %s", log_path(m->target, lp, sizeof lp));
     mnt_release(m);
     return 0;
 }
 
 /* the installer enters the drive it installed with no restart
- * (install.c): the xfs mount at newroot becomes "/".  /dev, /tmp, /media and
+ * (install.c): the xfs or ext4 mount at newroot becomes "/".  /dev, /tmp, /media and
  * the other mounts keep their paths, so they move with it; the old root (the
  * boot medium) is unmounted, or, with files still open on it, kept out of
  * sight at /media/.install-medium.  0 or -errno. */
@@ -1026,8 +1072,7 @@ int vfs_switch_root(const char *newroot)
     if (!t) return -ENOMEM;
     int rc = normalise(newroot, t);
     struct vfs_mnt *nm = rc ? 0 : mnt_at(t), *om = root_mnt();
-    if (!rc && (!nm || !nm->ops || nm == om ||
-                strcmp(nm->fstype, "xfs"))) rc = -EINVAL;
+    if (!rc && (!nm || !nm->ops || nm == om || !fs_is_drive(nm->fstype))) rc = -EINVAL;
     size_t l = rc ? 0 : strlen(t);
     for (int i = 0; !rc && i < MNT_MAX; i++)        /* nothing mounted inside the new root */
         if (mnts[i].used && &mnts[i] != nm && !strncmp(mnts[i].target, t, l) && mnts[i].target[l] == '/')
@@ -1129,12 +1174,15 @@ int vfs_freeze_all(int force)
         if (!m->used || !m->dev || (m->flags & VFS_MNT_RDONLY)) continue;
         int r = m->ops && m->ops->sync ? m->ops->sync(m) : 0;
         if (r) {
-            klog(KLOG_ERR, "vfs: %s: sync before read-only failed: %s", m->target, kstrerror(r));
+            char lp[48];
+            klog(KLOG_ERR, "vfs: %s: sync before read-only failed: %s", log_path(m->target, lp, sizeof lp), kstrerror(r));
             if (!rc) rc = r;
             if (!force) continue;
         }
         m->flags |= VFS_MNT_RDONLY | MNT_FROZEN;
-        klog(KLOG_INFO, "vfs: %s (%s on %s) is read-only for the shutdown", m->target, m->fstype, m->source);
+        mnt_tell(m, 1, "frozen");                       /* ext4 empties its journal: clean, as after an unmount */
+        char lq[48];
+        klog(KLOG_INFO, "vfs: %s (%s on %s) is read-only for the shutdown", log_path(m->target, lq, sizeof lq), m->fstype, m->source);
     }
     return rc;
 }
@@ -1144,7 +1192,9 @@ void vfs_thaw_all(void)
     for (int i = 0; i < MNT_MAX; i++)
         if (mnts[i].used && (mnts[i].flags & MNT_FROZEN)) {
             mnts[i].flags &= ~(VFS_MNT_RDONLY | MNT_FROZEN);
-            klog(KLOG_INFO, "vfs: %s is writable again", mnts[i].target);
+            mnt_tell(&mnts[i], 0, "frozen");
+            char lp[48];
+            klog(KLOG_INFO, "vfs: %s is writable again", log_path(mnts[i].target, lp, sizeof lp));
         }
 }
 
@@ -1175,7 +1225,12 @@ int vfs_synth_node_mod(const char *path, uint32_t mode, uint32_t rdev, const str
         while (*p && *p != '/') p++;
         size_t l = (size_t)(p - c);
         if (*p) { p++; s = synth_child(s, c, l); continue; }
-        if (synth_child(s, c, l)) { rc = -EEXIST; break; }
+        struct synth *was = synth_child(s, c, l);
+        if (was && owner && was->mod == SYN_AWAY) {          /* the next instance of its live module */
+            was->mode = mode; was->rdev = rdev; was->ops = ops; was->ctx = ctx; was->mod = owner;
+            break;
+        }
+        if (was) { rc = -EEXIST; break; }
         struct synth *x = kzalloc(sizeof *x);
         if (x) x->name = kstrndup(c, l);
         if (!x || !x->name) { kmfree(x); rc = -ENOMEM; break; }
@@ -1243,12 +1298,21 @@ void vfs_dev_mountpoint(blk_dev *d, char *buf, size_t cap)
         if (mnts[i].used && mnts[i].dev == d) { strlcpy(buf, mnts[i].target, cap); return; }
 }
 
+int vfs_root_on(const struct module *m)        /* also from a fault (module.c): no locks */
+{
+    const struct vfs_mnt *r = root_mnt();
+    blk_dev *d = r ? r->dev : 0;
+    if (d && d->parent) d = d->parent;
+    return r && (r->owner == m || (d && mod_holds(m, d->ops)));
+}
+
 void vfs_dev_gone(blk_dev *d)
 {
     for (int i = 0; i < MNT_MAX; i++)
         if (mnts[i].used && mnts[i].dev && (mnts[i].dev == d || mnts[i].dev->parent == d)) {
             mnts[i].dead = 1;
-            klog(KLOG_WARN, "vfs: %s went away; %s is gone", mnts[i].source, mnts[i].target);
+            char lp[48];
+            klog(KLOG_WARN, "vfs: %s went away; %s is gone", mnts[i].source, log_path(mnts[i].target, lp, sizeof lp));
             if (!mnts[i].nopen) mnt_release(&mnts[i]);
         }
 }
@@ -1305,6 +1369,27 @@ static void read_release(void)
     kmfree(d);
 }
 
+/* the installed system's root: partition 1 of the disk we booted from; on a drive shared with others (bootarea.h) the
+ * partition that devios.efi found, and none when two drives have it (a copy of the whole drive is in the computer) */
+static blk_dev *root_part(blk_dev *boot)
+{
+    const struct area_info *a = area_info();
+    blk_dev *r = 0;
+    for (int i = 0; i < blk_count(); i++) {
+        blk_dev *d = blk_get(i);
+        if (!a) {
+            if (boot && d->parent == boot && d->part_no == 1) r = d;
+        } else if (d->parent && (d->parent->flags & BLK_BOOT) && d->start_lba == a->root_lba) {
+            if (r) {
+                klog(KLOG_ERR, "vfs: %s and %s both hold this DeviOS: neither is used", r->name, d->name);
+                return 0;
+            }
+            r = d;
+        }
+    }
+    return r;
+}
+
 int vfs_init(void)
 {
     int rc = -ENODEV;
@@ -1314,22 +1399,24 @@ int vfs_init(void)
         if ((d->flags & BLK_BOOT) && !d->parent) { boot = d; break; }
     }
     if (blk_booted_from_disk()) {
-        /* the installed system: partition 1 of the disk we booted from */
-        blk_dev *root = 0;
-        for (int i = 0; i < blk_count(); i++) {
-            blk_dev *d = blk_get(i);
-            if (boot && d->parent == boot && d->part_no == 1) root = d;
-        }
+        blk_dev *root = root_part(boot);
         if (!root) klog(KLOG_ERR, "vfs: booted from disk, but no boot disk with our signature was found");
         else {
             char src[32];
             ksnprintf(src, sizeof src, "/dev/%s", root->name);
             int w = blk_allow_write(root, "root");
-            /* XFS is the shipping file system */
-            rc = vfs_mount(src, "/", "xfs", w ? VFS_MNT_RDONLY : 0);
+            /* what the partition holds; XFS when neither driver knows it (its message says why) */
+            char info[96];
+            const char *type = !vfs_fstype_probe("ext4", root, info, sizeof info) ? "ext4" : "xfs";
+            rc = vfs_mount(src, "/", type, w ? VFS_MNT_RDONLY : 0);
+            if (rc && !w && !strcmp(type, "ext4")) {    /* damaged: read-only it can still start Recovery (recovery.c), which has e2fsck */
+                klog(KLOG_ERR, "vfs: %s cannot be mounted for writing: %s", src, kstrerror(rc));
+                trywd_failed("its driver could not mount the root");
+                rc = vfs_mount(src, "/", type, VFS_MNT_RDONLY);
+            }
             if (!rc) {
-                root_kind = VFS_ROOT_XFS;
-                klog(KLOG_INFO, "vfs: root is xfs %s", src);
+                root_kind = VFS_ROOT_XFS;       /* 2: "the root is a drive", whichever of the two it holds */
+                klog(KLOG_INFO, "vfs: root is %s %s", type, src);
             } else klog(KLOG_ERR, "vfs: cannot mount %s as the root: %s", src, kstrerror(rc));
         }
     } else if (boot) {
@@ -1344,6 +1431,7 @@ int vfs_init(void)
     if (rc) {
         /* nothing to mount: an empty RAM root, so the desktop still comes up */
         klog(KLOG_ERR, "vfs: no root file system (%s); using an empty RAM root", kstrerror(rc));
+        trywd_failed("it found no root file system");      /* a new core's first start: back to the old one */
         if (vfs_mount("none", "/", "ramfs", 0)) return -ENODEV;
         root_kind = VFS_ROOT_MEDIA;
     }

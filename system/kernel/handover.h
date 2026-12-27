@@ -11,7 +11,7 @@
  * Layer 3 (programs keep running) is not built yet: every swap is layer 4.
  *
  * THE CORE INFO BLOCK (DVCI): kernel.bin's header dword at +12 is the offset
- * of `dvci_block` (coreswap.c) in the image.  The old core reads it in the
+ * of `dvci_block` (handover.c) in the image.  The old core reads it in the
  * staged image before it stops anything: no DVCI, or no DVCI_F_SWAP4, means
  * "this core cannot take a swap" and the restart is a BIOS restart.
  *
@@ -85,7 +85,6 @@ struct ho_clock {                         /* CLOCK 1 */
     int32_t  reserved;
 };
 
-/* ---- the old core (coreswap.c) ---- */
 /* Swap to the core image at path (0 = /boot/kernel.bin).  Returns only when
  * the swap was refused or aborted (why says why; the caller can then restart
  * through the BIOS); on success the new core is running. */
@@ -96,9 +95,10 @@ int coreswap_restart(const char *path, const char *to, char *why, size_t cap);
 int coreswap_request(const char *path, const char *to);
 /* The DVCI of an image in memory: 0 and *out, or -ENOENT. */
 int coreswap_dvci(const void *image, size_t len, struct dvci *out);
-void coreswap_init(void);                 /* the `coreswap` command; the new core's boot line */
 
-/* ---- the new core ---- */
+/* ---- the new core (handover.c) ---- */
+extern const struct dvci dvci_block;      /* this core's */
+const struct ho_header *handover_record(const char **bad);   /* the swap that brought this core, or 0; *bad: why a record was refused, "" */
 int  handover_active(void);               /* 1: this core came from a core swap with a good record */
 /* the record's range, for mem.c to keep out of the arenas (0 when none) */
 int  handover_reserved(uint64_t *base, uint64_t *len);

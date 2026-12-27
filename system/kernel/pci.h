@@ -1,5 +1,5 @@
-/* pci.h -- round-3 contract: PCI enumeration, configuration space and BAR
- * mapping for every round-3 driver.
+/* pci.h -- PCI enumeration, configuration space and BAR
+ * mapping for every driver.
  *
  *
  * Config space through ports 0xCF8/0xCFC for offsets < 256, and through
@@ -12,8 +12,8 @@
  * uncached (PCD|PWT) and maps BARs above 4 GiB.  Always use it (and
  * volatile accesses) for device registers.
  *
- * Interrupts: none this round (polling; see task.h).  irq_line is what the
- * BIOS programmed for the 8259 (task.h's irq_unmask can wake the idle hlt).
+ * Interrupts: irq.h (irq_request).  irq_line is what the BIOS programmed for
+ * the 8259.
  *
  * STUB before integration: a ~60-line brute-force scan of buses 0-255
  * through 0xCF8 is fine; pci_map_bar returns the BAR address (below 4 GiB). */
@@ -65,11 +65,8 @@ void pci_enable(const struct pci_dev *d, uint32_t what);
 volatile void *pci_map_bar(const struct pci_dev *d, int bar);
 /* Config offset of a capability, or 0. */
 int  pci_find_cap(const struct pci_dev *d, uint8_t cap_id);
-/* "00:03.0 8086:100e Ethernet controller" -- class names for lspci. */
-int  pci_describe(const struct pci_dev *d, char *buf, size_t cap);
 
 /* Config offset of a PCIe extended capability (ECAM only), or 0. */
-int  pci_find_ext_cap(const struct pci_dev *d, uint16_t cap_id);
 /* Physical address of the ECAM window in use (bus 0's start), or 0 when the
  * extended config space is not reachable. */
 uint64_t pci_ecam_base(void);

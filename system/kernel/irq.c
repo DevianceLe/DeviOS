@@ -12,7 +12,7 @@
 #include "clock.h"
 #include "task.h"
 #include "module.h"
-#include "proc.h"
+#include "ptext.h"
 
 #define IRQ_MSI_BASE   0x50
 #define IRQ_NMSI       16
@@ -77,7 +77,7 @@ static void pic_mask(int line, int on)
 
 static int irq_poll(void *arg);
 static void irq_gone(struct module *m, int handover);
-static const struct proc_prog irqstat_prog;
+static struct ptext_file irqs_file;
 
 /* the first irq_request: can we take interrupts at all? */
 static int setup(void)
@@ -107,7 +107,7 @@ static int setup(void)
         set_gate(IRQ_MSI_BASE + i, irq_stub_addrs[i] - ALIAS_DELTA);
     if (kloop_add("irq", irq_poll, 0)) return 0;
     mod_on_gone(irq_gone);
-    proc_register(&irqstat_prog);
+    ptext_add(&irqs_file, 0);
     ready = 1;
     klog(KLOG_INFO, "irq: device interrupts ready (MSI %s, CPU 0 APIC id %u; 8259 lines 5 9 10 11)",
          msi_ok ? "on" : "off", bsp_apic);
@@ -309,9 +309,6 @@ void irq_free(int h)
     src_free(h, "freed");
 }
 
-int irq_kind(int h) { return h >= 0 && h < IRQ_NSRC && src[h].used ? src[h].kind : 0; }
-uint32_t irq_count(int h) { return h >= 0 && h < IRQ_NSRC ? src[h].count : 0; }
-
 static void irq_gone(struct module *m, int handover)
 {
     (void)handover;
@@ -367,21 +364,18 @@ static int irq_poll(void *arg)
     return 0;
 }
 
-/* irqstat: the sources and their counts */
-static int irqstat_main(int argc, char **argv)
+/* /proc/irqs, for the irqstat command (user/sys/irqstat.c): "name device kind vector interrupts claimed", then
+ * "stuck <mask>" when lines were masked for good */
+static void irqs_text(struct ptext *t)
 {
-    (void)argc; (void)argv;
-    p_printf("%-10s %-8s %-6s %-6s %10s %10s\n", "NAME", "DEVICE", "KIND", "VECTOR", "IRQS", "CLAIMED");
     for (int i = 0; i < IRQ_NSRC; i++) {
         struct irq_src *s = &src[i];
-        if (!s->used) continue;
         char dn[16];
+        if (!s->used) continue;
         devname(s->d, dn, sizeof dn);
-        p_printf("%-10s %-8s %-6s 0x%02x   %10u %10u\n", s->name, dn,
-                 s->kind == IRQ_KIND_MSI ? "MSI" : s->kind == IRQ_KIND_MSIX ? "MSI-X" : "INTx",
-                 s->kind == IRQ_KIND_INTX ? 0x20 + s->n : IRQ_MSI_BASE + s->n, s->count, s->claimed);
+        ptext_printf(t, "%s %s %d %d %u %u\n", s->name, dn, s->kind,
+                     s->n + (s->kind == IRQ_KIND_INTX ? 0x20 : IRQ_MSI_BASE), s->count, s->claimed);
     }
-    if (pic_dead) p_printf("lines masked as stuck: %#x\n", pic_dead);
-    return 0;
+    if (pic_dead) ptext_printf(t, "stuck %u\n", pic_dead);
 }
-static const struct proc_prog irqstat_prog = { "irqstat", irqstat_main, "list device interrupts and their counts", 0 };
+static struct ptext_file irqs_file = { "/proc/irqs", irqs_text, 0, 0 };

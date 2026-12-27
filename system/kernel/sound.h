@@ -1,4 +1,4 @@
-/* sound.h -- round-3 contract: audio output, the volume and mute, the event
+/* sound.h -- audio output, the volume and mute, the event
  * sounds (the boot chime, the UI sounds).
  *
  * Provider: the kernel's sound.c (the raw PCM device /dev/snd/dvhw over the
@@ -30,8 +30,7 @@
 #define SOUND_RATE      48000
 #define SOUND_CHANNELS  2
 
-/* /dev/snd/dvhw and /dev/uchr; called from kern_main after vfs_init */
-int  sound_init(void);
+/* these are the core's hooks (devhook.c) for the module sound */
 int  sound_ready(void);
 
 /* UI sounds: dv-sound plays /usr/share/sounds/devios/<name>.wav */
@@ -47,11 +46,8 @@ int  sound_ready(void);
 /* Queues the event for dv-sound (held up to 6 s until it is there); it plays
  * nothing when muted or event sounds are off. */
 void sound_play_event(int ev);
-void sound_set_events(int on);
-int  sound_events(void);
 /* The startup chime the intro plays: on unless "startup=0" in sound.conf
  * (`mixer startup off`) or sound.startup=0 on the command line. */
-void sound_set_startup(int on);
 int  sound_startup(void);
 /* The shutdown sound, started without waiting long (the shutdown screen paces
  * its fade to it): how many ms from now until it has played, or 0 when
@@ -67,12 +63,5 @@ void sound_set_mute(int on);
 #define SOUND_OUT_SPEAKER    1
 #define SOUND_OUT_HEADPHONE  2
 #define SOUND_OUT_LINE       3
-int  sound_output(void);
-/* One line for Settings / `mixer`: "HDA 1022:15e3 codec 10ec:0255,
- * 48000 Hz, speaker, volume 70%". */
-void sound_status(char *buf, int cap);
-
-/* the desktop is up (kdisp.c): start dv-sound */
-void devsnd_boot(void);
 
 #endif /* SOUND_H */

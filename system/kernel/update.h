@@ -1,4 +1,5 @@
 /* update.h -- DeviOS updates itself from the PC's update
+ * feed (docs/update-contract.md).
  *
  *           command and automatic mode; kernel/update_app.c: the Software
  *           Update app and its tray icon).
@@ -31,7 +32,7 @@ struct upd_status {
     int  state;                 /* UPD_* */
     int  installed;             /* 1 on an installed system (XFS root on the boot disk) */
     char build[32];             /* the installed build */
-    char built[24];             /* its build date ("2026-12-10 10:49:31"), "" if unknown */
+    char built[24];
     char latest[32];            /* the feed's newest build, "" before a check */
     char latest_built[24];
     char skip[32];              /* a build rolled back from (automatic mode leaves it) */
@@ -46,7 +47,7 @@ struct upd_status {
     int  auto_on;               /* automatic mode */
     int64_t checked;            /* UNIX time of the last check, 0 = never */
     int  nnotes;
-    char notes[2048];           /* the latest build's notes, '\n' between them */
+    char notes[2048];           /* the latest build's notes, '\n' between them; */
 
     int  pkg_mode;              /* the last check found a package feed */
     uint64_t release;           /* its release number (r<N>) */

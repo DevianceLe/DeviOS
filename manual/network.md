@@ -27,7 +27,7 @@ flowchart LR
 
 ## Driver
 
-[e1000.c](../system/kernel/e1000.c) drives Intel's 8254x gigabit cards. The emulator has one of them.
+[e1000.c](../system/kernel/addons/net/e1000.c) drives Intel's 8254x gigabit cards. The emulator has one of them.
 
 | | |
 |---|---|
@@ -36,11 +36,11 @@ flowchart LR
 | Interrupts | Line 11 here |
 
 `modreload e1000` replaces the running driver, and connections stay open. Interfaces and their state are handled in
-[net_if.c](../system/kernel/net_if.c).
+[net_if.c](../system/kernel/addons/net/net_if.c).
 
 ## IP, TCP and UDP
 
-[net_ip.c](../system/kernel/net_ip.c) and [net_sock.c](../system/kernel/net_sock.c):
+[net_ip.c](../system/kernel/addons/net/net_ip.c) and [net_sock.c](../system/kernel/addons/net/net_sock.c):
 
 | Part | Details |
 |---|---|
@@ -72,19 +72,16 @@ It also keeps the time zone and the other clock settings, in `/etc/devios/clock.
 
 ## Internet Time
 
-Setting the clock from the network is a program of its own, `dv-ntp` ([dv_ntp.c](../system/user/net/dv_ntp.c)). Nothing else in the system
-asks a time server.
+`dv-netd` sets the clock from a time server once the network is up, and then every hour, when `clock.conf` says `ntpsync=1`.
+In the page it starts as `ntpsync=0`: nothing in the system asks a time server until you want it.
 
-It is on the disk but not installed: the files are in `/usr/share/optional/net-time/usr/bin/`. `internet-time install`
-copies `dv-ntp` and `ntpdate` to `/usr/bin`, and `internet-time remove` deletes them there.
-
-`dv-netd` looks for `/usr/bin/dv-ntp`. If it is there, `dv-netd` runs it once the network is up, and then every hour. It notices a new
-installation within about 5 seconds. After a failure it tries again after a minute, and after 5 failures in a row only every hour. The server is the
-`ntp=` line in `clock.conf`, or `pool.ntp.org`.
+`internet-time install` switches it on, `internet-time remove` off again ([the script](../system/user/net/internet-time)). `dv-netd`
+reads `clock.conf` again within a second. After a failure it tries again after a minute, up to 5 times. The server is the `ntp=` line in
+`clock.conf`, or `pool.ntp.org`. `ntpdate` asks once, whatever the setting.
 
 ## HTTPS
 
-Encryption is part of Browser, not of the kernel. The sources are [tls.c](../system/kernel/tls.c), [x509.c](../system/kernel/x509.c) and
+Encryption is part of Browser, not of the kernel. The sources are [tls.c](../system/lib/net/tls.c), [x509.c](../system/lib/net/x509.c) and
 `crypto_*.c`.
 
 | Part | Supported |

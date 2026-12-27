@@ -1,7 +1,10 @@
 /* crypto_hash.c -- the hash descriptors, HMAC (RFC 2104), HKDF (RFC 5869),
- * constant-time compare and wipe. */
+ * constant-time compare and wipe.
+ * CRYPTO_CORE (the core's build: mk/kernel.mk) keeps only the
+ * last two; CRYPTO_HMAC_ONLY is net.ko's own copy of the HMAC (net_mod.c). */
 #include "crypto.h"
 
+#if !defined(CRYPTO_CORE) && !defined(CRYPTO_HMAC_ONLY)
 static void h256_init(union crypto_hash_ctx *c) { sha256_init(&c->s256); }
 static void h256_update(union crypto_hash_ctx *c, const void *d, size_t n) { sha256_update(&c->s256, d, n); }
 static void h256_final(union crypto_hash_ctx *c, uint8_t *o) { sha256_final(&c->s256, o); }
@@ -14,7 +17,9 @@ static void h512_final(union crypto_hash_ctx *c, uint8_t *o) { crypto_sha512_fin
 const struct crypto_hash crypto_sha256_desc = { "sha256", 32, 64, h256_init, h256_update, h256_final };
 const struct crypto_hash crypto_sha384_desc = { "sha384", 48, 128, h384_init, h512_update, h384_final };
 const struct crypto_hash crypto_sha512_desc = { "sha512", 64, 128, h512_init, h512_update, h512_final };
+#endif
 
+#ifndef CRYPTO_CORE
 void crypto_hash(const struct crypto_hash *h, const void *data, size_t n, uint8_t *out)
 {
     union crypto_hash_ctx c;
@@ -57,7 +62,9 @@ void crypto_hmac_final(struct crypto_hmac *m, uint8_t *out)
     m->h->final(&m->outer, out);
     crypto_wipe(ih, sizeof ih);
 }
+#endif
 
+#if !defined(CRYPTO_CORE) && !defined(CRYPTO_HMAC_ONLY)
 void crypto_hmac(const struct crypto_hash *h, const void *key, size_t klen,
                  const void *data, size_t n, uint8_t *out)
 {
@@ -125,6 +132,9 @@ int crypto_hkdf_label(const struct crypto_hash *h, const uint8_t *secret, const 
     return crypto_hkdf_expand(h, secret, info, k, out, olen);
 }
 
+#endif
+
+#ifndef CRYPTO_HMAC_ONLY
 int crypto_memneq(const void *a, const void *b, size_t n)
 {
     const volatile uint8_t *x = (const volatile uint8_t *)a, *y = (const volatile uint8_t *)b;
@@ -140,3 +150,4 @@ void crypto_wipe(void *p, size_t n)
     while (n--)
         *q++ = 0;
 }
+#endif

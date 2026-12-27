@@ -1,4 +1,4 @@
-/* image.h -- round-3 contract: decoded images and the decoders, plus zlib /
+/* image.h -- decoded images and the decoders, plus zlib /
  * gzip inflate.
  *
  *           names it picks).

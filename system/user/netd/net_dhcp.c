@@ -10,7 +10,8 @@
  * use. Unicast first: the DISCOVER/REQUEST ask for a unicast answer (BROADCAST flag clear), since the home
  * network's mesh extender drops broadcast DHCP replies. After two DISCOVERs with no offer every other try
  * asks for a broadcast answer, for servers that cannot unicast to a client with no address; a REQUEST keeps
- * the flag of the DISCOVER that got its offer. */
+ * the flag of the DISCOVER that got its offer. Option 12 is the computer's name (/etc/hostname, Settings). A
+ * new name is told at once: the lease is renewed early, the address stays. */
 #include <stdint.h>
 #include "klib.h"
 #include "debug.h"
@@ -24,11 +25,28 @@ static uint8_t st[NET_IF_MAX], bflag[NET_IF_MAX];
 
 static void fmt(uint32_t ip, char *b) { net_format_ip(ip, b, 16); }
 
+static char host[64] = "devios";
+
+/* the name for option 12: letters, digits and -, up to the first dot */
+void netp_dhcp_name(const char *t)
+{
+    char b[64];
+    size_t k = 0;
+    for (; t && *t && *t != '.' && *t != '\n' && k < sizeof b - 1; t++) if (k_isalnum((uint8_t)*t) || (*t == '-' && k)) b[k++] = *t;
+    while (k && b[k - 1] == '-') k--;
+    b[k] = 0;
+    if (!k) strlcpy(b, "devios", sizeof b);
+    if (!strcmp(b, host)) return;
+    strlcpy(host, b, sizeof host);
+    for (int i = 0; i < netp_nifs; i++)
+        if (st[i] == S_BOUND && netp_ifs[i].i.link_up) netp_ifs[i].dhcp_t1 = 0;
+}
+
 static void send_msg(struct netp_if *n, int type, int bcast)
 {
     static uint8_t f[NETP_FRAME];
     uint8_t *p = f + NETP_UDPH;
-    memset(p, 0, 300);
+    memset(p, 0, 400);
     p[0] = 1; p[1] = 1; p[2] = 6;
     put_be32(p + 4, n->dhcp_xid);
     int renewing = st[n - netp_ifs] >= S_BOUND;
@@ -42,8 +60,10 @@ static void send_msg(struct netp_if *n, int type, int bcast)
         *o++ = 50; *o++ = 4; put_be32(o, n->dhcp_offer); o += 4;
         if (st[n - netp_ifs] != S_REBOOT) { *o++ = 54; *o++ = 4; put_be32(o, n->dhcp_server); o += 4; }
     }
-    static const uint8_t prl[] = { 55, 7, 1, 3, 6, 15, 51, 58, 59, 12, 8, 'd', 'e', 'v', 'i', 'a', 'n', 'c', 'e' };
+    static const uint8_t prl[] = { 55, 7, 1, 3, 6, 15, 51, 58, 59 };
     memcpy(o, prl, sizeof prl); o += sizeof prl;
+    size_t hl = strlen(host);
+    *o++ = 12; *o++ = (uint8_t)hl; memcpy(o, host, hl); o += hl;
     *o++ = 255;
     int len = (int)(o - p);
     if (len < 300) len = 300;
@@ -93,7 +113,7 @@ void netp_dhcp_adopt(struct netp_if *n)
     st[k] = S_BOUND;
     n->i.dhcp_state = NET_DHCP_BOUND;
     n->dhcp_end = now + left * 1000;
-    n->dhcp_t1 = now + left * 500;
+    n->dhcp_t1 = now + 3000;                                /* soon: the router may know another name from the one before */
     n->dhcp_t2 = now + left * 875;
     n->dhcp_bound_at = now;
 }
@@ -106,6 +126,16 @@ int net_if_dhcp(int idx)
     st[idx] = S_INIT;
     netp_dhcp_start(n);
     return 0;
+}
+
+/* a fixed address (network.conf): no DHCP on n until netp_dhcp_start again */
+void netp_dhcp_stop(struct netp_if *n)
+{
+    st[n - netp_ifs] = S_INIT;
+    n->i.dhcp_state = NET_DHCP_OFF;
+    n->dhcp_server = 0;
+    n->dhcp_end = 0;
+    n->i.lease_s = 0;
 }
 
 void netp_dhcp_tick(struct netp_if *n, uint64_t now)

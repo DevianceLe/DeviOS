@@ -67,6 +67,11 @@ enum {
     DVU_LAUNCH,           /* id, arg: session_launch */
     DVU_SYMLINK,          /* target, path -> rc: vfs_symlink (the Linux calls have no symlink) */
     DVU_LP_STATE,         /* -> base, effective, patches (JSON): the live patches, for pkg.c's state.json */
+
+    DVU_OWN_ALLOW,        /* struct own_allow -> rc, why: one file more on the kernel's second list; only from the keeper as DeviOS shipped it */
+    DVU_OWN_DROP,         /* int32 set (0: every one), path ("": every one) -> rc: entries go; any root program */
+    DVU_OWN_LIST,         /* -> the entries; rc how many */
+    DVU_OWN_CONFIRM,      /* -> rc, why: the running core "own-N" is kept; the same asker as ALLOW */
     DVU_MAX_OP
 };
 
@@ -85,9 +90,10 @@ struct dvupd_info {
     char     build_id[32];       /* the running core's (debug_build_id) */
 };
 
-/* the kernel's side, for the rest of the kernel */
-void devupd_init(void);              /* kern.c: the device, the daemon's start, the tray */
+/* the kernel's side: devupd.c in the add-on update.ko (updmod.h has what the rest of the kernel calls) */
 int  devupd_daemon_up(void);         /* 1 once the daemon checked in this boot (bootslot.c) */
 void devupd_request(const char *line);   /* queue a request for the daemon */
+void upd_core_try_failed(const char *build);     /* bootslot.c: "try-failed BUILD" for the daemon */
+void upd_core_confirmed(const char *build);      /* bootslot.c: "confirmed BUILD" */
 
 #endif /* DEVUPD_H */

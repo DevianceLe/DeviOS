@@ -11,10 +11,13 @@
  *   - Alt+Tab, Alt+F4, Super+Up / Super+Down;
  *   - the popup menus (the kernel apps' too: SHE_KMENU) and the toasts.
  * Markers are wm.c's ("wm: titlebar", "wm: moved", "wm: closebox", "wm: alttab",
- * "wm: alt+f4" ...), so the drive scripts read the same on both shells. */
+ * "wm: alt+f4" ...), so the drive scripts read the same on both shells.
+ * Scaling: the window records are logical here (dv_shell.c); a title bar is drawn TITLE_LH logical pixels high into the
+ * real rows the compositor gave it (SHE_DECO's rows less the 48 icon rows), and the window ops go out in screen pixels. */
 #include "sh.h"
 
 #define NFR 32
+#define TITLE_LH 40            /* the title bar, logical (UI_TITLE_H at 100 %) */
 
 struct frame {
     uint32_t win;
@@ -25,6 +28,7 @@ struct frame {
     /* what was drawn last */
     int d_ok, d_w, d_active, d_hover, d_press, d_max, d_mb, d_flags, d_icon;
     uint32_t d_rev;
+    const struct sh_app *d_app;
     char d_title[64];
 };
 static struct frame frs[NFR];
@@ -37,7 +41,7 @@ struct sh_win *wm_shwin(uint32_t id)
     return 0;
 }
 
-static const char *log_title(const struct sh_win *w)
+const char *sh_log_title(const struct sh_win *w)
 {
     static char b[4][72];
     static int k;
@@ -57,10 +61,17 @@ static const char *log_title(const struct sh_win *w)
 static void wop(uint32_t win, int op, int x, int y, int w, int h)
 {
     uint8_t b[24];
+    if (op == SH_WOP_MOVE || op == SH_WOP_GEOM || op == SH_WOP_UNMAX_AT) {   /* scaling: screen pixels */
+        x = gfx_px(x); y = gfx_px(y);
+        w = op == SH_WOP_GEOM ? gfx_px(w) : op == SH_WOP_UNMAX_AT ? gfx_px(w) : w;
+        h = op == SH_WOP_GEOM ? gfx_px(h) : h;
+    }
     uint32_t v[6] = { win, (uint32_t)op, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h };
     for (int i = 0; i < 6; i++) { b[i * 4] = (uint8_t)v[i]; b[i * 4 + 1] = (uint8_t)(v[i] >> 8); b[i * 4 + 2] = (uint8_t)(v[i] >> 16); b[i * 4 + 3] = (uint8_t)(v[i] >> 24); }
     sh_request(SHQ_WOP, b, sizeof b);
 }
+
+void sh_win_move(uint32_t win, int x, int y) { wop(win, 6, x, y, 0, 0); }
 
 static int title_buttons(const struct sh_win *w)
 {
@@ -69,33 +80,46 @@ static int title_buttons(const struct sh_win *w)
     return (w->flags & UI_WIN_RESIZABLE) ? 3 : ((w->flags & UI_WIN_NO_TASKBAR) ? 1 : 2);
 }
 
+/* the Simple desktop (sh_home.c): bigger title buttons, Close with its word (SB_* logical) */
+#define SB_CLOSE_W 108
+#define SB_H       32
+#define SB_W       36
+static int simple_frames(const struct sh_win *w) { return sh_simple_on && w->cw >= 300; }
+
 static void button_centre(const struct sh_win *w, int b, int *cx, int *cy)
 {
+    *cy = TITLE_LH / 2;
+    if (simple_frames(w)) {
+        *cx = b == 1 ? w->cw - 8 - SB_CLOSE_W / 2 : w->cw - 8 - SB_CLOSE_W - 10 - SB_W / 2 - (b - 2) * (SB_W + 10);
+        return;
+    }
     *cx = w->cw - 26 - (b - 1) * 30;
-    *cy = UI_TITLE_H / 2;
+}
+
+static int button_half_w(const struct sh_win *w, int b)
+{
+    return simple_frames(w) ? (b == 1 ? SB_CLOSE_W / 2 : SB_W / 2) : 13;
 }
 
 static int button_at(const struct sh_win *w, int x, int y)
 {
     int n = title_buttons(w);
     for (int b = 1; b <= 3 && b <= n; b++) {
-        int bb = (n == 2 && b == 2) ? 3 : b, cx, cy;
+        int bb = (n == 2 && b == 2) ? 3 : b, cx, cy, hw = button_half_w(w, b), hh = simple_frames(w) ? SB_H / 2 + 2 : 13;
         button_centre(w, b, &cx, &cy);
-        if (x >= cx - 13 && x < cx + 13 && y >= cy - 13 && y < cy + 13) return bb;
+        if (x >= cx - hw && x < cx + hw && y >= cy - hh && y < cy + hh) return bb;
     }
     return 0;
 }
 
 static ui_color title_c0(int active)
 {
-    if (!active) return ui_cur_theme.dark ? UI_HEX(0x142B29) : UI_HEX(0xDEF2F1);
-    return ui_cur_theme.dark ? UI_HEX(0x084643) : UI_HEX(0x378D89);
+    return ui_tint(active ? UI_T_TITLE_ACT0 : UI_T_TITLE_IN0);       /* appearance: from the accent */
 }
 
 static ui_color title_c1(int active)
 {
-    if (!active) return ui_cur_theme.dark ? UI_HEX(0x193433) : UI_HEX(0xE9F7F6);
-    return ui_cur_theme.accent;
+    return ui_tint(active ? UI_T_TITLE_ACT1 : UI_T_TITLE_IN1);
 }
 
 /* ------------------------------------------------------------------ title bars */
@@ -116,32 +140,45 @@ static int frame_icon(const struct frame *f, int size, struct image *im)
 {
     if (!f || !f->px) return 0;
     memset(im, 0, sizeof *im);
-    im->px = f->px + (size_t)UI_TITLE_H * (size_t)f->stride + (size == 48 ? 16 : 0);
+    im->px = f->px + (size_t)(f->rows - 48) * (size_t)f->stride + (size == 48 ? 16 : 0);   /* under the title bar's rows */
     im->w = im->h = size;
     im->stride = f->stride;
     im->has_alpha = 1;
     return 1;
 }
 
+/* the picture of a window's program: the app's own, else what the compositor drew for the title bar, else the icon's number */
+void sh_win_icon(ui_gc *g, const struct sh_win *w, int size, int x, int y)
+{
+    const struct sh_app *a = sh_win_app(w);
+    struct image im;
+    if (a) sh_app_icon(g, a, size, x, y);
+    else if (w->icon > 0 && frame_icon(frame_of(w->id), size > 16 ? 48 : 16, &im)) ui_image_scaled(g, x, y, size, size, &im);
+    else ui_icon(g, w->icon > 0 && w->icon < UI_ICON_DYN ? w->icon : UI_ICON_PROGRAM, size, x, y);
+}
+
 static void frame_paint(struct frame *f, const struct sh_win *w)
 {
-    int active = (w->state & SH_WIN_FOCUSED) != 0, W = w->cw;
-    if (W > f->stride) W = f->stride;
+    int active = (w->state & SH_WIN_FOCUSED) != 0, pw = w->pcw, th = f->rows - 48;
+    if (pw > f->stride) pw = f->stride;
+    if (th < 1) th = 1;
+    int W = sh_lceil(pw);                       /* scaling: logical, covering the real width */
     ui_gc gg, *g = &gg;
-    gfx_gc_init(g, f->px, f->stride, W, UI_TITLE_H, 0);
-    gfx_hgradient(g, 0, 0, W, UI_TITLE_H, title_c0(active), title_c1(active));
-    if (active) ui_fill(g, 0, 0, W, UI_TITLE_H / 2, UI_ARGB(18, 255, 255, 255));
+    gfx_gc_init(g, f->px, f->stride, pw, th, 0);
+    gfx_hgradient(g, 0, 0, W, TITLE_LH, title_c0(active), title_c1(active));
+    if (active) ui_fill(g, 0, 0, W, TITLE_LH / 2, UI_ARGB(18, 255, 255, 255));
     ui_fill(g, 0, 0, W, 1, UI_ARGB(active ? 60 : 30, 255, 255, 255));
-    ui_color tc = active ? UI_HEX(0xFFFFFF) : ui_color_of(UI_C_TEXT_DIM);
+    ui_color tc = active ? ui_tint(UI_T_TITLE_TEXT) : ui_color_of(UI_C_TEXT_DIM);
     int x = 14;
+    f->d_app = sh_win_app(w);
     if (w->icon > 0) {
-        struct image im;
-        if (frame_icon(f, 16, &im)) ui_image_scaled(g, x, (UI_TITLE_H - 16) / 2, 16, 16, &im);
+        sh_win_icon(g, w, 16, x, (TITLE_LH - 16) / 2);
         x += 24;
     }
     const struct font *fn = ui_font(UI_FONT_BOLD);
     int nb = title_buttons(w);
-    struct ui_rect tb = { x, (UI_TITLE_H - fn->line_h) / 2, W - x - 16 - nb * 30, fn->line_h };
+    int simple = simple_frames(w), bw = simple ? (nb ? SB_CLOSE_W + (nb - 1) * (SB_W + 10) + 12 : 0) : nb * 30;
+    struct ui_rect tb = { x, (TITLE_LH - fn->line_h) / 2, W - x - 16 - bw, fn->line_h };
     ui_text_box(g, fn, tb, w->title, tc, UI_TEXT_ELLIPSIS);
     for (int b = 1; b <= nb; b++) {
         int kind = (nb == 2 && b == 2) ? 3 : b, cx, cy;
@@ -150,10 +187,30 @@ static void frame_paint(struct frame *f, const struct sh_win *w)
         ui_color bg;
         if (hot) bg = kind == 1 ? UI_HEX(0xF0506E) : kind == 2 ? UI_HEX(0x34C3A0) : UI_HEX(0xF2B544);
         else bg = active ? UI_ARGB(70, 255, 255, 255) : (ui_cur_theme.dark ? UI_ARGB(40, 255, 255, 255) : UI_ARGB(40, 60, 30, 90));
+        if (simple && kind == 1 && !hot) bg = UI_HEX(0xC8364F);         /* Close stands out: red, with its word */
         if (pressed) bg = gfx_lerp(bg, UI_HEX(0x000000), 50) | 0xFF000000u;
-        gfx_circle(g, cx * 2, cy * 2, 18, bg);
+        if (simple) {
+            int hw = button_half_w(w, b);
+            ui_fill_round(g, cx - hw, cy - SB_H / 2, 2 * hw, SB_H, SB_H / 2, bg);
+            ui_frame_round(g, cx - hw, cy - SB_H / 2, 2 * hw, SB_H, SB_H / 2, 1, UI_ARGB(90, 255, 255, 255));
+        } else gfx_circle(g, cx * 2, cy * 2, 18, bg);
         ui_color gc = hot ? UI_HEX(0x0C2526) : (active ? UI_ARGB(230, 255, 255, 255) : ui_color_of(UI_C_TEXT_DIM));
-        if (kind == 1) {
+        if (simple && kind == 1) {                                     /* an X and the word */
+            const struct font *fw = ui_font(UI_FONT_BOLD);
+            ui_color wc = hot ? UI_HEX(0x0C2526) : UI_HEX(0xFFFFFF);
+            int tw = ui_text_width(fw, "Close", -1), x0 = cx - (tw + 18) / 2;
+            for (int d = 0; d < 2; d++) {
+                ui_line(g, x0 + d, cy - 5, x0 + 10 + d, cy + 5, wc);
+                ui_line(g, x0 + d, cy + 5, x0 + 10 + d, cy - 5, wc);
+            }
+            ui_text(g, fw, x0 + 18, cy - fw->line_h / 2, "Close", -1, wc);
+        } else if (simple && kind == 2) {
+            if (w->state & SH_WIN_MAX) {
+                ui_frame(g, cx - 5, cy - 2, 8, 8, 2, gc);
+                ui_frame(g, cx - 2, cy - 5, 8, 8, 1, gfx_alpha(gc, 160));
+            } else ui_frame(g, cx - 6, cy - 6, 12, 12, 2, gc);
+        } else if (simple) ui_fill(g, cx - 6, cy + 1, 12, 3, gc);
+        else if (kind == 1) {
             ui_line(g, cx - 3, cy - 3, cx + 3, cy + 3, gc);
             ui_line(g, cx - 3, cy + 3, cx + 3, cy - 3, gc);
             ui_line(g, cx - 3, cy - 2, cx + 2, cy + 3, gfx_alpha(gc, 120));
@@ -165,13 +222,13 @@ static void frame_paint(struct frame *f, const struct sh_win *w)
             } else ui_frame(g, cx - 4, cy - 4, 8, 8, 1, gc);
         } else ui_fill(g, cx - 4, cy, 8, 2, gc);
     }
-    if (!w->mb_h) ui_fill(g, 0, UI_TITLE_H - 1, W, 1, ui_cur_theme.dark ? UI_ARGB(120, 0, 0, 0) : UI_ARGB(40, 40, 0, 80));
-    f->d_ok = 1; f->d_w = w->cw; f->d_active = active; f->d_hover = f->hover; f->d_press = f->press;
+    if (!w->mb_h) ui_fill(g, 0, TITLE_LH - 1, W, 1, ui_cur_theme.dark ? UI_ARGB(120, 0, 0, 0) : UI_ARGB(40, 40, 0, 80));
+    f->d_ok = 1; f->d_w = w->pcw; f->d_active = active; f->d_hover = f->hover; f->d_press = f->press;
     f->d_max = (w->state & SH_WIN_MAX) != 0; f->d_mb = w->mb_h; f->d_flags = (int)w->flags; f->d_icon = w->icon;
     f->d_rev = w->deco_rev;
     strlcpy(f->d_title, w->title, sizeof f->d_title);
     uint8_t b[12];
-    uint32_t v[3] = { w->id, (uint32_t)w->cw, w->deco_rev ? w->deco_rev : 1 };
+    uint32_t v[3] = { w->id, (uint32_t)w->pcw, w->deco_rev ? w->deco_rev : 1 };      /* the width the compositor knows */
     for (int i = 0; i < 3; i++) { b[i * 4] = (uint8_t)v[i]; b[i * 4 + 1] = (uint8_t)(v[i] >> 8); b[i * 4 + 2] = (uint8_t)(v[i] >> 16); b[i * 4 + 3] = (uint8_t)(v[i] >> 24); }
     sh_request(SHQ_DECO, b, sizeof b);
 }
@@ -180,9 +237,9 @@ static void frame_update(struct frame *f, const struct sh_win *w, int force)
 {
     if (!f || !w || (w->flags & UI_WIN_FULLSCREEN)) return;
     int active = (w->state & SH_WIN_FOCUSED) != 0;
-    if (!force && f->d_ok && f->d_w == w->cw && f->d_active == active && f->d_hover == f->hover && f->d_press == f->press &&
+    if (!force && f->d_ok && f->d_w == w->pcw && f->d_active == active && f->d_hover == f->hover && f->d_press == f->press &&
         f->d_max == ((w->state & SH_WIN_MAX) != 0) && f->d_mb == w->mb_h && f->d_flags == (int)w->flags &&
-        f->d_icon == w->icon && f->d_rev == w->deco_rev && !strcmp(f->d_title, w->title)) return;
+        f->d_icon == w->icon && f->d_app == sh_win_app(w) && f->d_rev == w->deco_rev && !strcmp(f->d_title, w->title)) return;
     frame_paint(f, w);
 }
 
@@ -303,7 +360,7 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
         if (drag.kind && drag.win == win) {
             int k = drag.kind;
             drag.kind = 0;
-            ui_mk("wm: %s \"%s\" from %d,%d,%d,%d to %d,%d,%d,%d", k == 1 ? "moved" : "resized", log_title(w),
+            ui_mk("wm: %s \"%s\" from %d,%d,%d,%d to %d,%d,%d,%d", k == 1 ? "moved" : "resized", sh_log_title(w),
                   drag.r0.x, drag.r0.y, drag.r0.w, drag.r0.h, w->x, w->y, w->cw, w->top + w->ch);
             wop(win, SH_WOP_LOG, 0, 0, 0, 0);
             return;
@@ -315,9 +372,9 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
             frame_set_hover(win, hit ? b : 0);
             frame_update(f, w, 0);
             if (!hit) return;
-            if (b == 1) { ui_mk("wm: closebox \"%s\"", log_title(w)); wop(win, SH_WOP_CLOSE, 0, 0, 0, 0); }
-            else if (b == 2) { ui_mk("wm: maxbox \"%s\"", log_title(w)); wop(win, SH_WOP_MAX, !(w->state & SH_WIN_MAX), 0, 0, 0); }
-            else { ui_mk("wm: minbox \"%s\"", log_title(w)); wop(win, SH_WOP_MIN, 0, 0, 0, 0); }
+            if (b == 1) { ui_mk("wm: closebox \"%s\"", sh_log_title(w)); wop(win, SH_WOP_CLOSE, 0, 0, 0, 0); }
+            else if (b == 2) { ui_mk("wm: maxbox \"%s\"", sh_log_title(w)); wop(win, SH_WOP_MAX, !(w->state & SH_WIN_MAX), 0, 0, 0); }
+            else { ui_mk("wm: minbox \"%s\"", sh_log_title(w)); wop(win, SH_WOP_MIN, 0, 0, 0, 0); }
         }
         return;
     }
@@ -334,7 +391,7 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
     if (!(down & INPUT_BTN_LEFT)) return;
     if (kind == 2) {
         drag_begin(2, w, edges, sx, sy);
-        ui_mk("wm: grip \"%s\"", log_title(w));
+        ui_mk("wm: grip \"%s\"", sh_log_title(w));
         return;
     }
     int b = button_at(w, fx, fy);
@@ -344,14 +401,47 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
     }
     if (clicks == 2 && (w->flags & UI_WIN_RESIZABLE)) { wop(win, SH_WOP_MAX, !(w->state & SH_WIN_MAX), 0, 0, 0); return; }
     drag_begin(1, w, 0, sx, sy);
-    ui_mk("wm: titlebar \"%s\"", log_title(w));
+    ui_mk("wm: titlebar \"%s\"", sh_log_title(w));
 }
 
 /* ------------------------------------------------------------------ the window list changed */
 static uint32_t focus_asked;
 
+/* the taskbar's Home (sh_home.c): every shown window down */
+void sh_wm_min_all(void)
+{
+    for (int i = 0; i < sh_nwins; i++) {
+        const struct sh_win *w = &sh_wins[i];
+        if ((w->state & (SH_WIN_MIN | SH_WIN_HIDDEN)) || (w->flags & (UI_WIN_NO_TASKBAR | UI_WIN_DIALOG))) continue;
+        wop(w->id, SH_WOP_MIN, 0, 0, 0, 0);
+    }
+}
+
+static void simple_maximise(void)
+{
+    static uint32_t seen[64];
+    static int nseen, primed;
+    uint32_t now_ids[64];
+    int n = 0;
+    for (int i = 0; i < sh_nwins && n < 64; i++) {
+        struct sh_win *w = &sh_wins[i];
+        now_ids[n++] = w->id;
+        int known = 0;
+        for (int k = 0; k < nseen && !known; k++) known = seen[k] == w->id;
+        if (known || !primed || !sh_simple_on) continue;
+        if (!(w->flags & UI_WIN_RESIZABLE) || (w->flags & (UI_WIN_DIALOG | UI_WIN_NO_TASKBAR | UI_WIN_FULLSCREEN)) ||
+            (w->state & (SH_WIN_MAX | SH_WIN_HIDDEN))) continue;
+        wop(w->id, SH_WOP_MAX, 1, 0, 0, 0);
+        ui_mk("wm: simple maximise window %u", w->id);
+    }
+    memcpy(seen, now_ids, (size_t)n * sizeof now_ids[0]);
+    nseen = n;
+    primed = 1;                                   /* the windows there when the shell started stay as they are */
+}
+
 void wm_ev_wins(void)
 {
+    simple_maximise();
     for (int i = 0; i < NFR; i++)               /* the title bars of windows that went */
         if (frs[i].px && !wm_shwin(frs[i].win)) frame_drop(&frs[i]);
     if (drag.kind && !wm_shwin(drag.win)) drag.kind = 0;
@@ -377,22 +467,13 @@ static struct ui_layer *at_layer;
 static uint32_t at_list[16];
 static int at_n, at_sel, at_on;
 
-static void at_icon(ui_gc *g, const struct sh_win *w, int x, int y)
-{
-    const struct sh_app *a = w->app_tag ? sh_app_get(w->app_tag - 1) : 0;
-    struct image im;
-    if (a && (a->flags & SH_APP_MANIFEST)) sh_app_icon(g, a, 48, x, y);
-    else if (w->icon > 0 && frame_icon(frame_of(w->id), 48, &im)) ui_image_scaled(g, x, y, 48, 48, &im);
-    else ui_icon(g, w->icon > 0 && w->icon < UI_ICON_DYN ? w->icon : UI_ICON_PROGRAM, 48, x, y);
-}
-
 static void at_paint(void)
 {
     ui_gc g;
     wm_layer_gc(at_layer, &g);
     int W = at_layer->w, H = at_layer->h;
     gfx_clear(&g, 0, 0, W, H, 0);
-    ui_fill_round(&g, 0, 0, W, H, 18, ui_cur_theme.dark ? UI_ARGB(235, 0x10, 0x27, 0x26) : UI_ARGB(240, 0xFA, 0xF7, 0xFF));
+    ui_fill_round(&g, 0, 0, W, H, 18, UI_TINT_A(UI_T_PANEL, ui_cur_theme.dark ? 235 : 240));
     ui_frame_round(&g, 0, 0, W, H, 18, 1, ui_color_of(UI_C_BORDER));
     const struct font *f = ui_font(UI_FONT_SMALL);
     for (int i = 0; i < at_n; i++) {
@@ -403,7 +484,7 @@ static void at_paint(void)
             ui_fill_round(&g, x, y, 124, 136, 12, gfx_alpha(ui_cur_theme.accent, 90));
             ui_frame_round(&g, x, y, 124, 136, 12, 2, ui_cur_theme.accent);
         }
-        at_icon(&g, w, x + 38, y + 22);
+        sh_win_icon(&g, w, 48, x + 38, y + 22);
         struct ui_rect tb = { x + 8, y + 88, 108, f->line_h * 2 };
         ui_text_box(&g, f, tb, w->title, ui_color_of(UI_C_TEXT), UI_ALIGN_CENTER | UI_TEXT_ELLIPSIS);
     }
@@ -446,14 +527,14 @@ static void at_start(int back)
     at_layer->shadow = GFX_SH_SMALL;
     at_layer->visible = 1;
     at_paint();
-    ui_mk("wm: alttab n=%d sel=\"%s\"", at_n, log_title(wm_shwin(at_list[at_sel])));
+    ui_mk("wm: alttab n=%d sel=\"%s\"", at_n, sh_log_title(wm_shwin(at_list[at_sel])));
 }
 
 static void at_step(int back)
 {
     at_sel = (at_sel + (back ? at_n - 1 : 1)) % at_n;
     at_paint();
-    ui_mk("wm: alttab sel=\"%s\"", log_title(wm_shwin(at_list[at_sel])));
+    ui_mk("wm: alttab sel=\"%s\"", sh_log_title(wm_shwin(at_list[at_sel])));
 }
 
 static struct sh_win *focused_win(void)
@@ -535,7 +616,7 @@ void wm_ev_kmenu(const uint8_t *p, uint32_t len)
         km.it[i].key_mods = (uint16_t)(e[8] | e[9] << 8);
         km.it[i].key_code = (uint16_t)(e[10] | e[11] << 8);
     }
-    int x = (int)r32(p + 4), y = (int)r32(p + 8), mw = (int)r32(p + 12);
+    int x = gfx_lx((int)r32(p + 4)), y = gfx_lx((int)r32(p + 8)), mw = sh_lceil((int)r32(p + 12));
     ui_menu_popup_cb(x, y, km.it, (int)n, km.title, km_cb, (void *)(uintptr_t)km.serial, mw);
 }
 
@@ -546,7 +627,7 @@ static struct toast { struct ui_layer *L; uint64_t until; int h; } toasts[TOAST_
 
 static void toast_layout(void)
 {
-    int y = sh_work_h - 16, uh = sh_tray.upd_toast_h;
+    int y = sh_work_h - 16, uh = sh_lceil(sh_tray.upd_toast_h);
     if (uh) y -= uh + 12;
     for (int i = 0; i < TOAST_MAX; i++) {
         struct toast *t = &toasts[i];
@@ -582,7 +663,7 @@ static void toast_show(const char *title, const char *body, const uint32_t *icon
     t->until = wm_now() + 5000;
     ui_gc g;
     wm_layer_gc(L, &g);
-    ui_fill(&g, 0, 0, TOAST_W, h, ui_cur_theme.dark ? UI_HEX(0x193634) : UI_HEX(0xFFFFFF));
+    ui_fill(&g, 0, 0, TOAST_W, h, ui_tint(UI_T_TOAST));
     ui_fill(&g, 0, 0, 4, h, ui_cur_theme.accent);
     ui_frame_round(&g, 0, 0, TOAST_W, h, 12, 1, ui_color_of(UI_C_BORDER));
     if (icon32) {
@@ -605,12 +686,23 @@ static void toast_show(const char *title, const char *body, const uint32_t *icon
     wm_layer_animate(L, AN_SLIDE, wm_anim_ms(250), from, to, 0, 256, 0);
 }
 
+/* the Simple desktop shows no technical notification (updates, drivers, builds, memory, Wi-Fi faults): the log has them */
+int sh_simple_note_hidden(const char *title)
+{
+    static const char *const tech[] = { "Software", "Update", "DeviOS restarts", "Driver", "Build", "Safe start", "Out of memory",
+                                        "Memory is low", "Wi-Fi", "Sound", "Recovery", "DeviBuilder", "Add-on", "Module", "Swap", 0 };
+    if (!sh_simple_on || !title) return 0;
+    for (int i = 0; tech[i]; i++) if (!strncasecmp(title, tech[i], strlen(tech[i]))) return 1;
+    return 0;
+}
+
 void wm_ev_note(const uint8_t *p, uint32_t len)
 {
     char t[64], b[256];
     if (len < 324) return;
     strlcpy(t, (const char *)p, sizeof t);
     strlcpy(b, (const char *)p + 64, sizeof b);
+    if (sh_simple_note_hidden(t)) { ui_mk("ui: notify hidden (simple desktop)"); return; }
     int icon = (int)r32(p + 320);
     static uint32_t px[32 * 32];
     if (icon > 0 && len >= 324 + sizeof px) memcpy(px, p + 324, sizeof px);
@@ -625,6 +717,15 @@ void ui_notify(const char *title, const char *body, int icon)
 }
 
 static void toast_gone(struct ui_layer *l) { (void)l; }
+
+/* scaling: the scale changed (dv_shell.c): Alt+Tab ends, the toasts go, the title bars are drawn again */
+void wm_rescale(void)
+{
+    at_end(0);
+    for (int i = 0; i < TOAST_MAX; i++) if (toasts[i].L) wm_layer_free(toasts[i].L);
+    memset(toasts, 0, sizeof toasts);
+    wm_frames_theme();
+}
 
 void sh_wm_tick(void)
 {

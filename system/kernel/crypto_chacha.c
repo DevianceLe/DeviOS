@@ -37,6 +37,7 @@ void crypto_chacha20_block(const uint8_t key[32], uint32_t counter, const uint8_
         put_le32(out + 4 * i, x[i] + s[i]);
 }
 
+#ifndef CRYPTO_CORE        /* the core has only the DRBG's block function (rng.c) */
 void crypto_chacha20_xor(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12],
                          uint8_t *buf, size_t len)
 {
@@ -201,3 +202,4 @@ int crypto_chachapoly_open(const uint8_t key[32], const uint8_t nonce[12],
     crypto_chacha20_xor(key, 1, nonce, out, len);
     return 0;
 }
+#endif

@@ -1,6 +1,6 @@
-/* Pure functions over the caller's buffers: the gzip members of .apk files and APKINDEX.tar.gz, tar with PAX
- * headers, Alpine's RSA keys and signatures, .PKGINFO, APKINDEX records, dependencies and apk-tools' version
- * order. apk.c uses them. */
+/* docs/packages-alpine.md sections 2 and 3). Pure functions over the caller's buffers: the gzip members of
+ * .apk files and APKINDEX.tar.gz, tar with PAX headers, Alpine's RSA keys and signatures, .PKGINFO, APKINDEX
+ * records, dependencies and apk-tools' version order. apk.c uses them. */
 #ifndef APK_FMT_H
 #define APK_FMT_H
 #include <stdint.h>

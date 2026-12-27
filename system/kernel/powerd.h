@@ -1,5 +1,4 @@
-/* powerd.h -- the core's side of power management
- * (powerd.c).  The policy (plans, fan modes, the screen's idle dim) is the
+/* powerd.h -- the kernel's side of power management
  * ring-3 daemon /usr/bin/dv-power (user/power/); the core keeps the
  * mechanism the daemon drives through /dev/dvpower and its supervision
  * (svc.c).  The thermal failsafe that needs no daemon is fanguard.c's.  Not included by kexports.c: the
@@ -33,8 +32,7 @@
 #define POWERD_DEV    "/dev/dvpower"
 #define POWERD_DAEMON "/usr/bin/dv-power"
 
-void powerd_init(void);                       /* fanguard_tick, once (so a live patch starts it too) */
-/* additive exports (the sensors and powerplan modules find them with mod_symbol) */
+/* acpi.ko's exports (the sensors module finds them with mod_symbol) */
 void powerd_post(const char *ev);             /* an event line for the daemon ("fan quiet keep") */
 int  powerd_daemon_up(void);                  /* 1 while the daemon beats */
 /* thermal_sample, thermal_throttled: fanguard.h (fanguard.c) */

@@ -29,13 +29,14 @@
 #include "kobj.h"
 #include "ux_int.h"
 #include "vfs.h"
+#include "bootmods.h"      /* mod_root_below */
+#include "livepatch.h"     /* DV_INUSE_OK */
 
 #ifndef SIGKILL
 #define SIGKILL 9
 #endif
 
 long mod_gcall(void *g, const void *fn, long a, long b, long c, long d);    /* module.c */
-void swap_init(void);
 
 /* the running version */
 static const struct uxmod_ops *volatile uxo;
@@ -68,9 +69,12 @@ static volatile int k_inside;
 static struct uxg *volatile gap[SMP_MAX_CPUS];   /* the AP fast path, by CPU */
 static volatile int light_inside;
 
+static void gk_prune(void);
+
 static int gk_put(struct uxg *g)
 {
-    int h = (int)((unsigned)g->tid % UXG_SLOTS), at = -1;
+    int h = (int)((unsigned)g->tid % UXG_SLOTS), at = -1, again = 0;
+retry:
     kspin_lock(&gk_lock);
     for (int i = 0; i < UXG_SLOTS; i++) {
         int k = (h + i) % UXG_SLOTS;
@@ -87,6 +91,9 @@ static int gk_put(struct uxg *g)
         gk[at] = g;
     }
     kspin_unlock(&gk_lock);
+    /* full.  Every program that ended has left a record, and only a swap dropped them: after 1024 programs nobody had one any more, and what
+     * then ended inside (or went from exec_main into the K loop) was counted for ever: "busy: 446 inside the Linux layer:" and no names */
+    if (at < 0 && !again++) { gk_prune(); goto retry; }
     return at;
 }
 
@@ -166,7 +173,8 @@ int ux_should_stop(void)
     if (t->up->exiting || t->dead) return 1;
     if (ux_pending) {
         struct uxg *g = gk_find(task_self(), 0);
-        if (g && g->nr >= 0 && swap_restartable(g->nr)) return 1;
+        int nr = g ? g->nr : (int)t->regs.rax;      /* no record (more than UXG_SLOTS inside): only system calls ask here, and rax is theirs until they end */
+        if (nr >= 0 && swap_restartable(nr)) return 1;
     }
     return 0;
 }
@@ -261,6 +269,9 @@ static long kgate(struct uthread *t, int op, int nr, long a, long b, long c, lon
     return r;
 }
 
+/* programs wait in here for hours; a call that is in finishes in the old code, with the same records and the same count */
+DV_INUSE_OK(kgate, "gk_put cleans a full table");
+
 /* ------------------------------------------------------------------ K loop */
 void ux_thread_task(void *arg)
 {
@@ -304,44 +315,50 @@ static void k_trap(struct uthread *t, int v)
 /* with APs taking programs, CPU 0 only finishes what a thread brought back (a system call, a fault) and
  * checks its signals; the program's own code then goes straight back to an AP. A thread an AP handed back
  * with nothing to finish (a signal to deliver, a kick) runs here once, so it cannot bounce. */
+/* one round of ux_thread_loop, up to the end of one system call.  A function of its own, so that a change of
+ * it goes in live (DV_INUSE_OK: programs wait in here for hours); the loop itself is the old one for a thread's life */
+static __attribute__((noinline)) int thread_round(struct uthread *t, int bounced)
+{
+    struct percpu *pc = &percpu[0];
+    int faulted;
+    if (t->where != T_CPU0) {
+        t->blocked_on = &t->kwq;
+        while (t->where != T_CPU0) waitq_wait(&t->kwq);
+        t->blocked_on = 0;
+        t->slice_us = clock_us();
+        bounced = 1;
+    }
+    int v = t->pending;
+    t->pending = -1;
+    if (t->pk_rem_uaddr) {                      /* a parked sleep a signal ended: the time left */
+        kgate(t, OP_PUT_TS, -1, (long)(uintptr_t)t, (long)t->pk_rem_uaddr, (long)t->pk_rem_ns, 0, &faulted);
+        t->pk_rem_uaddr = 0;
+    }
+    if (v < 0) {
+        kgate(t, OP_CHECK, -1, (long)(uintptr_t)t, 0, 0, 0, &faulted);
+        if (faulted) return bounced;
+        if (!bounced && sched_ap_count() > 0) {
+            fpu_save_here(t);
+            sched_enqueue(t);
+            return bounced;
+        }
+        task_go_cpu0();                         /* run_user below is CPU 0's (pc) */
+        v = run_user(pc, t);
+        /* save its FPU state on CPU 0 right away (see the
+         * history in linux.c's notes): no K task ever holds its thread's
+         * state in a CPU's registers */
+        fpu_save_here(t);
+    }
+    k_trap(t, v);
+    return 0;
+}
+
 void ux_thread_loop(struct uthread *t)
 {
     gk_abandon();                               /* exec_main's gate: we never return to it */
-    struct percpu *pc = &percpu[0];
-    int bounced = 0, faulted;
+    int bounced = 0;
     t->slice_us = clock_us();
-    for (;;) {
-        if (t->where != T_CPU0) {
-            t->blocked_on = &t->kwq;
-            while (t->where != T_CPU0) waitq_wait(&t->kwq);
-            t->blocked_on = 0;
-            t->slice_us = clock_us();
-            bounced = 1;
-        }
-        int v = t->pending;
-        t->pending = -1;
-        if (t->pk_rem_uaddr) {                  /* a parked sleep a signal ended: the time left */
-            kgate(t, OP_PUT_TS, -1, (long)(uintptr_t)t, (long)t->pk_rem_uaddr, (long)t->pk_rem_ns, 0, &faulted);
-            t->pk_rem_uaddr = 0;
-        }
-        if (v < 0) {
-            kgate(t, OP_CHECK, -1, (long)(uintptr_t)t, 0, 0, 0, &faulted);
-            if (faulted) continue;
-            if (!bounced && sched_ap_count() > 0) {
-                fpu_save_here(t);
-                sched_enqueue(t);
-                continue;
-            }
-            task_go_cpu0();                     /* run_user below is CPU 0's (pc) */
-            v = run_user(pc, t);
-            /* save its FPU state on CPU 0 right away (see the
-             * history in linux.c's notes): no K task ever holds its thread's
-             * state in a CPU's registers */
-            fpu_save_here(t);
-        }
-        bounced = 0;
-        k_trap(t, v);
-    }
+    for (;;) bounced = thread_round(t, bounced);
 }
 
 int ux_exec_main(struct proc *p, const char *path, char **argv, char **envp)
@@ -415,14 +432,6 @@ int ux_unpark_kick(struct uthread *t)
     return r;
 }
 
-uint64_t ux_real_ns(void)
-{
-    if (!light_enter()) return clock_time_ms() * 1000000ull;
-    uint64_t v = uxo->real_ns();
-    light_leave();
-    return v;
-}
-
 /* ------------------------------------------------------------- crashes */
 int uxc_fault(struct dbg_regs *r)
 {
@@ -433,6 +442,7 @@ int uxc_fault(struct dbg_regs *r)
     else if (cpu >= 0 && cpu < SMP_MAX_CPUS) g = gap[cpu];
     uint64_t ga = (uint64_t)(uintptr_t)g;
     if (!g || ga <= r->rsp || ga - r->rsp > (2ull << 20)) return 0;
+    if (mod_root_below(r, ga)) return 0;        /* the root's drivers: a panic (bootmods.h) */
     char at[96], why[160];
     mod_addr_format(r->rip, at, sizeof at);
     if (r->vec == 14)
@@ -474,9 +484,32 @@ static void kick_blocked(void)
             if (t->blocked_on && t->blocked_on != &t->kwq) waitq_wake_all(t->blocked_on);
 }
 
+/* may the task tid be in the module without a record? */
+static int may_be_in(int tid)
+{
+    return tid && task_alive(tid) && !gk_find(tid, 0) && !task_waits_on(tid, &parkq);
+}
+/* k_inside counts too many when tasks without a record ended inside.  Who can be in at all is known: the threads that do not wait for their
+ * turn in thread_round, and the programs that are just starting or ending.  The count is never more than those and the records together, so it comes
+ * down to that; it is never made too low.  (The big kernel lock is held, and nobody waits between counting and recording.) */
+static void k_settle(void)
+{
+    int over = __atomic_load_n(&k_inside, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < UXG_SLOTS; i++) if (gk[i]) over--;
+    if (over <= 0) return;
+    for (struct uproc *up = ux_first(); up; up = up->next_all)
+        for (struct uthread *t = up->threads; t; t = t->next)
+            if (t->blocked_on != &t->kwq && may_be_in(t->ktid)) over--;
+    over -= proc_count_plain(may_be_in);
+    if (over <= 0) return;
+    __atomic_sub_fetch(&k_inside, over, __ATOMIC_SEQ_CST);
+    klog(KLOG_INFO, "linux: %d calls were still counted that nobody is in any more", over);
+}
+
 static int inside_now(int self)
 {
     gk_prune();
+    k_settle();
     int n = __atomic_load_n(&k_inside, __ATOMIC_SEQ_CST) - self + __atomic_load_n(&light_inside, __ATOMIC_SEQ_CST);
     for (int c = 0; c < SMP_MAX_CPUS; c++)
         if (__atomic_load_n(&gap[c], __ATOMIC_SEQ_CST)) n++;
@@ -620,11 +653,10 @@ static ssize_t uxstat_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
 }
 static const struct vfs_node_ops uxstat_ops = { .read = uxstat_read };
 
-/* the core's ux_init (kern.c): swap, then the
- * Linux layer itself from /lib/modules, before the first program */
+/* the core's ux_init (kern.c): the Linux layer
+ * from /lib/modules, before the first program */
 void ux_init(void)
 {
-    swap_init();
     mod_live_register("linux", &live_ops);
     vfs_synth_node("/proc/dvlinux", S_IFREG | 0444, 0, &uxstat_ops, 0);
     const char *bl = kcmdline_get("modules.blacklist");

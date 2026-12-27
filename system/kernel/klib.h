@@ -1,4 +1,4 @@
-/* klib.h -- round-3 contract: the kernel's small C library.
+/* klib.h -- the kernel's small C library.
  *
  * Users:    every package.
  *

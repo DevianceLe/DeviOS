@@ -180,9 +180,6 @@ void  mod_put(struct module *m);
 
 /* ----------------------------------------------- for the core */
 void  module_init(void);                 /* kern_main, after proc_init: commands, autoload */
-/* Called from usb.c when a USB device is enumerated but no built-in driver
- * claimed it: loads any module whose USB ID table matches the device. */
-void  mod_check_usb(uint16_t vid, uint16_t pid);
 /* Call fn(a, b, c, d) inside module m: its return value, -ENODEV when m is
  * dead, -EFAULT when it faulted (m is then dead). m 0 = a plain call.  The
  * value is rax: cast it to fn's own return type ((int) for an int function,
@@ -200,7 +197,6 @@ int   mod_on_gone(void (*fn)(struct module *m, int handover));
  * gets a one-line reason on failure. */
 int   mod_load(const char *name_or_path, struct module **out, char *msg, int cap);
 int   mod_unload(const char *name, char *msg, int cap);
-int   mod_reload(const char *name, char *msg, int cap);
 struct module *mod_find(const char *name);
 /* The updater: a file under /lib/modules/ was replaced: reload it (state
  * kept) when it is loaded and built for this core.  0, or -errno. */

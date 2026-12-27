@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
-"""mksyms.py -- the kernel's symbol table (kernel/ksyms_data.c, table v2
-"KSY2") and the second link pass.
+"""mksyms.py -- the kernel's symbol table (kernel/ksyms.bin, table v2 "KSY2")
+and the second link that puts it into the image
 
-  mksyms.py --placeholder kernel/ksyms_data.c
-      an empty table (the first build links against it)
-  mksyms.py --gen kernel/kernel.elf kernel/ksyms_data.c
+  mksyms.py --placeholder kernel/ksyms.bin
+      an empty table (the first link's)
+  mksyms.py --gen kernel/kernel.elf kernel/ksyms.bin
       the table for every function and data object of kernel.elf
-  mksyms.py --postlink --kdir kernel --ld LD --cc CC --cflags "..." --objs "..."
-      the Makefile's R3_POSTLINK: runs after the kernel.elf
-      link.  Makes the table from that link (pass 1), compiles it, links
-      again (pass 2) and checks that no symbol moved and that the table in
-      kernel.elf is exactly the one for kernel.elf's own symbols; repeats
-      (at most 4 links) until it is.  The table sits in its own section
-      .ksyms, which linker.ld puts last in .data (.bss is at a fixed
-      address), so its size moves nothing but __image_end.
-      While kernel/desktop.o calls net_poll() but not kloop_step() (the
-      desktop.o with net_poll/ps2_idle renamed to debug_bridge_poll/
-      debug_bridge_idle (kernel/debug.c), so the main loop runs kloop.
+  mksyms.py --postlink --kdir kernel --ld LD --asm ASM --objs "..."
+      the Makefile's R3_POSTLINK (mk/kernel.mk): runs after the kernel.elf
+      link.  Makes the table from that link, puts it into the archive
+      (bootmods.asm's entry "ksyms") and links once more.  The archive lies
+      behind the core and none of its bytes has a symbol, so the table
+      changes nothing it describes: checked, not repeated.
   mksyms.py --dump kernel/kernel.elf
-      print the function view decoded from the table linked into kernel.elf
+      print the function view decoded from the table in kernel.elf's archive
       (address, size, name: what backtraces use), one line per function
   mksyms.py --dump kernel/kernel.elf --all
       print every v2 entry in key order: kind (F function / O object, G
@@ -40,8 +35,7 @@ HDR = 64
 LIMIT = 1024 * 1024
 MAXKEY = 255
 K_FUNC, K_OBJ, K_LOCAL, K_AMBIG = 1, 2, 4, 8
-BLOB = b"ksyms_blob"
-BRIDGE = (("net_poll", "debug_bridge_poll"), ("ps2_idle", "debug_bridge_idle"))
+ENTRY = b"ksyms"               # its name in the archive (kernel/bootmods.h: BOOTMODS_KSYMS)
 
 # ------------------------------------------------------------------ the ELF
 class Elf:
@@ -126,9 +120,8 @@ def best_per_address(rows):
             best.append(s)
     return best
 
-def layout(e, blob_len=None):
-    """(syms in key order, the address index as key indices, nfunc); with
-    blob_len, as if ksyms_blob were blob_len bytes long"""
+def layout(e):
+    """(syms in key order, the address index as key indices, nfunc)"""
     text = e.section(b".text")
     if not text:
         raise SystemExit("mksyms: no .text section")
@@ -136,17 +129,6 @@ def layout(e, blob_len=None):
     t1 = t0 + e.secs[text][5]
     secend = {i: s[3] + s[5] for i, s in enumerate(e.secs)}
     syms = symbols(e)
-    # the table describes the image it is linked into: ksyms_blob's size is
-    # this table's length, and what follows it in its section moves with it
-    blob = [s for s in syms if s.key == BLOB and not s.kind & K_LOCAL]
-    if blob_len is not None and blob:
-        blob, length = blob[0], blob_len
-        end = blob.addr + blob.esize
-        for s in syms:
-            if s.shndx == blob.shndx and s.addr >= end and s is not blob:
-                s.addr += length - blob.esize
-        secend[blob.shndx] += length - blob.esize
-        blob.esize = length
     order = lambda s: (s.addr, s.plain, s.idx)
     # functions: one per address in .text, sized as before (no size, or one
     # past the next function + 64: up to the next function; at least 1);
@@ -223,17 +205,10 @@ def encode(syms, byaddr, nfunc):
     body += bytes(s.kind for s in syms)
     return hdr + body + bytes(names) + b"\0" * pad
 
-def table(e, predict=True):
+def table(e):
     """(the table's bytes, the symbols in key order, nfunc) for ELF e"""
     syms, byaddr, nfunc = layout(e)
-    data = encode(syms, byaddr, nfunc)
-    blob = [s for s in syms if s.key == BLOB and not s.kind & K_LOCAL]
-    if predict and blob and blob[0].esize != len(data):
-        syms, byaddr, nfunc = layout(e, len(data))
-        data2 = encode(syms, byaddr, nfunc)
-        assert len(data2) == len(data)
-        data = data2
-    return data, syms, nfunc
+    return encode(syms, byaddr, nfunc), syms, nfunc
 
 def ambiguous(syms):
     keys = []
@@ -253,41 +228,33 @@ def summary(syms, nfunc):
         len(syms), sum(1 for s in syms if s.kind & K_FUNC), nfunc, sum(1 for s in syms if s.kind & K_OBJ),
         sum(1 for s in syms if s.kind & K_LOCAL), len(ambiguous(syms)))
 
-def write_c(path, data, note):
-    lines = ["/* ksyms_data.c -- GENERATED by tools/mksyms.py (%s); do not edit." % note,
-             " * The kernel's symbol table (v2): see kernel/ksyms.c.  %d bytes. */" % len(data),
-             "#include <stdint.h>",
-             "const uint8_t ksyms_blob[%d] __attribute__((section(\".ksyms\"), aligned(16))) = {" % max(len(data), 1)]
-    for i in range(0, len(data), 24):
-        lines.append("    " + ",".join("0x%02x" % b for b in data[i:i + 24]) + ",")
-    lines.append("};")
+def write_bin(path, data):
     tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        f.write("\n".join(lines) + "\n")
+    with open(tmp, "wb") as f:
+        f.write(data)
     os.replace(tmp, path)
 
 def placeholder():
     return struct.pack("<16I", MAGIC, HDR, HDR, BASE, 0, 0, 0, HDR, HDR, HDR, HDR, HDR, HDR, 0, 0, 0)
 
 def linked_blob(elf):
-    """the bytes of ksyms_blob as linked into elf (a path or an Elf)"""
+    """the table's bytes as linked into elf (a path or an Elf): the entry
+    "ksyms" of the archive in .bootmods (kernel/bootmods.h); None without one"""
     e = elf if isinstance(elf, Elf) else Elf(elf)
-    for name, info, shndx, value, size in e.syms:
-        if name == BLOB and info >> 4 and 0 < shndx < len(e.secs):
-            for s in e.secs:
-                if s[1] == 1 and s[3] <= value < s[3] + s[5]:   # PROGBITS
-                    return e.data[s[4] + value - s[3]: s[4] + value - s[3] + size]
+    i = e.section(b".bootmods")
+    if not i:
+        return None
+    b = e.data[e.secs[i][4]:e.secs[i][4] + e.secs[i][5]]
+    if len(b) < 16 or b[-16:-8] != b"DVBMODS1":
+        return None
+    count, total = struct.unpack_from("<II", b, len(b) - 8)
+    if total != len(b):
+        return None
+    for k in range(count):
+        name, off, size = struct.unpack_from("<24sII", b, len(b) - 16 - 32 * (count - k))
+        if name.rstrip(b"\0") == ENTRY:
+            return b[off:off + size]
     return None
-
-def all_symbols(elf):
-    out = {}
-    for line in subprocess.run(["nm", "--defined-only", elf], capture_output=True, text=True,
-                               check=True).stdout.splitlines():
-        p = line.split()
-        # the core, linker.ld) move with the table too; absolute, so not in it
-        if len(p) == 3 and p[2] not in ("__image_end", "ksyms_blob", "__bootmods", "__load_end"):
-            out[(p[2], p[1])] = int(p[0], 16)
-    return out
 
 def decode_all(data):
     """[(kind, addr, size, key)] in key order, and the address index"""
@@ -329,68 +296,26 @@ def kind_str(k):
 def postlink(a):
     kdir = a.kdir
     elf = os.path.join(kdir, "kernel.elf")
-    objs = a.objs.split()
+    out = os.path.join(kdir, "ksyms.bin")
     run = lambda argv: subprocess.run(argv, cwd=kdir, check=True)
-    desk = os.path.join(kdir, "desktop.o")
-    bridge = False
-    if "desktop.o" in objs and os.path.exists(desk):
-        und = {l.split()[-1] for l in subprocess.run(["nm", "-u", desk], capture_output=True, text=True,
-                                                     check=True).stdout.splitlines()}
-        bridge = "net_poll" in und and "kloop_step" not in und
-    if bridge:
-        argv = ["objcopy"]
-        for old, new in BRIDGE:
-            argv += ["--redefine-sym", "%s=%s" % (old, new)]
-        run(argv + ["desktop.o", "desktop-bridge.o"])
-        objs = ["desktop-bridge.o" if o == "desktop.o" else o for o in objs]
-    ld = shlex.split(a.ld) + ["-m", "elf_x86_64", "-T", "linker.ld"] + objs + ["-o", "kernel.elf"]
-    cc = shlex.split(a.cc) + shlex.split(a.cflags) + ["-c", "ksyms_data.c", "-o", "ksyms_data.o"]
-
-    prev_syms = all_symbols(elf)
-    links = 1
-    relinked = False
-    # a ksyms_data.c of the older format (a tree built before ksyms v2: the
-    # table in .data.ksyms, in the middle of .data) is linked once more: the
-    # first relink then moves .data by design, so it is not compared
-    try:
-        with open(os.path.join(kdir, "ksyms_data.c"), errors="replace") as f:
-            stale = 'section(".ksyms")' not in f.read(4096)
-    except OSError:
-        stale = False
-    while True:
-        e = Elf(elf)
-        want, syms, nfunc = table(e)
-        have = linked_blob(e)
-        if len(want) > LIMIT:
-            sys.exit("mksyms: the symbol table is %d bytes (limit %d)" % (len(want), LIMIT))
-        if have == want and (relinked or not bridge):
-            break
-        if links >= 4:
-            sys.exit("mksyms: the symbol table did not settle after %d links" % links)
-        if have != want:
-            write_c(os.path.join(kdir, "ksyms_data.c"), want, "from kernel.elf link %d" % links)
-            run(cc)
-        run(ld)
-        links += 1
-        relinked = True
-        cur = all_symbols(elf)
-        moved = [k for k in cur if k in prev_syms and cur[k] != prev_syms[k]]
-        if stale and links == 2:
-            moved = []
-        if moved:
-            sys.exit("mksyms: symbols moved between link passes (the table must be the last thing in .data: "
-                     "linker.ld's *(.ksyms)): %s" % ", ".join(k[0] for k in moved[:8]))
-        prev_syms = cur
-    # final checks: the linked table is kernel.elf's own, read without
-    # predicting anything (ksyms_blob really has the table's size), and its
-    # function view is kernel.elf's functions
     e = Elf(elf)
-    if table(e, predict=False)[0] != have:
-        sys.exit("mksyms: the linked table does not match kernel.elf")
+    want, syms, nfunc = table(e)
+    if len(want) > LIMIT:
+        sys.exit("mksyms: the symbol table is %d bytes (limit %d)" % (len(want), LIMIT))
+    links = 1
+    if linked_blob(e) != want:
+        write_bin(out, want)
+        run(shlex.split(a.asm) + ["-f", "elf64", "bootmods.asm", "-o", "bootmods.o"])
+        run(shlex.split(a.ld) + ["-m", "elf_x86_64", "-T", "linker.ld"] + a.objs.split() + ["-o", "kernel.elf"])
+        links = 2
+        e = Elf(elf)
+        if linked_blob(e) != want:
+            sys.exit("mksyms: the table is not in the image as it was made (kernel/bootmods.asm)")
+        if table(e)[0] != want:
+            sys.exit("mksyms: symbols moved when the table went in: the archive must be the last thing in the image "
+                     "(linker.ld's .bootmods)")
     warn_ambiguous(syms)
-    print("%s; table %d bytes, %d link%s%s" % (summary(syms, nfunc), len(want), links, "s" if links > 1 else "",
-                                              ", main-loop bridge on (desktop.o has no kloop_step yet)" if bridge
-                                              else ""))
+    print("%s; table %d bytes, %d link%s" % (summary(syms, nfunc), len(want), links, "s" if links > 1 else ""))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -401,22 +326,21 @@ def main():
     ap.add_argument("--postlink", action="store_true")
     ap.add_argument("--kdir", default="kernel")
     ap.add_argument("--ld", default="ld")
-    ap.add_argument("--cc", default="gcc")
-    ap.add_argument("--cflags", default="")
+    ap.add_argument("--asm", default="nasm")
     ap.add_argument("--objs", default="")
     a = ap.parse_args()
     if a.placeholder:
-        write_c(a.placeholder, placeholder(), "placeholder")
+        write_bin(a.placeholder, placeholder())
     elif a.gen:
         data, syms, _ = table(Elf(a.gen[0]))
         if len(data) > LIMIT:
             sys.exit("mksyms: the symbol table is %d bytes (limit %d)" % (len(data), LIMIT))
         warn_ambiguous(syms)
-        write_c(a.gen[1], data, "from " + a.gen[0])
+        write_bin(a.gen[1], data)
     elif a.dump:
         data = linked_blob(a.dump)
         if data is None:
-            sys.exit("mksyms: no ksyms_blob in " + a.dump)
+            sys.exit("mksyms: no symbol table in " + a.dump)
         if a.all:
             ents, byaddr, nfunc = decode_all(data)
             for kind, addr, size, key in ents:

@@ -1,4 +1,4 @@
-/* task.h -- round-3 contract: how work runs.  Cooperative kernel tasks on
+/* task.h -- how work runs.  Cooperative kernel tasks on
  * CPU 0, the main loop's poll registry (kloop), timers, and the helper that
  * puts work on another CPU.
  *
@@ -13,7 +13,6 @@
  *  2. Drivers POLL.  Each driver registers a kloop poller at init; the main
  *     loop calls kloop_step() once per iteration, which runs every poller,
  *     the due timers, then each ready task once, and bumps the watchdog's
- *     heartbeat.  A poller returns nonzero while it has more work queued (so
  *     the loop does not sleep).  clock_init() programs the PIT to 1 kHz, so
  *     the idle hlt wakes at least every millisecond.
  *  3. Long work (DHCP, a DNS lookup, a TCP connect, a TLS handshake, an HTTP
@@ -86,7 +85,6 @@ int  task_list(struct task_info *out, int max);   /* task 0 included */
 struct waitq { void *first; };
 void waitq_wait(struct waitq *q);                     /* -EAGAIN semantics: returns at once on task 0 */
 int  waitq_wait_ms(struct waitq *q, uint32_t ms);     /* 0 woken, -ETIMEDOUT, -EINTR, -EAGAIN on task 0 */
-void waitq_wake_one(struct waitq *q);
 void waitq_wake_all(struct waitq *q);
 /* Block until cond(arg) != 0 (re-checked after every kloop_step) or the
  * timeout (0 = forever).  0, -ETIMEDOUT, -EINTR, or -EAGAIN on task 0. */
@@ -161,13 +159,5 @@ int  smp_ap_running(int cpu);        /* 1 while fn still runs there */
 int  task_offload(void (*fn)(void *arg), void *arg);
 /* Stop every other CPU (NMI); for panic only. */
 void smp_halt_others(void);
-
-/* --------------------------------------------------- legacy IRQ wake-ups
- * A driver may unmask its 8259 IRQ line (PCI config "interrupt line") so
- * the idle hlt wakes when the device interrupts.  The stub only EOIs; the
- * work still happens in the driver's poller, which must also clear the
- * device's interrupt status (a level-triggered line left asserted makes
- * every idle hlt return at once).  (kern.c, additive.) */
-void irq_unmask(int irq);
 
 #endif /* TASK_H */

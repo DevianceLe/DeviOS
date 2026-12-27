@@ -32,6 +32,7 @@ int  dv_rename(const char *from, const char *to);
 int  dv_mkdir(const char *path, int mode);
 int  dv_getpid(void);
 int  dv_gettid(void);
+void task_limit(uint64_t end_ms, int (*fn)(void));
 int  dv_kill(int pid, int sig);
 void dv_exit_group(int code) __attribute__((noreturn));
 void dv_exit_thread(int code) __attribute__((noreturn));

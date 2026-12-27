@@ -84,6 +84,7 @@ struct sh_job {
     int pids[16], st[16], done[16];
     int npids;
     int stopped, notified, fg;
+    unsigned seq;                    /* which was started first */
     char cmd[128];
 };
 enum { CTL_NONE, CTL_BREAK, CTL_CONTINUE, CTL_RETURN, CTL_EXIT };
@@ -114,9 +115,11 @@ struct sh {
     int loop_depth, func_depth, cond_depth;
     char *traps[32];                 /* 0 = EXIT */
     int trap_running;
-    struct sh_job jobs[JOB_MAX];
+    struct sh_job jobs[JOB_MAX];     /* a finished background job stays until it was reported, waited for, or its place is needed */
+    unsigned job_seq;
     int tty_fd;                      /* interactive: the terminal */
     int pgid;
+    int pid;                         /* $$: the main shell's, in its subshells too */
     /* history (interactive) */
     char **hist;
     int nhist, hist_cap;
@@ -169,6 +172,8 @@ void sh_run_traps(struct sh *sh);
 void sh_check_jobs(struct sh *sh, int report);
 int  sh_wait_job(struct sh *sh, struct sh_job *j);
 struct sh_job *sh_find_job(struct sh *sh, const char *spec);
+int  sh_job_finished(const struct sh_job *j);
+void sh_job_drop(struct sh *sh, struct sh_job *j);
 int  sh_status_of(int wstatus);
 void sh_job_report(struct sh *sh, struct sh_job *j, int force);
 

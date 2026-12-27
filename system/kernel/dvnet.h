@@ -3,7 +3,7 @@
  * beyond Linux's own interfaces.  Ring 3 and the kernel share this header;
  * the layout is an ABI (version field first; add fields only at the end).
  *
- * Linux interfaces the kernel answers (kernel/net_linux.c, ux_sock.c):
+ * Linux interfaces the kernel answers (kernel/addons/linux/net_linux.c, ux_sock.c):
  *   - interface ioctls on any socket: SIOCGIFCONF, SIOCGIFNAME, SIOCGIFINDEX,
  *     SIOCGIFFLAGS/SIOCSIFFLAGS (IFF_UP), SIOCGIFADDR/SIOCSIFADDR,
  *     SIOCGIFNETMASK/SIOCSIFNETMASK, SIOCGIFBRDADDR, SIOCGIFHWADDR, SIOCGIFMTU;

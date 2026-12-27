@@ -222,15 +222,6 @@ void fpu_sanitize(uint8_t *a)
     }
 }
 
-void fpu_flush_cpu0(void)
-{
-    struct uthread *o = percpu[0].fpu_owner;
-    if (!o) return;
-    fpu_save(o);
-    o->fpu_cpu = -1;
-    percpu[0].fpu_owner = 0;
-}
-
 void fpu_copy(struct uthread *dst, struct uthread *src)
 {
     fpu_save_here(src);

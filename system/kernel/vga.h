@@ -1,5 +1,5 @@
 /* vga.h -- 32-bit true-color framebuffer : mode set-up, the back
- * buffer, presenting, and a little plain drawing for early boot.  Stage 2
+ * buffer and presenting.  Stage 2
  * (anim.asm) puts the machine in VBE mode 0x143 (800x600x32); vga_init then
  * switches the Bochs/QEMU display adapter to VGA_WANT_W x VGA_WANT_H through
  * its DISPI registers, falling back to 800x600.  Every pixel is a 0x00RRGGBB
@@ -16,23 +16,10 @@
 
 extern int vga_w;        /* current framebuffer width  */
 extern int vga_h;        /* current framebuffer height */
-extern int vga_scale;    /* font pixel scale: 2 at 800x600, 3 at 1080p (more on the splash) */
 
 void vga_init(void);
 uint32_t *vga_fb(void);
-void vga_px(int x, int y, uint32_t c);
-void vga_rect(int x, int y, int w, int h, uint32_t c);
-void vga_frame(int x, int y, int w, int h, uint32_t c);
-/* Text.  y is the top of the line box (font->line_h tall); the return value
- * is the x just past the text.  vga_text/vga_textw use the interface font. */
-int  vga_textf(const struct font *f, int x, int y, const char *s, uint32_t fg);
-int  vga_textwf(const struct font *f, const char *s);
-int  vga_text(int x, int y, const char *s, uint32_t fg);
-int  vga_textw(const char *s);
-void vga_blit(const uint32_t *src, int w, int h, int dx, int dy);
-void vga_flip(void);                          /* whole back buffer -> screen */
 void vga_present_rect(int x, int y, int w, int h);   /* one rectangle of it */
-void vga_draw_on_screen(int on);              /* 1: draw on screen, 0: back buffer */
 const uint32_t *vga_backbuf(void);            /* the composed scene (vga_w per row), for net.c */
 uint32_t vga_mix(uint32_t under, uint32_t over, int a);   /* blend, a = 0..256 */
 
@@ -57,9 +44,7 @@ struct vga_driver {
     /* the hardware pointer: image (w x h ARGB, not premultiplied), hot spot
      * and position on screen; 0 when shown, < 0 when there is none */
     int (*cursor)(const uint32_t *argb, int w, int h, int hx, int hy, int x, int y);
-    /* optional: copy a rectangle of the composed back buffer into buf (from
-     * begin) with a copy engine; 0 = queued (done before end shows buf),
-     * non-zero = the caller copies it with the CPU */
+    /* 0 = queued (done before end shows buf), non-zero = the caller copies it with the CPU */
     int (*copy)(uint32_t *buf, int x, int y, int w, int h);
 };
 void vga_set_driver(const struct vga_driver *d);   /* 0: back to plain VBE */
@@ -79,12 +64,10 @@ void vga_attach(const struct vga_driver *d, struct module *owner);
  * VGA_RESTORE_MAX; n = 0 clears; vga_attach and vga_set_driver clear them. */
 #define VGA_RESTORE_MAX 6
 void vga_set_restore(volatile uint32_t *const *reg, const uint32_t *val, int n);
-/* a copy engine for the compositor (amdgpu's SDMA with gpu.compose_sdma=1; off by default).
- * copy queues one rectangle of an identity-mapped RAM block (src, sbytes long, spitch pixels a row) from
- * (sx, sy) into the back buffer at (dx, dy): 0 queued, < 0 not (the compositor copies it itself).  sync
- * starts what was queued and waits for it: 0 done, < 0 failed (the compositor redraws those rectangles
- * and stops using the engine).  Called on the compositor's CPU (its worker AP, or CPU 0); 0 = none;
- * dropped with its module (after wm_worker_wait). */
+/* the compositor that called it left the kernel , so its registration is amdgpu.c's now; the driver's own
+ * check still runs it. copy queues one rectangle of an identity-mapped RAM block (src, sbytes long, spitch
+ * pixels a row) from (sx, sy) into the back buffer at (dx, dy): 0 queued, < 0 not (the compositor copies it
+ * itself). */
 struct vga_blit_op { const uint32_t *src; uint32_t sbytes; int spitch, sx, sy, dx, dy, w, h; };
 struct vga_blitter {
     const char *name;
@@ -93,8 +76,6 @@ struct vga_blitter {
 };
 void vga_set_blitter(const struct vga_blitter *b, struct module *owner);
 const struct vga_blitter *vga_blitter(void);
-int  vga_blit_copy(const struct vga_blit_op *op);     /* the compositor's calls: guarded on CPU 0 */
-int  vga_blit_sync(void);
 /* The backlight (Settings' Brightness slider, the brightness keys): get
  * returns percent or < 0 (none), set 0 or -errno.  ops 0 = none.  Dropped
  * with its module. */

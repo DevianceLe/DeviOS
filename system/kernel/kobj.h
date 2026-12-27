@@ -72,18 +72,15 @@ struct proc;
 /* proc.c */
 int  proc_fd_new_obj(const struct kobj_ops *ops, void *obj, int oflags, int cloexec);  /* fd, -EMFILE, -ENOMEM (obj stays the caller's) */
 const struct kobj_ops *proc_fd_ops(int fd, void **obj);   /* 0 unless fd is an object */
-struct pfile *proc_pfile_new_obj(const struct kobj_ops *ops, void *obj, int oflags);   /* a reference, 0 = ENOMEM */
 void *proc_fd_obj(int fd, const struct kobj_ops *ops);    /* the object if fd is one of ops, else 0 */
 struct pfile *proc_fd_get(int fd);            /* a new reference to fd's open file, 0 = EBADF */
 int  proc_pfile_install(struct pfile *f, int cloexec);      /* takes the reference: fd, or -EMFILE (reference not taken) */
-void proc_pfile_get(struct pfile *f);
 void proc_pfile_put(struct pfile *f);
+void proc_pfile_get(struct pfile *f);
 int  proc_pfile_poll(struct pfile *f);
 const struct kobj_ops *proc_pfile_ops(struct pfile *f, void **obj);
 int  proc_pfile_kind(struct pfile *f);        /* proc_fd_kind's numbers: 1 file 2 pipe 3 tty 4 object */
-int  proc_pfile_flags(struct pfile *f);
 vfs_file *proc_pfile_vfs(struct pfile *f);
-int  proc_fd_of(struct proc *p, struct pfile *f);   /* the fd number of f in p (0 = current), -1 */
 uint32_t proc_pfile_seq(struct pfile *f, int out);   /* see kobj_ops.seq */
 int  proc_pfile_slow(struct pfile *f);        /* files, terminals, objects whose slow() says so */
 int  proc_fd_slow(int fd);

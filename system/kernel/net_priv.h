@@ -16,6 +16,8 @@
 
 #define NETP_LINK_UP 1
 #define NETP_LINK_FD 2               /* full duplex; Mb/s in bits 8+ */
+#define NETP_LINK_BUSY 4             /* enough frames wait in the card: bulk senders hold back */
+#define NETP_LINK_LATER 8            /* no link yet, and it takes seconds (10 Gbit/s over copper): the start does not wait for it */
 
 struct netp_if;
 struct netp_drv {
@@ -35,7 +37,7 @@ struct netp_if {
     struct module *owner;            /* the driver's module (module.h), 0 = built in */
     const struct pci_dev *pdev;      /* the device: a driver attaching to it again gets this interface */
     uint8_t admin_up, static_cfg, link_was;
-    uint32_t hwid;                   /* RTL8169 TxConfig (chip version), for the heartbeat */
+    uint32_t hwid;
     uint32_t dhcp_xid, dhcp_server, dhcp_offer;
     uint64_t dhcp_next, dhcp_t1, dhcp_t2, dhcp_end, dhcp_bound_at;
     int dhcp_tries;
@@ -43,8 +45,6 @@ struct netp_if {
 extern struct netp_if netp_ifs[NET_IF_MAX];
 extern int netp_nifs;
 extern int netp_tx_off;              /* netfuzz: drop every transmission */
-extern int netp_rc_mode;
-extern struct netp_if *netp_rc_if;
 
 /* net_if.c. While no driver is attached, frames to send wait in a short queue (sent when one attaches) and
  * the link state is held. 0 when NET_IF_MAX interfaces exist. */
@@ -53,20 +53,12 @@ struct netp_if *netp_attach(const struct netp_drv *drv, const struct pci_dev *d,
 void netp_detach(struct netp_if *n);
 struct netp_if *netp_add_if(const struct netp_drv *drv, const struct pci_dev *d, const uint8_t mac[6]);
 int  netp_tx(struct netp_if *n, const void *frame, int len);
-int  netp_rc_input(struct netp_if *n, uint32_t src, uint16_t sport, uint16_t dport, const uint8_t *p, int len);
+int  netp_busy(const struct netp_if *n);         /* its card has enough to send (NETP_LINK_BUSY) */
 int  netp_if_rank(const struct netp_if *n);       /* which interface to use: the highest */
 int  netp_deaf(const struct netp_if *n);          /* a link, but its gateway does not answer */
 void netp_gw_heard(struct netp_if *n);            /* its gateway answered an ARP request of ours */
 void netp_configured(struct netp_if *n);          /* an address was set: gratuitous ARP, NTP */
-
-extern uint8_t netp_rcf[NETP_FRAME];
 extern int netp_viewer_on;
-void netp_rc_send(int n, int raw);
-void netp_screen_all(void);              /* net.c */
-void netp_screen_resend(void);           /* net.c: the PC's 'R'  */
-void netp_screen_pump(int budget);
-int  netp_screen_pending(void);
-/* the drivers (e1000.c, net_rtl.c) are modules since round 5 (module.h) */
 
 /* net_ip.c: Ethernet, ARP, IPv4, ICMP, routing */
 void     netp_rx_frame(struct netp_if *n, const uint8_t *f, int len);
@@ -90,6 +82,7 @@ struct netp_if *netp_holder(uint32_t addr);      /* who sends from addr and answ
 int  netp_lent(const struct netp_if *n, uint32_t addr);       /* n's own address is with another interface */
 struct netp_if *netp_home(struct netp_if *n, uint32_t addr);  /* the interface addr belongs to (n holds it) */
 void netp_sw_gw(struct netp_if *n, uint32_t tpa);             /* n's gateway answered an ARP request from tpa */
+int  netp_sw_ask(struct netp_if *n, int silent, uint64_t now);  /* n's address is lent: ask its gateway in its name; 0: not now */
 void netp_sw_tick(uint64_t now);
 
 /* net_sock.c: UDP and TCP sockets */

@@ -1,4 +1,4 @@
-/* tls.h -- round-3 contract: TLS clients over net.h TCP sockets, the
+/* tls.h -- TLS clients over net.h TCP sockets, the
  * kernel's random numbers, and the hashes other packages may want.
  *
  *           tools/mkcerts.py -> data/etc/ssl/certs/ca-certificates.crt).

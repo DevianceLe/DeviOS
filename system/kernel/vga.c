@@ -15,20 +15,17 @@
 #include "io.h"
 #include "font.h"
 #include "bootinfo.h"
+#include "fbinfo.h"       /* image-root: a picture above 4 GiB */
+#include "mem.h"          /* mem_fb_high */
 #include "debug.h"
 #include "handover.h"     /* a core swap keeps the screen */
 #include "module.h"
 #include "clock.h"
 
-/* every other caller of the present path, the driver switch or the framebuffer waits until it is idle */
-void wm_worker_wait(void);
-
 static uint32_t *FB;       /* the visible linear framebuffer */
-static uint32_t *target;   /* where drawing lands: the back buffer during a frame */
 static int fb_stride = 800;   /* pixels from one framebuffer row to the next */
-static int tstride = 800;     /* the same for target: vga_w (back) or fb_stride (FB) */
 static uint32_t back[VGA_MAX_W * VGA_MAX_H] __attribute__((aligned(4096)));   /* back buffer, sized for the max resolution; page-aligned, dv-compositor maps it */
-int vga_w = 800, vga_h = 600, vga_scale = 2;
+int vga_w = 800, vga_h = 600;
 static int vga_dispi;       /* 1 when vga_init set a DISPI mode (QEMU) */
 int vga_dispi_mode(void) { return vga_dispi; }
 
@@ -75,25 +72,15 @@ static uint32_t find_lfb(void)
 void vga_init(void)
 {
     const volatile struct bootinfo *bi = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
-    target = back;                 /* compose into the back buffer, then flip to FB */
     if (bi->magic == BOOTINFO_MAGIC && (bi->flags & BI_VBE)) {
-        FB = (uint32_t *)(uintptr_t)bi->lfb;
+        const struct fb_info *hi = mem_fb_high() ? fb_info() : 0;          /* image-root: the real picture above 4 GiB, mapped by mem.c */
+        FB = hi ? (uint32_t *)(uintptr_t)hi->base : (uint32_t *)(uintptr_t)bi->lfb;
         vga_w = bi->width > VGA_MAX_W ? VGA_MAX_W : bi->width;
         vga_h = bi->height > VGA_MAX_H ? VGA_MAX_H : bi->height;
-        fb_stride = bi->pitch / 4;
-        tstride = vga_w;
-        dbg_print("vga: VBE mode ");
-        dbg_hex(bi->mode);
-        dbg_print(" ");
-        dbg_dec((uint32_t)vga_w);
-        dbg_print("x");
-        dbg_dec((uint32_t)vga_h);
-        dbg_print(" pitch ");
-        dbg_dec(bi->pitch);
-        dbg_print(" lfb ");
-        dbg_hex(bi->lfb);
-        dbg_print(" (set by stage 2)\n");
-        vga_scale = vga_h >= 1000 ? 3 : 2;
+        fb_stride = (int)((hi ? hi->pitch : bi->pitch) / 4);
+        klog(KLOG_INFO, "vga: VBE mode 0x%08x %dx%d pitch %u lfb 0x%llx (set by stage 2%s)", bi->mode, vga_w, vga_h,
+             (unsigned)(hi ? hi->pitch : bi->pitch), (unsigned long long)(uintptr_t)FB, hi ? ", above 4 GiB" :
+             (bi->flags & BI_FB64) ? ", a stand-in: the picture above 4 GiB could not be mapped" : "");
         return;
     }
     FB = (uint32_t *)(uintptr_t)find_lfb();
@@ -122,18 +109,10 @@ void vga_init(void)
     if (!(hw && hd && vga_w == (int)hw))
         dbg_print(vga_w == VGA_WANT_W ? "vga: display set to 1920x1080 (DISPI)\n"
                                       : "vga: staying at 800x600 (no DISPI 1080p)\n");
-    vga_scale = vga_h >= 1000 ? 3 : 2;
     fb_stride = vga_w;
-    tstride = vga_w;
 }
 
 uint32_t *vga_fb(void) { return FB; }
-
-void vga_px(int x, int y, uint32_t c)
-{
-    if ((unsigned)x < (unsigned)vga_w && (unsigned)y < (unsigned)vga_h)
-        target[y * tstride + x] = c;
-}
 
 /* clip the rectangle (x,y,w,h) to the screen; returns 0 if nothing is left */
 static int clip(int *x, int *y, int *w, int *h)
@@ -145,22 +124,7 @@ static int clip(int *x, int *y, int *w, int *h)
     return *w > 0 && *h > 0;
 }
 
-void vga_rect(int x, int y, int w, int h, uint32_t c)
-{
-    if (!clip(&x, &y, &w, &h)) return;
-    for (int j = 0; j < h; j++) {
-        uint32_t *row = target + (y + j) * tstride + x;
-        for (int i = 0; i < w; i++) row[i] = c;
-    }
-}
-
-void vga_frame(int x, int y, int w, int h, uint32_t c)
-{
-    for (int i = 0; i < w; i++) { vga_px(x + i, y, c); vga_px(x + i, y + h - 1, c); }
-    for (int j = 0; j < h; j++) { vga_px(x, y + j, c); vga_px(x + w - 1, y + j, c); }
-}
-
-/* ---- text (font.h: 8-bit coverage) ---- */
+/* ---- text (font.h: 8-bit coverage): the boot screen and the rescue display draw it themselves ---- */
 const struct font_glyph *font_glyph(const struct font *f, uint32_t cp)
 {
     for (int i = 0; i < f->nranges; i++) {
@@ -170,78 +134,8 @@ const struct font_glyph *font_glyph(const struct font *f, uint32_t cp)
     return 0;
 }
 
-static void draw_glyph(uint32_t *dst, int stride, const struct font_glyph *g, const uint8_t *a,
-                       int x, int y, uint32_t fg)
-{
-    for (int j = 0; j < g->h; j++) {
-        int py = y + j;
-        if ((unsigned)py >= (unsigned)vga_h) continue;
-        uint32_t *row = dst + py * stride;
-        for (int i = 0; i < g->w; i++) {
-            int v = a[j * g->w + i], px = x + i;
-            if (!v || (unsigned)px >= (unsigned)vga_w) continue;
-            row[px] = v == 255 ? fg : vga_mix(row[px], fg, v + (v >> 7));
-        }
-    }
-}
-
-int vga_textf(const struct font *f, int x, int y, const char *s, uint32_t fg)
-{
-    for (; *s; s++) {
-        const struct font_glyph *g = font_glyph(f, (unsigned char)*s);
-        if (!g) continue;
-        if (g->w) draw_glyph(target, tstride, g, f->a + g->off, x + g->bx, y + g->by, fg);
-        x += g->adv;
-    }
-    return x;
-}
-
-int vga_textwf(const struct font *f, const char *s)
-{
-    int w = 0;
-    for (; *s; s++) {
-        const struct font_glyph *g = font_glyph(f, (unsigned char)*s);
-        if (g) w += g->adv;
-    }
-    return w;
-}
-
-int vga_text(int x, int y, const char *s, uint32_t fg) { return vga_textf(&font_body, x, y, s, fg); }
-int vga_textw(const char *s) { return vga_textwf(&font_body, s); }
-
-/* full-screen image copy, one band of rows per CPU */
-static void blit_band(int part, int parts, void *arg)
-{
-    const uint32_t *src = (const uint32_t *)arg;
-    int y0, y1;
-    smp_band(part, parts, vga_h, &y0, &y1);
-    for (int j = y0; j < y1; j++) {
-        uint32_t *d = target + j * tstride;
-        const uint32_t *r = src + j * vga_w;
-        for (int i = 0; i < vga_w; i++) d[i] = r[i];
-    }
-}
-
-/* blit a 32-bits-per-pixel image of size w*h from src */
-void vga_blit(const uint32_t *src, int w, int h, int dx, int dy)
-{
-    if (dx == 0 && dy == 0 && w == vga_w && h == vga_h) {
-        smp_run(blit_band, (void *)src);
-        return;
-    }
-    for (int j = 0; j < h; j++) {
-        int ty = dy + j;
-        if ((unsigned)ty >= (unsigned)vga_h) continue;
-        int i0 = dx < 0 ? -dx : 0;
-        int i1 = dx + w > vga_w ? vga_w - dx : w;
-        uint32_t *d = target + ty * tstride + dx;
-        const uint32_t *r = src + j * w;
-        for (int i = i0; i < i1; i++) d[i] = r[i];
-    }
-}
-
 /* one rectangle (already clipped) of the composed back buffer into dst */
-static void copy_rect(uint32_t *dst, int x, int y, int w, int h)
+static __attribute__((optimize("O2"))) void copy_rect(uint32_t *dst, int x, int y, int w, int h)
 {
     for (int j = 0; j < h; j++) {
         uint32_t *d = dst + (y + j) * fb_stride + x;
@@ -291,7 +185,6 @@ static void restore_vbe(void)
 
 void vga_set_driver(const struct vga_driver *d)
 {
-    wm_worker_wait();
     if (!FB0) FB0 = FB;
     rs_n = 0;                          /* attach: none yet; 0: the driver restored the display itself */
     in_frame = 0;
@@ -312,14 +205,11 @@ int vga_driver_in_module(void) { return drv && drv_owner; }   /* its ops are gua
  * dropped at once (its memory stays until the module is unloaded). */
 static const struct backlight_ops *bl_ops;
 static struct module *bl_owner;
-static const struct vga_blitter *blt;          /* the compositor's copy engine (vga_set_blitter) */
-static struct module *blt_owner;
 struct drv_args { const uint32_t *p; int a, b, c, d, e, f; };
 
 static void vga_gone(struct module *m, int handover)
 {
     (void)handover;
-    wm_worker_wait();                  /* not while the worker is in the driver */
     if (drv && drv_owner == m) {
         klog(KLOG_WARN, "vga: display driver %s left with its module %s; the VBE framebuffer presents",
              drv->name, mod_name(m));
@@ -327,11 +217,6 @@ static void vga_gone(struct module *m, int handover)
         vga_set_driver(0);
     }
     if (bl_ops && bl_owner == m) { bl_ops = 0; bl_owner = 0; }
-    if (blt && blt_owner == m) {
-        klog(KLOG_WARN, "vga: copy engine %s left with its module %s; the CPU composes", blt->name, mod_name(m));
-        blt = 0;
-        blt_owner = 0;
-    }
 }
 
 static void vga_hook(void)
@@ -374,46 +259,6 @@ static long tr_cursor(long ap, long b, long c, long d)
     return drv->cursor(x->p, x->a, x->b, x->c, x->d, x->e, x->f);
 }
 
-void vga_set_blitter(const struct vga_blitter *b, struct module *owner)
-{
-    vga_hook();
-    wm_worker_wait();                  /* not while the worker is in the old one */
-    blt = b;
-    blt_owner = b ? owner : 0;
-    klog(KLOG_INFO, "vga: copy engine: %s", b ? b->name : "none (the CPU composes)");
-}
-
-const struct vga_blitter *vga_blitter(void) { return blt; }
-
-static long blt_dead(struct module *m)
-{
-    if (m && !mod_alive(m) && blt && blt_owner == m) {
-        klog(KLOG_WARN, "vga: copy engine %s crashed; the CPU composes", blt->name);
-        blt = 0;
-        blt_owner = 0;
-        return 1;
-    }
-    return 0;
-}
-
-int vga_blit_copy(const struct vga_blit_op *op)
-{
-    const struct vga_blitter *b = blt;
-    struct module *m = blt_owner;
-    if (!b || !b->copy) return -ENODEV;
-    int r = (int)mod_call(m, (const void *)b->copy, (long)op, 0, 0, 0);
-    return blt_dead(m) ? -EFAULT : r;
-}
-
-int vga_blit_sync(void)
-{
-    const struct vga_blitter *b = blt;
-    struct module *m = blt_owner;
-    if (!b || !b->sync) return -ENODEV;
-    int r = (int)mod_call(m, (const void *)b->sync, 0, 0, 0, 0);
-    return blt_dead(m) ? -EFAULT : r;
-}
-
 void backlight_register(const struct backlight_ops *ops, struct module *owner)
 {
     vga_hook();
@@ -437,14 +282,10 @@ int backlight_set(int percent)
     return m && !mod_alive(m) ? -ENODEV : r;
 }
 
-uint64_t vga_begin_us;
 int vga_present_begin(void)
 {
-    wm_worker_wait();
     if (!drv || !drv->begin || in_frame) return 0;
-    uint64_t t0 = clock_us();
     uint32_t *b = (uint32_t *)drv_call((const void *)drv->begin, 0, 0, 0, 0);
-    vga_begin_us += clock_us() - t0;   /* waiting for a free buffer (wm's 30 s summary) */
     if (!drv) return 0;                /* its module crashed in there */
     if (!b) {
         klog(KLOG_WARN, "vga: display driver %s failed; back to the VBE framebuffer", drv->name);
@@ -467,7 +308,6 @@ static int covered(const struct prect *r)
     return 0;
 }
 
-/* one rectangle into this frame's buffer: the driver's copy engine, else the CPU */
 static void frame_copy(int x, int y, int w, int h)
 {
     struct drv_args a = { draw_buf, x, y, w, h, 0, 0 };
@@ -488,7 +328,6 @@ void vga_present_end(void)
     drv_call((const void *)drv->end, (long)draw_buf, 0, 0, 0);
     if (!drv) return;
     FB = draw_buf;                     /* on screen from the next vblank */
-    if (target != back) target = FB;
     nprev = ncur;
     for (int i = 0; i < ncur; i++) dmg_prev[i] = dmg_cur[i];
 }
@@ -503,7 +342,6 @@ int vga_hw_cursor(const uint32_t *argb, int w, int h, int hx, int hy, int x, int
  * (with a driver: into this frame's buffer). */
 void vga_present_rect(int x, int y, int w, int h)
 {
-    wm_worker_wait();                  /* returns at once on the worker itself */
     net_screen_dirty(x, y, w, h);
     if (!clip(&x, &y, &w, &h)) return;
     if (drv && drv->begin && !in_frame) {   /* a frame of its own */
@@ -529,32 +367,9 @@ void vga_present_rect(int x, int y, int w, int h)
     }
 }
 
-static void flip_band(int part, int parts, void *arg)
-{
-    int y0, y1;
-    (void)arg;
-    smp_band(part, parts, vga_h, &y0, &y1);
-    vga_present_rect(0, y0, vga_w, y1 - y0);
-}
-
-void vga_flip(void)
-{
-    wm_worker_wait();
-    if (drv && drv->begin) vga_present_rect(0, 0, vga_w, vga_h);   /* one frame, on this CPU */
-    else smp_run(flip_band, 0);
-    net_screen_dirty(0, 0, vga_w, vga_h);
-}
-
 const uint32_t *vga_backbuf(void) { return back; }
 uint32_t *vga_backbuf_rw(void) { return back; }
 int vga_fb_pitch(void) { return fb_stride; }
-
-void vga_draw_on_screen(int on)
-{
-    wm_worker_wait();
-    target = on ? FB : back;
-    tstride = on ? fb_stride : vga_w;
-}
 
 uint32_t vga_mix(uint32_t d, uint32_t s, int a)    /* a = 0..256 */
 {

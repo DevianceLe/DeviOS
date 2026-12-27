@@ -50,10 +50,8 @@ static inline void upr(int stage, uint64_t done, uint64_t total, const char *lab
 #define upr update_progress
 #endif
 
-#ifndef MODULE
 struct ui_layer;
-/* the core's side (update_progress.c): for the Software Update window, the
- * taskbar, the window manager and the toasts */
+
 struct upr_view {
     uint32_t gen;               /* bumped on every change */
     int  stage;                 /* UPR_*, 0: no run yet */
@@ -72,5 +70,4 @@ void update_toast_tick(void);                   /* ui_toast_tick (task 0): show,
 int  update_toast_height(void);                 /* 0, or its height: the other toasts go above it */
 int  update_toast_click(struct ui_layer *l, int x, int y);   /* wm: 1 if it was this toast's */
 int  update_toast_reopen(void);                 /* the tray: 1 if it opened the dismissed toast */
-#endif
 #endif

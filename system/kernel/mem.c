@@ -20,6 +20,7 @@
 #include "bootinfo.h"
 #include "handover.h"     /* the handover record stays out of the arenas */
 #include "crashrec.h"     /* the crash record's RAM stays out of them too */
+#include "fbinfo.h"       /* image-root: a picture above 4 GiB */
 
 #define PT_MAX_PD   64                  /* = PT_MAX_PD in pm.asm */
 #define MIB2        0x200000u
@@ -272,6 +273,48 @@ static uint64_t page_bits(uint64_t a)
     return f;
 }
 
+/* Identity-mapped like the rest, write-combining, for the kernel only: vga.c draws there, /dev/fb hands its
+ * pages to the compositor. The tables are this file's own; a 1 GiB page or a directory that is there already
+ * keeps what it maps and only the picture's 2 MiB pages change. Not mappable (it crosses a 512 GiB line,
+ * lies where the entry area is): the kernel stays on devios.efi's stand-in below 4 GiB, without a picture. */
+static uint64_t pt_fb_pdpt[512] __attribute__((aligned(4096)));
+static uint64_t pt_fb_pd[2][512] __attribute__((aligned(4096)));
+static uint64_t fb_high;
+
+uint64_t mem_fb_high(void) { return fb_high; }
+
+static void fb_map(void)
+{
+    const struct fb_info *f = fb_info();
+    const volatile struct bootinfo *bi = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+    if (!f) return;
+    uint64_t start = f->base & ~(uint64_t)(MIB2 - 1), end = (f->base + (uint64_t)f->pitch * bi->height + MIB2 - 1) & ~(uint64_t)(MIB2 - 1);
+    uint32_t p4 = (uint32_t)(start >> 39);
+    if (p4 != (uint32_t)((end - 1) >> 39) || p4 >= 511 || ((end - 1) >> 30) - (start >> 30) > 1 || (p4 && pt_pml4[p4])) {
+        dbg_print("paging: the picture above 4 GiB cannot be mapped: the kernel draws on the stand-in\n");
+        return;
+    }
+    uint64_t *pdpt = p4 ? pt_fb_pdpt : pt_pdpt;
+    int k = 0;
+    for (uint64_t g = start >> 30; g <= (end - 1) >> 30; g++, k++) {
+        uint64_t was = pdpt[g & 511], *pd = pt_fb_pd[k];
+        if (was && !(was & PTE_PS)) pd = (uint64_t *)(uintptr_t)(was & ~0xFFFull);      /* a directory already: its entries change */
+        else
+            for (uint32_t i = 0; i < 512; i++)                                          /* a 1 GiB page before: the same in 2 MiB pages */
+                pd[i] = was ? ((g << 30) + ((uint64_t)i << 21)) | PTE_P | PTE_RW | PTE_PS : 0;
+        for (uint32_t i = 0; i < 512; i++) {
+            uint64_t a = (g << 30) + ((uint64_t)i << 21);
+            if (a >= start && a < end) pd[i] = a | PTE_P | PTE_RW | PTE_PS | PTE_WC;
+        }
+        if (!was || (was & PTE_PS)) pdpt[g & 511] = (uint64_t)(uintptr_t)pd | PTE_P | PTE_RW;
+    }
+    if (p4) pt_pml4[p4] = (uint64_t)(uintptr_t)pt_fb_pdpt | PTE_P | PTE_RW;
+    fb_high = f->base;
+    dbg_print("paging: the picture at ");
+    dbg_hexn(f->base);
+    dbg_print(" (above 4 GiB) write-combining\n");
+}
+
 static void paging_init(void)
 {
     mem_cpu_init();                     /* PAT first: the WC pages use index 1 */
@@ -308,6 +351,7 @@ static void paging_init(void)
     }
     pt_pml4[0] = (uint64_t)(uintptr_t)pt_pdpt | PTE_P | PTE_RW | PTE_US;
     mapped_top = big && top > FOUR_GIB ? (uint64_t)ngib << 30 : top;
+    fb_map();
     write_cr3((uint64_t)(uintptr_t)pt_pml4);
 
     dbg_print("paging: identity-mapped 0x0-");
@@ -430,11 +474,6 @@ void *kalloc(uint32_t size)
     }
     __atomic_store_n(&big_lock, 0, __ATOMIC_RELEASE);
     return p;
-}
-
-void kfree(void *p)
-{
-    (void)p;    /* the low arena is never given back (kalloc_release went with loader.c) */
 }
 
 /* kalloc_big runs on any CPU (the heap grows from APs too, and

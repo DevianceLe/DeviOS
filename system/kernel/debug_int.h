@@ -11,8 +11,6 @@ void heap_init(void);                     /* debug_init: first chunk + DMA pool 
 /* task.c */
 const char *task_current_name(void);      /* "main" on task 0 */
 int  task_stack_range(uint64_t addr, uint64_t *lo, uint64_t *hi);   /* addr in a task stack? */
-uint64_t task_next_due_us(void);          /* earliest timer/sleeper deadline (clock_us), ~0 if none; 0 = now */
-int  task_main_ready(void);               /* task_init ran */
 
 /* debug.c */
 extern volatile int debug_panic_cpu;      /* -1, or the CPU running the panic path */
@@ -21,7 +19,6 @@ int  debug_console_expected(void);
 void debug_cpu_init(int cpu);             /* per-CPU TSS + IST stacks (ap_main) */
 int  debug_ist_cpu(uint64_t sp);          /* the CPU whose IST stack holds sp, or -1 */
 int  debug_ist_range(uint64_t sp, uint64_t *lo, uint64_t *hi);
-void debug_log_raw(const char *s, size_t n);   /* COM1 + ring, no prefix logic (panic screen countdown) */
 void klog_panic_mode(void);               /* break log locks held by halted CPUs */
 uint32_t klog_console_lines(void);        /* lines sent to COM1 by klog() (self-test) */
 int  klog_tail(char lines[][160], int max);   /* the last `max` log lines, oldest first */
@@ -52,7 +49,6 @@ int  ksym_key_index(const char *key);     /* the first entry with this key (ambi
 int  ksym_lookup_any(uint64_t addr, uint64_t *off);
 
 /* smp.c additions */
-int  smp_cpu_apic_id(int cpu);
 void smp_send_nmi(int cpu);
 volatile uint32_t *smp_lapic_base(void);   /* 0 before smp_init found it */
 /* the APs' boot stacks (16 KiB each, AP index i in slot i-1) are

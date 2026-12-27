@@ -119,7 +119,7 @@ DeviOS sees an ordinary cable. The page plays everything behind it:
 | 198.18.0.0/15 | Every other name gets an address from here. So the page knows which name a connection is for |
 
 - **Ping** works for addresses that start with 10.
-- **Time.** Every time server gives your computer's time. DeviOS only asks if [Internet Time](network.md#internet-time) is installed.
+- **Time.** Every time server gives your computer's time. DeviOS only asks if [Internet Time](network.md#internet-time) is on.
 - **Names** without a dot, and those that end in `.local`, `.lan` or `.arpa`, don't exist.
 
 What happens with a connection to a real website depends on where the page comes from:

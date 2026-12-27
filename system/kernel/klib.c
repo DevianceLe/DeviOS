@@ -162,9 +162,6 @@ char *kstrndup(const char *s, size_t n)
     return p;
 }
 
-/* ------------------------------------------------------- number parsing
- * One engine: magnitude as unsigned long long with an overflow flag, the
- * callers clamp the way C's strto* do. */
 static unsigned long long parse_ull(const char *s, char **end, int base, int *neg, int *ovf)
 {
     const char *p = s;

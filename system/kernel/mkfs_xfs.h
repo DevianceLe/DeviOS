@@ -5,8 +5,9 @@
  *
  * The block nodes (blk.c) answer three Linux block ioctls for it:
  *   BLKROSET  (int *ro) 0: open the write gate for this disk (blk_allow_write
- *             "dev": removable disks and QEMU scratch disks only, the same
- *             rules the kernel's mkfs.xfs had); -EBUSY while it is mounted
+ *             "dev": removable disks and QEMU scratch disks, the same
+ *             rules the kernel's mkfs.xfs had, and storage drives: rule 7);
+ *             -EBUSY while it is mounted
  *   BLKRRPART read the disk's partition table again (blk_rescan)
  *   BLKFLSBUF the disk's write cache out (blk_flush) */
 #ifndef MKFS_XFS_H

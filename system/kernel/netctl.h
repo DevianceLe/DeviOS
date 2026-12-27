@@ -1,6 +1,6 @@
 /* netctl.h -- /dev/netctl, between the kernel's network stack and
  * dv-netd, the ring-3 network daemon (DHCP client, DNS resolver and cache,
- * NTP, the clock's settings and time zones).  Shared by kernel/netd.c and
+ * NTP, the clock's settings and time zones).  Shared by kernel/addons/net/netd.c and
  * user/netd/ (both include it; plain C, no kernel-only types).
  *
  * WHO DOES WHAT (as on Linux: the kernel moves packets, daemons decide).

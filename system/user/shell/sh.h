@@ -20,6 +20,8 @@ struct sh_app {
     uint32_t flags;            /* SH_APP_* */
     int icon;                  /* UI_ICON_* */
     struct image i48, i24;     /* w 0: none */
+    int hi_icon;               /* scaling: its theme icon (larger sources) for big sizes; 0 not looked up, -1 none */
+    int own_icon;              /* DeviOS's own picture in the accent (ui_icon_follow_accent); 0 not looked up, -1 none */
 };
 struct sh_win {
     uint32_t id;               /* the kernel's window handle */
@@ -28,7 +30,8 @@ struct sh_win {
     int icon;
     uint32_t state;            /* SH_WIN_* */
     char title[64];
-    int x, y, cw, ch, top, z, mb_h;   /* protocol 2: the frame's top-left, content size, content top, stacking */
+    int x, y, cw, ch, top, z, mb_h;   /* protocol 2: the frame's top-left, content size, content top, stacking (logical px) */
+    int pcw;                          /* scaling: the content width in screen pixels, as the record said (SHQ_DECO) */
     uint32_t owner, deco_rev;
     int min_w, min_h;
 };
@@ -43,6 +46,11 @@ extern struct sh_widget sh_widgets[8];
 extern int sh_nwidgets;
 extern struct sh_tray sh_tray;
 extern int sh_scr_w, sh_scr_h, sh_work_h;
+/* scaling (branch scaling): the shell lays out in logical pixels (gfx_draw_pct, ui_set_scale at start); /dev/shell speaks
+ * screen pixels, converted in dv_shell.c (records and pointer in through gfx_lx, rects out through sh_px_rect).
+ * sh_tb_h: the taskbar's height, UI_TB_H at 100 % (one more where the rounding leaves a gap at the screen's foot). */
+extern int sh_tb_h;
+int  sh_lceil(int p);                                 /* the least logical v with gfx_px(v) >= p */
 
 /* requests */
 void sh_request(uint32_t op, const void *p, uint32_t len);
@@ -55,7 +63,12 @@ void sh_menu_popup(int x, int y, const struct ui_menu_item *items, int n, const 
                    int min_w);
 const struct sh_app *sh_app_get(int i);
 int  sh_app_listed(const struct sh_app *a);
+int  sh_has_app(const char *id);                 /* 1: the app is on this disk and listed (menus only offer what is there) */
 void sh_app_icon(ui_gc *g, const struct sh_app *a, int size, int x, int y);
+const struct sh_app *sh_win_app(const struct sh_win *w);   /* the program a window belongs to, for its picture; 0 not known */
+void sh_win_icon(ui_gc *g, const struct sh_win *w, int size, int x, int y);   /* sh_wm.c */
+void sh_win_move(uint32_t win, int x, int y);                 /* sh_wm.c: the frame's top-left to x, y */
+const char *sh_log_title(const struct sh_win *w);         /* sh_wm.c: its title as the log may have it */
 void sh_spinner(ui_gc *g, int cx, int cy, int r, ui_color c);
 uint32_t sh_layer_id(struct ui_layer *l);
 
@@ -66,6 +79,7 @@ void tb_dirty(void);
 void tb_repaint(void);
 int  tb_mouse(const struct input_event *ev, int x, int y);
 void tb_leave(void);
+void tb_rescale(void);
 void sm_prepare(void);
 void sm_tick(void);
 void wm_layer_hide_after(struct ui_layer *l);
@@ -88,6 +102,7 @@ void wm_ev_note(const uint8_t *p, uint32_t len);
 int  wm_key(const struct input_key *k);
 void wm_frames_theme(void);
 void wm_grab_sync(void);
+void wm_rescale(void);
 void sh_wm_tick(void);
 int  sh_fd(void);
 
@@ -106,7 +121,26 @@ int  qs_key(const struct input_key *k);
 void qs_wheel_volume(int detents);
 void qs_wheel_bright(int detents);
 void qs_mute(void);
-void qs_sun(ui_gc *g, int x, int y, ui_color c);   /* 24x24 */
+int  qs_volume(void);                 /* the output's, as shown */
+void qs_set_volume(int v, int now_too);
+#define QS_W 360                      /* a popup's width */
+void qs_frame(ui_gc *g, int h, const char *title);
+void qs_track(ui_gc *g, int x0, int w, int cy, int value, int on, int is_hot, int pressed, int muted, int notches);
+void qs_speaker(ui_gc *g, int x, int y, ui_color c, int level, int muted);   /* 24x24, as qs_sun and qs_mic */
+void qs_sun(ui_gc *g, int x, int y, ui_color c);
+/* docs/sound-control.md) */
+void vp_open(int btn_cx);
+void vp_close(void);
+int  vp_is_open(void);
+void vp_repaint(void);
+int  vp_inside(int x, int y);
+int  vp_dragging(void);
+void vp_mouse(const struct input_event *ev, int x, int y);
+int  vp_fd(void);                     /* to poll for DV_POLLIN, -1: not there */
+void vp_tick(int events);
+int  vp_recording(void);              /* how many programs record */
+void vp_recorders(char *b, size_t cap);
+void qs_mic(ui_gc *g, int x, int y, ui_color c, int muted);
 void qs_tick(void);
 int  tb_on_quick(int x);              /* sh_taskbar.c: x is on the tray's Volume or Brightness button */
 /* sh_desktop.c */
@@ -116,5 +150,46 @@ void desk_wallpaper_done(int is_image);
 void desk_repaint(void);
 void desk_mouse(const struct input_event *ev, int x, int y, int clicks);
 void desk_theme(const struct ui_theme *old);
+void desk_rescale(void);
+void desk_tick(void);                 /* the picture did not come: the gradient after 1.5 s */
+int  desk_ready(void);                /* the layer is up with its picture */
 extern struct ui_layer *desk_layer;
+/* sh_arrive.c: the desktop arrives after the boot intro's hand-over (machine-color) */
+#define ARRIVE_END 1350               /* ms: the taskbar, the icons, the tray, the last ripple faded */
+extern uint64_t (*arrive_clock)(void);
+void arrive_decide(void);             /* at the start, before desk_init and tb_init */
+void arrive_tick(void);               /* each round */
+void arrive_skip(void);               /* a key or a click: all of it at once */
+int  arrive_waiting(void);            /* 1: not yet (no taskbar, no icons) */
+int  arrive_ms(void);                 /* ms into it while it plays, else -1 */
+int  arrive_timeout(int t);           /* the round's wait */
+void tb_arrive(int ms);               /* sh_taskbar.c: the taskbar at ms of the arrival; -1: in its place */
+/* sh_home.c: the Simple desktop of the account on the screen (docs/accounts.md; user/login/simple.h) */
+#include "../login/simple.h"
+extern int sh_simple_on;
+extern struct sd_conf sh_sd;
+void simple_check(int force);                 /* once a second: the account or its desktop.conf changed */
+int  sh_simple_hides(const struct sh_app *a); /* not in the Simple desktop's lists (the search still finds it) */
+int  sh_assistant_hides(const struct sh_app *a);
+void home_paint(ui_gc *g, int W, int H);      /* Home on the desktop layer (logical size) */
+int  home_mouse(const struct input_event *ev, int x, int y);
+void home_leave(void);
+void home_tick(void);
+void home_show(void);                         /* the taskbar's Home: the windows down, Help closed */
+void home_help(int page);
+void home_tile_open(int k);
+void home_tile_icon(ui_gc *g, int k, int size, int x, int y);
+int  sh_sd_app(const char *id);            /* the app of a tile or icon (index in sh_apps), -1 none */
+void sh_sd_open(const struct sd_tile *t);  /* an account's tile or icon: its app, or the page in the account's browser */
+/* the toolkit's icons in the accent (lib/ui/ui_gfx.c): dv-shell asks for them; the teal accent draws them as they are */
+int  ui_icons_accent(uint32_t accent);         /* 1: the pictures changed */
+int  ui_icons_accent_on(void);
+void ui_icon_follow_accent(int icon);          /* an app picture of DeviOS's own (UI_ICON_DYN...) follows too */
+/* sh_icons.c: pictures in the style of DeviOS's icons, in the account's accent (light or dark) */
+enum { SI_FILES, SI_GLOBE, SI_PLAY, SI_SEARCH };
+void sh_style_icon(ui_gc *g, int kind, int size, int x, int y);
+int  sh_web_picture(const char *word, const char *url);   /* SI_*: "play", "search", "globe", else from the address */
+int  sh_app_is_chrome(const struct sh_app *a);          /* Chrome's entry: the globe, not Google's file */
+void sh_wm_min_all(void);                     /* sh_wm.c */
+int  sh_simple_note_hidden(const char *title);   /* sh_wm.c: a technical notification, not shown in the Simple desktop */
 #endif

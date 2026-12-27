@@ -1,7 +1,6 @@
-/* vfs.h -- round-3 contract: files.  One tree, Linux paths, on every medium.
+/* vfs.h -- files.  One tree, Linux paths, on every medium.
  *
- *           over the round-2 manifest, ramfs/tmpfs, devfs; fat32.c keeps
- *           its API as a thin layer over this).
+ *           over the manifest, ramfs/tmpfs, devfs).
  *           /bin as a synthetic directory of native programs, ttys and
  *
  * THE TREE (FHS):
@@ -15,11 +14,10 @@
  *   /dev                devfs: sda sda1 hda ram0 null zero tty* random ...
  *   /proc               optional synthetic files : uptime meminfo
  *                       mounts cpuinfo version
- *   plus the round-2 paths, unchanged: /README.txt, /notes/..., /pictures/
+ *   plus the paths, unchanged: /README.txt, /notes/..., /pictures/
  *   wallpaper.bmp, /compiler/stdint.h, /hello.c, and /usr/bin/devios-bootcheck
  *
  * TWO KINDS OF ROOT (vfs_root_kind):
- *   media  -- the netboot RAM disk or the website's disk: the round-2
  *             manifest (read-only, the files shipped from data/ and the
  *             writable but nothing survives a reboot.  The 128-entry,
  *             63-byte-path manifest limits stay (stage 2 parses the manifest

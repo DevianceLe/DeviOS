@@ -4,9 +4,7 @@
  * length} is opened for dmesg. klog() lines above the console level (KLOG_DEBUG by default) go to the ring
  * and dmesg only. One spinlock covers the ring, the records and COM1, so whole klog() lines never
  * interleave; it is skipped when this CPU already holds it (an NMI that logs) and broken after a bounded
- * wait in the panic path. THE WATCHDOG runs on an application processor (smp_spawn_ap) that sleeps on its
- * own local-APIC timer (50 ms) and watches the heartbeat kloop_step bumps on CPU 0; see debug_watchdog_start
- * below. */
+ * wait in the panic path. see debug_watchdog_start below. */
 #include "debug.h"
 #include "debug_int.h"
 #include "klib.h"
@@ -18,12 +16,16 @@
 #include "vfs.h"
 #include "input.h"
 #include "module.h"
+#include "modlive.h"       /* mod_addr_format */
 #include "modset.h"        /* mod_core_id */
 #include "names.h"
 #include "proc.h"
 #include "livepatch.h"     /* livepatch_nmi */
 #include "trywd.h"         /* a new core's try before the desktop */
 #include "mem.h"           /* kalloc (debug_ap_reserve) */
+#include "ptext.h"         /* /proc/ksyms */
+#include "bootinfo.h"
+#include "klogmirror.h"    /* image-root: the log where a warm restart keeps it */
 
 volatile int debug_panic_cpu = -1;
 volatile uint32_t debug_wd_fired;
@@ -99,11 +101,40 @@ static uint32_t now_ts(void)
     return t;
 }
 
+/* image-root (klogmirror.h): the same bytes in the area devios.efi reserved, written back to RAM at once, so that the next start
+ * finds them after a warm restart (a panic writes all caches back anyway: crashrec.c) */
+static struct klog_mirror *klm;
+static void klm_put(const char *s, uint32_t n)
+{
+    uint32_t h = klm->head;
+    klm_write(klm, s, n);
+    for (uint32_t o = h & ~63u; o < h + n; o += 64)
+        __asm__ volatile ("clflush (%0)" : : "r"(klm_text(klm) + (o & (KLM_DATA - 1))) : "memory");
+    __asm__ volatile ("clflush (%0)" : : "r"(klm) : "memory");
+    __asm__ volatile ("mfence" : : : "memory");
+}
+
 static void ring_put(const char *s, uint32_t n)
 {
     uint32_t h = ring_head;
     for (uint32_t i = 0; i < n; i++) ring[(h + i) & RING_MASK] = s[i];
+    if (klm) klm_put(s, n);
     __atomic_store_n(&ring_head, h + n, __ATOMIC_RELEASE);
+}
+
+/* the area devios.efi handed over: the log so far into it, then every new byte */
+static void klm_init(void)
+{
+    const volatile struct bootinfo *bi = (const volatile struct bootinfo *)(uintptr_t)BOOTINFO_ADDR;
+    uint64_t at = *(const volatile uint64_t *)(uintptr_t)KLOG_MIRROR_AT;
+    struct klog_mirror *m;
+    if (klm || bi->magic != BOOTINFO_MAGIC || !(bi->flags & BI_KLOG) || (at & 4095) || !at || at + KLM_BYTES > 0x100000000ull) return;
+    if (!(m = klm_valid((void *)(uintptr_t)at)) || m->writer) return;
+    m->writer = 1;
+    m->head = 0;
+    uint32_t end = ring_head, o = end > KLOG_RING_BYTES ? end - KLOG_RING_BYTES : 0;
+    klm = m;
+    for (; o < end; o++) klm_put(&ring[o & RING_MASK], 1);
 }
 
 static int fmt_prefix(char *p, uint32_t ts)
@@ -202,11 +233,6 @@ void klog(int level, const char *fmt, ...)
     __builtin_va_start(ap, fmt);
     kvlog(level, fmt, ap);
     __builtin_va_end(ap);
-}
-
-void debug_log_raw(const char *s, size_t n)
-{
-    for (size_t i = 0; i < n; i++) dbg_putc(s[i]);
 }
 
 uint32_t klog_end(void) { return __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE); }
@@ -630,6 +656,7 @@ static void guard_init(void)
 /* ============================================================ debug_init */
 void debug_init(void)
 {
+    klm_init();
     heap_init();
     debug_cpu_init(0);
     idt_set_ist(8, 1);                      /* #DF */
@@ -687,108 +714,22 @@ void debug_selftest_unregister(selftest_fn fn)
         }
 }
 
-/* is `name` in the comma-separated list?  "all" takes every test, "-name"
- *  leaves one out: selftest=all,-keytest */
-static int in_list(const char *list, const char *name)
+int debug_selftest_get(int i, const char **name, selftest_fn *fn, struct module **owner)
 {
-    size_t n = strlen(name);
-    int in = 0;
-    for (const char *p = list; *p; ) {
-        const char *e = strchr(p, ',');
-        size_t l = e ? (size_t)(e - p) : strlen(p);
-        if (l == n + 1 && p[0] == '-' && !strncmp(p + 1, name, n)) return 0;
-        if (l == n && !strncmp(p, name, n)) in = 1;
-        if (l == 3 && !strncmp(p, "all", 3)) in = 1;
-        if (!e) break;
-        p = e + 1;
-    }
-    return in;
-}
-
-/* the self-tests are modules (mod-selftest: kernel/selftest*.c), not
- * core.  Load every selftest*.ko of this core before running; a missing or
- * failing one only loses its own tests ("FAIL not registered" if asked for). */
-static void st_load_modules(void)
-{
-    int err = 0, n = 0;
-    vfs_file *dir = vfs_open(MOD_DIR KABI_HASH, O_RDONLY | O_DIRECTORY, 0, &err);
-    if (!dir) { klog(KLOG_WARN, "selftest: no " MOD_DIR KABI_HASH " (%s): no test modules", kstrerror(err)); return; }
-    struct vfs_dirent de;
-    while (vfs_readdir(dir, &de) == 1) {
-        size_t l = strlen(de.name);
-        if (l < 11 || strncmp(de.name, "selftest", 8) || strcmp(de.name + l - 3, ".ko")) continue;
-        char path[200], msg[160];
-        struct module *m = 0;
-        ksnprintf(path, sizeof path, MOD_DIR KABI_HASH "/%s", de.name);
-        msg[0] = 0;
-        int rc = mod_load(path, &m, msg, sizeof msg);
-        if (rc == 0) n++;
-        else if (rc != -EEXIST) klog(KLOG_WARN, "selftest: %s not loaded: %s", de.name, msg);
-    }
-    vfs_close(dir);
-    klog(KLOG_INFO, "selftest: %d test modules loaded, %d tests", n, ntests);
-}
-
-struct st_run { selftest_fn fn; int rc; struct module *mod; };
-
-static void st_one(void *arg)
-{
-    struct st_run *r = (struct st_run *)arg;
-    r->rc = r->mod ? (int)mod_call(r->mod, (const void *)(uintptr_t)r->fn, 0, 0, 0, 0) : r->fn();
-}
-
-static void st_runner(void *arg)
-{
-    (void)arg;
-    const char *list = kcmdline_get("selftest");
-    int pass = 0, fail = 0;
-    if (!list) return;
-    st_load_modules();
-    /* self-tests that live in a module nobody loaded (no such device): load it for them */
-    static const char *const st_mods[][2] = { { "uvc", "uvcvideo" }, { "usbiso", "uvcvideo" } };
-    for (size_t k = 0; k < KARRAY_SIZE(st_mods); k++) {
-        int have = 0;
-        for (int i = 0; i < ntests; i++) if (!strcmp(tests[i].name, st_mods[k][0])) have = 1;
-        if (!have && in_list(list, st_mods[k][0]) && !(list[0] == 'a' && list[1] == 'l' && list[2] == 'l' && !list[3])) {
-            char msg[120];
-            if (mod_load(st_mods[k][1], 0, msg, sizeof msg))
-                klog(KLOG_INFO, "selftest: %s: module %s: %s", st_mods[k][0], st_mods[k][1], msg);
-        }
-    }
-    for (int i = 0; i < ntests; i++) {
-        if (!in_list(list, tests[i].name)) continue;
-        klog(KLOG_INFO, "selftest: %s start", tests[i].name);
-        struct st_run r = { tests[i].fn, -1, tests[i].mod };
-        int tid = task_spawn(tests[i].name, st_one, &r, 128 * 1024);
-        int code = 0;
-        if (tid < 0 || task_join(tid, &code) < 0) r.rc = tid < 0 ? tid : -EINTR;
-        if (r.rc == 0) { pass++; klog(KLOG_INFO, "selftest: %s PASS", tests[i].name); }
-        else { fail++; klog(KLOG_INFO, "selftest: %s FAIL rc=%d (%s)", tests[i].name, r.rc, kstrerror(r.rc)); }
-    }
-    /* names asked for that nobody registered */
-    for (const char *p = list; *p; ) {
-        const char *e = strchr(p, ',');
-        size_t l = e ? (size_t)(e - p) : strlen(p);
-        int found = (l == 3 && !strncmp(p, "all", 3)) || (l && p[0] == '-');
-        for (int i = 0; i < ntests && !found; i++)
-            if (strlen(tests[i].name) == l && !strncmp(tests[i].name, p, l)) found = 1;
-        if (!found && l) { fail++; klog(KLOG_INFO, "selftest: %.*s FAIL not registered", (int)l, p); }
-        if (!e) break;
-        p = e + 1;
-    }
-    klog(KLOG_INFO, "selftest: done pass=%d fail=%d", pass, fail);
+    if (i < 0 || i >= ntests) return -ENOENT;
+    *name = tests[i].name;
+    *fn = tests[i].fn;
+    *owner = tests[i].mod;
+    return 0;
 }
 
 /* ============================================================== watchdog */
 static volatile uint64_t hb_count;
-static volatile int wd_suspended;
 static uint32_t wd_limit_ms;
 static volatile int wd_cpu = -1;
-static volatile int wd_judge;                  /* the desktop is up: CPU 0's heartbeat counts */
+static volatile int wd_judge;
 
 void debug_heartbeat(void) { hb_count++; }
-
-void debug_watchdog_suspend(int on) { wd_suspended = on; hb_count++; }
 
 int debug_watchdog_cpu(void) { return wd_cpu; }
 
@@ -815,13 +756,73 @@ int task_ap_run(int cpu);                           /* task.c: kernel tasks CPU 
 static volatile uint64_t wd_next_ms;
 static int wd_due(int cpu) { (void)cpu; return clock_ms() >= wd_next_ms || debug_panic_cpu >= 0; }
 
+struct wd_loop {
+    int me, share, sh;                      /* sh: sharing now; on a try only from the desktop on, if a CPU can be spared */
+    volatile uint32_t *L;
+    uint32_t per50;                         /* the APIC timer's 50 ms, 0: none */
+    uint64_t last, since;
+};
+
+/* one round: wait for the 50 ms (running threads meanwhile), then look.  wd_main, below it on the stack, is the old one
+ * until the restart.  This one is in use at nearly every stop, but not for long: a change of it goes in with DV_INUSE_OK,
+ * as ap_round's in smp.c */
+/* a main loop that waits for something for ever and beats meanwhile (a disk's wait does, up to about two minutes) stands still all the same */
+#define PASS_MOST_MS 130000u
+uint32_t task_passes(void);                         /* task.c */
+static uint32_t pass_was;
+static uint64_t pass_at;
+DV_NOPATCH(wd_round);
+DV_INUSE_OK(wd_round, "it also counts the main loop's passes; a round that runs now ends in the old code");
+static __attribute__((noinline)) void wd_round(struct wd_loop *w)
+{
+    int me = w->me;
+    volatile uint32_t *L = w->L;
+    if (!w->sh && w->share && (wd_judge || smp_cpus() <= 2)) { w->sh = 1; sched_ap_away(me, 0); }
+    if (w->sh) {
+        if (!sched_ap_run(me, wd_due) && !task_ap_run(me)) {   /* nothing queued: wait for the timer or a wake-up */
+            if ((L[L_LVT_TIMER / 4] & 0x10000) || (L[L_LVT_TIMER / 4] & 0xFF) != 0x41) {
+                L[L_TMR_DIV / 4] = 0x3;     /* a thread's slices took the timer: ours again */
+                L[L_LVT_TIMER / 4] = 0x41 | 0x20000;
+                L[L_TMR_INIT / 4] = w->per50;
+            }
+            if (!wd_due(me)) {
+                uint64_t t0 = clock_us();
+                __asm__ volatile ("sti\n\thlt\n\tcli" ::: "memory");
+                sched_ap_idle_time(me, clock_us() - t0);
+            }
+            if (!wd_due(me)) return;
+        }
+        wd_next_ms = clock_ms() + 50;       /* the check below runs now */
+    } else if (w->per50) __asm__ volatile ("sti\n\thlt\n\tcli" ::: "memory");
+    else { uint64_t t = clock_us(); while (clock_us() - t < 50000) __asm__ volatile ("pause"); }
+    if (debug_panic_cpu < 0) trywd_ap_check();
+    if (debug_panic_cpu >= 0) { trywd_park(me); park(); }
+    uint64_t now = clock_ms();
+    uint32_t passes = task_passes();
+    if (passes != pass_was || !wd_judge) { pass_was = passes; pass_at = now; }
+    int stands = now - pass_at >= PASS_MOST_MS;
+    if (!stands && (hb_count != w->last || !wd_judge)) { w->last = hb_count; w->since = now; return; }
+    if (!stands && now - w->since < wd_limit_ms) return;
+    debug_wd_stall_ms = stands ? now - pass_at : now - w->since;
+    if (stands) klog(KLOG_ERR, "watchdog: the main loop beats, but has not come round for %u ms", (unsigned)debug_wd_stall_ms);
+    __atomic_store_n(&debug_wd_fired, 1, __ATOMIC_SEQ_CST);
+    klog(KLOG_ERR, "watchdog: no heartbeat from CPU 0 for %u ms, sending it an NMI",
+         (unsigned)debug_wd_stall_ms);
+    smp_send_nmi(0);
+    uint64_t t = clock_ms();
+    while (clock_ms() - t < 2000 && debug_panic_cpu < 0 && debug_wd_fired)
+        __asm__ volatile ("pause");
+    if (debug_panic_cpu >= 0) park();       /* CPU 0 took it: its panic stops us */
+    panic_from_watchdog_cpu(clock_ms() - w->since);
+}
+
+DV_NOPATCH(wd_main);
 static void wd_main(void *arg)
 {
     (void)arg;
-    int me = smp_cpu_index();
-    int share = !kcmdline_int("watchdog.alone", 0) && me > 0;
-    volatile uint32_t *L = smp_lapic_base();
-    uint32_t per50 = 0;
+    struct wd_loop w = { smp_cpu_index(), 0, 0, smp_lapic_base(), 0, 0, 0 };
+    volatile uint32_t *L = w.L;
+    w.share = !kcmdline_int("watchdog.alone", 0) && w.me > 0;
     if (L) {                                  /* calibrate the APIC timer on the TSC */
         L[L_TMR_DIV / 4] = 0x3;               /* divide by 16 */
         L[L_LVT_TIMER / 4] = 0x41 | 0x10000;  /* masked, one shot */
@@ -829,51 +830,17 @@ static void wd_main(void *arg)
         uint64_t t0 = clock_us();
         while (clock_us() - t0 < 10000) __asm__ volatile ("pause");
         uint32_t used = 0xFFFFFFFFu - L[L_TMR_CUR / 4];
-        per50 = used * 5;
-        if (per50) {
+        w.per50 = used * 5;
+        if (w.per50) {
             L[L_LVT_TIMER / 4] = 0x41 | 0x20000;      /* periodic, vector 0x41 */
-            L[L_TMR_INIT / 4] = per50;
+            L[L_TMR_INIT / 4] = w.per50;
         }
     }
-    uint64_t last = hb_count, since = clock_ms();
-    if (!per50) share = 0;
-    int sh = 0;                                     /* sharing now; on a try only from the desktop on, if a CPU can be spared */
+    w.last = hb_count;
+    w.since = clock_ms();
+    if (!w.per50) w.share = 0;
     wd_next_ms = clock_ms() + 50;
-    for (;;) {
-        if (!sh && share && (wd_judge || smp_cpus() <= 2)) { sh = 1; sched_ap_away(me, 0); }
-        if (sh) {
-            if (!sched_ap_run(me, wd_due) && !task_ap_run(me)) {   /* nothing queued: wait for the timer or a wake-up */
-                if ((L[L_LVT_TIMER / 4] & 0x10000) || (L[L_LVT_TIMER / 4] & 0xFF) != 0x41) {
-                    L[L_TMR_DIV / 4] = 0x3;     /* a thread's slices took the timer: ours again */
-                    L[L_LVT_TIMER / 4] = 0x41 | 0x20000;
-                    L[L_TMR_INIT / 4] = per50;
-                }
-                if (!wd_due(me)) {
-                    uint64_t t0 = clock_us();
-                    __asm__ volatile ("sti\n\thlt\n\tcli" ::: "memory");
-                    sched_ap_idle_time(me, clock_us() - t0);
-                }
-                if (!wd_due(me)) continue;
-            }
-            wd_next_ms = clock_ms() + 50;       /* the check below runs now */
-        } else if (per50) __asm__ volatile ("sti\n\thlt\n\tcli" ::: "memory");
-        else { uint64_t t = clock_us(); while (clock_us() - t < 50000) __asm__ volatile ("pause"); }
-        if (debug_panic_cpu < 0) trywd_ap_check();
-        if (debug_panic_cpu >= 0) { trywd_park(me); park(); }
-        uint64_t now = clock_ms();
-        if (hb_count != last || wd_suspended || !wd_judge) { last = hb_count; since = now; continue; }
-        if (now - since < wd_limit_ms) continue;
-        debug_wd_stall_ms = now - since;
-        __atomic_store_n(&debug_wd_fired, 1, __ATOMIC_SEQ_CST);
-        klog(KLOG_ERR, "watchdog: no heartbeat from CPU 0 for %u ms, sending it an NMI",
-             (unsigned)debug_wd_stall_ms);
-        smp_send_nmi(0);
-        uint64_t t = clock_ms();
-        while (clock_ms() - t < 2000 && debug_panic_cpu < 0 && debug_wd_fired)
-            __asm__ volatile ("pause");
-        if (debug_panic_cpu >= 0) park();     /* CPU 0 took it: its panic stops us */
-        panic_from_watchdog_cpu(clock_ms() - since);
-    }
+    for (;;) wd_round(&w);
 }
 
 int debug_watchdog_early(void)
@@ -910,14 +877,14 @@ void debug_nmi(struct dbg_regs *r)
     if (livepatch_nmi(r)) return;             /* held while a live patch goes in */
     if (me == 0 && debug_wd_fired && debug_panic_cpu < 0) {
         char sym[96], what[200];
-        ksym_format(r->rip, sym, sizeof sym);
+        mod_addr_format(r->rip, sym, sizeof sym);
         ksnprintf(what, sizeof what, "watchdog: CPU 0 stopped responding for %u ms in %s",
                   (unsigned)debug_wd_stall_ms, sym);
         panic_core(what, r, -3, r->rbp);         /* -3: the watchdog, with CPU 0's registers */
     }
     if (debug_panic_cpu == me) return;
     char sym[96];
-    ksym_format(r->rip, sym, sizeof sym);
+    mod_addr_format(r->rip, sym, sizeof sym);
     klog(KLOG_WARN, "nmi: unexpected NMI on CPU %d at %s (port 0x61 = 0x%02x), ignored", me, sym, inb(0x61));
 }
 
@@ -1021,23 +988,13 @@ static int dbg_hotkey(const struct input_event *ev, void *arg)
     return 1;
 }
 
-static int dbg_cmd_main(int argc, char **argv)
+/* /proc/debug (ptext.h): `dvsys debug NAME` writes the trigger's name */
+static int dbg_cmd(struct ptext *t, char *line)
 {
-    int what = argc >= 2 ? dbg_trig_by_name(argv[1]) : 0;
-    if (!what) {
-        p_dprintf(2, "usage: debug panic|pagefault|gpf|divzero|overflow|hang|assert\n");
-        return 2;
-    }
-    p_printf("debug: crashing the kernel on purpose (%s)\n", argv[1]);
-    return debug_trigger(what) ? 1 : 0;
+    (void)t;
+    return debug_trigger(dbg_trig_by_name(line));
 }
-
-static const struct proc_prog dbg_prog = {
-    "debug", dbg_cmd_main, "crash the kernel on purpose (DEBUG builds only)",
-    "usage: debug panic|pagefault|gpf|divzero|overflow|hang|assert\n"
-    "Crashes the kernel the named way, to test the panic screen, the log\n"
-    "flush to the PC and the watchdog.  Only in kernels built with make DEBUG=1.\n"
-};
+static struct ptext_file dbg_file = { .path = "/proc/debug", .cmd = dbg_cmd, .own_task = 1 };
 
 static void dbg_debug_up(void)
 {
@@ -1054,138 +1011,74 @@ static void dbg_debug_up(void)
     }
     int r = input_add_filter(dbg_hotkey, 0);
     klog(KLOG_DEBUG, "debug: Ctrl+Alt+Shift+F12 hotkey %s", r < 0 ? "not available" : "on");
-    proc_register(&dbg_prog);
-}
-#else
-int debug_notrigger(int what)
-{
-    (void)what;
-    return -ENOSYS;                         /* release build: no crash triggers */
+    ptext_add(&dbg_file, 0);
 }
 #endif /* DEBUG */
 
-/* ========================================================== ksym command
- * `ksym KEY...` and `ksym 0xADDR...`: the running kernel's symbol table
- * (ksyms v2, kernel/ksyms.c), the way a live patch resolves symbols. */
-static const char *ksym_kind_str(int kind)
+/* ============================================================ /proc/ksyms (ptext.h) */
+/* every symbol of the core, "ADDRESS SIZE KIND KEY", in the order of the keys (ksyms.c); ksym is user/sys/ksym.c */
+static void ksyms_text(struct ptext *t)
 {
-    switch (kind & (KSYM_FUNC | KSYM_OBJECT | KSYM_LOCAL)) {
-    case KSYM_FUNC: return "function, global";
-    case KSYM_FUNC | KSYM_LOCAL: return "function, local";
-    case KSYM_OBJECT: return "object, global";
-    case KSYM_OBJECT | KSYM_LOCAL: return "object, local";
-    }
-    return "?";
+    char key[256];
+    uint64_t a;
+    uint32_t s;
+    int kind;
+    for (uint32_t k = 0; ksym_sym(k, &a, &s, &kind, key, sizeof key) == 0; k++)
+        ptext_printf(t, "%llx %x %d %s\n", (unsigned long long)a, s, kind, key);
 }
-
-static void ksym_show(uint32_t k)
+/* an address (hexadecimal): the function or data object there, "OFFSET SIZE KIND KEY" */
+static int ksyms_cmd(struct ptext *t, char *line)
 {
-    uint64_t a = 0;
+    char key[256];
+    uint64_t off = 0;
     uint32_t s = 0;
-    int kind = 0;
-    char key[256];
-    ksym_sym(k, &a, &s, &kind, key, sizeof key);
-    p_printf("%s = 0x%016llx size 0x%x (%s%s)\n", key, (unsigned long long)a, s, ksym_kind_str(kind),
-             (kind & KSYM_AMBIG) ? ", ambiguous" : "");
+    int kind = 0, k = ksym_lookup_any(kstrtoull(line, 0, 16), &off);
+    if (k < 0) return -ENOENT;
+    ksym_sym((uint32_t)k, 0, &s, &kind, key, sizeof key);
+    ptext_printf(t, "%llx %x %d %s\n", (unsigned long long)off, s, kind, key);
+    return 0;
 }
-
-static int ksym_main(int argc, char **argv)
-{
-    if (argc < 2) {
-        p_dprintf(2, "usage: ksym NAME|FILE.c:NAME|0xADDRESS...\n");
-        return 2;
-    }
-    int rc = 0;
-    char key[256];
-    for (int i = 1; i < argc; i++) {
-        const char *w = argv[i];
-        if (w[0] == '0' && (w[1] == 'x' || w[1] == 'X')) {
-            char *end = 0;
-            uint64_t a = kstrtoull(w, &end, 0), off = 0;
-            if (!end || *end) { p_dprintf(2, "ksym: %s: not an address\n", w); rc = 1; continue; }
-            int k = ksym_lookup_any(a, &off);
-            if (k < 0) { p_printf("0x%016llx: no function or object here\n", (unsigned long long)a); rc = 1; continue; }
-            uint32_t s = 0;
-            int kind = 0;
-            ksym_sym((uint32_t)k, 0, &s, &kind, key, sizeof key);
-            p_printf("0x%016llx = %s+0x%llx/0x%x (%s)\n", (unsigned long long)a, key, (unsigned long long)off, s,
-                     ksym_kind_str(kind));
-            continue;
-        }
-        uint64_t a = 0;
-        uint32_t s = 0;
-        int kind = 0;
-        int r = ksym_find(w, &a, &s, &kind);
-        if (!r) {
-            p_printf("%s = 0x%016llx size 0x%x (%s)\n", w, (unsigned long long)a, s, ksym_kind_str(kind));
-            continue;
-        }
-        rc = 1;
-        if (r == -EEXIST) {
-            p_printf("ksym: %s: ambiguous (not in name lookup):\n", w);
-            for (uint32_t k = (uint32_t)ksym_key_index(w); k < ksym_nsyms(); k++) {
-                ksym_sym(k, 0, 0, 0, key, sizeof key);
-                if (strcmp(key, w)) break;
-                p_printf("  ");
-                ksym_show(k);
-            }
-            continue;
-        }
-        /* not a key: the statics with that bare name */
-        int hits = 0;
-        size_t wl = strlen(w);
-        for (uint32_t k = 0; k < ksym_nsyms(); k++) {
-            ksym_sym(k, 0, 0, 0, key, sizeof key);
-            const char *c = strchr(key, ':');
-            if (!c || strlen(c + 1) != wl || strcmp(c + 1, w)) continue;
-            if (!hits++) p_printf("ksym: %s: no such key; statics with that name:\n", w);
-            p_printf("  ");
-            ksym_show(k);
-        }
-        if (!hits) p_printf("ksym: %s: no such symbol\n", w);
-    }
-    return rc;
-}
-
-static const struct proc_prog ksym_prog = {
-    "ksym", ksym_main, "look up the running kernel's symbols",
-    "usage: ksym NAME|FILE.c:NAME|0xADDRESS...\n"
-    "Looks NAME up in the kernel's symbol table (ksyms v2): its address, size\n"
-    "and kind.  A global is found by its name (kern_main), a static by\n"
-    "FILE.c:NAME (net_ip.c:arp_age; a function's static as the compiler names\n"
-    "it, wm.c:counter.0).  0xADDRESS names the function or data object there.\n"
-    "Exit status 1 when something was not found.\n"
-};
+static struct ptext_file ksyms_file = { .path = "/proc/ksyms", .text = ksyms_text, .cmd = ksyms_cmd };
 
 /* ============================================================ desktop up */
 void net_cmdline_reapply(void);                 /* nethook.c */
+/* what only a word on the command line asks for is an add-on: selftest_run.c, buildhook.c */
+static void addon_for(int wanted, const char *mod, const char *missing)
+{
+    char msg[160] = "";
+    if (wanted && mod_load(mod, 0, msg, sizeof msg)) klog(KLOG_ERR, "%s: %s", missing, msg);
+}
 void debug_desktop_up(void)
 {
     static int done;
     if (done) return;
     done = 1;
-    if (!cmd_from_fwcfg) {
-        void *data = 0;
-        size_t len = 0;
-        const char *from = NOW_ETC_DIR "/cmdline";
-        int rc = vfs_read_all(from, &data, &len, 4096);
-        if (rc && NAMES_MOVED) {                        /* media an older tool made (names.h) */
-            from = OLD_ETC_DIR "/cmdline";
-            rc = vfs_read_all(from, &data, &len, 4096);
-        }
-        if (rc == 0 && data) {
+    int rebuild = 0;                                    /* that word in the file counts beside QEMU's own line too */
+    void *data = 0;
+    size_t len = 0;
+    const char *from = NOW_ETC_DIR "/cmdline";
+    int rc = vfs_read_all(from, &data, &len, 4096);
+    if (rc && NAMES_MOVED) {                            /* media an older tool made (names.h) */
+        from = OLD_ETC_DIR "/cmdline";
+        rc = vfs_read_all(from, &data, &len, 4096);
+    }
+    if (rc == 0 && data) {
+        rebuild = strstr((const char *)data, "selfbuild.rebuild=") != 0;
+        if (!cmd_from_fwcfg) {
             cmdline_set((const char *)data, len);
-            kmfree(data);
             cmdline_apply();
             klog(KLOG_INFO, "debug: cmdline \"%s\" (from %s)", cmd_line, from);
         }
+        kmfree(data);
     }
     net_cmdline_reapply();
     debug_watchdog_start();
     trywd_off("the desktop is up");
-    proc_register(&ksym_prog);
-    if (kcmdline_get("selftest") && task_spawn("selftest", st_runner, 0, 32 * 1024) < 0)
-        klog(KLOG_ERR, "selftest: cannot start the runner task");
+    ptext_add(&ksyms_file, 0);
+    addon_for(kcmdline_has("selftest"), "selftest-run", "selftest: done pass=0 fail=1: nothing ran, the add-on is missing (package mod-selftest)");
+    int sb = kcmdline_has("selfbuild");
+    addon_for(sb, "selfbuild", "selfbuild: FAILED start: the add-on is missing (package mod-selfbuild)");
+    addon_for(!sb && (rebuild || kcmdline_has("selfbuild.rebuild")), "selfbuild", "devios-rebuild: FAILED start: the add-on is missing (package mod-selfbuild)");
 #ifdef DEBUG
     dbg_debug_up();
 #endif

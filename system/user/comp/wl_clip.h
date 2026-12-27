@@ -10,7 +10,8 @@
  * ext_data_control_manager_v1, the same clipboard for a program that has no window here and so never the
  * focus: the chat panel (a kernel-made window).  It reads the clipboard at any time, so it is offered to dv-chat alone,
  * by the file the client runs (/proc/PID/exe), looked at once, when it connects.  Everything in DeviOS runs as root:
- * this keeps ordinary programs from reading the clipboard by accident, it is no wall against a hostile one. */
+ * this keeps ordinary programs from reading the clipboard by accident, it is no wall against a hostile one (a program that
+ * may be hostile is fenced: wl_fence.h). */
 
 #define CLIP_MIMES 32
 struct wsrc { int n; char *mime[CLIP_MIMES]; };
@@ -21,7 +22,9 @@ static struct wlo *dc_list;                               /* every ext_data_cont
 static const struct wli I_dcsource;
 static void offer_receive(struct wlo *o, struct wla *a)
 {
+    if (lock_is_on) return;                               /* the lock: an empty pipe */
     if (!clip_src || clip_src->uid != (uint32_t)(uintptr_t)o->data) return;
+    if (o->c->fenced && clip_src->c != o->c && !fence_paste(o->c)) return;     /* nobody pasted: it reads nothing (wl_fence.h) */
     post(clip_src->c, clip_src->id, clip_src->ifc == &I_dcsource ? 0 : 1, "sh", a[0].s, a[1].f);       /* send */
     flush(clip_src->c);                                   /* our copy of the pipe closes after the dispatch */
 }
@@ -52,6 +55,7 @@ static void clip_offer(struct wlo *d, const struct wli *ifc, int ev)      /* the
 {
     struct wlc *c = d->c;
     struct wsrc *s = clip_src ? clip_src->data : 0;
+    if (lock_is_on) return;                               /* the lock: told when the lock opens (wl_unlock) */
     struct wlo *n = s && s->n ? obj_new_srv(c, ifc, d->ver, (void *)(uintptr_t)clip_src->uid) : 0;
     if (n) {
         post(c, d->id, 0, "n", n->id);
@@ -68,6 +72,9 @@ static void clip_changed(void)
     if (kbd_focus) { clip_tell(kbd_focus->o->c); flush(kbd_focus->o->c); }
     for (struct wlo *d = dc_list; d; d = d->next) { clip_offer(d, &I_dcoffer, 1); flush(d->c); }
 }
+/* the lock: the lock is open: who has the clipboard's say hears of what was copied last */
+void wl_unlock(void) { clip_changed(); }
+
 static void clip_set(struct wlo *src)
 {
     struct wlo *old = clip_src;
@@ -126,15 +133,14 @@ static void d_ddevice(struct wlc *c, struct wlo *o, int op, struct wla *a)
 }
 
 /* ------------------------------------------------------------ ext-data-control */
-static int clip_may_control(int pid)                      /* asked once for each client: a later exec changes nothing */
+static int client_is(int pid, const char *prog)           /* asked once for each client: a later exec changes nothing */
 {
-    static const char chat[] = "/usr/bin/dv-chat";
     char l[32], b[64];
     if (pid <= 0) return 0;
     ksnprintf(l, sizeof l, "/proc/%d/exe", pid);
     long n = dv_syscall(89, (long)l, (long)b, sizeof b, 0, 0, 0);      /* readlink: an error with a linux.ko before it,
                                                            * and for a program that started under one */
-    return n == (long)sizeof chat - 1 && !memcmp(b, chat, sizeof chat - 1);
+    return n == (long)strlen(prog) && !memcmp(b, prog, (size_t)n);
 }
 static void d_dcsource(struct wlc *c, struct wlo *o, int op, struct wla *a) { d_dsource(c, o, op, a); }   /* offer, destroy: the same */
 static const char *const r_dcsource[] = { "s", "" };
@@ -144,7 +150,8 @@ static void d_dcdevice(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     if (op == 1) { obj_destroy(o); return; }
     if (a[0].o && a[0].o->ifc != &I_dcsource) { wl_error(c, o->id, 0, "not a data control source"); return; }
-    if (op == 0) clip_set(a[0].o);
+    if (op == 0 && lock_is_on) { if (a[0].o) src_cancel(a[0].o); }      /* the lock */
+    else if (op == 0) clip_set(a[0].o);
     else if (a[0].o) src_cancel(a[0].o);                  /* set_primary_selection: there is none */
 }
 static const char *const r_dcdevice[] = { "?o", "", "?o" };
@@ -167,21 +174,41 @@ static void d_dcmgr(struct wlc *c, struct wlo *o, int op, struct wla *a)
 static const char *const r_dcmgr[] = { "n", "no", "" };
 const struct wli I_dcmgr = { "ext_data_control_manager_v1", N(r_dcmgr), r_dcmgr, d_dcmgr, 0 };
 
-/* ------------------------------------------------------------ dv_chat_v1 , for the same one client
- * front (request 0) -> front (event 0: x y w h, title): the topmost window on the screen but the chat's own, title bar
- * included.  The chat offers its picture alone.  w 0: there is none, or what is on top is the stand-in of a program
- * that is being restarted.  (The session's own list has only the windows of DeviOS's apps.) */
-static void d_chat(struct wlc *c, struct wlo *o, int op, struct wla *a)
+/* It takes the picture of the screen itself (/dev/fb) and asks here for what it cannot do or know:
+ *   away (1), back (2)   its own windows are not drawn for a moment; back by itself when the object goes
+ *   front (0) -> front (event 0: x y w h, title)   the topmost window on the screen but its own, title bar included.
+ *       w 0: there is none, or what is on top is the stand-in of a program that is being restarted.
+ *   clear (3: x y w h in its window) -> clear (event 1: 1 or 0)   for the last half second its window had the focus and stood
+ *       still, and nothing lay over that part, no popup or notice either (wm.c, wm_was_clear).  To be asked at the click on
+ *       front gets 0, however long the button is held.
+ * (The session's own list has only the windows of DeviOS's apps.) */
+static void scr_show(struct wlc *c, int on)               /* the windows of this client's program: they are on another connection */
 {
-    (void)op; (void)a;
+    for (int i = 0; i < WL_TOPS; i++) {
+        struct ui_window *w = tops[i].used && tops[i].o && tops[i].o->c->pid == c->pid && tops[i].win ? wm_win(tops[i].win) : 0;
+        if (w && w->L && !w->minimized) wm_layer_show(w->L, on);
+    }
+}
+static void d_scr(struct wlc *c, struct wlo *o, int op, struct wla *a)
+{
     struct ui_window *top = 0, *w;
     struct ui_rect r = { 0, 0, 0, 0 };
+    if (op == 3) {
+        struct wtop *t = (w = wm_focused()) ? top_of_win(wm_handle(w)) : 0;
+        post(c, o->id, 1, "i", t && t->o && t->o->c->pid == c->pid &&
+                               wm_was_clear(w, (int)a[0].u, (int)a[1].u, (int)a[2].u, (int)a[3].u));
+        return;
+    }
+    if (op) { scr_show(c, op == 2); return; }
     for (int i = 0; (w = wm_win_by_index(i)); i++) {
-        if (w->minimized || !w->L || !w->L->visible || !strcmp(comp_win_app(w), "chatbubble")) continue;
+        struct wtop *t = top_of_win(wm_handle(w));
+        if (w->minimized || !w->L || !w->L->visible || (t && t->o && t->o->c->pid == c->pid)) continue;
         if (!top || wm_z_index(w) > wm_z_index(top)) top = w;
     }
+    if (lock_is_on) top = 0;                              /* the lock: nobody asks what is behind the lock */
     if (top && !top->ghost) wm_frame_rect(top, &r);
     post(c, o->id, 0, "iiiis", r.x, r.y, r.w, r.h, r.w ? top->title : "");
 }
-static const char *const r_chat[] = { "" };
-const struct wli I_chat = { "dv_chat_v1", N(r_chat), r_chat, d_chat, 0 };
+static void x_scr(struct wlo *o) { scr_show(o->c, 1); }
+static const char *const r_scr[] = { "", "", "", "iiii" };
+const struct wli I_scr = { "dv_screen_v1", N(r_scr), r_scr, d_scr, x_scr };

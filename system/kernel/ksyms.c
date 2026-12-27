@@ -3,19 +3,21 @@
  * live patches (debug.h: ksym_find), the `ksym` command and tests.
  *
  *
- * The table is ksyms_blob in kernel/ksyms_data.c, generated from kernel.elf
- * after the first link by tools/mksyms.py on the PC, or by dvmake's `ksyms`
- * built-in in the OS (the same bytes), and linked in by a second link
- * (R3_POSTLINK; build.dv's `repeat`).  It lives in its own section .ksyms,
- * which linker.ld puts last in .data (.bss sits at a fixed 0x02000000), so
- * its size moves nothing but __image_end.  At most 1 MiB (mksyms.py LIMIT).
+ * The table is kernel/ksyms.bin, generated from kernel.elf after the first
+ * link by tools/mksyms.py on the PC, or by dvmake's `ksyms` built-in in the OS
+ * (the same bytes), and put into the boot image by a second link.  At most 1 MiB
+ * (mksyms.py LIMIT).
+ * WHERE IT IS : not in the core but in the archive behind it, the
+ * entry "ksyms" (bootmods.h), read where stage 2 put it: that memory belongs to
+ * no arena.  Without it, or with a damaged one, every lookup finds nothing:
+ * addresses print as digits, live patches and the self-test modules are refused.
  *
  * WHAT IS IN IT: every named symbol of kernel.elf in an allocated section.
  *   - Functions: every symbol in .text, assembly labels included.  A size of
  *     0 (a label), or one reaching more than 64 bytes past the next function,
  *     runs to the next function's address; at least 1.  Aliases (several
  *     names at one address) all get that size.
- *   - Objects: every symbol in .rodata, .data (this table included) and
+ *   - Objects: every symbol in .rodata, .data and
  *     .bss: STT_OBJECT, and the NOTYPE data labels of pm.asm and the linker
  *     script (__image_end, __bss_start, __stack_top, ...: included).  Size:
  *     the ELF size; none: up to the next object of the section or its end
@@ -64,36 +66,62 @@
 #include "klib.h"
 #include "smp.h"
 #include "task.h"
-
-extern const uint8_t ksyms_blob[];
+#include "bootmods.h"
+#include "livepatch.h"
 
 #define KS_MAGIC 0x3259534Bu    /* "KSY2" */
 #define KS_HDR   64u
 
 static uint32_t rd32(const uint8_t *p) { return get_le32(p); }
-static uint32_t hd(uint32_t off) { return rd32(ksyms_blob + off); }
 
-static int ks_ok(void) { return hd(0) == KS_MAGIC && hd(4) == KS_HDR; }
-static uint32_t ks_nsym(void) { return ks_ok() ? hd(16) : 0; }
-static uint32_t ks_naddr(void) { return ks_ok() ? hd(20) : 0; }
-uint32_t ksym_count(void) { return ks_ok() ? hd(24) : 0; }
+/* the table, or 0.  Looked for once; every part of it lies inside the entry then, and the
+ * two places that follow a number read from it (ks_byaddr, ks_key) check that number */
+static const uint8_t *tab(void)
+{
+    static const uint8_t *t;
+    static volatile uint8_t known;
+    if (!known) {
+        char name[BOOTMODS_NAME];
+        uint32_t len = 0;
+        int i = bundle_find(BOOTMODS_KSYMS);
+        const uint8_t *p = i < 0 ? 0 : bundle_entry((uint32_t)i, name, &len);
+        if (p && len >= KS_HDR && rd32(p) == KS_MAGIC && rd32(p + 4) == KS_HDR && rd32(p + 8) == len &&
+            rd32(p + 24) <= rd32(p + 20)) {
+            uint64_t n = rd32(p + 16), na = rd32(p + 20);
+            if (rd32(p + 28) + 4 * n <= len && rd32(p + 32) + 4 * n <= len && rd32(p + 36) + n <= len &&
+                rd32(p + 40) + 4 * na <= len && rd32(p + 44) + 4 * ((n + 15) / 16) <= len && rd32(p + 48) <= len)
+                t = p;
+        }
+        known = 1;
+    }
+    return t;
+}
+static uint32_t hd(uint32_t off) { return rd32(tab() + off); }
+
+static uint32_t ks_nsym(void) { return tab() ? hd(16) : 0; }
+static uint32_t ks_naddr(void) { return tab() ? hd(20) : 0; }
+uint32_t ksym_count(void) { return tab() ? hd(24) : 0; }
 uint32_t ksym_nsyms(void) { return ks_nsym(); }
-uint32_t ksym_table_bytes(void) { return ks_ok() ? hd(8) : 0; }
-static uint64_t ks_base(void) { return hd(12); }
-static uint32_t ks_off(uint32_t k) { return rd32(ksyms_blob + hd(28) + 4 * k); }
-static uint32_t ks_size(uint32_t k) { return rd32(ksyms_blob + hd(32) + 4 * k); }
-static int ks_kind(uint32_t k) { return ksyms_blob[hd(36) + k]; }
-static uint32_t ks_byaddr(uint32_t i) { return rd32(ksyms_blob + hd(40) + 4 * i); }
+uint32_t ksym_table_bytes(void) { return tab() ? hd(8) : 0; }
+static uint64_t ks_base(void) { return tab() ? hd(12) : 0; }
+static uint32_t ks_off(uint32_t k) { return rd32(tab() + hd(28) + 4 * k); }
+static uint32_t ks_size(uint32_t k) { return rd32(tab() + hd(32) + 4 * k); }
+static int ks_kind(uint32_t k) { return tab()[hd(36) + k]; }
+static uint32_t ks_byaddr(uint32_t i)
+{
+    uint32_t k = rd32(tab() + hd(40) + 4 * i);
+    return k < hd(16) ? k : 0;
+}
 
 /* key k into buf (cap >= 1); bare: without the "file:" of a local */
 static void ks_key(uint32_t k, char *buf, size_t cap, int bare)
 {
-    const uint8_t *names = ksyms_blob + hd(48);
-    uint32_t r = k / 16;
-    const uint8_t *p = names + rd32(ksyms_blob + hd(44) + 4 * r);
+    const uint8_t *end = tab() + hd(8);
+    uint32_t r = k / 16, o = hd(48) + rd32(tab() + hd(44) + 4 * r);
+    const uint8_t *p = o < hd(8) ? tab() + o : end;
     char tmp[256];
     size_t len = 0;
-    for (uint32_t j = r * 16; j <= k; j++) {
+    for (uint32_t j = r * 16; j <= k && p + 2 <= end && p + 2 + p[1] <= end; j++) {
         uint32_t shared = p[0], sl = p[1];
         if (shared > len) shared = (uint32_t)len;
         len = shared;
@@ -133,7 +161,7 @@ const char *ksym_lookup(uint64_t addr, uint64_t *off)
     static char names[SMP_MAX_CPUS][4][128];
     static uint8_t turn[SMP_MAX_CPUS];
     int i = ks_find(addr);
-    if (i < 0) return 0;
+    if (i < 0) return livepatch_code_name(addr, off, 0);
     uint32_t k = ks_byaddr((uint32_t)i);
     int cpu = smp_cpu_index();
     char *b = names[cpu][turn[cpu]++ & 3];
@@ -144,8 +172,8 @@ const char *ksym_lookup(uint64_t addr, uint64_t *off)
 
 int ksym_format(uint64_t addr, char *buf, size_t cap)
 {
-    int i = ks_find(addr);
-    if (i < 0) return ksnprintf(buf, cap, "0x%016llx", (unsigned long long)addr);
+    int i = ks_find(addr), n = i < 0 ? livepatch_format(addr, buf, cap) : 0;
+    if (i < 0) return n ? n : ksnprintf(buf, cap, "0x%016llx", (unsigned long long)addr);
     uint32_t k = ks_byaddr((uint32_t)i);
     char name[128];
     ks_key(k, name, sizeof name, 1);

@@ -15,7 +15,7 @@ struct plog { char buf[256]; size_t n; };
 static void note(struct plog *l, blk_dev *d, int no, unsigned type, uint64_t start, uint64_t cnt)
 {
     if (l->n < sizeof l->buf - 64)
-        l->n += (size_t)ksnprintf(l->buf + l->n, sizeof l->buf - l->n, " %s%d %02x %llu %llu", d->name, no,
+        l->n += (size_t)ksnprintf(l->buf + l->n, sizeof l->buf - l->n, " %s%s%d %02x %llu %llu", d->name, blk_part_sep(d), no,
                                   type, (unsigned long long)start, (unsigned long long)cnt);
 }
 
@@ -29,8 +29,14 @@ static int add(blk_dev *d, struct plog *l, int no, unsigned type, uint64_t start
 
 static int gpt_scan(blk_dev *d, uint8_t *s, struct plog *l)
 {
-    if (blk_read(d, 1, 1, s) || memcmp(s, "EFI PART", 8)) return -EINVAL;
+    /* a drive with 4096-byte sectors has its table in those: the header is at byte 4096, and every number in it counts
+     * eight of our sectors (nvme.c) */
+    uint32_t u = 1;
+    if (blk_read(d, 1, 1, s)) return -EINVAL;
+    if (memcmp(s, "EFI PART", 8) && (blk_read(d, u = 8, 1, s) || memcmp(s, "EFI PART", 8))) return -EINVAL;
     uint64_t elba = get_le64(s + 72);
+    if (elba > d->sectors / u) return -EINVAL;
+    elba *= u;
     uint32_t n = get_le32(s + 80), esz = get_le32(s + 84);
     if (esz < 128 || esz > 512 || (esz & 7) || n > 256) return -EINVAL;
     int no = 0;
@@ -42,7 +48,8 @@ static int gpt_scan(blk_dev *d, uint8_t *s, struct plog *l)
         no++;
         if (!memcmp(e, zero, 16)) continue;
         uint64_t first = get_le64(e + 32), last = get_le64(e + 40);
-        if (last >= first) add(d, l, no, 0, first, last - first + 1, e);
+        if (last > d->sectors) last = d->sectors;             /* add cuts it to the disk */
+        if (last >= first) add(d, l, no, 0, first * u, (last - first + 1) * u, e);
     }
     return 0;
 }

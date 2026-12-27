@@ -1,6 +1,5 @@
 /* names.h -- the OS's own names, now and before the rename to DeviOS.
  *
- * tools/rename-devios.py renames the tree to DeviOS; the NOW_ names below
  * follow it, the OLD_ names keep the older builds' (each line carries the
  * script's keep marker).  Before the script has run, NOW_ and OLD_ are the
  * same strings and NAMES_MOVED is 0, so every compatibility path is a no-op.
@@ -23,15 +22,15 @@
 #define NOW_UPDATE_CMD   "devios-update"
 #define NOW_REBUILD_CMD  "devios-rebuild"
 
-#define OLD_ETC_DIR      "/etc/deviance"                /* rename-devios: keep */
-#define OLD_RELEASE      "/etc/deviance-release"        /* rename-devios: keep */
-#define OLD_VAR_DIR      "/var/lib/deviance"            /* rename-devios: keep */
-#define OLD_CACHE_DIR    "/var/cache/deviance-update"   /* rename-devios: keep */
-#define OLD_SRC_TAR      "/usr/src/deviance.tar"        /* rename-devios: keep */
-#define OLD_SOUNDS_DIR   "/usr/share/sounds/deviance"   /* rename-devios: keep */
-#define OLD_FWCFG_PREFIX "opt/deviance/"                /* rename-devios: keep */
-#define OLD_UPDATE_CMD   "deviance-update"              /* rename-devios: keep */
-#define OLD_REBUILD_CMD  "deviance-rebuild"             /* rename-devios: keep */
+#define OLD_ETC_DIR      "/etc/deviance"                /* keep */
+#define OLD_RELEASE      "/etc/deviance-release"        /* keep */
+#define OLD_VAR_DIR      "/var/lib/deviance"            /* keep */
+#define OLD_CACHE_DIR    "/var/cache/deviance-update"   /* keep */
+#define OLD_SRC_TAR      "/usr/src/deviance.tar"        /* keep */
+#define OLD_SOUNDS_DIR   "/usr/share/sounds/deviance"   /* keep */
+#define OLD_FWCFG_PREFIX "opt/deviance/"                /* keep */
+#define OLD_UPDATE_CMD   "deviance-update"              /* keep */
+#define OLD_REBUILD_CMD  "deviance-rebuild"             /* keep */
 
 #define NAMES_MOVED      (strcmp(NOW_ETC_DIR, OLD_ETC_DIR) != 0)
 

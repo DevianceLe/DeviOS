@@ -1,6 +1,6 @@
 /* uxmod.h -- the Linux program layer as a module (linux.ko).
  *
- * kernel/linux_mod.c, which compiles linux.c (the Linux system calls,
+ * kernel/addons/linux/linux_mod.c, which compiles linux.c (the Linux system calls,
  * signals, futexes, mmap, the file page cache, clone/exec/wait, /proc),
  * linux_fs.c (the file system calls) and elf.c (the ELF loader) into
  * /lib/modules/<KABI_HASH>/linux.ko.  Package sys-linux.

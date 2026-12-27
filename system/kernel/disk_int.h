@@ -10,8 +10,8 @@
 int  part_scan(blk_dev *d);
 int  blk_add_partition(blk_dev *disk, int no, uint64_t start, uint64_t count, uint8_t mbr_type,
                        const uint8_t *gpt_type);
-void ahci_init(void);
-void ata_blk_register(void);
+/* what stands between a disk's name and a partition's number: sda1, but nvme0n1p1 */
+static inline const char *blk_part_sep(const blk_dev *d) { return d->bus == BLK_BUS_NVME ? "p" : ""; }
 int  blk_booted_from_disk(void);
 int  blk_install_target(blk_dev **out);
 int  blk_adopt_boot_disk(blk_dev *disk);  /* the installer entered this drive with no restart */
@@ -61,11 +61,9 @@ struct vfs_mnt {
 
 /* file system mounts: fill m->ops, m->fs, m->root (m->flags may gain RDONLY) */
 int ramfs_mount(struct vfs_mnt *m);
-int mediafs_mount(struct vfs_mnt *m, blk_dev *dev);
 int xfs_mount(struct vfs_mnt *m, blk_dev *dev);
 int vfat_mount(struct vfs_mnt *m, blk_dev *dev);
 /* ramfs nodes whose bytes stay on a block device until written (mediafs) */
-int ramfs_add_backed(struct vfs_mnt *m, const char *path, uint64_t size, blk_dev *dev, uint64_t lba);
 int ramfs_add_backed_mode(struct vfs_mnt *m, const char *path, uint64_t size, blk_dev *dev, uint64_t lba,
                           uint32_t perm);    /* with permission bits */
 /* vfs_open / vfs_close of a node on any mount (ramfs's only, the others return):

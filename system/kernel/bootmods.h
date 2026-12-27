@@ -1,12 +1,21 @@
 /* bootmods.h -- the modules the core carries in its boot image.
  *
- * Some drivers are needed before the root file system can be read: XFS, an
- * installed system's root.  They are modules like the others (kernel/mod/
- * <name>.ko), but kernel/bootmods.asm puts their bytes at the end of
- * kernel.bin, after the core proper, so stage 2 loads them with the kernel
- * (kernel layout 2: the DVKL header's end address at +8 covers them) and the
- * core loads them before vfs_init (module.c: mod_boot_init).  They are part of
- * the core's image, so they are trusted as the core is.  Which modules:
+ * Some add-ons are needed before the root file system can be read, or when it
+ * cannot be: the panic screen (panic), the disks (ata, ahci), the keyboard for
+ * F8 at the start (ps2), a network boot's root (mediafs), an installed
+ * system's (xfs) and the rescue screen (rescue).  They are modules like the
+ * others (kernel/mod/<name>.ko), but kernel/bootmods.asm puts their bytes at the
+ * end of kernel.bin, after the core proper, so stage 2 loads them with the kernel
+ * (kernel layout 2: the DVKL header's end address at +8 covers them).  They are
+ * part of the core's image, so they are trusted as the core is.  Which modules:
+ *
+ * WHEN : a driver that has its own moment in the start is loaded
+ * there, by name (mod_boot_load: panic, ata, ps2, ahci); mod_boot_init, before
+ * vfs_init, loads the rest.  A driver that is missing or damaged is logged and
+ * the start goes on without it.  modules.blacklist= leaves one out.
+ *
+ * DATA: the entry "ksyms" is not a module but the core's symbol table (ksyms.c
+ * reads it where it lies).
  *
  * IN MEMORY (linker.ld): [__image_end rounded up to 4 KiB, __load_end).  The
  * symbols are absolute, and bootmods.asm has no labels, so nothing about the
@@ -28,6 +37,9 @@
 #define BOOTMODS_MAGIC   "DVBMODS1"
 #define BOOTMODS_TRAILER 16
 #define BOOTMODS_ENT     32
+#define BOOTMODS_NAME    24
+#define BOOTMODS_MAX     32               /* entries */
+#define BOOTMODS_KSYMS   "ksyms"
 
 struct bootmods_ent { char name[24]; uint32_t off, len; };
 
@@ -45,8 +57,29 @@ static inline size_t bootmods_core_len(const void *image, size_t len)
     return len - total;
 }
 
-/* module.c: load the boot image's modules (kern.c, before vfs_init); the
- * number loaded */
+/* mod_info.flags of these modules (0x0008 CASCADE: drvmod.h has the numbers below).
+ * STAYS: its file is only in the core's image, so it is not unloaded or reloaded in a running
+ * system: a new version takes over at the next start. */
+#define MOD_F_STAYS 0x0010
+
+/* entry i's name, bytes and length (0: it lies outside the archive); an entry's index, or -1 */
+int bundle_count(void);
+const void *bundle_entry(uint32_t i, char name[BOOTMODS_NAME], uint32_t *len);
+int bundle_find(const char *name);
+
+/* module.c.  One of the image's modules now: 0, or why not (logged; a second call for the same
+ * one does nothing).  After debug_init. */
+int mod_boot_load(const char *name);
+/* all that are not loaded yet (kern.c, before vfs_init); the number loaded in all */
 int mod_boot_init(void);
+/* A fault whose way out to `top` (the guard of a call into a module) leads through code the root
+ * lies on (vfs_root_on: its file system or its disk): 1 = do not unwind it.  The disk would stay
+ * locked, or go away under the open files; a kernel panic saves a report and restarts. */
+struct dbg_regs;
+int mod_root_below(const struct dbg_regs *r, uint64_t top);
+struct module;
+int vfs_root_on(const struct module *m);
+/* p lies in m's image */
+int mod_holds(const struct module *m, const void *p);
 
 #endif /* BOOTMODS_H */

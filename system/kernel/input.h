@@ -1,4 +1,4 @@
-/* input.h -- round-3 contract: ONE input event queue for the keyboard and
+/* input.h -- ONE input event queue for the keyboard and
  * the pointer, whatever the device.
  *
  * Consumer:  the desktop loop  via input_next(), which routes events
@@ -15,9 +15,8 @@
  * absolute producers (usb-tablet, the remote viewer) push positions.  Wheel:
  * +1 per detent away from the user (scroll up).
  *
- * Compatibility this round: ps2.h keeps exporting mouse_x, mouse_y and
- * mouse_left as mirrors of the pointer (old code reads them), and
- * input_push_legacy_key accepts the round-2 desktop key codes that the
+ * input_push_legacy_key accepts the desktop key codes that its 'K'
+ * packets still carry.
  *
  * CPU 0 only (producers run in kloop pollers).  Never blocks. */
 #ifndef INPUT_H
@@ -208,6 +207,7 @@ struct input_event {
 /* PS/2 bring-up and the input poller (kloop).  Logs "input: ps2 keyboard"
  * and "input: ps2 mouse" (or "...: none").  Called from kern_main. */
 void input_init(void);
+extern int mouse_x, mouse_y;
 
 /* Consumer (the desktop): 1 and *ev filled, or 0 when the queue is empty.
  * The queue holds at least 256 events; when full, the oldest MOUSE motion
@@ -220,7 +220,7 @@ int  input_pending(void);
 void input_push_key(uint16_t code, int down, uint16_t source);
 void input_push_mouse_rel(int dx, int dy, int wheel, int hwheel, uint8_t buttons, uint16_t source);
 void input_push_mouse_abs(int x, int y, int wheel, uint8_t buttons, uint16_t source);
-/* round-2 desktop codes (Esc=1 Enter=2 Up=3 Down=4 Left=5 Right=6 F1=7
+/* desktop codes (Esc=1 Enter=2 Up=3 Down=4 Left=5 Right=6 F1=7
  * Backspace=8 F2=9 Tab=10, 0x100|ASCII = that character): a press and a
  * release of the matching key, with Shift for characters that need it. */
 void input_push_legacy_key(uint32_t code, uint16_t source);
@@ -232,7 +232,6 @@ void     input_set_pointer(int x, int y);          /* warp (no event) */
 void     input_set_bounds(int w, int h);           /* the screen size */
 void     input_set_repeat(uint32_t delay_ms, uint32_t rate_hz);
 int      input_set_layout(const char *name);       /* "us" (default); 0 / -ENOENT */
-int      input_key_name(uint16_t code, char *buf, int cap);   /* "Enter", "F12", "A" */
 
 /* Global hotkeys: a filter sees every event before the queue; returning 1 swallows it. At most 8 filters. */
 typedef int (*input_filter_fn)(const struct input_event *ev, void *arg);

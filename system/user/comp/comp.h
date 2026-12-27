@@ -23,7 +23,6 @@ void comp_send(uint32_t op, const void *p, uint32_t len);      /* a request to t
 void comp_send2(uint32_t op, const void *a, uint32_t alen, const void *b, uint32_t blen);
 void comp_wins_dirty(void);                                      /* the window list changed */
 uint32_t comp_ext_handle(struct ui_window *w);                  /* the handle the kernel knows (its own for its windows) */
-const char *comp_win_app(struct ui_window *w);                  /* the app id of a kernel-made window, "" for a Wayland one */
 void *comp_int_handle(uint32_t h);                              /* a kernel-side handle -> ours (0: none) */
 void comp_set_class(void *h, const char *app_id);               /* a Wayland window's app id (icons in the kernel) */
 void *comp_buf_map(int id, size_t bytes);                       /* a kernel buffer (devwm.h), mapped */
@@ -41,6 +40,8 @@ int  comp_sys_poll_fds(struct dv_pollfd *p, int max);           /* the Wayland s
 void comp_band_init(void);                                       /* the compose helpers (threads) */
 struct ui_theme;
 void comp_theme_request(const struct ui_theme *t);               /* WMQ_THEME: the kernel sets and saves it */
+struct image;
+int  comp_wallgen(uint32_t accent, struct image *img, char *name, size_t cap);   /* machine-color: the built-in picture (comp_wallgen.c) */
 struct usock;
 struct pfile;
 struct memfd;
@@ -50,6 +51,9 @@ struct memfd *memfd_of(struct pfile *f);
 uint64_t memfd_size(struct memfd *m);
 const void *memfd_ptr(struct memfd *m, uint64_t off, uint64_t n);
 int  memfd_read(struct memfd *m, uint64_t off, void *dst, uint64_t n);
+struct memfd *memfd_unmapped(struct pfile *f);                   /* a fenced client's; only for memfd_size and memfd_rows */
+void memfd_rows(struct memfd *m, uint64_t off, uint64_t step, void *dst, uint64_t dstep, uint64_t len, int rows);
+int  usock_writer(struct usock *s);                              /* the process that wrote what usock_recv returned last; 0: not known */
 struct pfile *memfd_kernel(const char *name, const void *data, size_t n);
 void proc_pfile_get(struct pfile *f);
 void proc_pfile_put(struct pfile *f);
@@ -59,6 +63,7 @@ void wl_server_start(void);
 int  wl_step(uint32_t *wait_ms);                                 /* accept, read, dispatch, flush; 1: did work */
 int  wl_poll_fds(struct dv_pollfd *p, int max);
 int  wl_stats_text(char *b, int cap);
+int  wl_log_ok(void);                                            /* wl_fence.h: 0: a fenced client's doing, and it has filled its share of the log */
 
 /* wl_input.h : pointer locks, the client's pointer picture, side buttons, held keys */
 struct ui_rect;
@@ -79,13 +84,39 @@ void comp_shell_state(uint32_t state, uint32_t proto);           /* WME_SHELL */
 void comp_shell_req(const uint8_t *p, uint32_t len);             /* WME_SHREQ */
 void comp_shell_tick(void);
 uint32_t comp_shell_deco_rev(struct ui_window *w);
+void comp_shell_rescale(void);                                   /* a new display scale: title bars made again, all redrawn */
 
 /* wm.c */
 void wm_set_size(int w, int h);
+void wm_clear_tick(void);                                         /* after each frame: what hides the window in use */
+int  wm_was_clear(struct ui_window *w, int x, int y, int cw, int ch);     /* wl_clip.h, dv_screen_v1: for the last half second */
 int  wm_fullscreen(struct ui_window *h, int on);                 /* 1 done, 0 done but no size from before, -1 nothing to do */
 int  wm_pointer_in(struct ui_window *w);                         /* on w's content, with nothing being dragged */
+extern int wm_open_behind;                                       /* 1: ui_window_open puts it under the window in use, which keeps the keyboard */
 void wm_pointer_warp(int x, int y);
 void comp_kwin(const uint8_t *p, uint32_t len);                  /* WME_KWIN (comp_main.c) */
 void comp_wop(const uint8_t *p, uint32_t len);                   /* WME_WOP (comp_main.c) */
+int  wm_stats_rect(struct ui_rect *r);                           /* wm_stats.c: where the corner text is (0: none) */
 
+/* comp_gxa.c : the scene's copies on the graphics chip (/dev/gfxaccel, kernel/gfxaccel.h) */
+void gxa_init(void);                                             /* before wm_init: the pool for the wallpaper */
+int  gxa_tick(void);
+int  gxa_ready(void);
+void *gxa_alloc(size_t bytes);
+int  gxa_free(void *p);                                          /* 1: it was the pool's */
+int  gxa_in_pool(const void *p, size_t bytes);
+void gxa_begin(void);
+int  gxa_add_copy(const uint32_t *src, int spitch, int sx, int sy, int dx, int dy, int w, int h);
+int  gxa_run(void);                                              /* ops taken (a prefix), < 0 none */
+int  gxa_sync(void);                                             /* < 0: draw the batch again with the CPU */
+const char *gxa_engine(void);
+extern int gxa_check_on, gxa_min_px;
+extern uint64_t gxa_frames, gxa_rects, gxa_px, gxa_cpu_rects, gxa_refused, gxa_fails;
+
+/* comp_ptr.c: the larger pointer an account asks for (docs/accounts.md "Simple desktop") */
+int  comp_ptr_wanted(void);
+void comp_ptr_set(int x, int y, int shape);
+void comp_ptr_off(void);
+void comp_ptr_paint(uint32_t *bb, int stride, const struct ui_rect *r);
+int  comp_ptr_hits(const struct ui_rect *r, struct ui_rect *t);
 #endif

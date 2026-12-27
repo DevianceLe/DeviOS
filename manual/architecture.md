@@ -21,7 +21,7 @@ flowchart TB
   end
   subgraph core["Kernel, ring 0 (system/kernel/)"]
     base["Memory, tasks, processes, files, input, log"]
-    mods["Modules: xfs, net, e1000, linux"]
+    mods["Add-ons: net, e1000, linux, desktop, acpi, and in kernel.bin the boot intro, panic screen, disk, keyboard"]
   end
   subgraph user["Programs, ring 3 (system/user/)"]
     comp["dv-compositor"]
@@ -56,16 +56,15 @@ flowchart TB
 | `dv-compositor` | [user/comp/](../system/user/comp/) | Owns the screen. Draws the windows, their frames and the wallpaper. Is the Wayland server |
 | `dv-shell` | [user/shell/](../system/user/shell/) | Desktop icons, taskbar, start menu, Alt+Tab, messages |
 | `dv-session` | [user/session/](../system/user/session/) | Starts apps, remembers them, restarts them after a crash. Also the commands `app` and `dv-open` |
-| `dv-netd` | [user/netd/](../system/user/netd/) | DHCP, DNS, clock settings. Runs `dv-ntp` if it is installed |
+| `dv-netd` | [user/netd/](../system/user/netd/) | DHCP, DNS, clock settings. Sets the clock from a time server when [Internet Time](network.md#internet-time) is on |
 | `devios-bootcheck` | [user/bootcheck/](../system/user/bootcheck/) | A small program that runs once at the start, as proof that programs run |
 | `dvsh` | [user/term/](../system/user/term/) | The shell and most commands |
-| `dvnet` | [user/net/dvnet.c](../system/user/net/dvnet.c) | The network commands |
-| `dv-ntp` | [user/net/dv_ntp.c](../system/user/net/dv_ntp.c) | Sets the clock from a time server, also as `ntpdate`. [Optional](network.md#internet-time) |
-| `dv-term` | [kernel/term.c](../system/kernel/term.c), [term_vt.c](../system/kernel/term_vt.c) | Terminal |
-| `dv-files` | [kernel/tracker.c](../system/kernel/tracker.c) | Files |
-| `dv-editor` | [kernel/editor.c](../system/kernel/editor.c) | Editor |
-| `dv-about` | [kernel/apps.c](../system/kernel/apps.c) | About DeviOS |
-| `dv-browser` | [user/browser/](../system/user/browser/), [kernel/http.c](../system/kernel/http.c), [tls.c](../system/kernel/tls.c) | Browser |
+| `dvnet` | [user/net/dvnet.c](../system/user/net/dvnet.c) | The network commands, `ntpdate` too |
+| `dv-term` | [user/term/term.c](../system/user/term/term.c), [term_vt.c](../system/user/term/term_vt.c) | Terminal |
+| `dv-files` | [user/files/tracker.c](../system/user/files/tracker.c) | Files |
+| `dv-editor` | [user/editor/editor.c](../system/user/editor/editor.c) | Editor |
+| `dv-about` | [user/about/apps.c](../system/user/about/apps.c) | About DeviOS |
+| `dv-browser` | [user/browser/](../system/user/browser/), [lib/net/http.c](../system/lib/net/http.c), [tls.c](../system/lib/net/tls.c) | Browser |
 | `dv-doom` | [doom/](../doom/) | Doom |
 
 Some apps have their source in `system/kernel/`, because they once ran inside the kernel. They are normal programs now. The UI
@@ -106,16 +105,18 @@ In detail, in the order of `kern_main` in [kern.c](../system/kernel/kern.c):
 
 1. **[pm.asm](../system/kernel/pm.asm)** is the entry. It calls `kern_main`.
 2. **Memory.** `mem_init` reads the memory map and maps the first 4 GiB one to one, in 2 MiB pages.
-3. **Clock, log, screen.** The time stamp counter is measured against the timer. From here on there are log lines and a start
-   picture ([intro.c](../system/kernel/intro.c)).
+3. **Clock, log, screen.** The time stamp counter is measured against the timer. From here on there are log lines and the boot
+   animation: [intro.c](../system/kernel/intro.c) plays it, the look is the add-on `intro` ([universe.c](../system/kernel/addons/boot/universe.c)):
+   a galaxy, then "DeviOS · Build" over a horizon with drops falling on the water, in the same colours on every machine (a deep blue
+   sky, a gold sun). The hand-over's wave turns it into the desktop's picture, the same scene in the desktop's colour.
 4. **PCI and disk.** The kernel lists the PCI devices and finds the RAM disk that the emulator left in memory.
 5. **Interrupts, processors, tasks.** The old interrupt controller is set up. Other processors would start here; the emulator
    has one.
 6. **Input and disks.** PS/2 keyboard and mouse, then the block devices.
 7. **Files.** The RAM disk becomes `/`. `/dev`, `/tmp` and `/media` are mounted.
-8. **Modules.** XFS is inside `kernel.bin`. `net`, `e1000` and `linux` come from `/lib/modules/`.
+8. **Add-ons.** The boot ones are inside `kernel.bin`. `acpi`, `net`, `desktop`, `e1000` and `linux` come from `/lib/modules/`.
 9. **Processes.** Terminals, `/bin`, and the system call layer.
-10. **Desktop.** `desktop_run` ([kdisp.c](../system/kernel/kdisp.c)) starts the compositor, the shell, the session manager,
+10. **Desktop.** `desktop_run` ([kdisp.c](../system/kernel/addons/desk/kdisp.c)) starts the compositor, the shell, the session manager,
     the boot check and the network service. Then it stays in a loop that hands on input and runs the kernel's timers.
 
 You can watch all this: open the page with `?log` and type `devios.log.join('\n')` in the browser's developer console, or run
@@ -125,7 +126,7 @@ You can watch all this: open the page with `?log` and type `devios.log.join('\n'
 
 1. The page gets the key and sends it to the worker.
 2. `devices.js` puts the scan code into the emulated keyboard controller and raises interrupt 1.
-3. [ps2.c](../system/kernel/ps2.c) reads it. [input.c](../system/kernel/input.c) turns it into a key event with the layout, and
+3. [ps2.c](../system/kernel/addons/boot/ps2.c) reads it. [input.c](../system/kernel/input.c) turns it into a key event with the layout, and
    repeats held keys.
 4. The kernel's main loop hands the event to `/dev/input`.
 5. `dv-compositor` reads it. It handles shortcuts such as Alt+F4, and sends everything else to the window in front, as a
@@ -147,7 +148,6 @@ You can watch all this: open the page with `?log` and type `devios.log.join('\n'
 | `/usr/share/applications` | One `.desktop` file for each app |
 | `/usr/share/fonts`, `/usr/share/icons` | Fonts and icons |
 | `/usr/share/www` | Browser's start page and pictures |
-| `/usr/share/optional` | Programs that are not installed at first: `net-time` |
 | `/etc/devios` | Settings. `cmdline` has the kernel's [options](kernel.md#command-line-options) |
 | `/etc/devios-release` | Name and number of the build |
 | `/home/user` | Your files |

@@ -1,6 +1,6 @@
 /* module.c -- loadable kernel modules (module.h): the ELF64 relocatable
  * loader, the registry, reload with state, crash containment, autoload and
- * the modload / modunload / modreload / modlist / modinfo commands.
+ * /proc/modules (modload ... modinfo: user/sys/modules.c).
  *
  *
  * MEMORY.  A module's sections are laid out in one block from the DMA pool
@@ -50,7 +50,6 @@
 #include "task.h"
 #include "clock.h"
 #include "vfs.h"
-#include "proc.h"
 #include "pci.h"
 #include "usb.h"
 #include "update.h"
@@ -59,6 +58,8 @@
 #include "bootmods.h"     /* the boot image's modules */
 #include "modset.h"       /* each core's own module set */
 #include "recovery.h"
+#include "ptext.h"        /* /proc/modules, /proc/modset */
+#include "livepatch.h"
 
 /* ------------------------------------------------------------------ ELF */
 struct e64_ehdr {
@@ -114,7 +115,7 @@ struct e64_rela {
 #define MOD_ADDR_LIMIT 0x80000000ull      /* the small code model: below 2 GiB */
 #define MOD_MAX_DEPS   8
 #define MOD_MAX_DEV    8
-#define MOD_MAX_POLL   4
+#define MOD_MAX_POLL   8          /* 4 before linux.ko has svc.c's too */
 #define MOD_MAX_HOOKS  32         /* mod_on_gone: room for subsystems a live patch adds */
 
 /* the core's export table (kexports.c) */
@@ -197,6 +198,7 @@ struct module {
 
 static struct module *mods;
 static int mod_busy;
+static struct module *op_owner;   /* who took it by mod_op_begin */
 static uint32_t n_loads, n_unloads, n_reloads, n_crashes;
 static void (*gone_hooks[MOD_MAX_HOOKS])(struct module *m, int handover);
 static int ngone;
@@ -241,7 +243,7 @@ int mod_on_gone(void (*fn)(struct module *m, int handover))
 struct lsec { char *name; uint64_t addr, size; int kind; };      /* kind 1 a variable, 2 a named const object */
 struct lcopy { const uint8_t *from; uint64_t to, size; };
 struct kept_img { struct kept_img *next; char name[MOD_NAME_MAX]; uint8_t *image; uint64_t size; struct msym *syms; char *symnames; int nsyms; };
-#define LIVE_MAX 4
+#define LIVE_MAX 16                      /* linux, net, desktop, update, swap, sound, acpi, ... */
 static struct live_reg {
     char name[MOD_NAME_MAX];
     const struct mod_live_ops *ops;
@@ -276,6 +278,7 @@ int mod_live_register(const char *name, const struct mod_live_ops *ops)
 }
 
 int mod_live_reason(const struct module *self) { return self ? self->live_reason : 0; }
+int mod_live_state(const struct module *m) { return !m || !m->live ? 0 : m->state == M_DEAD ? 2 : 1; }
 
 static int live_busy(struct module *m, char *msg, int cap)
 {
@@ -298,9 +301,11 @@ static void lsec_free(struct lsec *s, int n)
 /* the module whose image holds addr, or 0 */
 static struct module *mod_of_addr(uint64_t a)
 {
-    for (struct module *m = mods; m; m = m->next)
+    int n = 0;                                               /* a panic asks too: never round a broken list */
+    for (struct module *m = mods; m && n < 200; m = m->next, n++)
         if (a >= (uint64_t)(uintptr_t)m->image && a < (uint64_t)(uintptr_t)m->image + m->image_size) return m;
-    return 0;
+    const struct lp_code *lc = livepatch_code_at(a);         /* a live patch's code */
+    return lc ? lc->mod : 0;
 }
 
 /* a kept image (an earlier instance of a live module) that holds addr */
@@ -315,6 +320,7 @@ static struct kept_img *kept_of_addr(uint64_t a)
 static void mod_addr_fmt(uint64_t a, char *buf, int cap)
 {
     struct module *m = mod_of_addr(a);
+    if (livepatch_format(a, buf, (size_t)cap)) return;
     if (!m) {
         struct kept_img *k = kept_of_addr(a);             /* an older instance's code */
         if (k) {
@@ -343,11 +349,13 @@ static void mod_addr_fmt(uint64_t a, char *buf, int cap)
 }
 
 void mod_addr_format(uint64_t a, char *buf, int cap) { mod_addr_fmt(a, buf, cap); }
+int mod_has_code(uint64_t a) { return mod_of_addr(a) != 0 || kept_of_addr(a) != 0; }
 
 /* ------------------------------------------------------------- guards */
 struct mod_guard {
     uint64_t rbx, rbp, r12, r13, r14, r15, rsp, rip, rflags;   /* mod_gcall's offsets */
     struct module *mod;
+    struct live_reg *lr;          /* a live module: the name; mod may be gone when a waiting call ends */
     int tid;
     int faulted;
 };
@@ -395,29 +403,46 @@ static long mod_gcall_plain(const void *fn, long a, long b, long c, long d)
     return ((mod_fn4)(uintptr_t)fn)(a, b, c, d);
 }
 
+/* tasks are guarded on every CPU (programs' system calls run on all of them), so a crash in a
+ * module's device file ends that call and restarts that module, not linux.ko.  A task inside a LIVE module
+ * does not hold its reload up: the old image stays and the data is shared, so the call ends in the old
+ * code; after it m may be gone (only the main loop's calls are counted, and those end before a reload). */
 long mod_call(struct module *m, const void *fn, long a, long b, long c, long d)
 {
     if (!fn) return -ENOSYS;
-    if (!m || smp_cpu_index() != 0)
+    int tid = task_self();
+    if (!m || (!tid && smp_cpu_index() != 0))
         return mod_gcall_plain(fn, a, b, c, d);
     if (m->state == M_DEAD) return -ENODEV;
+    if (tid > 0) {                       /* a module that calls itself round and round through the core: refuse at 16 deep */
+        int deep = 0;
+        for (int i = 0; i < NGUARD; i++)
+            if (__atomic_load_n(&guard_tab[i].g, __ATOMIC_SEQ_CST) && guard_tab[i].tid == tid) deep++;
+        if (deep >= 16) {
+            if (!(guard_full_logged & 2)) { guard_full_logged |= 2; klog(KLOG_WARN, "module: %s: calls nest 16 deep in one task: refused", m->name); }
+            return -ELOOP;
+        }
+    }
     struct mod_guard g;
     g.mod = m;
-    g.tid = task_self();
+    g.lr = m->live ? live_find(m->name, 0) : 0;
+    g.tid = tid;
     g.faulted = 0;
-    int slot = -1;
-    for (int i = 0; i < NGUARD; i++)
-        if (!guard_tab[i].g) { slot = i; break; }
+    int slot = -1, count = !m->live || !tid;
+    for (int i = 0; i < NGUARD && slot < 0; i++) {
+        struct mod_guard *none = 0;                          /* an interrupt on CPU 0 takes one too */
+        if (__atomic_compare_exchange_n(&guard_tab[i].g, &none, &g, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) slot = i;
+    }
     if (slot < 0) {
-        if (!guard_full_logged) { guard_full_logged = 1; klog(KLOG_WARN, "module: guard table full: calls run unguarded"); }
+        if (!(guard_full_logged & 1)) { guard_full_logged |= 1; klog(KLOG_WARN, "module: guard table full: calls run unguarded"); }
         return mod_gcall_plain(fn, a, b, c, d);
     }
-    guard_tab[slot].g = &g;
-    guard_tab[slot].tid = g.tid;
-    m->inside++;
+    guard_tab[slot].tid = tid;
+    if (count) __atomic_add_fetch(&m->inside, 1, __ATOMIC_SEQ_CST);
     long r = mod_gcall(&g, fn, a, b, c, d);
-    m->inside--;
-    guard_tab[slot].g = 0;
+    if (count) __atomic_sub_fetch(&m->inside, 1, __ATOMIC_SEQ_CST);
+    guard_tab[slot].tid = -1;
+    __atomic_store_n(&guard_tab[slot].g, (struct mod_guard *)0, __ATOMIC_SEQ_CST);
     if (g.faulted) r = -EFAULT;
     return r;
 }
@@ -429,6 +454,7 @@ static void mod_dead(struct module *m, const char *why)
     m->state = M_DEAD;
     strlcpy(m->why, why, sizeof m->why);
     n_crashes++;
+    if (op_owner == m) mod_op_end();                         /* the patcher crashed with the module lock */
 }
 
 /* a crash its gate (uxcore.c) recovered from, on any CPU; the
@@ -440,11 +466,33 @@ void mod_live_crashed(struct module *m, const char *why)
     mod_dead(m, why);
 }
 
+int mod_holds(const struct module *m, const void *p)
+{
+    return m && (uintptr_t)p >= (uintptr_t)m->image && (uintptr_t)p < (uintptr_t)m->image + m->image_size;
+}
+static int root_code(uint64_t a)
+{
+    struct module *m = mod_of_addr(a);
+    return m && vfs_root_on(m);
+}
+int mod_root_below(const struct dbg_regs *r, uint64_t top)
+{
+    if (root_code(r->rip)) return 1;
+    uint64_t bp = r->rbp;
+    for (int k = 0; k < 40 && bp > r->rsp && bp + 16 <= top && !(bp & 7); k++) {
+        if (root_code(*(uint64_t *)(uintptr_t)(bp + 8))) return 1;
+        uint64_t up = *(uint64_t *)(uintptr_t)bp;
+        if (up <= bp) break;
+        bp = up;
+    }
+    return 0;
+}
+
 int mod_fault(struct dbg_regs *r)
 {
     if ((r->cs & 3) || r->vec == 2 || r->vec == 8 || r->vec == 18) return 0;
-    if (smp_cpu_index() != 0) return 0;
     int tid = task_self();
+    if (!tid && smp_cpu_index() != 0) return 0;              /* a task on any CPU */
     struct mod_guard *best = 0;
     for (int i = 0; i < NGUARD; i++) {
         struct mod_guard *g = guard_tab[i].g;
@@ -452,9 +500,10 @@ int mod_fault(struct dbg_regs *r)
         if (!g || guard_tab[i].tid != tid || ga <= r->rsp || ga - r->rsp > (8ull << 20)) continue;
         if (!best || g < best) best = g;
     }
-    if (!best) return 0;
+    if (!best || mod_root_below(r, (uint64_t)(uintptr_t)best)) return 0;       /* the root's drivers: a panic */
     struct module *m = mod_of_addr(r->rip);
-    if (!m) m = best->mod;
+    struct kept_img *old = m ? 0 : kept_of_addr(r->rip);
+    if (!m) m = old ? mod_find(old->name) : best->lr ? mod_find(best->lr->name) : best->mod;
     char at[96], why[160];
     mod_addr_fmt(r->rip, at, sizeof at);
     if (r->vec == 14)
@@ -462,7 +511,7 @@ int mod_fault(struct dbg_regs *r)
                   (unsigned long long)r->cr2);
     else
         ksnprintf(why, sizeof why, "%s at %s", debug_vector_name((int)r->vec), at);
-    klog(KLOG_ERR, "module: %s crashed: %s", m->name, why);
+    klog(KLOG_ERR, "module: %s crashed: %s", m ? m->name : "(a live one that is away)", why);
     /* the frames between the fault and the guard */
     uint64_t bp = r->rbp;
     for (int k = 0; k < 6 && bp > r->rsp && bp + 16 <= best->rsp && !(bp & 7); k++) {
@@ -824,6 +873,25 @@ static int live_layout(const struct pinfo *p, struct module *m, const struct liv
     return 0;
 }
 
+/* where each allocated section goes in the image (off[], NO_OFF: not loaded); their size, NO_OFF: a bad file */
+static uint64_t sec_layout(const struct pinfo *p, uint64_t *off, char *msg, int cap)
+{
+    uint64_t at = 0;
+    for (int i = 0; i < p->nsh; i++) {
+        off[i] = NO_OFF;
+        if (!(p->sh[i].flags & SHF_ALLOC) || !p->sh[i].size) continue;
+        uint64_t al = p->sh[i].addralign ? p->sh[i].addralign : 1;
+        if (al > 4096 || (al & (al - 1))) {
+            ksnprintf(msg, (size_t)cap, "section %s: alignment %llu", sec_name(p, i), (unsigned long long)al);
+            return NO_OFF;
+        }
+        at = (at + al - 1) & ~(al - 1);
+        off[i] = at;
+        at += p->sh[i].size;
+    }
+    return at;
+}
+
 static int mod_link(const struct pinfo *p, struct module *m, const struct live_reg *adopt, char *msg, int cap)
 {
     int rc = -ENOEXEC, nsh = p->nsh;
@@ -833,19 +901,8 @@ static int mod_link(const struct pinfo *p, struct module *m, const struct live_r
     uint8_t *kind = 0;
     if (!off) return -ENOMEM;
     /* 1. layout: every allocated section, then COMMON symbols */
-    uint64_t at = 0;
-    for (int i = 0; i < nsh; i++) {
-        off[i] = NO_OFF;
-        if (!(sh[i].flags & SHF_ALLOC) || !sh[i].size) continue;
-        uint64_t al = sh[i].addralign ? sh[i].addralign : 1;
-        if (al > 4096 || (al & (al - 1))) {
-            ksnprintf(msg, (size_t)cap, "section %s: alignment %llu", sec_name(p, i), (unsigned long long)al);
-            goto out;
-        }
-        at = (at + al - 1) & ~(al - 1);
-        off[i] = at;
-        at += sh[i].size;
-    }
+    uint64_t at = sec_layout(p, off, msg, cap);
+    if (at == NO_OFF) goto out;
     if (st->entsize != sizeof(struct e64_sym) || st->size % sizeof(struct e64_sym) || st->link >= (uint32_t)nsh ||
         sh[st->link].type != SHT_STRTAB) {
         ksnprintf(msg, (size_t)cap, "bad symbol table");
@@ -1175,7 +1232,7 @@ static int wanted(const struct mod_info *mi)
     return 0;
 }
 
-/* Forward declaration for listed() used in mod_check_usb and autoload */
+/* Forward declaration for listed() used in mod_check_usb_intf and autoload */
 static int listed(const char *list, const char *name);
 /* blacklisted, or not one a safe start or Recovery needs */
 static int left_out(const char *deny, const char *name) { return listed(deny, name) || !recovery_module_ok(name); }
@@ -1196,6 +1253,8 @@ static int left_out(const char *deny, const char *name) { return listed(deny, na
  *    (pkg.c keep_core_modules) copies the running core's set to MOD_DIR
  *    "core-<id>/" with the installed release's signed manifest, and writes
  *    "next" into core.id;
+ *    ("live <id>" once the new core's code went into core <id> as
+ *    a live patch: that core loads the installed modules from then on);
  *  - mod_set_dir: when core.id names another core and "core-<my id>" exists,
  *    this core loads from there (the running core after such an update, and
  *    the fallback core after a failed try); else from MOD_DIR KABI_HASH.  A
@@ -1249,6 +1308,19 @@ static int kept_exists(void)
     return !vfs_stat(kd, &st) && S_ISDIR(st.mode);
 }
 
+/* "live <id>": the updater brought the next core's code into this core as a live patch, so the installed
+ * modules are right for it too, for as long as the patch is in (after a start without it: the kept ones again) */
+static int set_live(void)
+{
+    char want[32];
+    void *d = 0;
+    size_t n = 0, l = (size_t)ksnprintf(want, sizeof want, "live %s\n", mod_core_id());
+    if (!livepatch_count() || vfs_read_all(MOD_MARK, &d, &n, 64) || !d) return 0;
+    int r = n == l && !memcmp(d, want, l);
+    kmfree(d);
+    return r;
+}
+
 /* the folder this core's modules load from (looked at again after 1 s) */
 const char *mod_set_dir(void)
 {
@@ -1257,7 +1329,7 @@ const char *mod_set_dir(void)
     set_at = now;
     char mark[17], d[64];
     strlcpy(d, MOD_DIR KABI_HASH, sizeof d);
-    if (set_mark(mark) && strcmp(mark, mod_core_id()) && kept_exists())
+    if (set_mark(mark) && strcmp(mark, mod_core_id()) && !set_live() && kept_exists())
         ksnprintf(d, sizeof d, MOD_KEPT "%s", mod_core_id());
     if (strcmp(d, set_dir)) {
         if (strcmp(d, MOD_DIR KABI_HASH))
@@ -1328,35 +1400,18 @@ void mod_sets_confirmed(void)
     set_mark_write(mod_core_id(), "confirmed");
 }
 
-static ssize_t modset_read(void *ctx, void *b, size_t n, uint64_t off, int f)
-{
-    (void)ctx; (void)f;
-    char t[200];
-    int l = ksnprintf(t, sizeof t, "core %s\nabi %s\ndir %s\n", mod_core_id(), KABI_HASH, mod_set_dir());
-    if (off >= (uint64_t)l) return 0;
-    if (n > (size_t)l - off) n = (size_t)l - (size_t)off;
-    memcpy(b, t + off, n);
-    return (ssize_t)n;
-}
-static const struct vfs_node_ops modset_ops = { .read = modset_read };
-
-/* Forward declaration for load_buf() used in mod_check_usb */
+/* Forward declaration for load_buf() used in mod_check_usb_intf */
 static int load_buf(const uint8_t *b, size_t len, const char *path, int depth, struct module **out,
                     char *msg, int cap);
 
-/* Forward declaration for read_file() used in mod_check_usb */
+/* Forward declaration for read_file() used in mod_check_usb_intf */
 static int read_file(const char *path, void **data, size_t *len, char *msg, int cap);
 
-/* Forward declaration for mod_teardown() used in mod_check_usb */
+/* Forward declaration for mod_teardown() used in mod_check_usb_intf */
 static void mod_teardown(struct module *m, int handover, struct mres **keep);
 
-/* Called from usb.c when a USB device is enumerated but no built-in driver
- * claimed it: scan the module directory for a .ko whose USB ID table matches
- * and load it.  This is the runtime counterpart of wanted() -- the boot-time
- * autoload runs before USB enumeration finishes, so a device that appears
- * later needs this hook to pull in its module. */
-void mod_check_usb(uint16_t vid, uint16_t pid) { mod_check_usb_intf(vid, pid, 0, 0); }
-
+/* usbcore calls it for a device no driver took: load the add-on whose table has it (the autoload at start
+ * runs before the USB devices are known). */
 void mod_check_usb_intf(uint16_t vid, uint16_t pid, const uint8_t *cls, int ncls)
 {
     const char *off = kcmdline_get("modules");
@@ -1490,8 +1545,7 @@ static void mod_teardown(struct module *m, int handover, struct mres **keep)
     if (m->state == M_DEAD && !crashed) handover = 0;      /* it crashed on its way out */
     /* a provider module (usbcore) registers a gone hook too: it goes with its code */
     for (int i = 0; i < ngone;) {
-        uintptr_t f = (uintptr_t)gone_hooks[i];
-        if (m->image && f >= (uintptr_t)m->image && f < (uintptr_t)m->image + m->image_size) {
+        if (mod_of_addr((uintptr_t)gone_hooks[i]) == m) {
             for (int j = i; j < ngone - 1; j++) gone_hooks[j] = gone_hooks[j + 1];
             ngone--;
         } else i++;
@@ -1510,11 +1564,16 @@ static void mod_teardown(struct module *m, int handover, struct mres **keep)
     }
     m->res = 0;
     list_del(m);
+    livepatch_module_gone(m);
     mod_free(m);
 }
 
 static int hook_busy(struct module *m, int reload, char *msg, int cap)
 {
+    if (m->info && (m->info->flags & MOD_F_STAYS)) {
+        ksnprintf(msg, (size_t)cap, "it is part of the core's image: a new version takes over at the next start");
+        return -EBUSY;
+    }
     const void *h = m->state == M_LIVE ? mod_hook(m, "busy") : 0;
     if (!h) return 0;
     msg[0] = 0;
@@ -1564,6 +1623,41 @@ static int op_begin(char *msg, int cap)
     return 0;
 }
 static void op_end(void) { mod_busy = 0; }
+
+/* ---- what the live patcher needs of a loaded module (livepatch.h) */
+int mod_op_begin(struct module *who, char *msg, int cap)
+{
+    int rc = op_begin(msg, cap);
+    if (!rc) op_owner = who;
+    return rc;
+}
+void mod_op_end(void)
+{
+    op_owner = 0;
+    op_end();
+}
+int mod_patch_info(struct module *m, struct mod_patch_info *i)
+{
+    if (!m || m->state != M_LIVE || !m->src) return -ENODEV;
+    *i = (struct mod_patch_info){ m->src, m->srclen, (uint64_t)(uintptr_t)m->image, (uint64_t)(uintptr_t)m->image + m->image_size,
+                                  m->instance, m->live };
+    return 0;
+}
+const void *mod_patch_import(struct module *m, const char *name)
+{
+    struct module *from;
+    const void *a = resolve(name, m, &from);
+    for (int i = 0; from && i < m->ndeps; i++) if (m->deps[i] == from) return a;
+    return from ? 0 : a;
+}
+uint64_t mod_sec_layout(const uint8_t *file, size_t len, uint64_t *off, int nsh)
+{
+    struct pinfo p;
+    char msg[80];
+    if (elf_parse(file, len, &p, msg, sizeof msg) || p.nsh != nsh) return 0;
+    uint64_t n = sec_layout(&p, off, msg, sizeof msg);
+    return n == NO_OFF ? 0 : n;
+}
 
 /* a core swap's last step before its jump. Every module's devices stop as an unload stops them (remove with
  * handover 0: the DMA halted, the sound controller in reset, a GPU's display back on the VBE framebuffer
@@ -1743,6 +1837,11 @@ static int start_new(struct module *m, const void *st, long slen, uint32_t sver,
     if (m->live) {
         struct live_reg *r = live_find(m->name, 0);
         if (r) r->crashed = 0;
+        if (r && rc && !m->live_reason) {         /* it started with data of its own and did not get through its */
+            lsec_free(r->secs, r->nsecs);         /* init: nothing in them is set up, the next version begins with its own */
+            r->secs = 0;
+            r->nsecs = 0;
+        }
     }
     if (!rc && nold && m->ndev < nold) {
         ksnprintf(msg, (size_t)cap, "it bound %d of the %d devices the previous instance drove", m->ndev, nold);
@@ -1760,7 +1859,7 @@ static void log_load(const struct module *m)
 static int load_buf(const uint8_t *b, size_t len, const char *path, int depth, struct module **out,
                     char *msg, int cap);
 
-static int load_name(const char *name, int depth, struct module **out, char *msg, int cap)
+static int load_file(const char *name, int depth, struct module **out, char *msg, int cap)
 {
     char path[200];
     void *b;
@@ -1775,6 +1874,26 @@ static int load_name(const char *name, int depth, struct module **out, char *msg
     rc = load_buf(b, len, path, depth, out, msg, cap);
     kmfree(b);
     return rc;
+}
+
+/* an add-on whose installed file does not load (an update that was cut off between the files and their
+ * signed list, a damaged file, a version that does not start) comes from the copies Recovery keeps of the last good
+ * start; in Recovery, which took the kept one first (find_file), from the installed file. */
+static void other_note(const char *name, const char *path)
+{
+    klog(KLOG_WARN, "module: %s: loaded from %s instead", name, path);
+    if (recovery_kept_path(path)) recovery_keep_not(name);
+}
+static int load_name(const char *name, int depth, struct module **out, char *msg, int cap)
+{
+    int rc = load_file(name, depth, out, msg, cap);
+    if (!rc || rc == -EEXIST || strchr(name, '/')) return rc;
+    char p[200], m2[160];
+    ksnprintf(p, sizeof p, "%s/%s.ko", recovery_kept_dir() ? mod_set_dir() : recovery_kept_files(), name);
+    if (p[0] != '/' || load_file(p, depth, out, m2, sizeof m2)) return rc;
+    klog(KLOG_ERR, "module: FAILED %s: %s", name, msg);
+    other_note(name, p);
+    return 0;
 }
 
 static int load_buf(const uint8_t *b, size_t len, const char *path, int depth, struct module **out,
@@ -1832,60 +1951,72 @@ static int load_buf(const uint8_t *b, size_t len, const char *path, int depth, s
 
 /* ------------------------------------------------ boot modules
  * The core's boot image ends in an archive of modules (bootmods.h): drivers
- * needed before the root can be read (XFS).  Loaded here, before vfs_init,
- * with the core's trust; their path is "boot:<name>".  modules.blacklist
- * applies; modules=off does not (the root needs them). */
-extern const uint8_t __kernel_start[], __bootmods[];
+ * needed before the root can be read (the disks, XFS).  Loaded with the core's
+ * trust; their path is "boot:<name>".  modules.blacklist applies; modules=off
+ * does not (the root needs them).
+ * a driver with its own moment in the start is loaded there, by
+ * name; mod_boot_init, before vfs_init, takes the rest. */
+static uint32_t boot_tried;         /* by entry: loaded, or failed once and not tried again */
+static int boot_loaded;
+
+/* the archive, or 0 entries (said once) */
+static int boot_entries(void)
+{
+    static int said;
+    int n = bundle_count();
+    if (n < 0 && !said) {
+        said = 1;
+        if (n == -ENOENT) klog(KLOG_WARN, "module: this core's image carries no boot modules");
+        else klog(KLOG_ERR, "module: the boot image's module list is damaged; none loaded");
+    }
+    return n < 0 ? 0 : n;
+}
+
+static int boot_entry_load(int i)
+{
+    char name[BOOTMODS_NAME], path[40], msg[160];
+    uint32_t len = 0;
+    if (boot_tried >> i & 1) return 0;
+    boot_tried |= 1u << i;
+    const void *p = bundle_entry((uint32_t)i, name, &len);
+    if (!strcmp(name, BOOTMODS_KSYMS)) return 0;
+    const char *deny = kcmdline_get("modules.blacklist");
+    if (!deny) deny = kcmdline_get("modules.deny");
+    if (listed(deny, name)) {
+        klog(KLOG_INFO, "module: %s not loaded (modules.blacklist)", name);
+        return -EPERM;
+    }
+    int rc = -EIO;
+    strlcpy(msg, "outside the boot image", sizeof msg);
+    ksnprintf(path, sizeof path, "boot:%s", name);
+    boot_loading = 1;
+    if (p) rc = load_buf(p, len, path, 0, 0, msg, sizeof msg);
+    boot_loading = 0;
+    if (rc) klog(KLOG_ERR, "module: FAILED boot module %s: %s", name, msg);
+    else boot_loaded++;
+    return rc;
+}
+
+int mod_boot_load(const char *name)
+{
+    mod_core_id();              /* the code as loaded, before anything patches it */
+    int i = boot_entries() ? bundle_find(name) : -1;
+    if (i < 0) {
+        klog(KLOG_ERR, "module: FAILED boot module %s: not in the core's image", name);
+        return -ENOENT;
+    }
+    return boot_entry_load(i);
+}
 
 int mod_boot_init(void)
 {
-    mod_core_id();              /* the code as loaded, before anything patches it */
-    /* the archive's end from the image's own header (pm.asm: +8, stage 2 loaded
-     * up to there), not from a link-time symbol: so the core's code does not
-     * change when only a boot module does */
-    const uint8_t *b = __bootmods, *e = (const uint8_t *)(uintptr_t)get_le32(__kernel_start + 8);
-    const uint8_t *t = e - BOOTMODS_TRAILER;
-    size_t total = e > b ? (size_t)(e - b) : 0;
-    if (total < BOOTMODS_TRAILER || total > (16u << 20) || memcmp(t, BOOTMODS_MAGIC, 8)) {
-        klog(KLOG_WARN, "module: this core's image carries no boot modules");
-        return 0;
-    }
-    uint32_t n = get_le32(t + 8);
-    if (get_le32(t + 12) != total || (uint64_t)n * BOOTMODS_ENT + BOOTMODS_TRAILER > total) {
-        klog(KLOG_ERR, "module: the boot image's module list is damaged (%u modules, %u of %u bytes); none loaded", n,
-             get_le32(t + 12), (unsigned)total);
-        return 0;
-    }
-    const char *deny = kcmdline_get("modules.blacklist");
-    if (!deny) deny = kcmdline_get("modules.deny");
-    const uint8_t *ent = t - (size_t)n * BOOTMODS_ENT;
+    mod_core_id();
     uint64_t t0 = clock_ms();
-    int nl = 0;
-    for (uint32_t i = 0; i < n; i++) {
-        const uint8_t *x = ent + (size_t)i * BOOTMODS_ENT;
-        char name[MOD_NAME_MAX], path[40], msg[160];
-        memcpy(name, x, sizeof name - 1);
-        name[sizeof name - 1] = 0;
-        uint32_t off = get_le32(x + 24), len = get_le32(x + 28);
-        if ((uint64_t)off + len > (uint64_t)(ent - b)) {
-            klog(KLOG_ERR, "module: FAILED boot module %s: outside the boot image", name);
-            continue;
-        }
-        if (listed(deny, name)) {
-            klog(KLOG_INFO, "module: %s not loaded (modules.blacklist)", name);
-            continue;
-        }
-        ksnprintf(path, sizeof path, "boot:%s", name);
-        struct module *m = 0;
-        boot_loading = 1;
-        int rc = load_buf(b + off, len, path, 0, &m, msg, sizeof msg);
-        boot_loading = 0;
-        if (rc) klog(KLOG_ERR, "module: FAILED boot module %s: %s", name, msg);
-        else nl++;
-    }
-    klog(KLOG_INFO, "module: %d of %u boot modules from the core's image in %u ms (%u KiB)", nl, n,
-         (unsigned)(clock_ms() - t0), (unsigned)(total >> 10));
-    return nl;
+    int n = boot_entries();
+    for (int i = 0; i < n; i++) boot_entry_load(i);
+    klog(KLOG_INFO, "module: %d boot modules from the core's image (the last ones in %u ms)", boot_loaded,
+         (unsigned)(clock_ms() - t0));
+    return boot_loaded;
 }
 
 int mod_load(const char *arg, struct module **out, char *msg, int cap)
@@ -2209,8 +2340,6 @@ static int reload_opt(const char *name, const char *path, int cold, char *msg, i
     return rc;
 }
 
-int mod_reload(const char *name, char *msg, int cap) { return reload_opt(name, 0, 0, msg, cap); }
-
 /* --------------------------------------------- crashes: restart, rollback */
 static struct {
     char     name[MOD_NAME_MAX];
@@ -2219,6 +2348,7 @@ static struct {
     size_t   len;
     char     path[160];
     uint64_t at;
+    uint8_t  other;                         /* other_version()'s places tried in this start */
 } crashes[8];
 
 static int crash_slot(const char *name)
@@ -2243,9 +2373,42 @@ static int crashes_recent(int k, uint64_t now)
     return n;
 }
 
+/* a live add-on that crashes again and again (in a task: this reads files): a version that was good before takes its place,
+ * each once in a start: Recovery's kept copy, then the file the last update replaced.  For update.ko: without it no update comes in
+ * that could cure it. */
+static int other_version(int k, const uint8_t *bad, size_t badlen)
+{
+    char name[MOD_NAME_MAX], canon[120], p[240], msg[160];
+    strlcpy(name, crashes[k].name, sizeof name);
+    ksnprintf(canon, sizeof canon, MOD_DIR KABI_HASH "/%s.ko", name);
+    for (int i = 0; i < 2; i++) {
+        void *b;
+        size_t n;
+        if (crashes[k].other >> i & 1) continue;
+        crashes[k].other |= (uint8_t)(1 << i);
+        if (i) ksnprintf(p, sizeof p, "/var/lib/dvpkg/previous/mod-%s/files%s", name, canon);
+        else ksnprintf(p, sizeof p, "%s/%s.ko", recovery_kept_files(), name);
+        if (read_file(p, &b, &n, msg, sizeof msg)) continue;
+        int same = n == badlen && !memcmp(b, bad, n), rc = same ? -EEXIST : load_buf(b, n, i ? canon : p, 0, 0, msg, sizeof msg);
+        kmfree(b);
+        if (!rc) {
+            memset(crashes[k].crash_ms, 0, sizeof crashes[k].crash_ms);
+            klog(KLOG_ERR, "module: FAILED %s: its version keeps crashing; the one from %s takes its place", name, p);
+            return 0;
+        }
+        if (!same) klog(KLOG_WARN, "module: FAILED %s: %s", p, msg);
+    }
+    return -ENOENT;
+}
+
 static void notify_stopped(const char *name)
 {
     char body[160];
+    if (!strcmp(name, "update")) {
+        ui_notify("Updates are off", "The part that installs updates stopped after a problem. Restart the computer to try again; "
+                  "F8 at the start opens Recovery, which can go back to the version before.", UI_ICON_WARNING);
+        return;
+    }
     const char *what = !strcmp(name, "snd-hda") ? "The sound driver" : (!strcmp(name, "e1000") || !strcmp(name, "rtl81xx"))
                                                                           ? "The network driver" : "A driver";
     ksnprintf(body, sizeof body, "%s (%s) stopped after a problem. Open a terminal and run modload %s to try again.",
@@ -2259,7 +2422,9 @@ static void crashed(struct module *m)
 {
     char name[MOD_NAME_MAX], why[128], path[160], prever[16], ver[16];
     uint64_t now = clock_ms();
+    int live = m->live;
     strlcpy(name, m->name, sizeof name);
+    recovery_keep_not(name);                /* this file does not go into Recovery's kept set */
     strlcpy(ver, m->info ? m->info->version : "?", sizeof ver);
     strlcpy(why, m->why, sizeof why);
     strlcpy(path, m->path, sizeof path);
@@ -2285,6 +2450,10 @@ static void crashed(struct module *m)
     for (int i = CRASH_MAX; i > 0; i--) crashes[k].crash_ms[i] = crashes[k].crash_ms[i - 1];
     crashes[k].crash_ms[0] = now;
     int n = crashes_recent(k, now);
+    if (n > CRASH_MAX && live && !task_in_main() && !other_version(k, src, srclen)) {
+        kmfree(src);
+        return;
+    }
     if (n > CRASH_MAX) {
         klog(KLOG_ERR, "module: FAILED %s: %d crashes in 10 minutes; it stays unloaded (modload %s to try again)", name,
              n, name);
@@ -2349,7 +2518,7 @@ static void live_crash_task(void *arg)
 static void reap(void)
 {
     for (int i = 0; i < NGUARD; i++)                         /* guards of tasks that ended inside a module */
-        if (guard_tab[i].g && guard_tab[i].tid && !task_alive(guard_tab[i].tid)) guard_tab[i].g = 0;
+        if (guard_tab[i].g && guard_tab[i].tid > 0 && !task_alive(guard_tab[i].tid)) guard_tab[i].g = 0;
     if (mod_busy) return;
     uint64_t now = clock_ms();
     for (struct module *m = mods; m; m = m->next)           /* the rollback window is over */
@@ -2406,9 +2575,12 @@ static void pending_task(void *arg)
 {
     struct pend_rl *p = arg;
     char msg[160];
-    int rc = reload_opt(p->name, p->path, 0, msg, sizeof msg);
-    klog(rc ? KLOG_ERR : KLOG_INFO, "module: update %s (it waited for its users): %s", p->name, rc ? msg : "reloaded");
-    live_retry(p->name, p->path, rc);
+    set_at = 0;                 /* an update with a new core may have come meanwhile: then the file is that core's */
+    if (!set_kept()) {
+        int rc = reload_opt(p->name, p->path, 0, msg, sizeof msg);
+        klog(rc ? KLOG_ERR : KLOG_INFO, "module: update %s (it waited for its users): %s", p->name, rc ? msg : "reloaded");
+        live_retry(p->name, p->path, rc);
+    }
     kmfree(p);
     pend_running = 0;
 }
@@ -2460,6 +2632,26 @@ static int listed(const char *list, const char *name)
     return 0;
 }
 
+/* The machine starts without each of them (its hook in the core answers: docs/small-core.md); the log says
+ * what this start lacks then. load_name also takes the other copy of a file that does not load (Recovery's,
+ * or the installed one). */
+static int load_parts(const char *deny)
+{
+    static const char *const part[][2] = {
+        { "acpi", "it cannot switch itself off, no power button" }, { "swap", "no swap" },
+        { "sound", "no sound" }, { "hwfacts", "the hardware report lacks the firmware's facts" },
+        { "net", "this start has no network" }, { "desktop", "this start has no desktop" },
+        { "livepatch", "a new core or driver waits for a restart" }, { "update", "this start cannot take updates" } };
+    int n = 0;
+    for (size_t i = 0; i < KARRAY_SIZE(part); i++) {
+        char msg[160];
+        if (left_out(deny, part[i][0])) klog(KLOG_WARN, "module: %s not loaded: %s", part[i][0], part[i][1]);
+        else if (load_name(part[i][0], 0, 0, msg, sizeof msg)) klog(KLOG_ERR, "module: FAILED %s: %s; %s", part[i][0], msg, part[i][1]);
+        else n++;
+    }
+    return n;
+}
+
 static void autoload(void)
 {
     const char *off = kcmdline_get("modules");
@@ -2471,15 +2663,13 @@ static void autoload(void)
     if (!deny) deny = kcmdline_get("modules.deny");
     uint64_t t0 = clock_ms();
     int err, nfiles = 0, nloaded = 0;
-    char nmsg[160];
-    if (!listed(deny, "net") && load_name("net", 0, 0, nmsg, sizeof nmsg)) {    /* before the NIC drivers, which attach to it */
-        klog(KLOG_ERR, "module: FAILED net: %s; this start has no network", nmsg);
-        char np[128];
-        ksnprintf(np, sizeof np, "%s/net.ko", mod_set_dir());                   /* the kept one failed: the installed one */
-        if (recovery_kept_dir() && mod_load(np, 0, nmsg, sizeof nmsg)) klog(KLOG_ERR, "module: FAILED net: %s", nmsg);
-    }
-    for (int kept = recovery_kept_dir() != 0; kept >= 0; kept--) {      /* Recovery's kept set, then the installed one */
-    const char *sd = kept ? recovery_kept_dir() : mod_set_dir();
+    nloaded += load_parts(deny);
+    /* Recovery's kept set, then the installed one; else the installed one, then the kept one for what failed */
+    const char *rk = recovery_kept_dir();
+    int nfailed = 0;
+    for (int pass = 0; pass < 2; pass++) {
+    const char *sd = rk ? (pass ? mod_set_dir() : rk) : !pass ? mod_set_dir() : nfailed ? recovery_kept_files() : "";
+    if (!sd[0]) break;
     vfs_file *dir = vfs_open(sd, O_RDONLY | O_DIRECTORY, 0, &err);
     if (!dir) {
         klog(KLOG_WARN, "module: no %s (%s): no driver modules", sd, kstrerror(err));
@@ -2496,21 +2686,25 @@ static void autoload(void)
             ksnprintf(path, sizeof path, "%s/%s", sd, de.name);
             if (read_file(path, &b, &len, msg, sizeof msg)) {
                 klog(KLOG_WARN, "module: FAILED %s", msg);
+                nfailed++;
                 continue;
             }
             if (elf_parse(b, len, &pi, msg, sizeof msg) || !abi_ok(pi.mi, msg, sizeof msg)) {
                 klog(KLOG_WARN, "module: FAILED %s: %s", path, msg);
+                nfailed++;
             } else if (left_out(deny, pi.mi->name)) {
                 klog(KLOG_INFO, "module: %s not loaded (modules.blacklist)", pi.mi->name);
             } else if (!mod_find(pi.mi->name) && wanted(pi.mi)) {
                 struct module *m = 0;
                 if (load_buf(b, len, path, 0, &m, msg, sizeof msg)) {
                     klog(KLOG_WARN, "module: FAILED %s: %s", path, msg);
+                    nfailed++;
                 } else if (!m->ndev && m->info->probe) {
                     klog(KLOG_INFO, "module: %s found no device it drives; unloaded", m->name);
                     mod_teardown(m, 0, 0);
                 } else {
                     nloaded++;
+                    if (pass && !rk) other_note(m->name, path);
                 }
             }
             kmfree(b);
@@ -2556,6 +2750,7 @@ int mod_update_hook(const char *path)
     static const char dir[] = MOD_DIR KABI_HASH "/";
     size_t l = strlen(path);
     if (strncmp(path, dir, sizeof dir - 1) || l < 4 || strcmp(path + l - 3, ".ko")) return 0;
+    set_at = 0;                 /* the updater may just have changed the mark */
     if (set_kept()) {           /* the installed modules are the next core's now */
         klog(KLOG_INFO, "module: update %s: for the next core; this core keeps its own (%s) until the restart", path,
              mod_set_dir());
@@ -2596,180 +2791,13 @@ int mod_update_hook(const char *path)
     return rc;
 }
 
-/* ------------------------------------------------------------ commands */
-static int cmd_modload(int argc, char **argv)
+/* ------------------------------------------------------------ /proc/modules, /proc/modset (ptext.h) */
+/* one line per module, Linux's columns -- name, size, users, the modules it uses (or -), state, load address --
+ * then its version, the devices it drives, its DMA memory, its instance and, of a crashed one, why.  The commands
+ * modload ... modinfo are user/sys/modules.c. */
+static void procmods_text(struct ptext *t)
 {
-    char msg[200], path[200];
-    if (argc != 2 || argv[1][0] == '-') {
-        p_dprintf(2, "usage: modload NAME | FILE.ko\n");
-        return 2;
-    }
-    const char *a = argv[1];
-    if (strchr(a, '/') && p_abspath(a, path, sizeof path) >= 0) a = path;
-    struct module *m;
-    int rc = mod_load(a, &m, msg, sizeof msg);
-    if (rc) {
-        p_dprintf(2, "modload: %s: %s\n", argv[1], msg);
-        return 1;
-    }
-    p_printf("loaded %s %s: %llu bytes, %d devices\n", m->name, m->info->version,
-             (unsigned long long)m->image_size, m->ndev);
-    return 0;
-}
-
-static int cmd_modunload(int argc, char **argv)
-{
-    char msg[200];
-    if (argc != 2 || argv[1][0] == '-') {
-        p_dprintf(2, "usage: modunload NAME\n");
-        return 2;
-    }
-    if (mod_unload(argv[1], msg, sizeof msg)) {
-        p_dprintf(2, "modunload: %s: %s\n", argv[1], msg);
-        return 1;
-    }
-    return 0;
-}
-
-static int cmd_modreload(int argc, char **argv)
-{
-    char msg[200], path[200];
-    int cold = 0, i = 1;
-    if (argc > 1 && !strcmp(argv[1], "-c")) { cold = 1; i = 2; }
-    if (argc < i + 1 || argc > i + 2 || argv[i][0] == '-') {
-        p_dprintf(2, "usage: modreload [-c] NAME [FILE.ko]\n");
-        return 2;
-    }
-    const char *file = 0;
-    if (argc == i + 2) {
-        if (p_abspath(argv[i + 1], path, sizeof path) < 0) strlcpy(path, argv[i + 1], sizeof path);
-        file = path;
-    }
-    if (reload_opt(argv[i], file, cold, msg, sizeof msg)) {
-        p_dprintf(2, "modreload: %s: %s\n", argv[i], msg);
-        return 1;
-    }
-    p_printf("reloaded %s: %s\n", argv[i], msg);
-    return 0;
-}
-
-static int cmd_modlist(int argc, char **argv)
-{
-    (void)argv;
-    uint64_t img = 0, dma = 0;
-    struct heap_stats hs;
-    p_printf("%-10s %-8s %8s %5s %-6s %-5s %-24s %s\n", "Module", "Version", "Bytes", "Refs", "State", "Inst",
-             "Devices", "Uses");
     for (struct module *m = mods; m; m = m->next) {
-        char devs[64] = "-", uses[64] = "-";
-        int o = 0;
-        for (int i = 0; i < m->ndev && o < (int)sizeof devs; i++)
-            o += ksnprintf(devs + o, sizeof devs - (size_t)o, "%s%02x:%02x.%x", i ? "," : "", m->dev[i]->bus,
-                           m->dev[i]->dev, m->dev[i]->fn);
-        o = 0;
-        for (int i = 0; i < m->ndeps && o < (int)sizeof uses; i++)
-            o += ksnprintf(uses + o, sizeof uses - (size_t)o, "%s%s", i ? "," : "", m->deps[i]->name);
-        p_printf("%-10s %-8s %8llu %5d %-6s %-5u %-24s %s\n", m->name, m->info->version,
-                 (unsigned long long)(m->image_size + res_bytes(m)), m->dependents + m->users,
-                 m->state == M_LIVE ? "live" : m->state == M_DEAD ? "dead" : "start", m->instance, devs, uses);
-        if (m->state == M_DEAD) p_printf("           crashed: %s\n", m->why);
-        img += m->image_size;
-        dma += res_bytes(m);
-    }
-    heap_stats(&hs);
-    p_printf("core ABI %s, %d exports + %d added; loads %u, unloads %u, reloads %u, crashes %u\n", KABI_HASH, kexports_count, kexports_added(),
-             n_loads, n_unloads, n_reloads, n_crashes);
-    for (int i = 0; i < LIVE_MAX; i++)
-        if (live_regs[i].name[0] && live_regs[i].nkept)
-            p_printf("%s: live module, %d earlier versions kept in memory (%llu bytes)\n", live_regs[i].name,
-                     live_regs[i].nkept, (unsigned long long)live_regs[i].kept_bytes);
-    if (argc > 1) {
-        uint64_t pu, pt, rb = 0;
-        dma_stats(&pu, &pt);
-        for (struct module *m = mods; m; m = m->next) rb += m->srclen + (m->prev ? m->prevlen : 0);
-        p_printf("memory: module images %llu, module DMA %llu, DMA pool used %llu of %llu, heap used %llu bytes "
-                 "(%u allocs, %u frees, %u live), module file copies %llu\n",
-                 (unsigned long long)img, (unsigned long long)dma, (unsigned long long)pu, (unsigned long long)pt,
-                 (unsigned long long)hs.used_bytes, hs.allocs, hs.frees, hs.allocs - hs.frees, (unsigned long long)rb);
-    }
-    return 0;
-}
-
-static int cmd_modinfo(int argc, char **argv)
-{
-    char path[200], msg[160];
-    if (argc != 2 || argv[1][0] == '-') {
-        p_dprintf(2, "usage: modinfo NAME | FILE.ko\n");
-        return 2;
-    }
-    if (strchr(argv[1], '/')) {
-        if (p_abspath(argv[1], path, sizeof path) < 0) strlcpy(path, argv[1], sizeof path);
-    } else if (find_file(argv[1], path, sizeof path)) {
-        p_dprintf(2, "modinfo: no module %s in %s\n", argv[1], mod_set_dir());
-        return 1;
-    }
-    void *b;
-    size_t len;
-    struct pinfo pi;
-    if (read_file(path, &b, &len, msg, sizeof msg)) {
-        p_dprintf(2, "modinfo: %s\n", msg);
-        return 1;
-    }
-    int rc = elf_parse(b, len, &pi, msg, sizeof msg);
-    if (rc) {
-        p_dprintf(2, "modinfo: %s: %s\n", path, msg);
-        kmfree(b);
-        return 1;
-    }
-    const struct mod_info *mi = pi.mi;
-    p_printf("file:        %s (%llu bytes)\nname:        %s\nversion:     %s\ndescription: %s\n", path,
-             (unsigned long long)len, mi->name, mi->version, mi->desc);
-    p_printf("abi:         %s%s\ndepends:     %s\nstate:       %s, version %u\n", mi->abi,
-             strcmp(mi->abi, KABI_HASH) ? " (NOT this core's)" : "", mi->depends[0] ? mi->depends : "-",
-             (pi.sh[pi.modinfo].size >= sizeof *mi) ? "save/load" : "-", mi->state_version);
-    for (int i = 0; i < mi->npci; i++)
-        p_printf("pci:         %04x:%04x class %02x:%02x\n", mi->pci[i].vendor, mi->pci[i].device,
-                 mi->pci[i].class_code, mi->pci[i].subclass);
-    for (int i = 0; i < mi->nusb; i++)
-        p_printf("usb:         %04x:%04x class %02x:%02x\n", mi->usb[i].vendor, mi->usb[i].product,
-                 mi->usb[i].class_code, mi->usb[i].subclass);
-    kmfree(b);
-    return 0;
-}
-
-static const struct proc_prog prog_modload = {
-    "modload", cmd_modload, "load a kernel module",
-    "usage: modload NAME | FILE.ko\n"
-    "Load a driver module: NAME from " MOD_DIR "<core ABI>/, or a .ko file.  Its dependencies load first;\n"
-    "it binds the PCI devices it drives that no other module has.\n"
-};
-static const struct proc_prog prog_modunload = {
-    "modunload", cmd_modunload, "unload a kernel module",
-    "usage: modunload NAME\nUnload a module.  Refused while another module uses it or a task is inside it.\n"
-};
-static const struct proc_prog prog_modreload = {
-    "modreload", cmd_modreload, "reload a kernel module, keeping its state",
-    "usage: modreload [-c] NAME [FILE.ko]\n"
-    "Load the module's file again (or FILE.ko) and switch to it without a restart.  The old instance saves\n"
-    "its state (save_state) and hands its running hardware to the new one.  If the new version fails to\n"
-    "start, or crashes within 60 s, the previous one comes back.  -c: cold (no state; the device is reset).\n"
-};
-static const struct proc_prog prog_modlist = {
-    "modlist", cmd_modlist, "list the loaded kernel modules",
-    "usage: modlist [-m]\nThe loaded modules, their devices and users.  -m: memory use too (leak checks).\n"
-};
-static const struct proc_prog prog_modinfo = {
-    "modinfo", cmd_modinfo, "show a kernel module's metadata",
-    "usage: modinfo NAME | FILE.ko\n"
-};
-
-/* /proc/modules (contract 2.8): one line per module, Linux's columns --
- * name, size, users, the modules it uses (or -), state, load address --
- * then its version and the devices it drives. */
-static int procmods_text(char *t, int cap)
-{
-    int o = 0;
-    for (struct module *m = mods; m && o < cap; m = m->next) {
         char uses[64] = "-", devs[64] = "-";
         int u = 0, d = 0;
         for (int i = 0; i < m->ndeps && u < (int)sizeof uses; i++)
@@ -2777,40 +2805,61 @@ static int procmods_text(char *t, int cap)
         for (int i = 0; i < m->ndev && d < (int)sizeof devs; i++)
             d += ksnprintf(devs + d, sizeof devs - (size_t)d, "%s%02x:%02x.%x", i ? "," : "", m->dev[i]->bus,
                            m->dev[i]->dev, m->dev[i]->fn);
-        o += ksnprintf(t + o, (size_t)(cap - o), "%s %llu %d %s %s 0x%llx %s %s\n", m->name,
-                       (unsigned long long)m->image_size, m->dependents + m->users, uses,
-                       m->state == M_LIVE ? "Live" : m->state == M_DEAD ? "Dead" : "Loading",
-                       (unsigned long long)(uintptr_t)m->image, m->info ? m->info->version : "?", devs);
+        ptext_printf(t, "%s %llu %d %s %s 0x%llx %s %s %llu %u %s\n", m->name, (unsigned long long)m->image_size,
+                     m->dependents + m->users, uses, m->state == M_LIVE ? "Live" : m->state == M_DEAD ? "Dead" : "Loading",
+                     (unsigned long long)(uintptr_t)m->image, m->info ? m->info->version : "?", devs,
+                     (unsigned long long)res_bytes(m), m->instance, m->state == M_DEAD ? m->why : "");
     }
-    return o < cap ? o : cap - 1;
 }
-static ssize_t procmods_read(void *ctx, void *b, size_t n, uint64_t off, int f)
+/* "load NAME|FILE" (the answer: name, version, bytes, devices), "unload NAME", "reload NAME [FILE]", "coldreload NAME
+ * [FILE]" (the answers, and any error's: a sentence), "stat" (the loader's counters) */
+static int procmods_cmd(struct ptext *t, char *line)
 {
-    (void)ctx; (void)f;
-    char *t = kmalloc(4096);
-    if (!t) return -ENOMEM;
-    int l = procmods_text(t, 4096);
-    if (off >= (uint64_t)l) l = 0;
-    else {
-        if (n > (size_t)l - off) n = (size_t)l - (size_t)off;
-        memcpy(b, t + off, n);
-        l = (int)n;
+    char *w[2], *f[2], msg[200] = "";
+    struct module *m;
+    int rc = -EINVAL;
+    ptext_words(line, w, 2);
+    if (!strcmp(w[0], "stat")) {
+        struct heap_stats hs;
+        uint64_t used, all, copies = 0;
+        heap_stats(&hs);
+        dma_stats(&used, &all);
+        for (m = mods; m; m = m->next) copies += m->srclen + (m->prev ? m->prevlen : 0);
+        ptext_printf(t, "core %d %d %u %u %u %u\nmemory %llu %llu %llu %u %u %llu\n", kexports_count, kexports_added(), n_loads,
+                     n_unloads, n_reloads, n_crashes, (unsigned long long)used, (unsigned long long)all,
+                     (unsigned long long)hs.used_bytes, hs.allocs, hs.frees, (unsigned long long)copies);
+        for (int i = 0; i < LIVE_MAX; i++)
+            if (live_regs[i].name[0] && live_regs[i].nkept)
+                ptext_printf(t, "kept %s %d %llu\n", live_regs[i].name, live_regs[i].nkept, (unsigned long long)live_regs[i].kept_bytes);
+        return 0;
     }
-    kmfree(t);
-    return l;
+    if (!strcmp(w[0], "load")) {
+        rc = mod_load(w[1], &m, msg, sizeof msg);
+        if (!rc) ksnprintf(msg, sizeof msg, "%s %s %llu %d", m->name, m->info->version, (unsigned long long)m->image_size, m->ndev);
+    } else if (!strcmp(w[0], "unload")) rc = mod_unload(w[1], msg, sizeof msg);
+    else if (!strcmp(w[0], "reload") || !strcmp(w[0], "coldreload")) {
+        ptext_words(w[1], f, 2);
+        rc = reload_opt(f[0], f[1][0] ? f[1] : 0, w[0][0] == 'c', msg, sizeof msg);
+    }
+    ptext_printf(t, "%s\n", msg);
+    return rc;
 }
-static const struct vfs_node_ops procmods_ops = { .read = procmods_read };
+static struct ptext_file procmods_file = { .path = "/proc/modules", .text = procmods_text, .cmd = procmods_cmd, .own_task = 1 };
+
+/* which module set is this core's (pkg.c, modinfo); "kept": Recovery takes modules from there first */
+static void modset_text(struct ptext *t)
+{
+    const char *kept = recovery_kept_dir();
+    ptext_printf(t, "core %s\nabi %s\ndir %s\n", mod_core_id(), KABI_HASH, mod_set_dir());
+    if (kept) ptext_printf(t, "kept %s\n", kept);
+}
+static struct ptext_file modset_file = { .path = "/proc/modset", .text = modset_text };
 
 /* ----------------------------------------------------------------- init */
 void module_init(void)
 {
-    vfs_synth_node("/proc/modules", S_IFREG | 0444, 0, &procmods_ops, 0);
-    vfs_synth_node("/proc/modset", S_IFREG | 0444, 0, &modset_ops, 0);
-    proc_register(&prog_modload);
-    proc_register(&prog_modunload);
-    proc_register(&prog_modreload);
-    proc_register(&prog_modlist);
-    proc_register(&prog_modinfo);
+    ptext_add(&procmods_file, 0);
+    ptext_add(&modset_file, 0);
     kloop_add("modules", mod_kloop, 0);
     klog(KLOG_INFO, "module: core ABI %s, %d exports + %d added, " MOD_DIR KABI_HASH "/", KABI_HASH, kexports_count,
          kexports_added());

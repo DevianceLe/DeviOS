@@ -12,9 +12,9 @@
  *   0x00010000-0x0001FDFF  stage 2's kernel bounce buffer (free after boot)
  *   0x0009FC00-0x000FFFFF  EBDA, VGA hole, BIOS ROM (ACPI RSDP lives here)
  *   0x00100000-__image_end kernel image: .text (_start first), .rodata, .data
- *                          (the symbol table, ksyms_blob in .ksyms, last)
  *   (4 KiB up)-__load_end  the boot image's modules (.bootmods,
- *                          the XFS driver; module.c loads them at boot)
+ *                          the drivers a start needs before the drive can be read,
+ *                          and the symbol table; bootmods.h).  It stays there
  *                          (stage 2 loads 512 KiB here: up to 0x0017FFFF)
  *   0x00180000-0x00FFFFFF  unused
  *   0x01000000-0x01FFFFFF  unused: was kept for the fixed-address i386 programs
@@ -58,12 +58,10 @@ SECTIONS
     .data : {
         *(.data)
         *(.data.*)
-        *(.ksyms)               /* the symbol table (ksyms_data.c) last: when it grows,
-                                 * nothing moves but __image_end */
     }
     __image_end = .;            /* the core proper ends here (panic.c, install.c, buildhook.c) */
 
-    /* the boot image's modules (bootmods.asm, bootmods.h),
+    /* the boot image's modules (bootmods.asm, bootmods.h) and the symbol table,
      * page-aligned after the core; stage 2 loads them with it (pm.asm's
      * header says __load_end).  Both symbols are ABSOLUTE and the section
      * has no labels, so the core's symbol table does not see the archive:
@@ -99,6 +97,7 @@ SECTIONS
     /DISCARD/ : {
         *(.comment)
         *(.note*)
+        *(.dvatpatch.*)         /* DV_ATPATCH's code is only in the live patch (livepatch.h) */
         *(.eh_frame)
         *(.eh_frame_hdr)
     }

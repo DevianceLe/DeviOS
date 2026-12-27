@@ -1,15 +1,16 @@
 #!/bin/sh
-# internet-time install|remove -- Internet Time (dv-ntp, ntpdate): sets the clock from a time server
-from=/usr/share/optional/net-time/usr/bin
+# internet-time install|remove -- Internet Time: the clock set from a time server (ntpsync= in /etc/devios/clock.conf)
+conf=/etc/devios/clock.conf
+set_sync() {
+    { grep -v '^ntpsync=' $conf 2>/dev/null; echo "ntpsync=$1"; } > /tmp/clock.conf.new && mv /tmp/clock.conf.new $conf
+}
 case "$1" in
 install)
-    for f in ntpdate dv-ntp; do
-        cp $from/$f /tmp/$f.new && chmod 755 /tmp/$f.new && mv /tmp/$f.new /usr/bin/$f || exit 1
-    done
+    set_sync 1 || exit 1
     echo "Internet Time is installed. It sets the clock within a few seconds." ;;
 remove)
-    rm -f /usr/bin/dv-ntp /usr/bin/ntpdate && echo "Internet Time is removed." ;;
+    set_sync 0 && echo "Internet Time is removed." ;;
 *)
-    if [ -e /usr/bin/dv-ntp ]; then echo "Internet Time is installed."; else echo "Internet Time is not installed."; fi
+    if grep -q '^ntpsync=0' $conf 2>/dev/null; then echo "Internet Time is not installed."; else echo "Internet Time is installed."; fi
     echo "usage: internet-time install|remove" ;;
 esac

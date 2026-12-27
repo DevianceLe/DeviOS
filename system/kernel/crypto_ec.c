@@ -432,6 +432,7 @@ int crypto_ecdsa_verify(int curve, const uint8_t *pub, size_t publen,
     return crypto_bn_cmp(x, r, n) == 0 ? 0 : -1;
 }
 
+#ifndef CRYPTO_CORE        /* the core only checks signatures (modtrust.c) */
 static void pt_cswap(const struct ec_curve *c, struct ec_point *a, struct ec_point *b, crypto_limb bit)
 {
     crypto_limb mask = (crypto_limb)0 - bit;
@@ -527,3 +528,4 @@ int crypto_ec_ecdh(int curve, uint8_t *shared, const uint8_t *priv, const uint8_
     crypto_wipe(x, sizeof x);
     return 0;
 }
+#endif

@@ -1,4 +1,4 @@
-/* input.c -- the one keyboard/pointer event queue (input.h). Producers (ps2.c, USB HID, the remote viewer)
+/* input.c -- the one keyboard/pointer event queue (input.h). Producers (ps2.ko, USB HID, the remote viewer)
  * push HID key codes and pointer motion; this file keeps the modifier and pointer state, applies the
  * keyboard layout (code + Shift/Caps/AltGr/NumLock -> the typed character), generates autorepeat for every
  * source from a kloop poller, runs the global filters and queues the events for the desktop. CPU 0 only;
@@ -8,8 +8,9 @@
 #include "task.h"
 #include "debug.h"
 #include "clock.h"
-#include "ps2.h"
 #include "module.h"
+#include "vga.h"
+#include "bootmods.h"      /* mod_boot_load */
 
 #define IQ_SIZE 512
 static struct input_event iq[IQ_SIZE];
@@ -17,12 +18,13 @@ static unsigned iq_head, iq_tail;      /* head = next to read */
 static uint16_t in_mods = MOD_NUM;
 static int in_x, in_y, in_w = 1920, in_h = 1080;
 static uint8_t in_buttons;
+int mouse_x = 400, mouse_y = 300;
 static uint32_t rep_delay = 500, rep_rate = 30;
 static uint16_t rep_code;              /* key being held (0 = none) */
 static uint16_t rep_src;
 static uint64_t rep_next;
 static uint8_t key_down[KEY_MAX / 8 + 1];
-#define MAX_FILTERS 8
+#define MAX_FILTERS 16
 static struct { input_filter_fn fn; void *arg; struct module *mod; } filters[MAX_FILTERS];
 static int nfilters;
 
@@ -166,7 +168,6 @@ static void emit_mouse(int dx, int dy, int wheel, int hwheel, uint8_t buttons, u
     in_buttons = buttons;
     mouse_x = in_x;
     mouse_y = in_y;
-    mouse_left = buttons & INPUT_BTN_LEFT ? 1 : 0;
     queue(&ev);
 }
 
@@ -254,31 +255,6 @@ int input_set_layout(const char *name)
     return 0;
 }
 
-static const char *const key_names[] = {
-    [KEY_ENTER] = "Enter", [KEY_ESC] = "Esc", [KEY_BACKSPACE] = "Backspace", [KEY_TAB] = "Tab",
-    [KEY_SPACE] = "Space", [KEY_CAPSLOCK] = "CapsLock", [KEY_SYSRQ] = "PrintScreen",
-    [KEY_SCROLLLOCK] = "ScrollLock", [KEY_PAUSE] = "Pause", [KEY_INSERT] = "Insert", [KEY_HOME] = "Home",
-    [KEY_PAGEUP] = "PageUp", [KEY_DELETE] = "Delete", [KEY_END] = "End", [KEY_PAGEDOWN] = "PageDown",
-    [KEY_RIGHT] = "Right", [KEY_LEFT] = "Left", [KEY_DOWN] = "Down", [KEY_UP] = "Up",
-    [KEY_NUMLOCK] = "NumLock", [KEY_KPENTER] = "KPEnter", [KEY_COMPOSE] = "Menu", [KEY_POWER] = "Power",
-    [KEY_MUTE] = "Mute", [KEY_VOLUMEUP] = "VolumeUp", [KEY_VOLUMEDOWN] = "VolumeDown",
-    [KEY_LEFTCTRL] = "LeftCtrl", [KEY_LEFTSHIFT] = "LeftShift", [KEY_LEFTALT] = "LeftAlt",
-    [KEY_LEFTMETA] = "LeftMeta", [KEY_RIGHTCTRL] = "RightCtrl", [KEY_RIGHTSHIFT] = "RightShift",
-    [KEY_RIGHTALT] = "RightAlt", [KEY_RIGHTMETA] = "RightMeta",
-};
-int input_key_name(uint16_t code, char *buf, int cap)
-{
-    if (code >= KEY_F1 && code <= KEY_F12) return ksnprintf(buf, (size_t)cap, "F%d", code - KEY_F1 + 1);
-    if (code >= KEY_KP1 && code <= KEY_KP0) return ksnprintf(buf, (size_t)cap, "KP%d", (code - KEY_KP1 + 1) % 10);
-    if (code < KARRAY_SIZE(key_names) && key_names[code]) return ksnprintf(buf, (size_t)cap, "%s", key_names[code]);
-    if (code >= KEY_A && code <= KEY_SLASH) {
-        uint32_t c = layout_char(code, 0);
-        return ksnprintf(buf, (size_t)cap, "%c", (char)(c >= 'a' && c <= 'z' ? c - 32 : c));
-    }
-    if (code == KEY_PLAYPAUSE) return ksnprintf(buf, (size_t)cap, "PlayPause");
-    return ksnprintf(buf, (size_t)cap, "0x%x", code);
-}
-
 int input_add_filter(input_filter_fn fn, void *arg) { return input_add_filter_mod(fn, arg, 0); }
 
 /* a module's filter runs through its guard and goes with the module */
@@ -326,9 +302,8 @@ static int input_poll(void *arg)
 
 void input_init(void)
 {
-    in_x = in_w / 2;
-    in_y = in_h / 2;
-    ps2_bringup();
-    kloop_add("ps2", ps2_drain, 0);          /* the 8042 into the queue (the stub's loop did this) */
+    input_set_bounds(vga_w, vga_h);
+    input_set_pointer(vga_w / 2, vga_h / 2);
+    mod_boot_load("ps2");                    /* the PS/2 keyboard and mouse (in the core's image) */
     kloop_add("input", input_poll, 0);
 }

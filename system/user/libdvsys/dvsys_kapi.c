@@ -143,6 +143,7 @@ uint64_t clock_time_ms(void) { return dvsys_real_ms(); }
 #define NR_lseek 8
 #define NR_stat 4
 #define NR_fstat 5
+#define NR_fchmod 91
 #define NR_lstat 6
 #define NR_pread 17
 #define NR_pwrite 18
@@ -372,11 +373,8 @@ int vfs_read_all(const char *path, void **data, size_t *len, size_t max)
     return 0;
 }
 
-int vfs_write_all(const char *path, const void *data, size_t len)
+static int write_fd(int fd, const char *p, size_t len)
 {
-    int fd = dv_open(path, 01 | 0100 | 01000 | DV_O_CLOEXEC, 0644);   /* O_WRONLY|O_CREAT|O_TRUNC */
-    if (fd < 0) return fd;
-    const char *p = data;
     while (len) {
         long r = dv_write(fd, p, len);
         if (r < 0) { dv_close(fd); return (int)r; }
@@ -385,6 +383,31 @@ int vfs_write_all(const char *path, const void *data, size_t len)
         len -= (size_t)r;
     }
     return dv_close(fd);
+}
+
+/* beside it first, then in its place, as the kernel's vfs_write_all: a full disk leaves the old file whole (it was
+ * emptied first, and DeviOS forgot which build it is).  Only plain files, with the mode they had; where nothing can be made
+ * beside it (a device, /proc, a folder that is not ours) it is written in place as before */
+int vfs_write_all(const char *path, const void *data, size_t len)
+{
+    struct lstat_ l;
+    const char *slash = strrchr(path, '/');
+    char tmp[300];
+    int fd, rc, old = dv_syscall(NR_lstat, (long)path, (long)&l, 0, 0, 0, 0) == 0;
+    if (slash && strncmp(path, "/proc/", 6) && strncmp(path, "/dev/", 5) && strncmp(path, "/sys/", 5) &&
+        (!old || (l.mode & 0170000) == 0100000) && strlen(path) + 24 < sizeof tmp) {
+        ksnprintf(tmp, sizeof tmp, "%.*s/.%s.%d.tmp", (int)(slash - path), path, slash + 1, dv_gettid());
+        fd = dv_open(tmp, 01 | 0100 | 01000 | DV_O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            if (old && (l.mode & 07777) != 0644) dv_syscall(NR_fchmod, fd, (long)(l.mode & 07777), 0, 0, 0, 0);
+            rc = write_fd(fd, data, len);
+            if (!rc && !(rc = vfs_rename(tmp, path))) return 0;
+            vfs_unlink(tmp);
+            if (rc == -ENOSPC || rc == -EIO || rc == -EROFS) return rc;
+        } else if (fd == -ENOSPC || fd == -EIO) return fd;
+    }
+    fd = dv_open(path, 01 | 0100 | 01000 | DV_O_CLOEXEC, 0644);   /* O_WRONLY|O_CREAT|O_TRUNC */
+    return fd < 0 ? fd : write_fd(fd, data, len);
 }
 
 /* ------------------------------------------------------------ tasks = threads */
@@ -434,10 +457,26 @@ void task_request_stop(int tid)
     for (int i = 0; i < STOP_MAX; i++)
         if (!stop_tids[i] && __sync_bool_compare_and_swap(&stop_tids[i], 0, tid)) return;
 }
+/* what this thread waits for on the network ends at end_ms (clock_ms), or when fn says so; 0, 0: no such limit */
+#define LIM_MAX 8
+static struct { volatile int tid; volatile uint64_t end; int (*fn)(void); } lims[LIM_MAX];
+void task_limit(uint64_t end_ms, int (*fn)(void))
+{
+    int me = dv_gettid(), i = 0;
+    while (i < LIM_MAX && lims[i].tid != me) i++;
+    for (int k = 0; i == LIM_MAX && end_ms && k < LIM_MAX; k++)
+        if (!lims[k].tid && __sync_bool_compare_and_swap(&lims[k].tid, 0, me)) i = k;
+    if (i == LIM_MAX) return;
+    lims[i].fn = fn;
+    lims[i].end = end_ms;
+    if (!end_ms) lims[i].tid = 0;
+}
 int task_stop_requested(void)
 {
     int me = dv_gettid();
     for (int i = 0; i < STOP_MAX; i++) if (stop_tids[i] == me) return 1;
+    for (int i = 0; i < LIM_MAX; i++)
+        if (lims[i].tid == me && lims[i].end) return clock_ms() > lims[i].end || (lims[i].fn && lims[i].fn());
     return 0;
 }
 /* a thread that ends forgets its stop request (the id may come back) */
@@ -536,6 +575,17 @@ int debug_build_number(void)
         if (num < 0) num = 0;
     }
     return num;
+}
+
+int debug_build_point(void)
+{
+    static int pt = -1;
+    if (pt < 0) {
+        char v[16];
+        pt = debug_build_number() > 0 && release_value("point", v, sizeof v) ? (int)kstrtol(v, 0, 10) : 0;
+        if (pt < 0 || pt >= 1000000) pt = 0;
+    }
+    return pt;
 }
 
 /* mem_total_mb: sysinfo's totalram */

@@ -30,6 +30,8 @@ extern const struct dvwl_interface dvwl_iface_zxdg_decoration_manager_v1;
 extern const struct dvwl_interface dvwl_iface_zxdg_toplevel_decoration_v1;
 extern const struct dvwl_interface dvwl_iface_wp_cursor_shape_manager_v1;
 extern const struct dvwl_interface dvwl_iface_wp_cursor_shape_device_v1;
+extern const struct dvwl_interface dvwl_iface_wp_viewporter;
+extern const struct dvwl_interface dvwl_iface_wp_viewport;
 extern const struct dvwl_interface dvwl_iface_dv_session_v1;
 extern const struct dvwl_interface dvwl_iface_dv_shell_v1;
 
@@ -403,6 +405,20 @@ static const struct dvwl_msg wp_cursor_shape_device_v1_req[] = {
     { "set_shape", "uu", 0, 1, 0 },
 };
 const struct dvwl_interface dvwl_iface_wp_cursor_shape_device_v1 = { "wp_cursor_shape_device_v1", 1, 2, wp_cursor_shape_device_v1_req, 0, 0 };
+
+static const struct dvwl_interface *const wp_viewporter_req_1_t[] = { &dvwl_iface_wp_viewport, &dvwl_iface_wl_surface };
+static const struct dvwl_msg wp_viewporter_req[] = {
+    { "destroy", "", 0, 1, 1 },
+    { "get_viewport", "no", wp_viewporter_req_1_t, 1, 0 },
+};
+const struct dvwl_interface dvwl_iface_wp_viewporter = { "wp_viewporter", 1, 2, wp_viewporter_req, 0, 0 };
+
+static const struct dvwl_msg wp_viewport_req[] = {
+    { "destroy", "", 0, 1, 1 },
+    { "set_source", "ffff", 0, 1, 0 },
+    { "set_destination", "ii", 0, 1, 0 },
+};
+const struct dvwl_interface dvwl_iface_wp_viewport = { "wp_viewport", 1, 3, wp_viewport_req, 0, 0 };
 
 static const struct dvwl_interface *const dv_session_v1_req_1_t[] = { &dvwl_iface_xdg_toplevel, 0 };
 static const struct dvwl_msg dv_session_v1_req[] = {
