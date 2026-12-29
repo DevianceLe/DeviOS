@@ -3,6 +3,9 @@
 The kernel is in [system/kernel/](../system/kernel/). It is C with a little assembly, for 64-bit x86. It uses no C library, and only
 whole numbers: the compiler gets `-mgeneral-regs-only`. The start of each file says what the file does.
 
+The full system's kernel is the same core with more add-ons, in [os/kernel/](../os/kernel/). The sections below say where it differs ("On
+a real PC"); [small-core.md](../os/docs/small-core.md) is the place to start before changing it.
+
 - [Memory](#memory)
 - [Tasks and processors](#tasks-and-processors)
 - [Processes](#processes)
@@ -34,6 +37,11 @@ the total if that is more. It warns again only after a minute.
 The kernel does not use the processor's protections against running data as code (NX) or against touching program memory by
 mistake (SMEP, SMAP).
 
+**On a real PC** swap is there: a file (`/swapfile` on an installed drive) or a partition, used when memory runs short; when memory and swap
+are both full, a background program is ended, never the one in front. A program's code is mapped from the file's pages in the page cache
+when it starts from an ext4 drive, instead of being copied, so starting a large program costs little ([processes.md](../os/docs/processes.md),
+[smp-kernel.md](../os/docs/smp-kernel.md#starting-programs-and-finding-files)).
+
 ## Tasks and processors
 
 [task.c](../system/kernel/task.c) has the kernel's own threads.
@@ -46,6 +54,18 @@ mistake (SMEP, SMAP).
 [smp.c](../system/kernel/smp.c) starts up to 32 processors. On a PC, programs run on the other processors in slices of 10 ms.
 Two waiting lines keep short jobs quick: threads that used a lot of time lately wait in the second. The emulator has one
 processor, so there everything shares it.
+
+**On a real PC** the kernel's own work moves off CPU 0 too ([smp-kernel.md](../os/docs/smp-kernel.md)):
+
+- One lock, the kernel lock, stands where "CPU 0 alone" stood. Any processor that holds it may run kernel tasks, so kernel code still
+  needs no other lock against itself.
+- When a program's system call needs the kernel, its own processor waits a few microseconds for CPU 0 to hand the lock over, and runs the
+  call right there. When the main loop finds a task ready, it offers it to an idle processor and halts. So the desktop's and the sound's
+  kernel work runs on other processors, and CPU 0 is free for interrupts and the main loop.
+- Many calls never take the lock: memory, futexes (also the shared ones and `futex_waitv`, which Wine uses), clocks and sleeps; and, when
+  "lanes" are on (`echo 1 > /proc/lanes`), reads, writes and waits on pipes, local sockets and eventfds.
+- The network does part of its work on other processors with a lock of its own ([smp-net.md](../os/docs/smp-net.md)).
+- `/proc/cpustat` says where the time goes: what the lock cost, which calls took it, what kept CPU 0 awake.
 
 ## Processes
 
@@ -60,9 +80,15 @@ processor, so there everything shares it.
 - A process can have 256 open files.
 - Programs are 64-bit ELF files, at a fixed address or position-independent.
 - A program that makes a mistake, such as touching memory it doesn't have, gets a signal and ends. The kernel goes on.
-- Permissions are stored but not checked. Every program has full rights.
+- Permissions are stored but not checked. Every program has full rights. On a real PC the one exception is the fence: the apps that
+  DeviBuilder makes run behind it, with their own folders only and no internet unless you allow it ([fence.md](../os/docs/fence.md)).
 
 The system calls are part of the module `linux`. [programs.md](programs.md#system-calls) lists them.
+
+**On a real PC** the same module is the Linux layer: it runs programs built for 64-bit Linux, static and dynamic, with musl or glibc, and
+their threads run on every processor ([linux-programs.md](../os/docs/linux-programs.md)). For Wine and Proton it has `futex_waitv` and fast
+shared futexes, `personality`, `rt_sigqueueinfo`, unix socket files that stay sockets, unlinked open files with 0 links, and writes that
+reach a file's shared mappings; 32-bit Windows programs cannot run yet ([smp-kernel.md](../os/docs/smp-kernel.md#wine-and-proton)).
 
 ## Interrupts
 
@@ -94,6 +120,11 @@ finds one disk, `ram0`, in memory, which the page hands over.
 `/proc`, `/sys` and `/run` are made by the kernel from its own state. There are no hard links. The file systems of real drives (XFS,
 ext4, FAT, NTFS) are add-ons of the full system in [`os/`](../os); the page has no drive, so they are not in it.
 
+**On a real PC:** SATA drives (AHCI), old IDE, NVMe drives, USB sticks and card readers. DeviOS lives on ext4 (the default for new installs)
+or XFS; USB sticks are FAT; NTFS is read, and written only where you allow it in Settings. DeviOS writes to the drive it was installed on and
+to USB sticks; on a drive that it shares with another system, only to its own partitions. All other fixed drives stay read-only
+([hardware.md](../os/docs/hardware.md), [ext4-root.md](../os/docs/ext4-root.md), [installing.md](../os/docs/installing.md#by-hand-on-an-nvme-drive)).
+
 ## Modules
 
 A module (an add-on) is a kernel part in a file of its own, `NAME.ko`, in [kernel/addons/](../system/kernel/addons/). The loader is [module.c](../system/kernel/module.c), the interface is
@@ -123,6 +154,12 @@ new one takes it over. In the emulator this takes a few milliseconds.
 
 **Crashes.** Calls into a module are guarded. If a module crashes, the kernel unloads it and loads it again after a second, at
 most 3 times in 10 minutes. If it crashes within a minute of a reload, the version before comes back.
+
+**On a real PC** there are many more add-ons: drivers for drives, network cards and Wi-Fi, graphics (Intel, Radeon, NVIDIA), sound (HD Audio and
+USB audio), USB and its devices, I2C touchpads, Bluetooth, power and fans, file systems, virtual machines, and the Linux layer. Each comes in
+a package of its own (`mod-NAME`), and an update exchanges it while the computer runs. Add-ons are signed. The core itself takes **live
+patches**: a changed function goes in while it runs, and a new core can even take over from the running one without a restart. Only when
+neither can do it is a restart needed ([addons.md](../os/docs/addons.md), [core-swap.md](../os/docs/core-swap.md)).
 
 ### A small module
 
@@ -183,6 +220,9 @@ unless `/etc/devios/input.conf` says otherwise.
 The queue has room for 512 events. A letter needs two, a capital four. The web page sends pasted text in small
 portions, so that it fits.
 
+On a real PC keyboards, mice and touchscreens on USB, and the I2C keyboards and touchpads of some laptops, come into the same queue
+([i2c-touchpad.md](../os/docs/i2c-touchpad.md)).
+
 [devin.c](../system/kernel/addons/desk/devin.c) passes the events to the compositor through `/dev/input`.
 
 ## Display
@@ -196,7 +236,13 @@ minute), the kernel shows the rescue screen ([rescue.c](../system/kernel/addons/
 shows it at any time. If even the shell can't start, it has a few commands of its own: `help`, `ls`, `cat`, `dmesg`,
 `ps`, `kill`, `desktop`, `sh`, `reboot`, `poweroff`.
 
-F8 during the start asks for Recovery. That app is not on this disk, so you get the rescue screen.
+F8 during the start asks for Recovery. That app is not on this disk, so you get the rescue screen. On a real PC it is there
+([recovery.md](../os/docs/recovery.md)).
+
+**On a real PC** the screen can also be driven by a graphics driver: Intel Gen9 (no tearing, no 3D), Radeon Vega 8 with 3D and OpenGL, Radeon
+HD 6000, and NVIDIA's RTX 4060 and 5060 cards with Vulkan, made from NVIDIA's open modules, with NVIDIA's own files that you get from NVIDIA.
+With a driver the desktop's copies run on the graphics chip, and NVIDIA's cards show one desktop across several monitors
+([graphics.md](../os/docs/graphics.md)).
 
 ## Services
 
@@ -261,6 +307,10 @@ unless you set `WEB_CMDLINE` when you build: see [building.md](building.md#kerne
 
 > **The file is read when the desktop is already up.** Options that are needed earlier have no effect from there. On other machines
 > the kernel can get its options from the start, through QEMU's `fw_cfg` entry `opt/devios/cmdline`. The emulator doesn't have that.
+>
+> **On a real PC** the kernel reads `/etc/devios/cmdline` as soon as the drive is mounted, so the options there reach every add-on and
+> count from the next start on. Driver settings go there too, one line with spaces between them
+> ([hardware.md](../os/docs/hardware.md#driver-settings-etcdevioscmdline)).
 
 `cat /proc/cmdline` shows the options.
 
@@ -295,4 +345,5 @@ These exist in the source, and need `fw_cfg` or a change of the default in the c
 | Tests | `debug.trigger=KIND` (debug kernels) |
 
 More options belong to parts that have nothing to do here: `ahci.*`, `sensors.*`, `sound.*`, `crashrec*`, `coreswap*`, `bootslot.*`,
-`livepatch.*`, `trywd.s`, `update.*`.
+`livepatch.*`, `trywd.s`, `update.*`. On a real PC also `linux.lanes` (0; `1` turns lanes on), `linux.execmap` (1; `0` copies program images
+again), `net.fast` (1) and the drivers' own ([hardware.md](../os/docs/hardware.md#driver-settings-etcdevioscmdline)).

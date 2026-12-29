@@ -28,9 +28,13 @@ The piano took about two minutes. How long yours takes, and how good it gets, de
 - Each app is a folder in `/home/user/Projects`, with its source in C or Python. The last ten builds that worked are kept, and *go back to the build
   before* is a wish too.
 - While it works you can write to it, or press **Stop**.
-- **New chat** begins a new talk. The project stays.
+- **New session** begins a new talk. The project stays.
+- **Several sessions side by side:** up to eight talks work at once, each on its own project. A row over the talk shows them: at work, waiting
+  for your click, waiting for its turn at the model, or done. `×` closes one; the next start opens them all again. How many questions go to your
+  model at once is `parallel` in `chat.conf` (below). Details: [keeper.md](keeper.md#several-sessions-side-by-side).
 
-It also helps with the computer: *What is slowing my computer down?* or *Free some disk space*.
+It also helps with the computer: *What is slowing my computer down?* or *Free some disk space*. And it compiles things for you: *compile
+~/src/hello.c and run it* builds it with `dv-build` and shows the result ([compile-on-devios.md](compile-on-devios.md)).
 
 ## What needs your click
 
@@ -46,7 +50,7 @@ Only a mouse click on a card that lies in plain sight counts; no key does.
 | | install, remove or update programs |
 | | write or delete a file outside the project (it keeps a copy) |
 | | change the volume, the brightness or the power plan; start, close or end a program |
-| | run a command, restart, shut down |
+| | run a command, compile and run a program, restart, shut down |
 | | change DeviOS itself |
 
 What it looks up goes to your model. It stays out of the places where passwords and keys are kept. **What DeviBuilder did**, at the bottom left,
@@ -98,6 +102,7 @@ model=my model
   For a real PC it is the server's address in your network.
 - `port`: the server's port. Write it: without the line DeviBuilder takes 4000.
 - `model`: the name the server knows it by. Leave it out to take the one the server has loaded.
+- `parallel`: how many questions of several sessions go to the server at once, 1 to 8 (4 when the line is missing). The others wait their turn.
 
 The file is read again for every question, so a change needs no restart. It is the same for every account. The Help chat uses
 the same file. What you write and what DeviBuilder looks up travels to that server without encryption, so keep it in your own network.

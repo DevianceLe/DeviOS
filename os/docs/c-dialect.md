@@ -32,7 +32,7 @@ The same compiler runs under two names. In DeviOS it is `/usr/bin/cc` (and `/usr
 | `-D NAME[=VAL]`, `-U NAME`, `-include FILE` | in command-line order; the `-include` files come before the source |
 | `-I DIR`, `-isystem DIR`, `-idirafter DIR`, `-nostdinc` | the include search, see below |
 | `-x c`, `-x c++`, `-x assembler`, `-x assembler-with-cpp`, `-x none` | the language, otherwise it comes from the file's ending |
-| `-mlong-double-64` | `long double` is `double` (see Floating point) |
+| `-mlong-double-64`, `-mlong-double-80` | `long double` is `double`, or not (see Floating point; the first is the default for a program against the C library) |
 | `-mgeneral-regs-only`, `-mno-sse`, `-mno-sse2` | no floating point at all: a floating value is an error, and no SSE register is ever touched (the kernel's flags) |
 | `-ffunction-sections`, `-fdata-sections` and their `-fno-` forms | each function in `.text.NAME`, each object in `.data.NAME`, `.bss.NAME` or `.rodata.NAME`, as gcc names them |
 | `-fdvlayout`, `-fno-dvlayout` | the `.note.dvlayout` section on or off (default: on with `-ffunction-sections`); it describes the types, for live patches |
@@ -137,7 +137,10 @@ Everything else (`stdio.h`, `string.h`, `math.h`, ...) is musl's, in `/usr/inclu
   pointers as usual; an inner VLA dimension in a parameter (`int d[n][m]`) is an error.
 - `_Thread_local` and `__thread` objects, at file scope, as `static` locals and `extern`. Every access is local-exec (`%fs:0` plus the offset),
   which is right for static programs. `&tls_object` in a static initializer is an error.
-- `float`, `double` and `long double`: see the next section. `_Complex`, `_Atomic`, `_Generic` and `__auto_type` are errors.
+- `_Generic(e, TYPE: x, ..., default: y)`. `long` and `long long` are one type here, so the first of the two in a list matches both.
+- `_Atomic` as a qualifier, and `_Atomic(T)` as `T`, with `<stdatomic.h>` (in `compiler/include/`) built on the `__atomic_*` builtins below:
+  its functions are atomic; a plain `x++` on an `_Atomic` object is not.
+- `float`, `double` and `long double`: see the next section. `_Complex` (so also `<complex.h>` and `<tgmath.h>`) and `__auto_type` are errors.
 
 ## Floating point
 
@@ -151,6 +154,9 @@ Everything else (`stdio.h`, `string.h`, `math.h`, ...) is musl's, in `/usr/inclu
   as `gcc -mlong-double-64`), and the `__LDBL_*__` macros say so. Without that option `long double` may only appear in declarations
   (prototypes, struct members, pointers): a value, a constant or a call of a function that returns one is an error. C++ always uses
   `-mlong-double-64`. musl, and every program DeviOS builds against it, are compiled with it.
+- **A program of your own against the C library** (a compile with neither `-nostdinc` nor `-ffreestanding`) gets `-mlong-double-64` by
+  default, as DeviOS's musl was built, and `__STDC_HOSTED__` is 1. `-mlong-double-80` turns the default off. DeviOS's own programs and the
+  ports always pass one of the two options, so their objects do not change.
 - With `-mgeneral-regs-only`, `-mno-sse` or `-mno-sse2` any floating value is an error. The kernel and the toolchain are built that way.
 
 ## Declarations and initializers
@@ -231,7 +237,7 @@ Operands of 1, 2, 4 or 8 bytes, integers and pointers. Every atomic is sequentia
 - `__sync_fetch_and_add/sub/and/or/xor`, `__sync_add/sub/and/or/xor_and_fetch`, `__sync_val_compare_and_swap`,
   `__sync_bool_compare_and_swap`, `__sync_lock_test_and_set`, `__sync_lock_release`, `__sync_synchronize`.
 
-There is no `<stdatomic.h>`; programs that can use gcc's `__atomic` builtins instead (Python can) work.
+`<stdatomic.h>` is built on these builtins (see `_Atomic` above).
 
 ## Inline asm
 
@@ -268,9 +274,10 @@ data directives: [assembler-linker.md](assembler-linker.md). C symbols named the
 
 ## Not accepted (errors)
 
-- `_Complex`, `_Atomic`, `_Generic`, `__auto_type`, `__int128` division and remainder, conversions between `__int128` and floating point.
+- `_Complex`, `__auto_type`, `__int128` division and remainder, conversions between `__int128` and floating point.
 - Computed goto (`&&label`, `goto *p`), nested functions, `__label__`, multi-character constants (`'ab'`).
-- `long double` values without `-mlong-double-64`; any floating value with `-mno-sse` or `-mgeneral-regs-only`.
+- `long double` values without `-mlong-double-64` (the default only for programs against the C library); any floating value with `-mno-sse`
+  or `-mgeneral-regs-only`.
 - The attributes `ifunc`, `vector_size`, `mode`, `cleanup`, `naked`.
 - Builtins not listed above.
 - In inline asm: named operands, `asm goto`, labels in a template, unlisted constraints and instructions.

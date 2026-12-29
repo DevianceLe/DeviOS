@@ -1,6 +1,7 @@
 # The emulator
 
-The emulator is a small PC in JavaScript, in [emulator/](../emulator/). It exists to run DeviOS and nothing else.
+The emulator is a small PC in JavaScript, in [emulator/](../emulator/). It exists to run the web version of DeviOS and nothing else. The
+full system for real PCs does not use it: it starts from a drive or over UEFI, or in QEMU ([building.md](building.md#the-full-system)).
 
 - [The files](#the-files)
 - [Page address options](#page-address-options)
@@ -199,3 +200,5 @@ If the checksum doesn't fit, the page ignores the add-on and starts without it. 
 - No SSE and x87, so ordinary Linux programs don't run.
 - No sound, no 3D, no USB.
 - Nothing is saved.
+
+All of these are in the full system, which runs on real PCs and in QEMU: [README.md](README.md#which-edition-a-page-speaks-of).

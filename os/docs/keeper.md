@@ -123,6 +123,34 @@ made a moment ago), and such a command can also write to the record or to `own/f
 - What a command changed is not undone by turning Full mode off. Only changes of DeviOS can be taken back, and the files that `write_file` and `delete_file`
   kept a copy of.
 
+## Several sessions side by side
+
+Up to eight talks run at once, like several helpers working side by side. Each has its own project (an app, DeviOS itself or none), its own
+answer, calls, card, to-do list, `/undo` and app. All of it is in `apps/builder/bld_sess.c`:
+
+- **Each session's variables.** The window was written for one talk, so its variables stayed. Each file names the ones that belong to a talk, the
+  session that is loaded has them, every other session keeps a copy, and `sess_use()` swaps them (tens of KB; a session's messages are an array
+  of its own, and only the pointer moves). Every answer from the keeper remembers its session and is handled with that session loaded; the
+  window's events, the picture and the timer go to the session on screen. A session that is not shown draws nothing.
+- **Opening one.** **New session** (the button, `/new`, or the `+` in the row of sessions) opens a session beside the others when the open one
+  has something in it; an old session from the list opens beside the others too. With eight open, New session puts the talk aside as before.
+  The row of sessions over the talk (from two sessions on) shows each one's state: at work, waiting for your click, waiting for its turn at the
+  model, or done (a tick until you look). Its `×` closes one; the talk goes into the list of old sessions.
+- **Talk files.** A project's first talk stays `project-ID.state` (`main.state`); another one is `project-ID~N.state`. Clicking a project whose
+  talk is open in another session shows that session. `TALKS/tabs` lists the open talks, the shown one first, and the next start opens them
+  all again.
+- **The model.** Each session asks its own questions. The keeper sends at most `parallel` of them at once (`/etc/devios/chat.conf`, 1 to 8,
+  default 4) and lets the others wait in the order they came. The model server has to take that many requests at once, or
+  they wait there in turn.
+- **The project.** The keeper has one open project; `W_USE` (the project and the session's name) goes before a question about another project
+  than the one it heard last.
+- **One file, one session.** A session that writes a file of an app holds it until its answer has ended; for DeviOS's own source it holds the
+  whole project, since one change of DeviOS is open at a time. Another session's write is refused with the holder's name ("Waits: session 1:
+  Egg Timer is changing main.c"), and the model waits or asks.
+- **Cards.** The keeper shows one card at a time, so a question that may bring a card waits while another session's card waits for your
+  answer. The talk says "Permission required, session 2: Egg Timer", and the keeper's card says which session asks. Full mode and Always work as
+  before, for each session.
+
 ## Limits
 
 - An own core is confirmed by "Keep it", not by time and not by a clean restart. Without an answer nobody is restarted by force: the next start is

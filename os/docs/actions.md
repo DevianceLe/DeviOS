@@ -17,6 +17,7 @@ approval, the run, the copies and the history. This page is for developers who c
 | `clean_up` | old temporary files, or old copies DeviBuilder kept |
 | `write_file`, `delete_file`, `restore_file` | one file outside the project; a copy of the old one is kept and can be put back |
 | `restart` | restart or shut down |
+| `compile` | builds a file or a folder with `dv-build`, and runs it when you asked ([compile-on-devios.md](compile-on-devios.md)) |
 | `run_command` | one shell command, only when no other action does it |
 
 The Help chat uses the same code with a short list (volume, brightness, text size, desktop icons, starting and closing a program) and declines the rest.

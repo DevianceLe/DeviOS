@@ -32,7 +32,9 @@ If the second line says `no NCM or ECM configuration`, this adapter only speaks 
 driver for that (see Limits).
 
 `/proc/cdc-ncm` counts blocks and frames in and out, damaged blocks, skipped entries, frames too large, no room to send,
-errors, endpoint resets and how often the adapter was plugged in.
+errors, waits for room (`stalled`), endpoint resets and how often the adapter was plugged in. It also shows how full the
+queues are now, and the most transfers that were on the adapter at once each way: `deepest out 16 of 16, in 8 of 8`. A `4`
+there means that the USB core running is older and takes only four transfers an endpoint.
 
 ## How it works
 
@@ -58,12 +60,23 @@ DeviOS's older `r8152` add-on (`../kernel/addons/net/r8152.c`) is a separate dri
   notification endpoint and the hardware address (the `iMACAddress` string). For NCM: `GET_NTB_PARAMETERS`, no CRC,
   16-bit blocks, blocks from the adapter of at most 64 KiB (`SET_NTB_INPUT_SIZE` if it offers more). Then the data
   setting, the packet filter (own address, broadcast, all multicast) and an interface in DeviOS's network (`netp_attach`).
-- **Receiving.** Four transfers always wait on the adapter. Each NCM block is handed to the network one frame at a time,
-  then its buffer goes back on the endpoint.
-- **Sending.** Frames go into a block that leaves as soon as the endpoint has room. While four blocks are on their way,
-  the next one fills (up to 32 frames, 16 KiB), so a burst travels many frames to a transfer. On links of 2500 Mb/s and
-  more, net.ko tells the driver when a burst starts and ends (`cdc_ncm_more`). A transfer that is a whole number of USB
-  packets gets one byte more, so that the adapter sees its end.
+- **Receiving.** 16 buffers, 8 of them always waiting on the adapter. A block that comes in puts the next free buffer on
+  at once, so the adapter is never left without one while the network reads the full ones. Each NCM block is handed to the
+  network one frame at a time, in the order they came, then its buffer goes back.
+- **Sending.** Frames go into a block (up to 32 frames, and as many bytes as the adapter takes: its `dwNtbOutMaxSize`,
+  17404 on the RTL8157) that leaves as soon as the endpoint has room. While 16 blocks are on their way the next ones fill,
+  32 blocks in all, so a burst travels many frames to a transfer. The frames of one pass of the main loop collect in one
+  block that leaves at the end of the pass. On links of 2500 Mb/s and more, net.ko tells the driver when a burst starts and
+  ends (`cdc_ncm_more`). A transfer that is a whole number of USB packets gets one byte more, so that the adapter sees its
+  end.
+- **A full queue.** When all 32 blocks are taken, a frame from the main loop waits while the USB core is polled and the
+  adapter takes blocks: at most 4 ms, and at most 8 ms in any 20 ms (the main loop holds the kernel lock meanwhile). Only
+  then is it dropped (`no room`, an error in `ifconfig`). An adapter that took nothing during a wait gets no further waits
+  until it takes a block again. A frame from a task is not held: TCP sends it again in net.ko's next round. Bulk senders,
+  such as the log, hold back once half the blocks are taken.
+- **Polling.** The USB core has no interrupt; its poller runs once a pass of the main loop, which sleeps to the next tick
+  (about 1 ms) when nothing is busy. This driver keeps the main loop going round while blocks wait or travel (until the
+  adapter has taken none for 20 ms) and for 2 ms after a block came in, so the adapter's answers are taken at once.
 - **The link** comes from the adapter's notifications. The speed field has 32 bits, so 5 Gbit/s arrives as 705032704
   bit/s: a value that is a standard Ethernet speed less a multiple of 2^32 is read as that speed. The log shows both. An
   adapter that says nothing about its link within 5 s is taken as up.
@@ -89,8 +102,9 @@ DeviOS's older `r8152` add-on (`../kernel/addons/net/r8152.c`) is a separate dri
 - **Realtek's own protocol is not written.** An adapter that offers neither NCM nor ECM does not work.
 - MTU 1500 (frames up to 1514 bytes, 1518 with a VLAN tag). No large frames.
 - At most two adapters at once.
-- Speed: the USB and network layers are polled and move one block per pass of the main loop. Nobody has measured what
-  that gives on a 5 Gbit/s link.
+- Speed: the USB core takes 16 transfers an endpoint (`USB_EP_MAXPEND` in `../kernel/usb.h`), and keeps the transfers in
+  flight within the ring's room (119 of a bulk ring's 127). The driver keeps 16 blocks going out and 8 buffers coming in.
+  Nobody has measured the adapter's top speed yet.
 - QEMU has no NCM adapter, so this driver cannot be tried in a virtual machine.
 - **Recovery** may come up without a USB network adapter: Recovery keeps the add-on, but the core's own list of add-ons
   for Recovery does not name it yet.

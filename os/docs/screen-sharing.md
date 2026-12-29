@@ -49,7 +49,8 @@ tiny D-Bus, for Discord alone: `DBUS_SESSION_BUS_ADDRESS=unix:path=/home/user/.c
 - It has the driver `org.freedesktop.DBus` and the portal as `:1.0`, and passes nothing from one client to another (a call to any other name gets
   `ServiceUnknown`).
 - Only Discord's own processes get in: the Linux layer keeps everybody outside off a large fenced program's sockets, and the bus checks `SO_PEERCRED`
-  against its fence.
+  once more. It lets in itself, or a process whose `/proc/PID/status` it can open: inside the fence `/proc` shows only the processes of the same
+  fence. (Asking the fence directly does not work there: the fence's own call is refused inside it.)
 - Nonsense closes that connection; a client that does not read is closed past 1 MB. The waiting process must never fall, because its end would end Discord.
 
 ### The portal: [`user/discord/dc_portal.c`](../user/discord/dc_portal.c)
@@ -76,7 +77,8 @@ When `~/.cache/discord/pwcast.log` exists, the library writes there what it does
 | Who | Lines |
 |---|---|
 | dv-compositor | `cast: ...` (asked, granted, refused, ended) |
-| dv-discord | `discord portal: a screen is shared (WxH)`, `discord portal: the share ended`, `discord bus: a connection from outside Discord's fence, closed`, `discord: no bus for screen sharing: ...` (Discord then runs without it) |
+| dv-discord, in the log as `app dv-discord: ...` | `discord portal: a screen is shared (WxH)`, `discord portal: the share ended`, `discord portal: dv-compositor: ...`, `discord bus: a connection from outside Discord's fence, closed`, `discord: no bus for screen sharing: ...` (Discord then runs without it) |
+| Discord itself | `~/.config/discord/logs/discord-webrtc_0`: the `capture_linux::picker` lines (`Portal not available: ...` when the bus said no) |
 
 ## Limits and known problems
 

@@ -12,6 +12,10 @@
 - [UI toolkit](#ui-toolkit)
 - [Fonts](#fonts)
 - [Icons](#icons)
+- [On a real PC](#on-a-real-pc)
+
+The sources linked here are the web version's. The full system's desktop is the same three programs with more in them; the last section
+says what, and links to [`os/`](../os/README.md).
 
 ## Three programs
 
@@ -100,7 +104,8 @@ Source: [user/session/dv_session.c](../system/user/session/dv_session.c).
   then it is ended. The new process gets the names of its old windows in the variable `DV_RESTORE` and puts them back.
 - **After a crash** the app is started again in the same way. After 3 crashes in 10 minutes it stays closed.
 
-Programs in `/usr/share/devios/boot-jobs.d/` run once at every start. There are none on this disk.
+Programs in `/usr/share/devios/boot-jobs.d/` run once at every start. There are none on this disk; on a real PC the packages put theirs
+there.
 
 ## .desktop files
 
@@ -210,3 +215,41 @@ The built-in icons are in `/usr/share/icons/devios-ui.dvi`. The reader is `gfx_i
 | Pictures | Pairs of bytes: how many pixels, which colour |
 
 The sizes 24 and 32 are made from the 48-pixel picture. The names are the `UI_ICON_` lines in [ui.h](../system/kernel/ui.h).
+
+## On a real PC
+
+**The compositor** ([os/user/comp/](../os/user/comp/)):
+
+- Several monitors as one desktop, on NVIDIA's RTX 4060 and 5060 cards; the layout is `/etc/devios/outputs.conf`, set in Settings > Displays
+  ([multi-monitor.md](../os/docs/multi-monitor.md)).
+- A display scale from 100 to 200 %, for every account on its own.
+- With a Radeon or Intel driver the graphics chip does the copying ([gfxaccel.md](../os/docs/gfxaccel.md)). Where there is a render device
+  (`/dev/dri/renderD128`, the Radeon's), `zwp_linux_dmabuf_v1` is offered, so programs can hand over pictures in the chip's memory. OpenGL
+  windows draw on the Radeon ([opengl.md](../os/docs/opengl.md));
+  Vulkan programs draw on NVIDIA's cards and show their windows through a Vulkan layer of DeviOS's ([vulkan.md](../os/docs/vulkan.md)).
+- Linux programs with Wayland (GTK, Qt, Firefox, Chrome, Electron apps) are ordinary clients. What they need from the server is in
+  [wayland.md](../os/docs/wayland.md). There is no X server.
+
+**The shell** ([os/user/shell/](../os/user/shell/)):
+
+- The taskbar's tray (network, temperature and fans, power plan, updates, microphone, brightness, volume, clock), docking, tiling and tabs
+  for windows, the Simple desktop with big buttons, and the lock and account switch through the sign-in screen
+  ([desktop.md](../os/docs/desktop.md), [accounts.md](../os/docs/accounts.md)).
+- **Notifications** ([sh_note.c](../os/user/shell/sh_note.c)) at the lower right: a level (information, warning, error), a time of their own or
+  until closed, up to two buttons, and the list of the last 50 behind a click on the clock. Any program may send them on the socket
+  `/run/dv-notify.sock`: records of a 4-byte length and NUL-ended words, `show KEY LEVEL SECONDS TITLE BODY [BUTTON [BUTTON]]` and
+  `close KEY`; the shell answers `ok`, `click KEY N` and `closed KEY WHY`. A second `show` with the same key changes the notification where
+  it is (that is how `devios-restart` counts down). The format is in [dvnotify.h](../os/user/include/dvnotify.h); `dv-notify` sends one from
+  a shell.
+
+**The session** ([os/user/session/](../os/user/session/), [session.md](../os/docs/session.md)): an update restarts the programs it changed and
+their windows come back; a program with unsaved work waits. Each account has its own session.
+
+**Settings files:** many more than the table above, one for each part of the system. Settings writes them;
+[settings-list.md](../os/docs/settings-list.md) lists every one with its keys.
+
+**Fonts:** besides `devios-ui.dvf`, DeviOS's programs draw Greek, Cyrillic, Chinese, Japanese, Korean, Arabic, symbols and colour emoji from
+the Noto fonts, installed by default ([fonts.md](../os/docs/fonts.md)).
+
+**The toolkit** is the same, with more widgets and a gallery that shows them (Start > Development > Widget Gallery,
+[toolkit.md](../os/docs/toolkit.md)).

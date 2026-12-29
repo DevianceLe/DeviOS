@@ -15,6 +15,7 @@
 - [Commands: network](#commands-network)
 - [Commands: apps](#commands-apps)
 - [Commands: kernel and hardware](#commands-kernel-and-hardware)
+- [Commands of the full system](#commands-of-the-full-system)
 - [Differences from other systems](#differences-from-other-systems)
 
 ## Basics
@@ -35,6 +36,10 @@ The `$` line is the prompt: `user@devios:~$` shows the user, the computer and th
 
 You have full rights over the whole system. `id` says `user`, but nothing checks permissions, and new files belong to
 `root`. `rm` refuses to delete `/`.
+
+**On a real PC** the same commands are there, and more: [Commands of the full system](#commands-of-the-full-system). Terminal there has
+tabs, and its shell is GNU bash when the package `base-shell` is installed ([bash.md](../os/docs/bash.md)); without it, `dvsh` as here.
+Everything this page says about `dvsh` holds for it in both editions.
 
 ## Shell syntax
 
@@ -452,10 +457,80 @@ These are inside the kernel. It lists them in `/bin`.
 | `blkfault status \| DISK ...` | Makes a disk fail on purpose, for tests | `blkfault status` |
 | `poweroff` | Shuts down safely | `poweroff` |
 
-`bootinstall`, `bootslot` and `coreswap` are for installed systems. They are [not of use here](README.md#what-is-not-in-this-repository).
+`bootinstall`, `bootslot` and `coreswap` are for installed systems on a real PC. They are [not of use here](README.md#which-edition-a-page-speaks-of).
+On a real PC, `lspci`, `lsblk` and `blkid` show the real hardware and drives, and `lsusb` the USB devices.
+
+## Commands of the full system
+
+These are on a real PC, not in the web version. Most have `--help`; the documents in [`os/docs/`](../os/docs/README.md) say more.
+
+**Programs and updates**
+
+| Command | What it does | Example |
+|---|---|---|
+| `pkg list [--installed \| --available]` | DeviOS's own packages | `pkg list --available` |
+| `pkg info NAME` | Version, files, what it needs | `pkg info dev-gnu` |
+| `pkg install NAME...`, `pkg remove NAME...` | Adds or removes packages, live | `pkg install python3` |
+| `pkg rollback [NAME]` | Puts one package, or the whole last update, back | `pkg rollback` |
+| `apk search WORD`, `apk add NAME...`, `apk del NAME...` | Programs from Alpine Linux's catalog, checked against Alpine's signatures | `apk add nano` |
+| `apk upgrade` | Every Alpine program to the catalog's version | `apk upgrade` |
+| `devios-update [--apply \| --status \| --rollback \| --builds]` | Looks for a new build, installs it, says what it does, goes back | `devios-update --status` |
+| `dv-recovery status \| check \| repair \| back \| wrong` | Recovery's work without its screen | `dv-recovery wrong` |
+
+The packages are in [packages.md](../os/docs/packages.md), Alpine's programs in [packages-alpine.md](../os/docs/packages-alpine.md), the
+updates in [updater.md](../os/docs/updater.md).
+
+**Compiling**
+
+| Command | What it does | Example |
+|---|---|---|
+| `dv-build [PATH] [--run] [--release \| --debug] [--install-tools] [-- ARGS]` | Builds a file or a folder with the tools that work here, says the first errors short, and names the command that installs a missing tool | `dv-build hello.c --run` |
+| `cc`, `c++` | DeviOS's own C and C++ compiler. Takes gcc's usual flags; `pkg install musl-dev` once for linking | `cc -O2 -Wall -o hello hello.c` |
+| `as`, `ld`, `ar` | DeviOS's own assembler, linker and archiver | `ld --help` |
+| `gcc`, `g++`, `make`, `cmake`, `ninja`, `meson`, `autoreconf` | Alpine's GNU tools, after `pkg install dev-gnu` | `cmake -B build -G Ninja` |
+| `dv-gnu [COMMAND]` | Runs a command, or a shell, where `cc`, `as`, `ld` and `sed` are GNU's | `dv-gnu make` |
+| `dvmake`, `devios-rebuild` | DeviOS's own build tool, and the rebuild of DeviOS from its source | `devios-rebuild` |
+
+DeviOS has no named pipes, so GNU make's `-j` warns about its jobserver: `make -j8 --jobserver-style=pipe` avoids it (`dv-build` does it for
+you). More in [programs.md](programs.md#compiling-on-devios).
+
+**The desktop**
+
+| Command | What it does | Example |
+|---|---|---|
+| `dv-notify [-i info\|warning\|error] [-t SECONDS] TITLE [BODY]` | Shows a notification on the desktop in use. `-t 0`: until it is clicked | `dv-notify -i warning "Backup" "The disk is almost full"` |
+| `devios-restart [--in SECONDS] [--why TEXT] [--poweroff]` | Restarts (or switches off) after a countdown, 60 s by default; the last minute shows **Restart now** and **Wait 10 minutes**. `--cancel` stops the one that waits, `--dry-run` does all but the restart | `devios-restart --in 300 --why "new driver"` |
+| `reboot`, `poweroff` | Restart or switch off now, the normal way | `reboot` |
+| `dv-settings [PAGE]` | Opens Settings, at a page | `dv-settings network` |
+| `appkit new \| build \| run` | The kit that builds apps ([appkit.md](../os/docs/appkit.md)) | `appkit new clock` |
+
+**Hardware**
+
+| Command | What it does | Example |
+|---|---|---|
+| `sensors` | Temperatures and fans, also of the graphics card | `sensors` |
+| `sensors fan auto\|quiet\|normal\|max\|manual` | Chooses how the fans run ([fans.md](../os/docs/fans.md)) | `sensors fan quiet` |
+| `gpuinfo`, `intelinfo` | The state of the Radeon and Intel graphics drivers | `gpuinfo` |
+| `wifi scan` | The Wi-Fi networks in reach | `wifi scan` |
+| `dvbt` | Bluetooth Low Energy: the controller, scanning, connecting ([bluetooth.md](../os/docs/bluetooth.md)) | `dvbt scan` |
+| `lsusb` | USB devices with their ids | `lsusb` |
+
 
 ## Differences from other systems
+
+In the web version:
 
 - There is no bash: `/bin/bash` is a link to nothing. Use `sh`.
 - Not included: `curl`, `wget`, `vi`, `nano`, `cal`, `who`, `top`, `tar`, `gzip`, and a C compiler.
 - There is no `reboot` command. Use the start menu.
+
+On a real PC:
+
+- bash comes with `base-shell`, Python 3 and git with `python3` and `git` (`pkg install NAME` if one is missing). DeviOS's `python3` has no
+  pip, `ssl`, `ctypes` or `sqlite3`, and its `git` takes no `https://` or ssh remotes, only local ones.
+- `curl` and `wget` are DeviOS's own. tar, gzip, xz, less, awk, ssh, rsync and many more come from Alpine with `pkg-unix-tools`
+  ([unix-tools.md](../os/docs/unix-tools.md)); editors such as `nano` and `vim` with `apk add`.
+- Where Alpine has a command of the same name as DeviOS's, DeviOS's stays on PATH and Alpine's is in `/usr/alpine/bin`.
+- `top`, `htop`, `tmux`, `strace` and `gdb` cannot run yet: the Linux layer lacks parts of `/proc`, pseudo-terminals for Linux programs and
+  `ptrace` ([linux-programs.md](../os/docs/linux-programs.md)).
+- A program that crashes ends with status 139 (bad memory access) or 132 (an instruction DeviOS does not take); `dmesg` says more.

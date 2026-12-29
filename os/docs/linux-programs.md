@@ -64,8 +64,9 @@ and `gettimeofday` cost no system call.
 
 Each program is a process with its own address space; the kernel is not mapped in it. Its threads run on every CPU. fork is copy-on-write; memory
 can go to swap; a program that touches memory it may not ends with SIGSEGV and the system goes on; when memory and swap are full, a background program
-is ended, never the one in front. Signals, futexes (also between processes), `alarm` and `setitimer` work as on Linux. Details:
-[processes.md](processes.md); how the kernel uses every CPU: [smp-kernel.md](smp-kernel.md).
+is ended, never the one in front. Signals, futexes (also between processes, and `futex_waitv`), `alarm` and `setitimer` work as on Linux. A
+program's image is mapped from the page cache when it starts from an ext4 root, not copied. Details: [processes.md](processes.md); how the
+kernel uses every CPU, and what the Linux layer does for Wine and Proton: [smp-kernel.md](smp-kernel.md#wine-and-proton).
 
 ### Files, `/proc` and `/sys`
 
@@ -131,6 +132,7 @@ folders and what they need, and they cannot change the system ([fence.md](fence.
 | other programs' `/proc/<pid>/fd`, `cwd`, `root`, `cmdline` | `lsof` sees little; `pgrep -a` shows `[name]` |
 | inotify events | inotify works but never reports a change, so file managers do not refresh by themselves |
 | `clone3`, `pidfd_open`, `rseq` | answer `ENOSYS`; C libraries, GLib and Qt fall back |
+| `timer_create`, `modify_ldt`'s writes, a Linux-like GDT | 32-bit Windows programs under Wine (WoW64) cannot run yet ([smp-kernel.md](smp-kernel.md#wine-and-proton)) |
 | 32-bit (i386) Linux programs | not supported |
 | X11 | no X server |
 | Linux kernel modules | DeviOS's drivers are its own add-ons ([addons.md](addons.md)) |

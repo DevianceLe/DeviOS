@@ -93,7 +93,10 @@ connection does not match). From then on, on the thread's own CPU and without th
   the CPU's own buffer, then to the program. When nothing is there: if the card's ring has something, it is taken in first (`rx_now`); otherwise a
   non-blocking call returns `EAGAIN`, and a blocking one parks the thread for the socket (`ln_park`) and looks once more after parking. With
   `MSG_WAITALL` only the whole amount, the end or an error wakes it. A read that took less than asked re-arms the socket's edge for epoll. A program
-  that asks again and again without waiting gets its `EAGAIN` from a look without the network's lock (`empty`).
+  that asks again and again without waiting gets its `EAGAIN` from a look without the network's lock (`empty`). This last part holds for a
+  connection through any card (a USB adapter, a Realtek or Intel port ...), not only the fast list: such a connection gets its id too, and
+  `empty` calls no driver. Its data, sends and polls go the old way, and for a second after a look under the lock found its route off the fast
+  list, it is told so without the lock. `/proc/netfast`'s last line counts both.
 - **`send`, `write`, `sendmsg`** (up to 32 KB at once) go onto the wire from the sender's CPU under the network's lock, as long as the send ring has
   room for all of it; a send that would have to wait for room goes the old way.
 - **`poll` and `ppoll`** on lanes (up to 64 fds, of them up to 8 TCP, mixed with local sockets, eventfds and pipes): `net.ko`'s readiness for the
@@ -156,7 +159,7 @@ back; the network's CPU of the crashed one stops within 2 seconds, and in those 
 - **Three core names are used without an export:** `task.c:bkl_owner`, `smp_spawn_ap` and `smp_cpus`, through `ksym_find`. A core that renames them
   turns the fast way off by itself.
 - **The fast list is `aqc113` alone.** A VPN, the virtual machines' bridge, `SO_MARK` or a route out through another card sends that connection the
-  old way. UDP, ping replies to our own requests and everything the TCP timers do (retransmission, keep-alive, a peer that goes quiet) stay in the
+  old way (only a non-blocking read that finds nothing is answered without a lock). UDP, ping replies to our own requests and everything the TCP timers do (retransmission, keep-alive, a peer that goes quiet) stay in the
   main loop; an error that a timer finds wakes a parked thread only at its next look (100 ms).
 - **Waits that hold the lock.** A few paths of the kernel-task world wait without `task_wait_until` while inside `net.ko` (reading files from the
   drive in the main loop, the Wi-Fi signal's call); meanwhile the network's CPU and the lanes find the lock taken and go the old way. That costs

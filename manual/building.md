@@ -1,5 +1,9 @@
 # Building DeviOS
 
+Most of this page builds the web version, in [`system/`](../system/). The full system for real PCs is in [`os/`](../os/README.md) and has a
+build of its own: [The full system](#the-full-system). Once it runs, DeviOS can also compile programs, and itself, on its own:
+[Compiling inside DeviOS](#compiling-inside-devios).
+
 - [What you need](#what-you-need)
 - [The short version](#the-short-version)
 - [make targets](#make-targets)
@@ -10,6 +14,8 @@
 - [Kernel options](#kernel-options)
 - [Looking into a disk](#looking-into-a-disk)
 - [Problems](#problems)
+- [The full system](#the-full-system)
+- [Compiling inside DeviOS](#compiling-inside-devios)
 
 ## What you need
 
@@ -129,3 +135,52 @@ In the running system: `ls -lR / | more`, or Files.
 | `modload` refuses a module | It was built for another kernel. Build both together |
 | The desktop doesn't come up | Open the page with `?log` and read `devios.log` |
 | Old code still runs | Reload the page without the cache (Ctrl+Shift+R) |
+
+## The full system
+
+On 64-bit Linux with `gcc`, `binutils`, `nasm`, `make`, `git` and Python 3, and QEMU to try it:
+
+```bash
+cd os
+make -j4 image
+qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4G -vga std \
+    -drive file=devios.img,format=raw,if=ide,snapshot=on \
+    -nic user,model=e1000 -device intel-hda -device hda-duplex
+```
+
+`make image` takes about a minute and makes `devios.img`, a disk with everything on it. The file looks 3 GB large but takes about 30 MB. The
+desktop is up after a few seconds; with `snapshot=on` what you change is gone after a restart.
+
+| Target | Result |
+|---|---|
+| `make image` | `devios.img`, to start and try |
+| `make install-image` | `devios-install.img`: **erases the first SATA drive of whatever computer starts from it**, without asking, and installs DeviOS there |
+| `make ask-image` | `devios-ask.img`: asks on the screen which drive, and whether DeviOS goes beside the system there or takes all of it |
+| `make efi` | `boot/efi/devios.efi`, which starts DeviOS on a UEFI computer |
+| `make kernel/kernel.bin`, `make modules`, `make apps` | the kernel's core, the add-ons, the programs |
+| `make compiler/hostcc` | DeviOS's own C and C++ compiler as a Linux program |
+
+[os/docs/building.md](../os/docs/building.md) has every target, and [installing.md](../os/docs/installing.md) every way of putting DeviOS on a
+drive, with what each one erases and the way back. **Make a backup first.**
+
+The rules of the source are the web version's, with one change: programs may use floating point, the kernel still may not
+([kernel-conventions.md](../os/docs/kernel-conventions.md)). Every program must run on processors without AVX.
+
+## Compiling inside DeviOS
+
+The full system carries its own compiler, assembler, linker and build tool, and with them it compiles itself, kernel included
+([selfbuild.md](../os/docs/selfbuild.md)). The package `src` puts the source of the running release into `/usr/src`, `pkg-build` brings the
+build tool, and `devios-rebuild` builds it there.
+
+For your own programs:
+
+| You want | Run |
+|---|---|
+| Build a file or a project, whatever kind it is | `dv-build PATH [--run]`: it picks the compilers that work and names what is missing |
+| C or C++ by hand | `cc` and `c++`, DeviOS's own, with gcc's usual flags; `pkg install musl-dev` once for linking |
+| gcc, g++, cmake, meson, ninja, the autotools | `pkg install dev-gnu`, then a new Terminal |
+| Go, Rust, Node | `apk add go`, `apk add cargo`, `apk add nodejs npm` |
+| An app with a window | `appkit new NAME`, `appkit build`, `appkit run`, or ask DeviBuilder |
+
+[programs.md](programs.md#compiling-on-devios) has the details and the traps (no named pipes for `make -j`, `bash ./configure`, no AVX), and
+[compile-on-devios.md](../os/docs/compile-on-devios.md) all of `dv-build`.

@@ -78,7 +78,8 @@ Most source files also say at their top how they work.
 | [linux-update.md](linux-update.md) | A new Linux layer while Linux programs run |
 | [packages.md](packages.md) | **Packages**: what one is and how to describe one |
 | [packages-alpine.md](packages-alpine.md) | Alpine Linux's packages as DeviOS's app catalog |
-| [unix-tools.md](unix-tools.md), [bash.md](bash.md), [devtools.md](devtools.md) | The Unix tools, bash, developer tools |
+| [unix-tools.md](unix-tools.md), [bash.md](bash.md), [devtools.md](devtools.md) | The Unix tools, bash, developer tools: gcc, cmake, meson (dev-gnu) |
+| [compile-on-devios.md](compile-on-devios.md) | **Compiling on DeviOS**: `dv-build`, and DeviBuilder's compile |
 | [firefox-alpine.md](firefox-alpine.md) | Firefox and other programs from Alpine |
 | [chrome.md](chrome.md), [chrome-files.md](chrome-files.md) | Google Chrome, and where its files come from |
 | [signal.md](signal.md) | Signal Desktop |

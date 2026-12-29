@@ -56,7 +56,28 @@ Icons for Files, Terminal, the web browser, Editor, Settings and Software (a cli
 wallpaper. A right click opens the desktop menu: Open Files, Light or Dark theme, Widget gallery, About DeviOS. An account can
 have its own icons, web pages among them ([accounts.md](accounts.md#each-accounts-desktop)).
 
-Notifications slide in at the corner and go by themselves; event sounds go with them (Settings > Sound).
+### Notifications
+
+Notifications slide in at the lower right, above the taskbar, newest at the foot, at most four at once; event sounds go with them
+(Settings > Sound). Each has a level (information, warning or error: its stripe and picture), a time of its own (or it stays until you close
+it), and up to two buttons. A click on one without buttons closes it. **A click on the clock** opens the list of the last 50 notifications
+(Clear empties it, the wheel scrolls, it closes after 20 seconds without use).
+
+From a shell or a script:
+
+```
+dv-notify [-i info|warning|error] [-t SECONDS] TITLE [BODY]     # 10 seconds by default; -t 0: until it is clicked
+devios-restart [--in SECONDS] [--why TEXT] [--poweroff]         # restart (or power off) after a countdown, 60 s by default
+devios-restart --cancel                                         # end the one that waits
+```
+
+`devios-restart` shows a live countdown for the last minute, with **Restart now** and **Wait 10 minutes** (each press puts it off once more), and
+then restarts the normal way. Without a desktop it just waits and restarts. It leaves the terminal that started it at once (`--foreground`
+keeps it), `--dry-run` does everything but the restart, and the kernel log gets one line per restart asked, with the reason.
+
+Any program may send notifications on the socket `/run/dv-notify.sock` ([`dvnotify.h`](../user/include/dvnotify.h) describes it); a click on a
+button goes back to the sender, and a second notification with the same key changes the first where it is. Discord's own notifications come
+the same way: the bus that DeviOS gives Discord answers as `org.freedesktop.Notifications` ([discord.md](discord.md)).
 
 ## Themes and accent colour
 

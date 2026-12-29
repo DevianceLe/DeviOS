@@ -15,7 +15,7 @@ tools from Alpine's catalog. There is no bundle; every tool is its own package, 
 | Package | What you get | Note |
 |---|---|---|
 | `app-terminal` (always) | the Terminal and its commands: `ls cat cp mv rm find grep sed tr sort diff more head tail xargs which man ...`; `edit FILE` opens the Editor | `more` is the pager (`PAGER=more`, `EDITOR=edit` in `/etc/profile`) |
-| `devtools` | `cc` (C and C++), `as`, `ld`, their headers, `/hello.c` | DeviOS's own compiler ([compiler.md](compiler.md), [cxx.md](cxx.md)) |
+| `devtools` | `cc` (C and C++), `as`, `ld`, their headers, `/hello.c`, `dv-build` | DeviOS's own compiler ([compiler.md](compiler.md), [cxx.md](cxx.md)); `dv-build [PATH] [--run]` builds a file or a folder with the tools that work here ([compile-on-devios.md](compile-on-devios.md)) |
 | `pkg-build` | `dvmake`, `devios-rebuild` | DeviOS builds itself ([selfbuild.md](selfbuild.md)) |
 | `appkit` | DeviBuilder's tools | [appkit.md](appkit.md) |
 | `net-tools` | `ip ifconfig ping host nslookup ntpdate ss netstat` | |
@@ -40,6 +40,7 @@ installed from a medium has them marked as removed, so its updates do not bring 
 |---|---|
 | `musl-dev` | the C library's headers, `libc.a` and the crt files: `cc` needs it to link a program, and says so when it is missing |
 | `zlib-dev` | `zlib.h` and `libz.a`, for programs that compress |
+| `dev-gnu` | gcc, g++ and the build tools from Alpine (see "The GNU toolchain" below) |
 | `python3-tests` | Python's own regression tests (`python3 -m test`) |
 
 **From Alpine** (Software > Programs, or `apk add NAME`). Each brings only the libraries it needs; the first one also brings musl's loader. A few
@@ -84,14 +85,71 @@ What does not work yet:
 
 ## Compiling your own program
 
+The easy way is `dv-build FILE-OR-FOLDER [--run]`: it picks the compilers that work and says what is missing ([compile-on-devios.md](compile-on-devios.md)).
+By hand:
+
 ```sh
 pkg install musl-dev         # once: the C library for linking
 cc -O2 -o hello /hello.c
 ./hello
+cc -O2 -Wall -pthread -o server main.c net.c -lm
+make CC=cc                   # an ordinary Makefile; configure scripts that honour CC= too
 ```
 
-`cc` makes static programs for 64-bit Linux, which DeviOS runs on its Linux layer. C++ works with `c++` where the C++ runtime is installed. What C
-the compiler takes is in [c-dialect.md](c-dialect.md); how DeviOS builds itself, and how to rebuild one part, is in [selfbuild.md](selfbuild.md).
+`cc` (C) and `c++` (C++) compile ordinary programs against the C library with no special flags. Programs are static (`-static` is implied);
+everything is in `/usr/lib/libc.a`, so `-lm`, `-lpthread`, `-ldl` and `-lrt` are accepted and change nothing. DeviOS runs them on its Linux layer.
+
+- **gcc's flags** that Makefiles pass are taken: `-O0` to `-O3`, `-Os`, `-g`, `-W...`, `-std=...`, `-f...`, `-m...`, `-D`, `-U`, `-I`, `-iquote`,
+  `-isystem`, `-include`, `-L`, `-l`, `-Wl,...`, `-Xlinker`, `-pthread`, `-static`, `-s`, `-pie`, `-pipe`, `-c`, `-o`, `-E`, `-P`, `--param`.
+  Those that mean nothing here are ignored (`-fPIC`, `-march=...`, `-flto` ...); `-pie` gives a static program all the same; `-shared` and `-r`
+  are errors (no shared libraries yet).
+- **make's dependencies:** `-MD` and `-MMD` (a `.d` file beside the object, or `-MF FILE`), `-MT`, `-MQ`, `-MP`, and `-M` or `-MM` (to standard
+  output, several files at once: `cc -MM *.c > .depend`). `-MM` and `-MMD` leave the system headers out.
+- **For build scripts:** `cc -dumpmachine` (`x86_64-linux-musl`), `-dumpversion`, `-print-prog-name=ld`, `-print-file-name=libc.a`, `-v`,
+  `--version`.
+- **The language:** C11 with GNU extensions ([c-dialect.md](c-dialect.md)). `long double` is 8 bytes, as DeviOS's C library has it;
+  `<stdatomic.h>`, `_Generic`, threads, sockets, `getopt`, `dirent`, `regex`, `glob`, `fork` and `exec`, and `mmap` all work. **Not yet:**
+  `_Complex` (`<complex.h>`, `<tgmath.h>`), shared libraries and `dlopen`. `__GNUC__` is not defined, so code that needs gcc's extensions by that
+  name takes its plain C path.
+- Tried with: math, strings, threads with atomics, sockets, time, a two-file Makefile project with `-MMD -MP`, zlib's
+  `./configure && make && make test`, and the SQLite amalgamation.
+
+How DeviOS builds itself, and how to rebuild one part, is in [selfbuild.md](selfbuild.md).
+
+## The GNU toolchain: gcc, g++, cmake, ninja, meson, autotools (package dev-gnu)
+
+`pkg install dev-gnu` (or Software) is all it takes. It brings, from Alpine's catalog: `gcc` and `g++` 15.2 (with make, binutils, patch and
+file), `cmake`, `ninja` (Alpine's samurai), `meson`, `autoconf`, `automake`, `libtool`, `pkg-config` (pkgconf), `pip3`, GNU `sed` and `gawk`:
+about 70 MB to download, with perl and Python 3.14. Then, in a new Terminal:
+
+| What | How |
+|---|---|
+| C, C++ | `gcc -O2 -o hello hello.c -lm`, `g++ -O2 -o hello hello.cpp`; `-static` works too |
+| cmake and ninja | `cmake -B build -G Ninja && cmake --build build` |
+| meson | `meson setup build && ninja -C build` |
+| autotools | `./configure && make && make install`; `autoreconf -fi` for a tree from git |
+| pip | `pip3 install NAME` (for `python3.14`, into `~/.local`); `python3.14 -m venv DIR` for a project of its own |
+| a Makefile that calls `cc`, `as`, `ld` or `sed` by name | `dv-gnu make`; `dv-gnu` alone opens a shell where they are GNU's |
+
+How it fits beside DeviOS's own compiler (`cc`, `c++`, `as` and `ld` of `devtools` stay what they are; the self-build uses them):
+
+- **The C library.** gcc needs Alpine's musl-dev (with an 80-bit `long double`), while `/usr/include` and `/usr/lib/libc.a` are DeviOS's
+  (`long double` the same as `double`, for `cc`). dev-gnu puts Alpine's musl-dev into gcc's own folder, `/usr/x86_64-alpine-linux-musl/`, which
+  gcc searches first and DeviOS's cc never does. `apk add build-base` never puts Alpine's musl-dev over DeviOS's. Other Alpine `-dev` packages
+  (`apk add zlib-dev` ...) go to `/usr/include` and `/usr/lib` as usual, and gcc finds them.
+- **The environment.** `/etc/profile` reads [`gnu-env.sh`](../tools/gnu/gnu-env.sh) when dev-gnu is there: `CC=gcc`, `CXX=g++` (cmake, meson and
+  make's rules would take DeviOS's `cc` otherwise) and `CONFIG_SITE`. A value you set yourself stays. DeviOS's own tools (dvmake,
+  devios-rebuild, DeviBuilder's app builds) do not read `CC`.
+- **./configure.** [`config.site`](../tools/gnu/config.site) names the build type (`x86_64-pc-linux-musl`: DeviOS's `uname` says "DeviOS", which
+  no `config.guess` knows), and while configure runs it puts GNU sed and GNU's `cc`, `c++`, `as`, `ld` and `ar` first on PATH (DeviOS's own sed is
+  too small for `config.status`).
+- **Python.** Alpine's meson and pip are Python 3.14 programs, and `/usr/bin/python3` is DeviOS's 3.15. dev-gnu's `meson` and `pip3` run them
+  with `python3.14`; `python3` stays 3.15.
+- The package's files are made by [`tools/alpine/gnupkg.py`](../tools/alpine/gnupkg.py), which checks each one against Alpine's signed index.
+
+Known gaps: GNU grep (`apk add grep`) fails on DeviOS when its output is `/dev/null`, which configure scripts do, so dev-gnu keeps DeviOS's grep
+for them; a Makefile that tests `uname -s` for `Linux` sees `DeviOS` (cmake says Linux); `make -j` warns about its jobserver (no named pipes) and
+goes on; GNU tar says "Cannot change mode" on the folders it unpacks (the files are there).
 
 ## Processors without AVX
 

@@ -9,9 +9,11 @@
 - [HTTPS](#https)
 - [Tools](#tools)
 - [Trying things](#trying-things)
+- [On a real PC](#on-a-real-pc)
 
 This page is about DeviOS's side of the cable. What is at the other end is in
-[emulator.md](emulator.md#the-network-inside-the-page).
+[emulator.md](emulator.md#the-network-inside-the-page). The network code is the same in both editions; a real PC has more drivers, Wi-Fi,
+VPNs and a faster path on several processors: [On a real PC](#on-a-real-pc).
 
 ## The path of a packet
 
@@ -112,3 +114,38 @@ host devios.web              # 10.0.2.2
 dv-open http://devios.web/
 dmesg | grep -E 'net:|dhcp|dns'
 ```
+
+## On a real PC
+
+**Wired cards** ([hardware.md](../os/docs/hardware.md#wired-network)):
+
+| Card | Driver |
+|---|---|
+| Intel 8254x (QEMU's usual card), Intel I219 | `e1000`, `i219` |
+| Realtek RTL8101 to RTL8169, RTL8127A (10 Gbit/s) | `rtl81xx`, `rtl8127` |
+| Aquantia AQC113 family (10 Gbit/s) | `aqc113` |
+| Realtek RTL8152 on USB | `r8152` |
+| USB adapters that speak CDC-NCM or CDC-ECM, such as Realtek's RTL8157 (5 Gbit/s), RTL8156 and RTL8153 | `cdc-ncm` ([usb-net.md](../os/docs/usb-net.md)) |
+
+Each card becomes `eth0`, `eth1` and so on, and gets its address by DHCP through dv-netd, as here. `ifconfig` and Settings > Network say what
+each card waits for. Some drivers are not installed by default: `pkg install mod-i219`, for example.
+
+The USB adapters' driver keeps 16 blocks of frames on their way out and 8 buffers waiting for frames coming in, and a frame waits a few
+milliseconds for room rather than being dropped.
+
+**Wi-Fi:** Qualcomm's QCA9377 scans and joins open and WPA2-Personal networks; Realtek's RTL8851BE (a port of Linux's rtw89 driver) comes up and
+finds networks, but cannot join one yet. Settings > Network shows the networks; `wifi scan` lists them in Terminal.
+
+**On several processors.** On a real PC programs' TCP calls run on the program's own processor, under the network's own lock, without the
+kernel lock; with the 10-gigabit Aquantia card one processor takes the card's frames in all the time. A non-blocking read that finds nothing
+is answered without a lock for a connection through any card. [smp-net.md](../os/docs/smp-net.md) explains it, [sockets.md](../os/docs/sockets.md)
+lists what sockets can do.
+
+**More:**
+
+- **VPN:** WireGuard or OpenVPN through Linux's VPN programs, or the Windscribe app; DeviOS's programs then go through the tunnel
+  ([vpn.md](../os/docs/vpn.md)). Still no IPv6 off the computer, as here.
+- **Network shares:** other computers' SMB shares, read only ([netmount.md](../os/docs/netmount.md)).
+- **Wake-on-LAN** on Intel I219, Realtek RTL8168/8169 and RTL8127A, and Aquantia AQC113: woken by a magic packet after DeviOS switched off.
+- **Bluetooth Low Energy** is not the network, but it is there too: scanning, connecting, reading and writing ([bluetooth.md](../os/docs/bluetooth.md)).
+- HTTPS for DeviOS's own programs is the same TLS code as here, in [os/lib/net/](../os/lib/net/); Linux programs bring their own.

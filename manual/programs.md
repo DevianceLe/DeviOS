@@ -9,6 +9,10 @@
 - [Devices](#devices)
 - [/proc and /sys](#proc-and-sys)
 - [Finding mistakes](#finding-mistakes)
+- [Compiling on DeviOS](#compiling-on-devios)
+
+The examples build programs for the web version, on Linux. The full system builds them the same way from [`os/`](../os/README.md), and
+it can also compile programs on DeviOS itself: [Compiling on DeviOS](#compiling-on-devios).
 
 ## What a program is
 
@@ -17,13 +21,16 @@ A program is a static 64-bit ELF file. It uses the system calls of Linux on x86-
 
 **Only whole numbers.** The emulated processor has no floating point and no SSE. A program must be compiled with
 `-mgeneral-regs-only`, or it stops at its first such instruction. That is why ordinary Linux programs don't run in the browser. The
-[Makefile](../system/Makefile) sets this for you.
+[Makefile](../system/Makefile) sets this for you. On a real PC programs may use `float` and `double`; only the kernel may not.
 
 There is no standard C library in this repository. You have the choice between:
 
 - the DeviOS libraries below, which all programs here use
 - the small runtime in [compiler/runtime.c](../system/compiler/runtime.c) with [rt.h](../system/compiler/rt.h), which
   [bootcheck.c](../system/user/bootcheck/bootcheck.c) uses
+
+The full system also has musl, the C library of Alpine Linux, built by DeviOS itself (`pkg install musl-dev`), so ordinary C programs
+compile there ([below](#compiling-on-devios)).
 
 A script works too: start it with `#!/bin/sh` and make it executable with `chmod +x`.
 
@@ -350,7 +357,7 @@ a test of live kernel patches.
 | `/dev/shell` | Kernel and dv-shell |
 | `/dev/dvsessctl`, `/dev/dvsession` | Kernel and dv-session |
 | `/dev/netctl` | Kernel and dv-netd |
-| `/dev/snd/dvhw`, `/dev/uchr`, `/dev/dvseat`, `/dev/dvpower`, `/dev/dvupdate` | For hardware and services that this edition doesn't have |
+| `/dev/snd/dvhw`, `/dev/uchr`, `/dev/dvseat`, `/dev/dvpower`, `/dev/dvupdate` | For hardware and services that the web version doesn't have; on a real PC: sound, USB, the accounts' seat, power and the updater |
 
 A program for the desktop needs none of these. It talks to the compositor through the socket `/run/user/1000/wayland-0`.
 
@@ -392,3 +399,51 @@ The words are `backlight N`, `tz ZONE`, `hour12 0|1`, `layout us`, `repeat DELAY
 - Start an app from Terminal to see its output there: `/usr/bin/clicks`.
 - `memstat` shows how much memory each program uses.
 - With `?log` in the page's address, `devios.log` in the browser's console has the whole log.
+- On a real PC a program that crashes ends with status 139 (bad memory access) or 132 (an instruction DeviOS does not take), and the
+  kernel goes on.
+
+## Compiling on DeviOS
+
+On a real PC you don't need Linux to write a program: DeviOS has its own C and C++ compiler, assembler and linker, and builds itself
+with them.
+
+**The easy way** is `dv-build`. It takes one file or a folder, finds out what it is (a Makefile, CMake, Meson, configure, Cargo, Go,
+npm, Python, or just `.c` and `.cpp` files), builds into `./build`, prints the first errors short, and names the command that installs a
+missing tool. `--run` runs the result, `--install-tools` installs what is missing first.
+
+```sh
+dv-build hello.c --run -- one two      # compile, run with two arguments
+dv-build ~/src/project --release       # a folder
+```
+
+Exit status: 0, the build's own when it failed, 2 when there was nothing to build, 127 when a tool is missing.
+[compile-on-devios.md](../os/docs/compile-on-devios.md) has all of it.
+
+**By hand:** `cc` and `c++` are DeviOS's own compiler (package `devtools`; `pkg install musl-dev` once for linking). They take gcc's usual
+flags (`-O2 -g -Wall -std=c11 -pthread -MMD -I -D -l -L` and more) and ordinary Makefiles (`make CC=cc`). Programs are static; there are no
+shared libraries (`-shared`) and no `_Complex` yet. `long double` is 8 bytes, as DeviOS's C library has it; `<stdatomic.h>` and `_Generic`
+work ([devtools.md](../os/docs/devtools.md#compiling-your-own-program), [c-dialect.md](../os/docs/c-dialect.md)).
+
+```sh
+cc -O2 -Wall -o hello hello.c -lm
+make CC=cc
+```
+
+**The GNU toolchain:** `pkg install dev-gnu` brings Alpine's gcc and g++, make, cmake, ninja, meson, the autotools, pkg-config and pip, set up
+to work beside DeviOS's own compiler. A new Terminal then has `CC=gcc` and `CXX=g++`. Use it for cmake, meson and autotools projects, C++
+projects and anything that needs shared libraries. `dv-gnu make` is for Makefiles that call `cc`, `as` or `ld` by name.
+
+**Things to know:**
+
+- DeviOS has no named pipes, so GNU make's `-j` warns about its jobserver: use `make -j8 --jobserver-style=pipe` (`dv-build` does).
+- `/bin/sh` is bash only when the package `base-shell` is installed; DeviOS's own small shell cannot run configure scripts. Run them with
+  `bash ./configure`.
+- Every program must run on processors without AVX: never `-march=native`, `-mavx` or x86-64-v2/v3 builds.
+- Other languages come from Alpine's catalog: `apk add go`, `apk add cargo`, `apk add nodejs npm`.
+
+**A program with a window:** the kit that DeviBuilder uses works by hand too: `appkit new NAME`, `appkit build`, `appkit run`
+([appkit.md](../os/docs/appkit.md), and the kit's guide [`os/apps/appkit/guide.md`](../os/apps/appkit/guide.md)). Programs built for Linux,
+from Alpine or elsewhere, run on DeviOS's Linux layer as they are ([linux-programs.md](../os/docs/linux-programs.md)).
+
+**Notifications** from your program: connect to the socket `/run/dv-notify.sock` and send a `show` record, as `dv-notify` does
+([`dvnotify.h`](../os/user/include/dvnotify.h)), or just run `dv-notify TITLE BODY`.

@@ -6,6 +6,10 @@
 - [What happens when you press a key](#what-happens-when-you-press-a-key)
 - [What is on the disk](#what-is-on-the-disk)
 - [Design choices](#design-choices)
+- [On a real PC](#on-a-real-pc)
+
+The diagrams and file links on this page are the web version's ([`system/`](../system/)). The full system is built the same way, with
+more parts: [On a real PC](#on-a-real-pc) says what is different, and links into [`os/`](../os/README.md).
 
 ## The layers
 
@@ -164,3 +168,64 @@ The disk never changes. New and changed files stay in memory, on top of it.
 - **The desktop is not in the kernel.** If the compositor or the shell crashes, the kernel starts it again. The session
   manager brings the apps back.
 - **Modules with a hash.** A module only loads into a kernel that has exactly the interface it was built for.
+- **A small core.** On a real PC the kernel file is a small core of a few hundred kilobytes; drivers and most other parts are add-ons that
+  can be exchanged while the computer runs, and the core itself takes live patches. A restart is needed only when there is no other way.
+
+## On a real PC
+
+### The start
+
+```mermaid
+flowchart LR
+  bios["BIOS"] --> mbr["boot.asm: the boot sector"]
+  mbr --> s2["anim.asm: stage 2"]
+  uefi["UEFI"] --> efi["devios.efi"]
+  s2 --> k["kernel.bin: core and boot add-ons"]
+  efi --> k
+  k --> mods["/lib/modules: the other add-ons"]
+  mods --> desk["the desktop's programs"]
+```
+
+1. **[boot.asm](../os/boot.asm)** is the boot sector. It loads stage 2.
+2. **[anim.asm](../os/anim.asm)** (stage 2) picks a screen mode (1920x1080 when the firmware has it), reads the memory map, switches to 64-bit
+   mode and loads the kernel file. On an installed drive it chooses between two kernels side by side, and gives a new one a single try
+   ([core-slots.md](../os/docs/core-slots.md)). On a UEFI computer `devios.efi` does this part ([`boot/efi/`](../os/boot/efi/README.md)).
+3. **The kernel** starts as in the web version, then starts every processor. Its file holds the core and the add-ons that the start needs
+   before the drive can be read; the others come from `/lib/modules/<hash>/` on the drive: drivers for the drive, network, graphics, sound,
+   USB and input, the Linux layer, power and fans, and more ([small-core.md](../os/docs/small-core.md), [addons.md](../os/docs/addons.md)).
+4. **The root** is the drive DeviOS was installed on, ext4 by default, or XFS. An image started without installing runs from its own disk,
+   with changes kept in memory, as the page does.
+5. **The desktop** comes up as in the web version, and with it the sign-in screen when there are accounts, the sound, power and network
+   services, and the update service.
+
+### More programs
+
+Besides the ones in the table above (all but Browser and Doom):
+
+| Program | Job |
+|---|---|
+| `dv-settings` | Settings, the control panel of the whole system |
+| `dv-software` | Software: updates, DeviOS's packages and Alpine's programs; also the commands `devios-update`, `pkg` and `apk` |
+| `dv-tasks` | Task Manager |
+| `dv-login` | The sign-in screen and the lock |
+| `dv-recovery` | Recovery, when a start goes wrong |
+| `dv-install` | The installer |
+| `dv-build`, `cc`, `as`, `ld`, `dvmake` | Compiling on DeviOS ([programs.md](programs.md#compiling-on-devios)) |
+| DeviBuilder | Apps from a sentence, with your own language model ([devibuilder.md](../os/docs/devibuilder.md)) |
+| Files, Editor, Terminal, Mixer, Camera, Image Viewer, Screenshot, Disk Usage, Solitaire, Virtual Machines | [programs.md](../os/docs/programs.md) lists them all |
+
+**Linux programs** run beside them: the add-on `linux` answers the system calls that programs built for 64-bit Linux make, so Firefox,
+Chrome, Discord and Alpine Linux's catalog run unchanged, on every processor core ([linux-programs.md](../os/docs/linux-programs.md)).
+
+### All the processors
+
+The kernel's own work runs under one lock, which CPU 0 hands over to the other processors as soon as one of them needs it. Programs run
+on the other processors, and many of their system calls (memory, futexes, clocks, local sockets, pipes) never take the lock. So CPU 0 is
+left for interrupts and the main loop. [kernel.md](kernel.md#tasks-and-processors) has the overview, [smp-kernel.md](../os/docs/smp-kernel.md)
+the details.
+
+### What is on the drive
+
+The same places as the page's disk, and more: `/etc/devios/` has every setting ([settings-list.md](../os/docs/settings-list.md)),
+`/var/lib/devios/` the updater's and the session's state, `/usr/src` the source when the package `src` is installed, `/home/<account>`
+each account's files, and `/usr/alpine/bin` the Alpine programs whose names DeviOS's own commands already have. The drive keeps what you change.

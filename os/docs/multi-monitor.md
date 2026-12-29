@@ -38,6 +38,8 @@ can show that size.
   to the next monitor as it is (docked the same, maximised, or at the same place in proportion).
 - <kbd>Super</kbd>+<kbd>T</kbd> tiles each monitor's windows apart.
 - When the monitors change, docked and tiled windows take their places again on their monitor.
+- A compositor too old to send the shell its list of monitors (a new one waits for a restart while Wayland programs are open): the shell then
+  reads `/etc/devios/outputs.conf` itself, as the compositor does.
 - The pointer never sits in a gap between monitors.
 
 <kbd>Print Screen</kbd> takes all monitors in one picture, <kbd>Shift</kbd>+<kbd>Print Screen</kbd> the one under the pointer
