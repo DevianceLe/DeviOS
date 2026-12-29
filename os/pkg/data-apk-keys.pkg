@@ -1,4 +1,4 @@
-# pkg/data-apk-keys.pkg -- Alpine's catalog
+# pkg/data-apk-keys.pkg -- Alpine's catalog (docs/packages-alpine.md)
 name     = data-apk-keys
 kind     = data
 summary  = Alpine's signing keys, for the app catalog

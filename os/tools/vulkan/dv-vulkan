@@ -1,0 +1,52 @@
+#!/bin/bash
+# dv-vulkan -- Vulkan programs on DeviOS with NVIDIA's own driver (docs/vulkan.md).  Installed by tools/vulkan/setup.sh (DEST/bin/dv-vulkan).
+#   dv-vulkan run PROGRAM [ARG...]   a glibc program with Vulkan: lib-debian's C library, NVIDIA's driver, the present layer for windows
+#   dv-vulkan env                    the variables, for a shell or a launcher: eval "$(dv-vulkan env)" (the program still needs a glibc loader)
+#   dv-vulkan check                  vkcheck (the card computes and draws, compared with the CPU), then vkwindow (300 frames in a window)
+#   dv-vulkan info                   the driver, the files and where they came from
+# PROGRAM is started by Debian's loader by name ("ld.so PROGRAM"), whatever loader it names itself: a program built for ordinary Linux
+# names /lib64/ld-linux-x86-64.so.2, which is Alpine's gcompat here, and NVIDIA's libraries need glibc.
+D=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+DEB=/usr/lib/x86_64-linux-gnu
+
+vars() {
+    echo "LD_LIBRARY_PATH=$D/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    echo "VK_DRIVER_FILES=$D/share/vulkan/icd.d/nvidia_icd.json"
+    echo "VK_ICD_FILENAMES=$D/share/vulkan/icd.d/nvidia_icd.json"
+    echo "VK_ADD_IMPLICIT_LAYER_PATH=$D/share/vulkan/implicit_layer.d"
+}
+
+# Debian's loader is 0644 in lib-debian, and DeviOS starts no file without x: then a copy of it, made again when lib-debian's changes
+loader() {
+    [ -f "$DEB/ld-linux-x86-64.so.2" ] || { echo "dv-vulkan: no $DEB/ld-linux-x86-64.so.2: pkg install lib-debian" >&2; exit 1; }
+    if [ -x "$DEB/ld-linux-x86-64.so.2" ]; then echo "$DEB/ld-linux-x86-64.so.2"; return; fi
+    local l=$D/loader/ld-linux-x86-64.so.2
+    if ! { [ -f "$l" ] && cmp -s "$DEB/ld-linux-x86-64.so.2" "$l"; }; then
+        mkdir -p "$D/loader" && cp "$DEB/ld-linux-x86-64.so.2" "$l.new" && chmod 755 "$l.new" && mv -f "$l.new" "$l" ||
+            { echo "dv-vulkan: cannot copy Debian's loader into $D/loader" >&2; exit 1; }
+    fi
+    echo "$l"
+}
+
+run() {
+    local p=$1; shift
+    [ -n "$p" ] || { echo "usage: dv-vulkan run PROGRAM [ARG...]" >&2; exit 2; }
+    case $p in */*) ;; *) p=$(command -v "$p") || { echo "dv-vulkan: no program $1" >&2; exit 1; } ;; esac
+    local l; l=$(loader) || exit 1
+    while IFS= read -r v; do export "${v?}"; done < <(vars)
+    exec "$l" --argv0 "$p" "$p" "$@"
+}
+
+case $1 in
+    run) shift; run "$@" ;;
+    env) vars | sed 's/^/export /; s/=\(.*\)$/="\1"/' ;;
+    check)
+        [ -x "$D/bin/vkcheck" ] && { (run "$D/bin/vkcheck") || exit 1; }
+        (run "$D/bin/vkwindow" "${2:-300}") ;;
+    info)
+        echo "dv-vulkan in $D"
+        sed -n 1p /proc/driver/nvidia/version 2>/dev/null || echo "no NVIDIA driver (/proc/driver/nvidia/version)"
+        [ -f "$D/SOURCES" ] && cat "$D/SOURCES"
+        ls -l "$D/lib" ;;
+    *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

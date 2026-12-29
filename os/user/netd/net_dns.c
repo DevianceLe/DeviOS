@@ -64,6 +64,10 @@ static int fit(const struct netp_if *n) { return !n->i.link_up ? 0 : n->deaf ? 1
 static int servers(uint32_t *sv)
 {
     int n = 0;
+    for (int i = 0; i < netp_nifs; i++)                 /* windscribe: a VPN's own name servers alone, while it has some */
+        for (int j = 0; j < 2; j++)
+            if (netp_ifs[i].vpn && netp_ifs[i].admin_up && netp_ifs[i].i.dns[j] && n < 4) sv[n++] = netp_ifs[i].i.dns[j];
+    if (n) return n;
     for (int up = 2; up >= 0; up--)
         for (int i = 0; i < netp_nifs; i++)
             for (int j = 0; j < 2; j++)

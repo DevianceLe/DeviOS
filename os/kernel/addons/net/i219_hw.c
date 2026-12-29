@@ -6,8 +6,10 @@
  * Taken from Linux 7.3, drivers/net/ethernet/intel/e1000e: ich8lan.c, ich8lan.h, phy.c, mac.c, netdev.c, defines.h, regs.h.
  * Changed for DeviOS: cut down to e1000_pch_spt and e1000_pch_cnp with the I217-family PHY (100 to 400
  * series), on i219.c's register access and names, with log lines.  Each function says which of Linux's it is.
+ * wake-up by magic packet at a power-off (__e1000_shutdown and what it calls, at the end of this file).
  *
- * Not taken: jumbo frames, wake-up and the sleep states, EEE and pause frames (both not offered), time stamps, LEDs. */
+ * Not taken: jumbo frames, wake-up by other frames and the sleep states (S3, S4), EEE and pause frames (both not offered),
+ * time stamps, LEDs. */
 
 #define STRAP       0x000C
 #define LTRV        0x00F8           /* what delay the port can bear, told to the chipset */
@@ -27,6 +29,8 @@
 #define PH_JUMBO    776, 23
 
 static uint32_t phy_id;              /* 0: not reached */
+static int wake_told;                /* wake_before has run since the add-on was loaded */
+static void wake_before(void);
 
 /* wait until (register & mask) == want, up to t milliseconds; 0 or -ETIMEDOUT */
 static int wait_reg(int r, uint32_t mask, uint32_t want, uint32_t t)
@@ -253,7 +257,7 @@ static void post_phy_reset(void)
     if (!phy_free()) return;
     ms(10);
     if (own(1000)) return;
-    phy_mod(PH_PORT_GEN, 0x10, 0);                           /* the host's wake-up registers closed */
+    phy_mod(PH_PORT_GEN, 0x10, 0);                           /* the PHY's wake-up of the host off (a power-off armed it) */
     if (rd(FEXTNVM) & SW_CONFIG) phy_from_flash();
     disown();
 }
@@ -348,6 +352,7 @@ static int phy_reach(void)
     }
     klog(rc ? KLOG_ERR : KLOG_INFO, "i219: [4 PHY] the PHY answers %s (id %08x, MDIC %08x, CTRL_EXT %08x, %u ms)", how, phy_id, rd(MDIC),
          rd(CTRL_EXT), (uint32_t)(clock_ms() - t0));
+    if (!rc && !wake_told) wake_before();
     disown();
     if (!rc) {
         if (!phy_free()) klog(KLOG_WARN, "i219: the management engine forbids a reset of the PHY (FWSM %08x)", rd(FWSM));
@@ -541,4 +546,188 @@ static int link_tune(uint32_t s, int force)
     wr(TCTL, (rd(TCTL) & ~0x003FF000u) | 63u << 12);         /* e1000e_config_collision_dist_generic */
     set(TCTL, 2);                                            /* e1000_watchdog_task: the sender on only now */
     return 0;
+}
+
+/* ------------------------------------------------- wake-up at a power-off
+ * __e1000_shutdown for these PHYs (FLAG2_HAS_PHY_WAKEUP) with wake-up by magic packet only (wufc E1000_WUFC_MAG): in S5
+ * the PHY watches the wire, and a magic packet to the card's address (or a broadcast one) wakes the computer through
+ * the chipset.  The PHY's own wake-up registers are on page 800, which is reached another way than the other pages
+ * (e1000_access_phy_wakeup_reg_bm): 769.17 bit 2 opens it, then register 17 takes a register's number and 18 its value. */
+#define W_RCTL      0                /* BM_RCTL: the receive filter */
+#define W_WUC       1
+#define W_WUFC      2
+#define W_WUS       3                /* what woke it; cleared by writing ones */
+#define W_RAR       16               /* 4 registers for each address: low, middle, high, valid */
+#define W_PROXY     70               /* I217_PROXY_CTRL */
+#define W_MTA       128              /* 2 registers for each word of the group table */
+#define WU_APME     0x0001u          /* WUC: wake-up by the magic packet (APM) */
+#define WU_PME_EN   0x0002u          /* the card may signal PME */
+#define WU_PME_ST   0x0004u
+#define WU_APMPME   0x0008u          /* PME at such a wake-up */
+#define WU_PHY      0x0100u          /* the PHY does the wake-up */
+#define WF_MAG      0x0002u          /* WUFC, WUS: the magic packet */
+#define PG_OPEN     0x0004u          /* 769.17: page 800 open (BM_WUC_ENABLE_BIT) */
+#define PG_HOST_WU  0x0010u          /* the PHY wakes the host (BM_WUC_HOST_WU_BIT) */
+#define PG_ME_WU    0x0020u          /* ... the engine (BM_WUC_ME_WU_BIT) */
+#define PH_SXCTRL   769, 28
+#define PH_MEMPWR   772, 26
+#define PH_CGFREG   772, 29
+#define P_NOND0A_LPLU (1u << 2)      /* PHY_CTRL: the same two outside D0 */
+#define P_NOND0A_GBE  (1u << 3)
+#define FEXTNVM6_REQ_PLL  (1u << 8)
+#define FEXTNVM7_SMB_PERST (1u << 5) /* SMBus not given up at PERST# */
+
+/* e1000_enable_phy_wakeup_reg_access_bm (own() held): page 800 open, the PHY's wake-up of host and engine held meanwhile;
+ * *was: what 769.17 held */
+static int wake_open(uint16_t *was)
+{
+    int rc = RPHY(PH_PORT_GEN, was);
+    if (!rc) rc = phy_wr(PH_PORT_GEN, (uint16_t)((*was | PG_OPEN) & ~(PG_HOST_WU | PG_ME_WU)));
+    uint16_t p = 800 << 5;
+    return rc ? rc : mdic(1, 31, 1, &p);
+}
+/* e1000_disable_phy_wakeup_reg_access_bm: 769.17 as given */
+static int wake_close(uint16_t v) { return phy_wr(PH_PORT_GEN, v); }
+/* e1000_access_phy_wakeup_reg_bm(page_set): a register of page 800, between wake_open and wake_close; op 1 writes, 2 reads */
+static int wake_op(int reg, int op, uint16_t *v)
+{
+    uint16_t r = (uint16_t)reg;
+    int rc = mdic(1, 0x11, 1, &r);
+    return rc ? rc : mdic(1, 0x12, op, v);
+}
+static int wake_wr(int reg, uint16_t v) { return wake_op(reg, 1, &v); }
+
+/* e1000_suspend_workarounds_ich8lan for the I217 family (spt, cnp).  No EEE is offered here, so its part (LPLU off, LPI
+ * on by itself) has nothing to do */
+static void sx_workarounds(void)
+{
+    uint32_t pc = rd(PHY_CTRL) | P_GBE_DIS;                  /* no 1 Gbit while asleep */
+    clr(FEXTNVM6, FEXTNVM6_REQ_PLL);
+    if (!own(1000)) {
+        if (!(rd(FWSM) & F_VALID)) {                         /* no engine: these reset only at power good */
+            uint16_t was, v;
+            if (!wake_open(&was)) {
+                if (!wake_op(W_PROXY, 2, &v)) wake_wr(W_PROXY, v | 0x80);
+                wake_close(was);
+            }
+            phy_mod(PH_SXCTRL, 0, 0x1000);                   /* LPI */
+            phy_mod(PH_MEMPWR, 0x10, 0);                     /* SMBus kept at a reset of the PHY */
+        }
+        phy_mod(PH_CGFREG, 0, 2);                            /* the group table reset with it */
+        disown();
+    }
+    wr(PHY_CTRL, pc);
+    if (own(1000)) return;
+    if (rd(FEXTNVM) & SW_CONFIG) {                           /* e1000_oem_bits_config_ich8lan(false): the PHY takes them now */
+        uint16_t o = phy_rd(PH_OEM);
+        if (o != 0xFFFF) {
+            o &= (uint16_t)~0x44;
+            if (pc & (P_GBE_DIS | P_NOND0A_GBE)) o |= 0x40;
+            if (pc & (P_D0_LPLU | P_NOND0A_LPLU)) o |= 4;
+            if (phy_free()) o |= 0x400;                      /* negotiate again */
+            phy_wr(PH_OEM, o);
+        }
+    }
+    smbus_addr();
+    disown();
+}
+
+/* e1000_copy_rx_addrs_to_phy_ich8lan, e1000_init_phy_wakeup (own() held): the card's addresses, its group table and its
+ * receive filter copied into the PHY, wake-up as wufc says in MAC and PHY, then the PHY's wake-up of the host on.
+ * *cfg: what 769.17 holds now.  0 or an error */
+static int phy_wakeup(uint32_t wufc, uint16_t *cfg)
+{
+    uint16_t was, v;
+    int rc = wake_open(&was);
+    if (rc) return rc;
+    for (int i = 0; i < 12 && !rc; i++) {                    /* RAR[0] and SHRA[0-10] (E1000_PCH_LPT_RAR_ENTRIES) */
+        uint32_t lo = rd(RAL0 + 8 * i), hi = rd(RAH0 + 8 * i);
+        rc |= wake_wr(W_RAR + 4 * i, (uint16_t)lo);
+        rc |= wake_wr(W_RAR + 4 * i + 1, (uint16_t)(lo >> 16));
+        rc |= wake_wr(W_RAR + 4 * i + 2, (uint16_t)hi);
+        rc |= wake_wr(W_RAR + 4 * i + 3, (uint16_t)((hi & 0x80000000u) >> 16));
+    }
+    wake_close(was);
+    if (rc || (rc = wake_open(&was))) return rc;
+    for (int i = 0; i < 32; i++) {
+        uint32_t m = rd(MTA + 4 * i);
+        wake_wr(W_MTA + 2 * i, (uint16_t)m);
+        wake_wr(W_MTA + 2 * i + 1, (uint16_t)(m >> 16));
+    }
+    uint32_t rctl = rd(RCTL);
+    if (!wake_op(W_RCTL, 2, &v)) {
+        v &= (uint16_t)~0x18;                                /* the group offset */
+        if (rctl & 1u << 3) v |= 0x01;                       /* every address */
+        if (rctl & 1u << 4) v |= 0x02;                       /* every group */
+        v |= (uint16_t)((rctl >> 12 & 3) << 3);
+        if (rctl & 1u << 15) v |= 0x20;                      /* broadcasts */
+        if (rctl & 1u << 23) v |= 0x40;                      /* pause frames passed on */
+        if (rd(CTRL) & C_RFCE) v |= 0x80;
+        wake_wr(W_RCTL, v);
+    }
+    uint16_t wuc = (uint16_t)(WU_PME_EN | (wufc & (WF_MAG | 1u) ? WU_APME : 0));
+    wr(WUFC, wufc);
+    wr(WUC, WU_PHY | WU_APMPME | WU_PME_ST | wuc);
+    rc = wake_wr(W_WUFC, (uint16_t)wufc);
+    rc |= wake_wr(W_WUC, wuc);
+    *cfg = (uint16_t)(was | PG_OPEN | PG_HOST_WU);
+    rc |= wake_close(*cfg);
+    return rc;
+}
+
+/* e1000_enable_ulp_lpt_lp(to_sx = true): the PHY's deepest sleep (ULP) until the computer wakes, as Linux leaves it after a
+ * power-off with wake-up by magic packet (ULP does not wake by unicast, multicast or broadcast frames).  With an engine the
+ * engine does it.  ulp_off undoes it at the next start.  0 or an error */
+static int ulp_on(void)
+{
+    if (rd(FWSM) & F_VALID) {
+        set(H2ME, H_ULP | H_ENFORCE);
+        return 0;
+    }
+    int rc = own(1000);
+    if (rc) return rc;
+    uint16_t id2 = phy_rd(PH_ID2), oem = 0, v;
+    int rev6 = id2 != 0xFFFF && (id2 & 0xF) == 6;            /* the I217's revision 6 */
+    if (!(rc = RPHY(PH_SMB_CTRL, &v))) {                     /* e1000e_force_smbus */
+        phy_wr(PH_SMB_CTRL, v | 1);                          /* always reports an error: the bus changes under it */
+        set(CTRL_EXT, X_SMBUS);
+    }
+    if (!rc && rev6 && !(rc = RPHY(PH_OEM, &oem))) rc = phy_wr(PH_OEM, oem | 0x44);    /* lowest speed, no 1 Gbit meanwhile */
+    if (!rc && !(rc = RPHY(PH_ULP, &v))) {
+        /* back to SMBus at a reset, SMBus kept at PERST#, sticky; no wake-up of the host by the link, no exit in band */
+        v = (uint16_t)((v | 0x0100 | 0x1000 | 0x0010) & ~(0x0040 | 0x0020));
+        phy_wr(PH_ULP, v);
+        set(FEXTNVM7, FEXTNVM7_SMB_PERST);
+        phy_wr(PH_ULP, v | 1);                               /* take it */
+        if (rev6 && rd(STATUS) & S_LU) rc = phy_wr(PH_OEM, oem);
+    }
+    disown();
+    return rc;
+}
+
+/* What the system before us armed, and what woke the computer.  Not Linux's at a start (__e1000_resume says it after a
+ * sleep), but Linux's power-off and ours arm the same, and the log of a power-off never reaches the PC: this line is
+ * where it shows.  Then the PHY's wake-up is cleared (WUS as Linux does after a sleep; WUC and WUFC, so that the next
+ * start tells only what the next power-off armed), and its wake-up of the host switched off, as e1000_post_phy_reset
+ * does after a reset that the engine may forbid.  769.17 alone says nothing: a reset of the PHY sets that bit.  Once, at
+ * the first start (own() held, before the reset) */
+static void wake_before(void)
+{
+    uint16_t was = 0xFFFF, wuc = 0xFFFF, wufc = 0xFFFF, wus = 0xFFFF;
+    uint32_t mwuc = rd(WUC), mwufc = rd(WUFC), mwus = rd(WUS);
+    wake_told = 1;
+    if (!wake_open(&was)) {
+        wake_op(W_WUC, 2, &wuc);
+        wake_op(W_WUFC, 2, &wufc);
+        if (!wake_op(W_WUS, 2, &wus) && wus) wake_wr(W_WUS, 0xFFFF);
+        if (wuc && wuc != 0xFFFF) wake_wr(W_WUC, 0);
+        if (wufc && wufc != 0xFFFF) wake_wr(W_WUFC, 0);
+        wake_close((uint16_t)(was & ~PG_HOST_WU));
+    } else was = 0xFFFF;
+    int armed = mwuc || mwufc || (wuc && wuc != 0xFFFF) || (wufc && wufc != 0xFFFF);
+    if (!armed && (!wus || wus == 0xFFFF) && !mwus) return;
+    klog(KLOG_INFO, "i219: wake-up was %sarmed before this start (PHY wake-up %04x, WUC %04x WUFC %04x; MAC WUC %08x WUFC %08x WUS %08x); "
+         "what woke the computer: %s (PHY WUS %04x)", armed ? "" : "not ", was, wuc, wufc, mwuc, mwufc, mwus,
+         wus == 0xFFFF ? "not readable" : wus & WF_MAG ? "a magic packet" : wus & 4 ? "a frame to the card's address" :
+         wus & 8 ? "a group frame" : wus & 0x10 ? "a broadcast" : wus & 1 ? "a change of the link" : "not the card", wus);
 }

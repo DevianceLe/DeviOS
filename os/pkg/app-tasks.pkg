@@ -1,4 +1,4 @@
-# pkg/app-tasks.pkg -- a package of DeviOS (docs/packages.md): the Task Manager: what runs, how hard
+# pkg/app-tasks.pkg -- a package of DeviOS (docs/packages.md): the Task Manager (docs/task-manager.md): what runs, how hard
 # the computer works, what starts by itself and the services, and a way to end a program that hangs.
 name     = app-tasks
 kind     = app

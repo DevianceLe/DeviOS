@@ -1,5 +1,5 @@
 # pkg/pkg-login.pkg -- dv-login, the sign-in screen's painter and the Start menu's Lock, Sign out and Switch account
-# (build.dv's step `login` makes build/apps/dv-login).  The sign-in screen itself is
+# (build.dv's step `login` makes build/apps/dv-login; docs/accounts.md).  The sign-in screen itself is
 # dv-compositor's: without this package the desktop starts as before, and an account with a password is asked for it on
 # a plain field.
 name     = pkg-login

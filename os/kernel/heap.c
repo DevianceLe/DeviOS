@@ -134,12 +134,27 @@ static void runs_insert(uint64_t addr, uint32_t pages, int chunk)
 
 static int grow(uint64_t min_bytes)
 {
-    if (nchunks >= MAX_CHUNKS) return 0;
-    uint64_t bytes = CHUNK_BYTES;
-    if (min_bytes + PAGE > bytes) bytes = (min_bytes + PAGE + 0x1FFFFF) & ~0x1FFFFFull;
+    int c = -1, live = 0;
+    for (int i = 0; i < nchunks; i++)                     /* sweep3: a place that chunk_back emptied */
+        if (chunks[i].end) live++;
+        else if (c < 0) c = i;
+    if (c < 0 && nchunks >= MAX_CHUNKS) return 0;
+    uint64_t need = CHUNK_BYTES, bytes;
+    if (min_bytes + PAGE > need) need = (min_bytes + PAGE + 0x1FFFFF) & ~0x1FFFFFull;
+    /* sweep3: the 128 places for chunks were 4 GiB of heap in all, and tmpfs (/tmp) keeps its files in the heap (the test
+     * PC: 1.2 GB of it), so a big /tmp left the kernel without memory with gigabytes free.  Past 64 chunks a new one is
+     * 128 MiB, past 96 512 MiB (22 GiB in all); when the arenas cannot give that much, the size that is needed */
+    bytes = live >= 96 ? CHUNK_BYTES * 16 : live >= 64 ? CHUNK_BYTES * 4 : CHUNK_BYTES;
+    if (need > bytes) bytes = need;
     void *p = kalloc_big(bytes);
+    if (!p && vm_heap_room(bytes)) p = kalloc_big(bytes);  /* sweep3: the frame pool's free chunks come back for it */
+    if (!p && bytes > need) {
+        bytes = need;
+        p = kalloc_big(bytes);
+        if (!p && vm_heap_room(bytes)) p = kalloc_big(bytes);
+    }
     if (!p) return 0;
-    int c = nchunks++;
+    if (c < 0) c = nchunks++;
     chunks[c].base = (uint64_t)(uintptr_t)p;
     chunks[c].end = chunks[c].base + bytes;
     st.total_bytes += bytes;
@@ -148,6 +163,27 @@ static int grow(uint64_t min_bytes)
 }
 
 /* a run of n pages, or 0 */
+/* sweep3: a chunk that is free as a whole goes back to the arenas (mem_give_back), for the frame pool and the next
+ * kalloc_big, when the heap keeps 64 MiB free besides it.  tmpfs keeps /tmp's files in the heap, and the heap never gave
+ * anything back: after a big /tmp (a build) its peak stayed taken until the restart.  The run leaves the list before the
+ * memory is given (another CPU may take it at once); when mem's table is full, it goes back on the list */
+#define KEEP_FREE (64ull << 20)
+static void chunk_back(int c)
+{
+    if (c < 0 || c >= nchunks || !chunks[c].end) return;
+    uint64_t base = chunks[c].base, len = chunks[c].end - base;
+    if (st.total_bytes - st.used_bytes < len + KEEP_FREE) return;
+    struct run *prev = 0, *r = free_runs;
+    while (r && (uint64_t)(uintptr_t)r < base) { prev = r; r = r->next; }
+    if (!r || (uint64_t)(uintptr_t)r != base || (uint64_t)r->pages * PAGE != len) return;
+    if (prev) prev->next = r->next; else free_runs = r->next;
+    r->magic = 0;
+    if (mem_give_back(base, len)) { runs_insert(base, (uint32_t)(len / PAGE), c); return; }
+    chunks[c].base = chunks[c].end = 0;
+    st.total_bytes -= len;
+    while (nchunks && !chunks[nchunks - 1].end) nchunks--;
+}
+
 static void *pages_get(uint32_t n, int *chunk_out)
 {
     for (int attempt = 0; attempt < 2; attempt++) {
@@ -318,6 +354,7 @@ void kmfree(void *p)
 #endif
         if (ch >= 0) runs_insert((uint64_t)(uintptr_t)b, np, ch);
         st.used_bytes -= (uint64_t)np * PAGE;
+        if (ch >= 0) chunk_back(ch);                    /* sweep3 */
     }
     st.frees++;
     heap_lock_give();

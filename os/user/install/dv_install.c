@@ -386,7 +386,8 @@ struct copyst { int update; uint32_t files, skipped; uint64_t bytes; uint8_t *bu
 /* a file of this computer and of no release (its name, its keys, what was kept of the system before): an update takes away every file in the list that
  * the new release does not have, so these must not be in it.  An image for one computer names its own ones in the file below; of --also's folder
  * only the kernel's parts and the add-ons are DeviOS's */
-#define OWN_FILES "/usr/share/devios/installer/own-files"
+#define INSTALLER_PARTS "/usr/share/devios/installer"
+#define OWN_FILES INSTALLER_PARTS "/own-files"
 static int computers_own(const char *rel)
 {
     static char *own;
@@ -474,6 +475,11 @@ static int copy_fn(const char *rel, int isdir, uint64_t size, void *arg)
     size_t al = also ? strlen(also) : 0;
     if (al && from != also && !strncmp(rel, also, al) && (!rel[al] || rel[al] == '/')) { rc = 1; goto out; }     /* DIR lies on the medium itself: not as a folder */
     if (!isdir && from != also && has_also(rel)) goto out;
+    /* the start from memory's own parts (tools/mkramimg.sh INSTALLER=1: kernel, devios.efi, install.ko, own-files, keep.list): what
+     * this install needs of them it reads from there or from --also; on the drive they were files of no release (the first update
+     * took them away again).  Every other file of the medium is a package's or data/'s: an image carries a package whole or not at all */
+    if (from != also && !strncmp(rel, INSTALLER_PARTS, sizeof INSTALLER_PARTS - 1) &&
+        (!rel[sizeof INSTALLER_PARTS - 1] || rel[sizeof INSTALLER_PARTS - 1] == '/')) { rc = 1; goto out; }
     ksnprintf(s, VFS_PATH_MAX, "%s%s", from, rel);
     ksnprintf(d, VFS_PATH_MAX, DST "%s", rel);
     if (isdir) {

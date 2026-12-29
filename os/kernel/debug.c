@@ -72,11 +72,59 @@ static kspinlock log_lk = KSPINLOCK_INIT;
 static volatile int log_owner = -1;
 static volatile int log_panic;
 
-static void com1_putc(char c)
+static void com1_wait_putc(char c)
 {
     int t = 200000;
     while (!(inb(0x3FD) & 0x20) && --t) { }
     outb(0x3F8, (uint8_t)c);
+}
+
+/* sweep3: COM1 without the wait.  Each character went out at the UART's pace:  the test PC's log, 422,000 lines in 8.6
+ * hours (most of them the compositor's markers, a dozen lines for each new title of a window), cost it more than a tenth
+ * of a CPU that way, and a line took 11 ms from a program's write to /dev/kmsg.  Once the main loop runs, the characters
+ * wait in com1_q and go out as the UART takes them, after each line and at every pass of the main loop
+ * (klog_com1_drain), never waiting; what does not fit is left out and counted.  Before the main loop, in a panic, and on
+ * the character path (dbg_putc writes COM1 itself) it is the old way, everything out first. */
+#define COM1_Q 16384u
+static char com1_q[COM1_Q];
+static uint32_t com1_qh, com1_qt;       /* characters put in, sent: ever */
+static uint32_t com1_lost, com1_lost_said;
+static int com1_fifo;                   /* the UART's 16-byte FIFO: 0 not looked yet, 1 on, -1 none */
+uint32_t task_passes(void);             /* task.c */
+
+static void com1_flush(void)            /* log lock held: all of it, waiting */
+{
+    while (com1_qh != com1_qt) com1_wait_putc(com1_q[com1_qt++ % COM1_Q]);
+}
+
+static void com1_putc(char c)
+{
+    if (log_panic || !task_passes()) {
+        com1_flush();
+        com1_wait_putc(c);
+        return;
+    }
+    if (com1_qh - com1_qt >= COM1_Q) { com1_lost++; return; }
+    com1_q[com1_qh++ % COM1_Q] = c;
+}
+
+/* log lock held: what the UART takes now */
+static void com1_push(void)
+{
+    if (com1_qh == com1_qt) return;
+    if (!com1_fifo && (inb(0x3FD) & 0x20)) {            /* nothing waits in the UART: turn its FIFO on */
+        outb(0x3FA, 0x07);
+        com1_fifo = (inb(0x3FA) & 0xC0) == 0xC0 ? 1 : -1;
+    }
+    while (com1_qh != com1_qt && (inb(0x3FD) & 0x20))
+        for (int n = com1_fifo > 0 ? 16 : 1; n-- && com1_qh != com1_qt; )
+            outb(0x3F8, (uint8_t)com1_q[com1_qt++ % COM1_Q]);
+    if (com1_lost != com1_lost_said && COM1_Q - (com1_qh - com1_qt) >= 64) {
+        char b[64];
+        int n = ksnprintf(b, sizeof b, "\n[COM1: %u characters left out]\n", com1_lost - com1_lost_said);
+        com1_lost_said = com1_lost;
+        for (int i = 0; i < n; i++) com1_q[com1_qh++ % COM1_Q] = b[i];
+    }
 }
 
 /* returns 1 if the lock was taken (and must be given back) */
@@ -193,6 +241,7 @@ void klog_putc(char c)
         line_open(KLOG_INFO, smp_cpu_index(), 1);
         at_bol = 0;
     }
+    com1_flush();                           /* sweep3: dbg_putc writes c to COM1 itself, after this */
     ring_put(&c, 1);
     if (c == '\n') {
         line_close();
@@ -219,8 +268,18 @@ static void klog_line(int level, const char *s, uint32_t n)
         for (uint32_t i = 0; i < n; i++) com1_putc(s[i]);
         com1_putc('\n');
         con_lines++;
+        com1_push();                        /* sweep3 */
     }
     log_unlock(lk);
+}
+
+/* sweep3: the main loop's pass: COM1 takes what it can (no wait); nothing when another CPU is logging */
+void klog_com1_drain(void)
+{
+    if (com1_qh == com1_qt || log_owner == smp_cpu_index() || !kspin_trylock(&log_lk)) return;
+    log_owner = smp_cpu_index();
+    com1_push();
+    log_unlock(1);
 }
 
 void kvlog(int level, const char *fmt, __builtin_va_list ap)
@@ -1039,6 +1098,32 @@ static struct ptext_file ksyms_file = { .path = "/proc/ksyms", .text = ksyms_tex
 
 /* ============================================================ desktop up */
 void net_cmdline_reapply(void);                 /* nethook.c */
+/* security fix: module.unsigned=1 turns the modules' signatures off (module.c), and the file below is one that programs can
+ * write.  So only the boot's own command line may say it: the file's word is left out, the boot's (if it had one) stays.
+ * A copy of the file's text without it, the boot's added at the end; 0: no memory (then the file is not used at all). */
+static char *cmdline_boot_only(const char *s, size_t n, size_t *out)
+{
+    static const char key[] = "module.unsigned";
+    const size_t kl = sizeof key - 1;
+    const char *boot = kcmdline_get(key);                   /* before cmdline_set: it points into cmd_buf */
+    char *o = kmalloc(n + kl + 40);
+    size_t k = 0, i = 0;
+    if (!o) return 0;
+    while (i < n && s[i]) {
+        while (i < n && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) i++;
+        size_t j = i;
+        while (j < n && s[j] && s[j] != ' ' && s[j] != '\n' && s[j] != '\r' && s[j] != '\t') j++;
+        size_t w = j - i;
+        int drop = w >= kl && !memcmp(s + i, key, kl) && (w == kl || s[i + kl] == '=');
+        if (drop) klog(KLOG_WARN, "debug: %s in " NOW_ETC_DIR "/cmdline does not count: only the boot's command line may say it", key);
+        else if (w) { if (k) o[k++] = ' '; memcpy(o + k, s + i, w); k += w; }
+        i = j;
+    }
+    if (boot) k += (size_t)ksnprintf(o + k, kl + 40, "%s%s=%.20s", k ? " " : "", key, boot);
+    o[k] = 0;
+    *out = k;
+    return o;
+}
 /* what only a word on the command line asks for is an add-on: selftest_run.c, buildhook.c */
 static void addon_for(int wanted, const char *mod, const char *missing)
 {
@@ -1062,7 +1147,9 @@ void debug_desktop_up(void)
     if (rc == 0 && data) {
         rebuild = strstr((const char *)data, "selfbuild.rebuild=") != 0;
         if (!cmd_from_fwcfg) {
-            cmdline_set((const char *)data, len);
+            size_t fn = 0;
+            char *f = cmdline_boot_only((const char *)data, len, &fn);      /* security fix: not module.unsigned */
+            if (f) { cmdline_set(f, fn); kmfree(f); }
             cmdline_apply();
             klog(KLOG_INFO, "debug: cmdline \"%s\" (from %s)", cmd_line, from);
         }

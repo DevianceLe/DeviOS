@@ -220,6 +220,26 @@ void upd_leave(void);
 struct uctx *upd_ctx_new(int out);
 void upd_ctx_free(struct uctx *c);
 
+/* tree packages (lib/pkg/trees.c, in dv-software only; docs/packages.md "Tree packages"): a package whose one file is the
+ * list PKG_TREES<name>.tree of a folder below /opt, whose files the feed has by their SHA-256 but no release lists.  pkg.c
+ * hands trees.c every installed list after a run (weak: Recovery has no trees.c and leaves the folders as they are). */
+#define PKG_TREES "/usr/share/devios/trees/"
+struct pkg_tree {
+    char pkg[48];                 /* the package */
+    char list[160];               /* its list on the drive */
+    char sha[65];                 /* the list's SHA-256 in the installed manifest */
+    int check;                    /* `pkg install` named it: every file is read again (the repair) */
+};
+/* drop: the packages `pkg remove` was given, whose folders go; one that leaves with an update leaves its files */
+int  pkg_trees_sync(struct uctx *c, const struct pkg_tree *t, int n, char (*drop)[48], int ndrop) __attribute__((weak));
+/* efi-update (lib/pkg/efi.c, in dv-software only): the release's /boot/devios.efi onto the EFI partition this start came
+ * from, through nvme.ko (nvmeinfo efi install), when it is not the one last put there; after every run and when the daemon starts */
+void pkg_efi_after(void) __attribute__((weak));
+#ifdef UPD_RING3
+/* the feed's files/<sha> straight to dst (through part, checked: size and SHA-256); name says whose it is in messages */
+int  upd_fetch_to(struct uctx *c, const char *name, const char *sha, uint64_t size, const char *part, const char *dst);
+#endif
+
 /* pkg.c, for update.c */
 int  pkg_check(struct uctx *c);    /* after a package-mode latest.json: plan; 0 nothing to do, 1 an update, -errno */
 int  pkg_apply(struct uctx *c);    /* the plan: 0 or -errno */

@@ -336,12 +336,20 @@ static int call_ack(struct irq_src *s)
     return 0;
 }
 
+/* telefix: changes whenever a device interrupt came (module.c runs the add-ons' pollers at once then, not at the next tick) */
+static uint32_t irq_wakes;
+uint32_t irq_activity(void)
+{
+    return irq_wakes + (pend && __atomic_load_n(pend, __ATOMIC_RELAXED) ? 1 : 0);
+}
+
 /* the main loop's half: acks, 8259 lines unmasked again */
 static int irq_poll(void *arg)
 {
     (void)arg;
     uint32_t p = __atomic_exchange_n(pend, 0, __ATOMIC_SEQ_CST);
     if (!p) return 0;
+    irq_wakes++;
     for (int i = 0; i < IRQ_NSRC; i++) {
         struct irq_src *s = &src[i];
         if (s->used && (s->kind == IRQ_KIND_MSI || s->kind == IRQ_KIND_MSIX) && (p & (1u << s->n)))

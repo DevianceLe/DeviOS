@@ -709,9 +709,16 @@ void blk_init(void)
     klog(KLOG_INFO, "blk: %d devices%s", ndev, boot_from_disk ? " (booted from disk)" : "");
 }
 
+/* sweep3: whole sectors for a place that is not on 4 bytes go through a buffer of ours.  After a first piece of an odd
+ * length (a read from an odd place in a file: ntfs reads its runs straight into the caller's buffer) the rest went to an
+ * odd address, which the AHCI driver can only serve through its bounce buffer, and that path never sleeps: the reading
+ * task spun on CPU 0 with the kernel's lock for every 64 KiB.  the test PC, Jellyfin on the NTFS drives for 1.4 hours:
+ * "the main loop waited 70 ms for a disk read in ... ntfs:n_read" every few seconds and "jellyfin ran 1438 ms without
+ * yielding".  NVMe wants 4 bytes too. */
+#define BP_COPY (128u << 10)
 int blk_pread(blk_dev *d, uint64_t off, void *buf, size_t n)
 {
-    uint8_t *b = buf, *bb = 0;
+    uint8_t *b = buf, *bb = 0, *ab = 0;
     int rc = 0;
     while (n && !rc) {
         uint64_t lba = off / 512;
@@ -719,7 +726,12 @@ int blk_pread(blk_dev *d, uint64_t off, void *buf, size_t n)
         if (!skip && n >= 512) {
             size_t whole_ = n / 512;
             if (whole_ > 4096) whole_ = 4096;
-            rc = blk_read(d, lba, (uint32_t)whole_, b);
+            if (((uintptr_t)b & 3) && (ab || (ab = kmalloc(BP_COPY)))) {
+                if (whole_ > BP_COPY / 512) whole_ = BP_COPY / 512;
+                rc = blk_read(d, lba, (uint32_t)whole_, ab);
+                if (!rc) memcpy(b, ab, whole_ * 512);
+            } else
+                rc = blk_read(d, lba, (uint32_t)whole_, b);
             b += whole_ * 512; off += whole_ * 512; n -= whole_ * 512;
             continue;
         }
@@ -730,5 +742,6 @@ int blk_pread(blk_dev *d, uint64_t off, void *buf, size_t n)
         b += k; off += k; n -= k;
     }
     kmfree(bb);
+    kmfree(ab);
     return rc;
 }

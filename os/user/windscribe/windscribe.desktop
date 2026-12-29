@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Windscribe (config files)
+Comment=VPN with the WireGuard or OpenVPN files of a Windscribe account
+Exec=/usr/bin/dv-windscribe
+Icon=windscribe
+Categories=Network;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

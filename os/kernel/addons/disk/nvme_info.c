@@ -4,7 +4,9 @@
  *   nvmeinfo test [DISK] [SECS]  the reading test: for the first try on a real drive.  IT WRITES NOTHING, and shows it
  *                                with the drive's own count of write commands, before and after.
  *   nvmeinfo fault main|maindead|mainfull|mainstuck|mainbeats  the main loop itself reads: the answer is lost, all are, all are and the queue is full, a wait without an end, one that beats for ever
- *   nvmeinfo fault lose|dead|gone    QEMU's drive only, with blk.faults=1 on the fw_cfg command line */
+ *   nvmeinfo fault lose|dead|gone    QEMU's drive only, with blk.faults=1 on the fw_cfg command line
+ *   nvmeinfo efi [install | back]    devios.efi on the EFI partition this start came from (nvme_esp.c): what is there; the release's
+ *                                    /boot/devios.efi onto it (the one before stays as devios.efi.old); the one before back */
 
 static uint64_t t_seed = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void)
@@ -276,7 +278,17 @@ static int nvmeinfo_main(int argc, char **argv)
         ctrl[0]->fault = f;
         return 0;
     }
-    if (argc != 1) { p_printf("usage: nvmeinfo [test [DISK] [SECONDS]]\n"); return 2; }
+    if (argc >= 2 && !strcmp(argv[1], "imglog")) {            /* image-root: the log into DeviOS's image file */
+        char note[96] = "";
+        int net = argc >= 3 && !strcmp(argv[2], "-n"), i0 = 2 + net;                       /* -n: /proc/netwhy into the log too */
+        for (int i = i0, k = 0; i < argc && k < (int)sizeof note - 2; i++) k += ksnprintf(note + k, sizeof note - (size_t)k, "%s%s", k ? " " : "", argv[i]);
+        const char *w = img_log(note, net);
+        if (w) { p_printf("nvmeinfo: no log written: %s\n", w); return 1; }
+        p_printf("the kernel's log is in the image file (sector %u on), %u written in this start\n", IMGLOG_LBA, img_log_seq);
+        return 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "efi")) return nvmeinfo_efi(argc, argv);
+    if (argc != 1) { p_printf("usage: nvmeinfo [test [DISK] [SECONDS]] | imglog [-n] [NOTE] | efi [install | back]\n"); return 2; }
     for (int i = 0; i < MAXC; i++) if (ctrl[i]) { show(ctrl[i]); n++; }
     if (!n) p_printf("no NVMe drive\n");
     return n ? 0 : 1;

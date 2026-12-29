@@ -139,6 +139,20 @@
 #define IG_POOL_MAX      0x1800000u    /* 24 MiB */
 #define IG_WC_SPAN       0x1000000u    /* the core maps 16 MiB from the framebuffer's 2 MiB page write-combining */
 #define CUR_SZ           64
+/* no pipe lit (no monitor), the core's screen is devios.efi's stand-in (16 MiB of RAM, kernel/fbinfo.h) */
+#define IG_HL_SCREEN_GTT 0x0u          /* the stand-in's pages, from its start */
+#define IG_HL_MISC_GTT   0x00FF0000u   /* ring, status page, test page (the test PC's misc place) */
+#define IG_HL_MISC_AT    0x00F00000u   /* their memory: 15 MiB into the stand-in, inside the core's write-combined 16 MiB */
+#define IG_HL_SPAN       0x1000000u    /* the stand-in devios.efi sets aside (FB_STANDIN) */
+
+/* ---- the PCH's hotplug lines (read only): SPT/CNP */
+#define SDEISR           0xC4000u
+#define   SDE_HPD_B         (1u << 21)
+#define   SDE_HPD_C         (1u << 22)
+#define   SDE_HPD_D         (1u << 23)
+#define   SDE_HPD_E         (1u << 25)
+#define PCH_PORT_HOTPLUG 0xC4030u      /* detection enables: B bit 4, C bit 12, D bit 20 */
+#define PCH_PORT_HOTPLUG2 0xC403Cu     /* E bit 4 */
 
 struct igfx {
     const struct pci_dev *pd;
@@ -173,6 +187,7 @@ struct igfx {
     uint32_t flips, land_line[8], land_n;
     uint32_t misc_gtt;
     uint64_t misc_phys;
+    uint8_t *misc_cpu;                 /* the CPU's pointer to the misc pages (the aperture, or the stand-in when headless) */
     void *misc_ram, *buf1_ram;         /* RAM backing when stolen memory has no room */
     uint64_t *saved_pte;               /* the PTEs the second buffer and the misc pages replaced */
     uint32_t saved_first, saved_n;
@@ -191,6 +206,11 @@ struct igfx {
     uint64_t blt_us;
     void *test_ram;
     uint32_t pat_lo, pat_set;
+    /* headless (igfx_head.c): no monitor, the screen is devios.efi's stand-in in RAM, the blitter copies into it */
+    int headless, hl_on, hl_sync, hl_cursor, blt_pending, blt_wcoh, blt_llc;   /* blt_llc: PPAT entry 0 write-back in the LLC */
+    uint32_t hl_frames, hl_waits;
+    uint64_t hl_queue_us, hl_wait_us, hl_t0;
+    uint32_t hpd_isr, hpd_ctl, hpd_ctl2;
     /* the start's guard */
     uint64_t start_ms;
     int try_cleared, stages_done;

@@ -17,6 +17,11 @@
  * rescue screen (under the installer's status screen) until install_go_live.
  * (the kernel has no window toolkit and no kernel windows.)
  *
+ * bootsettle: at a start the desktop waits until the boot has settled: dv-session (user/session/settle.h) waits for
+ * usbcore's first pass and the card's boot job (the monitors' heads) and then writes BS_DESKTOP (kernel/bootsettle.h);
+ * the intro plays on meanwhile (BS_KDISP_CAP_MS at most).  A dv-session that does not settle says hello without
+ * BS_SETTLING: the desktop starts then.  A live update of this module (started is 1) never waits.
+ *
  * Markers: "wm: desktop up WxH (dv-compositor pid N)", "kdisp: starting
  * dv-compositor", "kdisp: dv-compositor gone (why)", "rescue: shown (why)". */
 #include "ui_priv.h"          /* ui_notify, ui_app_launch, ui_theme_init (the registry, ui_app.c) */
@@ -40,6 +45,7 @@
 #include "trywd.h"
 #include "handover.h"      /* coreswap_desktop_up */
 #include "deskmod.h"       /* desk_live, desk_gate */
+#include "bootsettle.h"     /* bootsettle: BS_SETTLING, BS_DESKTOP */
 
 #define COMP_ID     "dvcomp"
 #define UP_WAIT_MS  20000
@@ -172,12 +178,16 @@ void kdisp_fb_owner(int pid)
         return;
     }
     if (!comp_pid) return;
-    klog(KLOG_WARN, "kdisp: dv-compositor pid %d gave the screen back", comp_pid);
+    int planned = desk_swap_now() && !rec;
+    if (planned) {                                      /* an update's new version takes over (sessrelay.c): no rescue screen, no warning */
+        desk_swap_until = 0;                            /* this end only */
+        klog(KLOG_INFO, "kdisp: dv-compositor pid %d gave the screen back for the planned swap; the new version takes over", comp_pid);
+    } else klog(KLOG_WARN, "kdisp: dv-compositor pid %d gave the screen back", comp_pid);
     comp_pid = 0;
     comp_up = 0;
     comp_gone_t = clock_ms();
     if (rec) rescue_redraw();
-    if (started && !power_stopping()) rescue_on("The desktop (dv-compositor) stopped; it is being started again.");
+    if (started && !power_stopping() && !planned) rescue_on("The desktop (dv-compositor) stopped; it is being started again.");
 }
 
 /* devshell.c: dv-shell is missing (1) or back (0); the screen goes back only
@@ -257,9 +267,42 @@ static int own_first(void)
     return w && w();
 }
 
+/* bootsettle: 1 while the desktop waits for the boot to settle (kdisp_pass asks again; the comment at the top) */
+static uint64_t settle_t0, settle_look_t, settle_end_t;
+static int settle_waiting;
+static int settle_waits(void)
+{
+    struct vfs_stat st;
+    uint64_t now = clock_ms();
+    if (!settle_t0) settle_t0 = now;
+    if (settle_waiting && now - settle_look_t < 20) return 1;      /* the main loop runs often: a look every 20 ms */
+    settle_look_t = now;
+    unsigned el = (unsigned)(now - settle_t0);
+    int go = 0;
+    if (!vfs_stat(BS_DESKTOP, &st) || !vfs_stat(BS_SETTLED, &st)) {
+        if (settle_waiting) klog(KLOG_INFO, "kdisp: the boot has settled: the desktop starts after %u ms", el);
+        go = 1;
+    } else if (!vfs_stat(BS_SETTLING, &st)) {
+        if (settle_waiting != 2) klog(KLOG_INFO, "kdisp: dv-session settles the boot first (USB, the card): the desktop waits, the intro plays on");
+        settle_waiting = 2;
+        if (el >= BS_KDISP_CAP_MS) {
+            klog(KLOG_WARN, "kdisp: the boot has not settled in %u s: the desktop starts all the same", BS_KDISP_CAP_MS / 1000);
+            go = 1;
+        }
+    } else if (sr_daemon_state() != 1 || el >= BS_KDISP_HELLO_MS) {
+        go = 1;                                 /* dv-session said hello (and settles nothing), is not there, or is slow */
+        if (el >= BS_KDISP_HELLO_MS) klog(KLOG_WARN, "kdisp: no hello from dv-session in %u ms: the desktop starts", el);
+    } else settle_waiting = settle_waiting ? settle_waiting : 1;
+    if (!go) return 1;
+    if (settle_waiting) settle_end_t = now;
+    settle_waiting = 0;
+    return 0;
+}
+
 static void desktop_start(void)
 {
     if (own_first()) return;                   /* kdisp_pass asks again */
+    if (settle_waits()) return;                /* bootsettle: so does this */
     started = 1;
     retries_t0 = (int)(clock_ms() / 1000);
     comp_start();
@@ -436,8 +479,13 @@ static void begin(void)
 /* the intro plays on until the compositor's first frame (comp_watch goes live), 20 s at most */
 static void first_wait(uint64_t now)
 {
-    if (now - first_t0 < UP_WAIT_MS && !(rescue_shown() && !comp_pid)) {     /* it would not start: no wait */
-        intro_progress(950 + (int)((now - first_t0) * 49 / UP_WAIT_MS), "desktop");      /* every round: with one CPU it draws the intro */
+    if (settle_waiting && !started && !rec) {   /* bootsettle: the boot settles first; one step (one log line), drawn every round */
+        intro_progress(950, "desktop");
+        return;
+    }
+    uint64_t t0 = settle_end_t > first_t0 ? settle_end_t : first_t0;     /* bootsettle: its 20 s from the compositor's start */
+    if (now - t0 < UP_WAIT_MS && !(rescue_shown() && !comp_pid)) {     /* it would not start: no wait */
+        intro_progress(950 + (int)((now - t0) * 49 / UP_WAIT_MS), "desktop");      /* every round: with one CPU it draws the intro */
         return;
     }
     rescue_on(rescue_shown() ? 0 : "The desktop (dv-compositor) did not come up in 20 seconds.");

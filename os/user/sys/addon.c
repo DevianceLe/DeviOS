@@ -31,7 +31,7 @@ static int addon(int argc, char **argv, const char *pkg)
 }
 int gpuinfo_main(int argc, char **argv) { return addon(argc, argv, "mod-amdgpu"); }
 int intelinfo_main(int argc, char **argv) { return addon(argc, argv, "mod-intelgfx"); }
-int gfxaccel_main(int argc, char **argv) { return addon(argc, argv, "mod-amdgpu or mod-intelgfx"); }
+int gfxaccel_main(int argc, char **argv) { return addon(argc, argv, "mod-amdgpu, mod-intelgfx or mod-radeonhd"); }
 int sensors_main(int argc, char **argv) { return addon(argc, argv, "mod-sensors"); }
 int lights_main(int argc, char **argv) { return addon(argc, argv, "mod-sensors"); }
 int wifi_main(int argc, char **argv) { return addon(argc, argv, "mod-ath10k"); }

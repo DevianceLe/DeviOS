@@ -3,7 +3,8 @@
  * On a BIOS computer stage 1 (boot.asm) and stage 2 (anim.asm -DDISKBOOT) of DeviOS's drive do this.  UEFI firmware
  * runs neither, so this program, started from a boot menu (systemd-boot), does stage 2's work and leaves the kernel
  * what stage 2 leaves it.  Nothing of the kernel knows the difference.  In order:
- *   1. the screen: 1920x1080 with 32 bits through GOP (else the biggest mode below), told as BI_VBE;
+ *   1. the screen: 1920x1080 with 32 bits through GOP (else the biggest mode below), told as BI_VBE; with no picture at all (no
+ *      monitor, no GOP) a stand-in in memory, 1920x1080 unless the menu entry's options say "headless=WxH";
  *   2. what must hold before anything is written: a drive of DeviOS's, free memory where the kernel goes, the ACPI
  *      tables, the local APIC in the mode the kernel drives, the 8254 timer (Intel's 300 series leaves it without a
  *      clock: efi_go switches that on);
@@ -208,13 +209,18 @@ static uint8_t *pages_low(uint64_t bytes)       /* between 256 MiB and 4 GiB, ze
  * anything fail after that, stop() puts the firmware's mode back before it says why. */
 static struct efi_gop *gop;
 static uint32_t gop_best = 0xFFFFFFFFu, gop_was, gop_set;
-/* no picture to be had (no GOP: the test PC through systemd-boot; no mode the kernel can draw on): the kernel gets the stand-in
- * and runs without one, as with a picture above 4 GB */
+/* no picture to be had (no GOP: the test PC and the test PC through systemd-boot, without a monitor; no mode the kernel can draw
+ * on): the kernel gets the stand-in and runs without one, as with a picture above 4 GB. Intelgfx's headless mode copies the frames
+ * into it with the blitter. "headless=WxH" in the menu entry's options picks another size (640x480 up to 1920x1080, the kernel's
+ * limit) */
+static void headless_size(uint32_t *w, uint32_t *h);
 static const char *screen_none(const char *why)
 {
-    say("%s: DeviOS starts without a picture (its network and the installer work)\n", why);
-    b->bi.width = 1024;
-    b->bi.height = 768;
+    uint32_t w = 1920, h = 1080;
+    headless_size(&w, &h);
+    say("%s: DeviOS starts without a picture, on a %ux%u stand-in in memory (its network and the installer work)\n", why, w, h);
+    b->bi.width = (uint16_t)w;
+    b->bi.height = (uint16_t)h;
     return 0;
 }
 static const char *screen_pick(void)
@@ -446,6 +452,26 @@ static uint32_t wanted_disk(void)
         return v;
     }
     return 0;
+}
+/* "headless=1280x720" in the menu entry's options: the stand-in's size when there is no picture (kept as it is when the words
+ * do not make a size between 640x480 and 1920x1080; the width down to a multiple of 16) */
+static void headless_size(uint32_t *w, uint32_t *h)
+{
+    static const char key[] = "headless=";
+    const char16 *o = opts;
+    for (uint32_t i = 0; i + 9 < opts_n; i++) {
+        uint32_t k = 0, v[2] = { 0, 0 }, part = 0;
+        while (k < 9 && o[i + k] == (char16)key[k]) k++;
+        if (k < 9 || (i && o[i - 1] > ' ')) continue;
+        for (i += 9; i < opts_n && part < 2; i++) {
+            uint32_t c = o[i];
+            if (c >= '0' && c <= '9' && v[part] < 100000) v[part] = v[part] * 10 + (c - '0');
+            else if ((c == 'x' || c == 'X') && part == 0) part = 1;
+            else break;
+        }
+        if (v[0] >= 640 && v[0] <= 1920 && v[1] >= 480 && v[1] <= 1080) { *w = v[0] & ~15u; *h = v[1]; }   /* rows of 64-byte units */
+        return;
+    }
 }
 /* a firmware that starts quickly brings up only the drive it starts from: the other SATA controllers now, too */
 static void wake_drives(void)

@@ -27,7 +27,12 @@
  *   mov to and from %cs %ds %es %fs %gs %ss
  *   xchg   cmpxchg / xadd (reg, r/m)   bswap r32/r64
  *   bsf bsr popcnt lzcnt tzcnt (r/m, reg)   bt bts btr btc (reg or $imm8, r/m)
- *   movzbw/l/q movzwl/q movsbw/l/q movswl/q movslq movzx movsx   cmovCC; asm_enc.sh checks each
+ *   movzbw/l/q movzwl/q movsbw/l/q movswl/q movslq movzx movsx   cmovCC
+ * For the kvm add-on: sgdt sidt m   sldt str lldt verr verw smsw lmsw r/m16
+ *   mov to and from %db0..%db15   xgetbv xsetbv   xsave xrstor xsaveopt xsavec xsaves
+ *   xrstors (and their 64 forms, fxsave64 fxrstor64)   vmxon vmptrld vmclear vmptrst m
+ *   vmread vmwrite   vmlaunch vmresume vmxoff vmcall vmfunc   invept invvpid invpcid
+ *   vmrun vmload vmsave vmmcall clgi stgi skinit invlpga   .byte in an asm statement; asm_enc.sh checks each
  * against GNU as, byte for byte. */
 #include "cc64.h"
 
@@ -93,10 +98,10 @@ int cc_asm_clobber_reg(const char *nm)
     return h ? r - 4 : r;
 }
 
-enum { AK_NONE = 0, AK_REG, AK_IMM, AK_MEM, AK_CREG, AK_SREG, AK_XMM };
+enum { AK_NONE = 0, AK_REG, AK_IMM, AK_MEM, AK_CREG, AK_SREG, AK_XMM, AK_DREG };
 typedef struct {
     int kind;
-    int reg, size, high8, rex8;           /* AK_REG / AK_CREG / AK_XMM */
+    int reg, size, high8, rex8;           /* AK_REG / AK_CREG / AK_XMM / AK_DREG */
     long long imm;                        /* AK_IMM */
     int base, index, scale;               /* AK_MEM: -1 = absent */
     long long disp;
@@ -167,6 +172,16 @@ static int asm_parse_reg(const char *s, uint32_t n, uint32_t *ip, AOp *o)
         long long v = 0;
         if (asm_parse_int(s, i, &k, &v) && k == i && v >= 0 && v <= 15) {
             o->kind = AK_CREG; o->reg = (int)v; o->size = 8;
+            *ip = i;
+            return 1;
+        }
+    }
+    if (l >= 3 && s[st] == 'd' && (s[st+1] == 'b' || s[st+1] == 'r')) {
+        /* debug registers %db0..%db15 (also spelled %dr0..) */
+        uint32_t k = st + 2;
+        long long v = 0;
+        if (asm_isdig(s[k]) && (l == 3 || s[k] != '0') && asm_parse_int(s, i, &k, &v) && k == i && v <= 15) {
+            o->kind = AK_DREG; o->reg = (int)v; o->size = 8;
             *ip = i;
             return 1;
         }
@@ -292,7 +307,9 @@ static void ae32(AE *e, uint32_t v) { ae(e, (int)(v & 0xFF)); ae(e, (int)((v >> 
 
 
 /* opcode(s) + ModRM for reg field `regf` and r/m operand `rm` (register or
- * memory), with the operand-size prefix and REX the operands need.  w = REX.W. */
+ * memory), with the operand-size prefix and REX the operands need.  w = REX.W.
+ * pfx66: 1 = the 66 prefix; a byte above 1 (66, F2, F3) is a mandatory prefix,
+ * placed where GNU as puts it: after a segment override and 67, before REX. */
 static int ae_rm(AE *e, int mode64, int w, int pfx66, const uint8_t *opc, int nopc,
                  int regf, int regf_rex8, AOp *rm)
 {
@@ -310,7 +327,7 @@ static int ae_rm(AE *e, int mode64, int w, int pfx66, const uint8_t *opc, int no
         if (mode64 && rm->base >= 0 && rm->size == 4) ae(e, 0x67);   /* 32-bit address */
     }
     if (!mode64 && (rex || force)) return 0;
-    if (pfx66) ae(e, 0x66);
+    if (pfx66) ae(e, pfx66 == 1 ? 0x66 : pfx66);
     if (rex || force) ae(e, 0x40 | rex);
     for (int i = 0; i < nopc; i++) ae(e, opc[i]);
     int rf = regf & 7;
@@ -515,7 +532,32 @@ static int asm_insn(const char *s, uint32_t n, int mode64, AE *e, const char *fi
         {"cbtw",{0x66,0x98},2}, {"cbw",{0x66,0x98},2}, {"cwtd",{0x66,0x99},2}, {"cwd",{0x66,0x99},2},
         {"fnclex",{0xDB,0xE2},2}, {"fclex",{0x9B,0xDB,0xE2},3}, {"fninit",{0xDB,0xE3},2},
         {"finit",{0x9B,0xDB,0xE3},3}, {"fwait",{0x9B},1}, {"wait",{0x9B},1}, {"emms",{0x0F,0x77},2},
+        /* the extended control register; Intel VT-x; AMD-V (the kvm add-on) */
+        {"xgetbv",{0x0F,0x01,0xD0},3}, {"xsetbv",{0x0F,0x01,0xD1},3},
+        {"vmcall",{0x0F,0x01,0xC1},3}, {"vmlaunch",{0x0F,0x01,0xC2},3}, {"vmresume",{0x0F,0x01,0xC3},3},
+        {"vmxoff",{0x0F,0x01,0xC4},3}, {"vmfunc",{0x0F,0x01,0xD4},3},
+        {"vmmcall",{0x0F,0x01,0xD9},3}, {"stgi",{0x0F,0x01,0xDC},3}, {"clgi",{0x0F,0x01,0xDD},3},
     };
+    /* AMD-V with the accumulator as an implicit operand that may be written out:
+     * vmrun / vmload / vmsave [%rax], skinit [%eax], invlpga [%rax, %ecx]
+     * (a 32-bit address in long mode takes the 67 prefix) */
+    {
+        static const struct { const char *m; uint8_t b; int k; } svm[] = {
+            {"vmrun",0xD8,0}, {"vmload",0xDA,0}, {"vmsave",0xDB,0}, {"skinit",0xDE,1}, {"invlpga",0xDF,2} };
+        for (uint32_t k = 0; k < sizeof(svm) / sizeof(svm[0]); k++) {
+            if (!sl_eq(mn, ml, svm[k].m)) continue;
+            int a32 = 0;
+            if (nop) {
+                if (nop != (svm[k].k == 2 ? 2 : 1) || op[0].kind != AK_REG || op[0].reg != 0) goto bad_ops;
+                if (svm[k].k == 1) { if (op[0].size != 4) goto bad_ops; }
+                else if (op[0].size != (mode64 ? 8 : 4)) { if (!mode64 || op[0].size != 4) goto bad_ops; a32 = 1; }
+                if (svm[k].k == 2 && (op[1].kind != AK_REG || op[1].reg != 1 || op[1].size != 4)) goto bad_ops;
+            }
+            if (a32) ae(e, 0x67);
+            ae(e, 0x0F); ae(e, 0x01); ae(e, svm[k].b);
+            return e->n - start;
+        }
+    }
     /* pushf / popf: 64-bit forms in long mode, 32-bit ones on i386 */
     if (sl_eq(mn, ml, "pushf") || sl_eq(mn, ml, "popf") || sl_eq(mn, ml, mode64 ? "pushfq" : "pushfl") ||
         sl_eq(mn, ml, mode64 ? "popfq" : "popfl")) {
@@ -611,11 +653,13 @@ static int asm_insn(const char *s, uint32_t n, int mode64, AE *e, const char *fi
         return e->n - start;
     }
 
-    /* lidt / lgdt / invlpg m, ltr r/m16 */
+    /* lidt / lgdt / sidt / sgdt / invlpg m, ltr r/m16 */
     {
         int digit = -1, two = 1;
         if (sl_eq(mn, ml, "lidt") || (mode64 && sl_eq(mn, ml, "lidtq")) || (!mode64 && sl_eq(mn, ml, "lidtl"))) digit = 3;
         else if (sl_eq(mn, ml, "lgdt") || (mode64 && sl_eq(mn, ml, "lgdtq")) || (!mode64 && sl_eq(mn, ml, "lgdtl"))) digit = 2;
+        else if (sl_eq(mn, ml, "sidt") || (mode64 && sl_eq(mn, ml, "sidtq")) || (!mode64 && sl_eq(mn, ml, "sidtl"))) digit = 1;
+        else if (sl_eq(mn, ml, "sgdt") || (mode64 && sl_eq(mn, ml, "sgdtq")) || (!mode64 && sl_eq(mn, ml, "sgdtl"))) digit = 0;
         else if (sl_eq(mn, ml, "invlpg")) digit = 7;
         else if (sl_eq(mn, ml, "ltr") || sl_eq(mn, ml, "ltrw")) { digit = 3; two = 0; }
         if (digit >= 0) {
@@ -627,6 +671,81 @@ static int asm_insn(const char *s, uint32_t n, int mode64, AE *e, const char *fi
             AOp rm = op[0];
             if (rm.kind == AK_REG) rm.rex8 = 0;
             if (!ae_rm(e, mode64, 0, 0, opc, 2, digit, 0, &rm)) goto bad_ops;
+            return e->n - start;
+        }
+    }
+    /* selectors and the machine status word, r/m16: 0F 00 /0 sldt, /1 str, /2 lldt, /4 verr,
+     * /5 verw; 0F 01 /4 smsw, /6 lmsw.  A register may be wider (not for lmsw); a suffix
+     * gives its size (w for memory).  The stores write a 16-bit register with 66 and a
+     * 64-bit one with REX.W only for smsw, as GNU as encodes them. */
+    {
+        static const struct { const char *m; uint8_t o1, dig, st; } sel[] = {
+            {"sldt",0x00,0,1}, {"str",0x00,1,1}, {"lldt",0x00,2,0}, {"verr",0x00,4,0}, {"verw",0x00,5,0},
+            {"smsw",0x01,4,2}, {"lmsw",0x01,6,0} };
+        int sfx;
+        for (uint32_t k = 0; k < sizeof(sel) / sizeof(sel[0]); k++) {
+            if (!asm_mn_sfx(mn, ml, sel[k].m, &sfx)) continue;
+            if (nop != 1) goto bad_ops;
+            AOp *o = &op[0];
+            if (o->kind == AK_MEM) { if (sfx && sfx != 2) goto bad_ops; }
+            else if (o->kind != AK_REG || o->size < 2 || (sfx && sfx != o->size) ||
+                     (o->size == 8 && !mode64) || (sel[k].dig == 6 && o->size != 2)) goto bad_ops;
+            int st = o->kind == AK_REG ? sel[k].st : 0;
+            uint8_t opc[2];
+            opc[0] = 0x0F; opc[1] = sel[k].o1;
+            if (!ae_rm(e, mode64, st == 2 && o->size == 8, st && o->size == 2, opc, 2, sel[k].dig, 0, o)) goto bad_ops;
+            return e->n - start;
+        }
+    }
+    /* Intel VT-x: vmxon (F3) / vmptrld / vmclear (66) / vmptrst m64: 0F C7 /6 /6 /6 /7 */
+    {
+        static const struct { const char *m; uint8_t pfx, dig; } vmm[] = {
+            {"vmxon",0xF3,6}, {"vmptrld",0,6}, {"vmclear",0x66,6}, {"vmptrst",0,7} };
+        for (uint32_t k = 0; k < sizeof(vmm) / sizeof(vmm[0]); k++) {
+            if (!sl_eq(mn, ml, vmm[k].m)) continue;
+            if (nop != 1 || op[0].kind != AK_MEM) goto bad_ops;
+            uint8_t opc[2];
+            opc[0] = 0x0F; opc[1] = 0xC7;
+            if (!ae_rm(e, mode64, 0, vmm[k].pfx, opc, 2, vmm[k].dig, 0, &op[0])) goto bad_ops;
+            return e->n - start;
+        }
+    }
+    /* vmread %field, r/m (0F 78 /r) and vmwrite r/m, %field (0F 79 /r): the long mode's
+     * 64-bit operands with no REX.W, 32-bit ones on i386; a q / l suffix may say so */
+    {
+        int sfx, rd = asm_mn_sfx(mn, ml, "vmread", &sfx);
+        if (rd || asm_mn_sfx(mn, ml, "vmwrite", &sfx)) {
+            int want = mode64 ? 8 : 4;
+            AOp *f = rd ? &op[0] : &op[1], *rm = rd ? &op[1] : &op[0];
+            if (nop != 2 || (sfx && sfx != want) || f->kind != AK_REG || f->size != want ||
+                (rm->kind != AK_MEM && (rm->kind != AK_REG || rm->size != want))) goto bad_ops;
+            uint8_t opc[2];
+            opc[0] = 0x0F; opc[1] = rd ? 0x78 : 0x79;
+            if (!ae_rm(e, mode64, 0, 0, opc, 2, f->reg, 0, rm)) goto bad_ops;
+            return e->n - start;
+        }
+    }
+    /* invept / invvpid / invpcid m128, %reg: 66 0F 38 80 / 81 / 82 /r */
+    if (sl_eq(mn, ml, "invept") || sl_eq(mn, ml, "invvpid") || sl_eq(mn, ml, "invpcid")) {
+        if (nop != 2 || op[0].kind != AK_MEM || op[1].kind != AK_REG || op[1].size != (mode64 ? 8 : 4)) goto bad_ops;
+        uint8_t opc[3];
+        opc[0] = 0x0F; opc[1] = 0x38; opc[2] = mn[3] == 'e' ? 0x80 : mn[3] == 'v' ? 0x81 : 0x82;
+        if (!ae_rm(e, mode64, 0, 0x66, opc, 3, op[1].reg, 0, &op[0])) goto bad_ops;
+        return e->n - start;
+    }
+    /* the processor state, m: xsave / xrstor / xsaveopt 0F AE /4 /5 /6, xsavec / xsaves /
+     * xrstors 0F C7 /4 /5 /3; with a 64 ending (and fxsave64 / fxrstor64) REX.W, long mode only */
+    {
+        static const struct { const char *m; uint8_t o1, dig; } xs[] = {
+            {"xsave",0xAE,4}, {"xrstor",0xAE,5}, {"xsaveopt",0xAE,6}, {"xsavec",0xC7,4},
+            {"xsaves",0xC7,5}, {"xrstors",0xC7,3}, {"fxsave",0xAE,0}, {"fxrstor",0xAE,1} };
+        int w = ml > 2 && mn[ml - 2] == '6' && mn[ml - 1] == '4';
+        for (uint32_t k = 0; k < sizeof(xs) / sizeof(xs[0]); k++) {
+            if (!sl_eq(mn, w ? ml - 2 : ml, xs[k].m)) continue;
+            if (nop != 1 || op[0].kind != AK_MEM || (w && !mode64)) goto bad_ops;
+            uint8_t opc[2];
+            opc[0] = 0x0F; opc[1] = xs[k].o1;
+            if (!ae_rm(e, mode64, w, 0, opc, 2, xs[k].dig, 0, &op[0])) goto bad_ops;
             return e->n - start;
         }
     }
@@ -944,6 +1063,17 @@ static int asm_insn(const char *s, uint32_t n, int mode64, AE *e, const char *fi
             if (!ae_rm(e, mode64, 0, 0, opc, 2, cr->reg, 0, &rm)) goto bad_ops;
             return e->n - start;
         }
+        if (src->kind == AK_DREG || dst->kind == AK_DREG) {
+            /* mov %dbN, %reg (0F 21 /r) / mov %reg, %dbN (0F 23 /r) */
+            AOp *dr = (src->kind == AK_DREG) ? src : dst;
+            AOp *g = (src->kind == AK_DREG) ? dst : src;
+            int want = mode64 ? 8 : 4;
+            if (g->kind != AK_REG || g->size != want || (sfx && sfx != want)) goto bad_ops;
+            uint8_t opc[2];
+            opc[0] = 0x0F; opc[1] = (src->kind == AK_DREG) ? 0x21 : 0x23;
+            if (!ae_rm(e, mode64, 0, 0, opc, 2, dr->reg, 0, g)) goto bad_ops;
+            return e->n - start;
+        }
         if (src->kind == AK_SREG || dst->kind == AK_SREG) {
             /* mov %sreg, r/m (8C /r) / mov r/m, %sreg (8E /r); 16-bit, or a 32/64-bit register */
             AOp *sr = (src->kind == AK_SREG) ? src : dst;
@@ -1033,6 +1163,26 @@ int cc_asm_insn(const char *s, uint32_t n, int mode64, uint8_t *out, uint32_t ca
     return e.n;
 }
 
+/* a ".byte n, n, ..." line of an asm statement: its bytes (the assembler, gas.c,
+ * has its own directives).  1 = done, 0 = not .byte, -1 after an error. */
+static int asm_dot_byte(const char *s, uint32_t n, AE *e, const char *file, int line)
+{
+    if (n < 6 || !p_eqn(s, ".byte", 5) || (s[5] != ' ' && s[5] != '\t')) return 0;
+    uint32_t i = 5;
+    for (;;) {
+        long long v;
+        i = asm_skipws(s, n, i);
+        if (!asm_parse_int(s, n, &i, &v) || v < -128 || v > 255) break;
+        ae(e, (int)(v & 0xFF));
+        i = asm_skipws(s, n, i);
+        if (i == n) return 1;
+        if (s[i] != ',') break;
+        i++;
+    }
+    asm_err(file, line, "bad .byte in asm statement '", s, n, "'");
+    return -1;
+}
+
 /* substitute the operands into a template (unless it is basic asm), split
  * it into instructions and encode them.  kind[k]: 1 = register reg[k] (size[k] bytes), 2 = immediate
  * imm[k], 3 = memory at the address in register reg[k].  Returns the byte
@@ -1105,7 +1255,9 @@ int cc_asm_template(const char *tpl, uint32_t tl, int basic, int nops, const int
         while (a < b && (txt[a] == ' ' || txt[a] == '\t' || txt[a] == '\r')) a++;
         while (b > a && (txt[b-1] == ' ' || txt[b-1] == '\t' || txt[b-1] == '\r')) b--;
         if (a == b) continue;
-        if (asm_insn(txt + a, b - a, mode64, &e, file, line) < 0) return -1;
+        int d = asm_dot_byte(txt + a, b - a, &e, file, line);
+        if (d < 0) return -1;
+        if (!d && asm_insn(txt + a, b - a, mode64, &e, file, line) < 0) return -1;
     }
     if (e.bad) { cc_error(file, line, "asm statement too long", 0, 0); return -1; }
     return e.n;

@@ -274,7 +274,8 @@ static ssize_t pn_write(void *ctx, const void *buf, size_t n, uint64_t off, int 
     return rc ? rc : (ssize_t)n;
 }
 
-static const struct vfs_node_ops pn_ops = { 0, pn_read, pn_write, 0, 0, 0, 0 };
+NL_OP_READ(pn_read, pn_read_nl) NL_OP_WRITE(pn_write, pn_write_nl)   /* smp-net: with the network's lock (net_lock.c) */
+static const struct vfs_node_ops pn_ops = { 0, pn_read_nl, pn_write_nl, 0, 0, 0, 0 };
 
 /* net_mod.c, at every start of the add-on; how: mod_live_reason (0: fresh data) */
 void netonce_init(struct module *self, int how)

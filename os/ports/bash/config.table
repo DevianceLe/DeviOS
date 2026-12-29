@@ -20,7 +20,7 @@
 # Kept from a Linux distribution's build: libc's malloc, not bash's own (configure --without-bash-malloc; it must stay
 # off with musl, whose sbrk refuses any size but 0).  HAVE_DEV_FD and HAVE_DEV_STDIN hold in DeviOS
 # (/dev/fd/N from kernel/shells.c, /dev/stdin from proc.c).
-# The fixed point (bash's own configure run in the OS by bash) checks this table:
+# The fixed point (bash's own configure run in the OS by bash) checks this table: docs/bash.md;
 # it runs `./configure --without-bash-malloc --disable-nls --enable-static-link` (bash's own readline).
 JOB_CONTROL 1
 ALIAS 1

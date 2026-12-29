@@ -257,6 +257,8 @@ static void on_if(const struct nc_if *r)
     n->static_cfg = (r->flags & NCF_STATIC) != 0;
     n->has_drv = (r->flags & NCF_DRV) != 0;
     n->deaf = (r->flags & NCF_DEAF) != 0;
+    uint32_t was_vpn_dns = n->vpn ? n->i.dns[0] : 0;
+    n->vpn = (r->flags & NCF_VPN) != 0;
     if (r->how == NCI_SYNC || n->static_cfg) {       /* the kernel's word on the address */
         n->i.configured = (r->flags & NCF_CONF) != 0;
         n->i.addr = r->addr; n->i.netmask = r->netmask; n->i.gateway = r->gateway;
@@ -265,6 +267,7 @@ static void on_if(const struct nc_if *r)
         n->i.dhcp_state = r->dhcp_state;
         n->dhcp_server = r->server;
     }
+    if (was_vpn_dns != (n->vpn ? n->i.dns[0] : 0)) netp_dns_flush();   /* windscribe: the VPN's name servers came or went */
     if (fx[r->idx].addr && !n->static_cfg) {         /* its address is fixed, DHCP stays out of it */
         if (r->how == NCI_SYNC) memset(&pushed[r->idx], 0, sizeof pushed[0]);
         is_fixed[r->idx] = 0;
@@ -297,6 +300,55 @@ static char tzname[48] = "UTC", ntp_server[64] = "pool.ntp.org";
 static int tzset, hour12 = 1, rtc_local, ntp_on = 1, ntp_busy;
 static int64_t tz_resend;                      /* UTC seconds: the zone's next change (send again then) */
 
+/* the Linux programs' zone.  glibc and musl read /etc/localtime when a program has no TZ (Firefox, what
+ * dv-session and Software start, a shell's programs), and with no such file they show UTC: five hours off the taskbar
+ * in New York.  So /etc/localtime is a link to the zone's tzdata file and /etc/timezone holds its name, made here at
+ * the start and again when Settings > Date and time picks another zone: the Linux programs follow that page.  A
+ * program that is running notices at its next localtime() (glibc) or when it starts again. */
+#define ZONEINFO "/usr/share/zoneinfo/"
+static int lx_zone_link(const char *tgt)       /* /etc/localtime: a link to tgt, or a copy where links are not */
+{
+    char cur[sizeof ZONEINFO + 48];
+    long n = dv_syscall(89 /* readlink */, (long)"/etc/localtime", (long)cur, sizeof cur - 1, 0, 0, 0);
+    if (n > 0 && n < (long)sizeof cur - 1) {
+        cur[n] = 0;
+        if (!strcmp(cur, tgt)) return 0;
+    }
+    dv_unlink("/etc/localtime.new");
+    int r = (int)dv_syscall(88 /* symlink */, (long)tgt, (long)"/etc/localtime.new", 0, 0, 0, 0);
+    if (!r) return dv_rename("/etc/localtime.new", "/etc/localtime");
+    void *d;
+    size_t len;
+    if ((r = vfs_read_all(tgt, &d, &len, 1 << 20))) return r;
+    r = vfs_write_all("/etc/localtime", d, len);
+    kmfree(d);
+    return r;
+}
+static void lx_zone(void)
+{
+    static char done[48];
+    char tgt[sizeof ZONEINFO + 48], b[56];
+    struct vfs_stat st;
+    if (!strcmp(done, tzname)) return;
+    strlcpy(done, tzname, sizeof done);                /* once a zone, failed or not: not again after each NTP sync */
+    ksnprintf(tgt, sizeof tgt, ZONEINFO "%s", tzname);
+    if (tzname[0] == '/' || strstr(tzname, "..") || vfs_stat(tgt, &st)) {
+        klog(KLOG_WARN, "clock: no tzdata for zone %s; Linux programs without TZ show UTC", tzname);
+        return;
+    }
+    int r = lx_zone_link(tgt);
+    if (!r) {
+        int k = ksnprintf(b, sizeof b, "%s\n", tzname);
+        void *old = 0;
+        size_t olen = 0;
+        int same = !vfs_read_all("/etc/timezone", &old, &olen, 256) && olen == (size_t)k && !memcmp(old, b, (size_t)k);
+        kmfree(old);
+        if (!same) r = vfs_write_all("/etc/timezone", b, (size_t)k);
+    }
+    if (r) klog(KLOG_WARN, "clock: could not give the Linux programs zone %s: %s", tzname, kstrerror(r));
+    else klog(KLOG_INFO, "clock: Linux programs' zone is %s", tzname);
+}
+
 /* the settings and the zone as offsets (the kernel evaluates no
  * rules; it gets the offset now and the next change, and again at that change) */
 static void clock_send(void)
@@ -305,6 +357,7 @@ static void clock_send(void)
     struct clock_tzrule r;
     memset(&c, 0, sizeof c);
     if (clock_tz_rule(tzname, &r)) { strlcpy(tzname, "UTC", sizeof tzname); clock_tz_rule(tzname, &r); }
+    lx_zone();
     strlcpy(c.tz_name, tzname, sizeof c.tz_name);
     memcpy(c.rule, &r, sizeof r);
     c.hour12 = (uint32_t)hour12;
@@ -670,6 +723,7 @@ int main(int argc, char **argv)
         uint64_t now = clock_ms();
         fx_look(now);
         name_look(now);
+        netp_direct_look(now);                         /* names and networks left out of the VPN (net_direct.c) */
         if (newer_one(now)) { klog(KLOG_INFO, "dv-netd: a newer version is here: it takes over"); return 0; }
         ntp_look(now);
         if (tz_resend && clock_time() >= tz_resend) clock_send();   /* summer time began or ended */

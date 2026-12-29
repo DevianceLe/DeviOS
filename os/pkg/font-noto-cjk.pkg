@@ -1,0 +1,10 @@
+# pkg/font-noto-cjk.pkg -- written by tools/alpine/fontpkg.py from Alpine v3.25 (verified apks; docs/fonts.md);
+# its files come from the release tool (pkg/alpine-files.txt, tagged fonts/), at Alpine's own paths.
+name     = font-noto-cjk
+kind     = data
+summary  = Chinese, Japanese and Korean: Noto Sans CJK, regular and bold (0_git20220127, from Alpine; SIL Open Font License 1.1)
+section  = Data
+required = 0
+default  = 1
+files    = /usr/share/fonts/noto/NotoSansCJK-Bold.ttc=@deployer \
+           /usr/share/fonts/noto/NotoSansCJK-Regular.ttc=@deployer

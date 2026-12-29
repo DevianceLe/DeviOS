@@ -99,6 +99,7 @@ int  dmesg_read(uint32_t *cursor, struct klog_rec *rec, char *text, size_t cap);
 void dmesg_clear(void);                       /* dmesg -C: hide lines logged so far */
 int  klog_console_level(void);                /* dmesg -n */
 void klog_set_console_level(int level);
+void klog_com1_drain(void);     /* sweep3: task.c's main loop, each pass: COM1 sends what waits, without waiting */
 
 /* -------------------------------------------------------- panic, assert */
 __attribute__((noreturn, format(printf, 1, 2)))

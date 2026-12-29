@@ -1652,7 +1652,171 @@ static int dump_main(int argc, char **argv, int mode)   /* 0 od, 1 hexdump/xxd *
     kmfree(buf);
     return rc;
 }
-static int od_main(int argc, char **argv) { return dump_main(argc, argv, 0); }
+/* unix-tools: od as GNU's takes it, when one of its options is there (-t -A -j -N -w -d -s -i -l, --format= ...): -t TYPE
+ * (a c d o u x; sizes 1 2 4 8 or C S I L; z adds the characters), -A d|o|x|n, -j SKIP, -N COUNT, -w[N], -v, and the old
+ * letters (-b -c -o -x) among them.  The same output as GNU's od 9, lines that repeat folded into
+ * "*" unless -v.  Without those options od is the one above, as before (it folds nothing). */
+struct od_spec { char t; int size, z, fw; };
+static int od_wants_gnu(int argc, char **argv)
+{
+    for (int i = 1; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        if (!strcmp(argv[i], "--")) return 0;
+        if (argv[i][1] == '-') return 1;
+        for (const char *q = argv[i] + 1; *q; q++) if (strchr("tAjNwdsil", *q)) return 1;
+    }
+    return 0;
+}
+static int od_type(struct od_spec *v, int *n, const char *t)
+{
+    static const char wid[4][4] = { { 4, 6, 11, 20 }, { 3, 6, 11, 22 }, { 3, 5, 10, 20 }, { 2, 4, 8, 16 } };   /* d o u x */
+    while (*t) {
+        struct od_spec x = { *t++, 1, 0, 3 };
+        if (*n >= 16 || !strchr("acdoux", x.t)) return -1;
+        if (strchr("doux", x.t)) {
+            x.size = 4;
+            if (*t >= '0' && *t <= '9') x.size = (int)kstrtoul(t, (char **)&t, 10);
+            else if (*t == 'C') { x.size = 1; t++; } else if (*t == 'S') { x.size = 2; t++; }
+            else if (*t == 'I') { x.size = 4; t++; } else if (*t == 'L') { x.size = 8; t++; }
+            if (x.size != 1 && x.size != 2 && x.size != 4 && x.size != 8) return -1;
+            x.fw = wid[strchr("doux", x.t) - "doux"][x.size == 1 ? 0 : x.size == 2 ? 1 : x.size == 4 ? 2 : 3];
+        }
+        if (*t == 'z') { x.z = 1; t++; }
+        v[(*n)++] = x;
+    }
+    return 0;
+}
+static int od_num(const char *s, uint64_t *out)
+{
+    char *e;
+    uint64_t v = kstrtoull(s, &e, 0);
+    if (e == s) return -1;
+    if (*e == 'b') { v *= 512; e++; } else if (*e == 'k' || *e == 'K') { v <<= 10; e++; } else if (*e == 'm' || *e == 'M') { v <<= 20; e++; }
+    if (*e) return -1;
+    *out = v;
+    return 0;
+}
+static void od_field(struct bw *w, const struct od_spec *x, const uint8_t *p, int width)
+{
+    static const char *const nm[33] = { "nul", "soh", "stx", "etx", "eot", "enq", "ack", "bel", "bs", "ht", "nl", "vt", "ff", "cr",
+                                        "so", "si", "dle", "dc1", "dc2", "dc3", "dc4", "nak", "syn", "etb", "can", "em", "sub",
+                                        "esc", "fs", "gs", "rs", "us", "sp" };
+    char t[32];
+    uint64_t v = 0;
+    for (int i = x->size - 1; i >= 0; i--) v = v << 8 | p[i];
+    if (x->t == 'a') {
+        uint8_t c = p[0] & 0x7F;
+        if (c <= 32) strlcpy(t, nm[c], sizeof t);
+        else if (c == 127) strlcpy(t, "del", sizeof t);
+        else { t[0] = (char)c; t[1] = 0; }
+    } else if (x->t == 'c') {
+        uint8_t c = p[0];
+        const char *esc = c == 0 ? "\\0" : c == 7 ? "\\a" : c == 8 ? "\\b" : c == 9 ? "\\t" : c == 10 ? "\\n" : c == 11 ? "\\v" : c == 12 ? "\\f" : c == 13 ? "\\r" : 0;
+        if (esc) strlcpy(t, esc, sizeof t);
+        else if (c >= 32 && c < 127) { t[0] = (char)c; t[1] = 0; }
+        else ksnprintf(t, sizeof t, "%03o", c);
+    } else if (x->t == 'x') ksnprintf(t, sizeof t, "%.*llx", x->fw, (unsigned long long)v);
+    else if (x->t == 'o') ksnprintf(t, sizeof t, "%.*llo", x->fw, (unsigned long long)v);
+    else if (x->t == 'u') ksnprintf(t, sizeof t, "%llu", (unsigned long long)v);
+    else {
+        int64_t sv = x->size == 8 ? (int64_t)v : (v >> (8 * x->size - 1)) & 1 ? (int64_t)v - ((int64_t)1 << (8 * x->size)) : (int64_t)v;
+        ksnprintf(t, sizeof t, "%lld", (long long)sv);
+    }
+    bw_printf(w, "%*s", width, t);
+}
+static int od_gnu(int argc, char **argv)
+{
+    struct od_spec sp[16];
+    int ns = 0, i, bad = 0, all = 0;
+    char radix = 'o';
+    uint64_t skip = 0, count = ~(uint64_t)0, width = 16;
+    for (i = 1; i < argc && !bad; i++) {
+        const char *a = argv[i];
+        if (a[0] != '-' || !a[1]) break;
+        if (!strcmp(a, "--")) { i++; break; }
+        if (a[1] == '-') {
+            const char *v = strchr(a, '=');
+            size_t l = v ? (size_t)(v - a) : strlen(a);
+            if (v) v++;
+            if (l == 15 && !strncmp(a, "--address-radix", l) && v && strchr("doxn", v[0]) && v[0] && !v[1]) radix = v[0];
+            else if (l == 8 && !strncmp(a, "--format", l) && v) bad = od_type(sp, &ns, v);
+            else if (l == 12 && !strncmp(a, "--skip-bytes", l) && v) bad = od_num(v, &skip);
+            else if (l == 12 && !strncmp(a, "--read-bytes", l) && v) bad = od_num(v, &count);
+            else if (l == 7 && !strncmp(a, "--width", l)) bad = v ? od_num(v, &width) : (width = 32, 0);
+            else if (!strcmp(a, "--output-duplicates")) all = 1;
+            else { p_dprintf(2, "od: unrecognized option '%s'\n", a); return 1; }
+            continue;
+        }
+        for (int k = 1; a[k] && !bad; k++) {
+            char c = a[k];
+            if (strchr("AtjNw", c)) {
+                const char *v = a[k + 1] ? a + k + 1 : c != 'w' && i + 1 < argc ? argv[++i] : 0;
+                if (!v && c != 'w') { p_dprintf(2, "od: option requires an argument -- '%c'\n", c); return 1; }
+                if (c == 'A') { if (!strchr("doxn", v[0]) || !v[0] || v[1]) bad = -1; else radix = v[0]; }
+                else if (c == 't') bad = od_type(sp, &ns, v);
+                else if (c == 'j') bad = od_num(v, &skip);
+                else if (c == 'N') bad = od_num(v, &count);
+                else bad = v ? od_num(v, &width) : (width = 32, 0);
+                break;
+            }
+            const char *old = c == 'b' ? "o1" : c == 'c' ? "c" : c == 'd' ? "u2" : c == 'o' ? "o2" : c == 's' ? "d2" : c == 'i' ? "d4" :
+                              c == 'l' ? "d8" : c == 'x' ? "x2" : 0;
+            if (old) bad = od_type(sp, &ns, old);
+            else if (c == 'v') all = 1;
+            else { p_dprintf(2, "od: invalid option -- '%c'\n", c); return 1; }
+        }
+    }
+    if (bad) { p_dprintf(2, "od: invalid argument in %s\nUsage: od [-A d|o|x|n] [-t a|c|d|o|u|x[1248][z]]... [-j SKIP] [-N COUNT] [-w[N]] [-v] [FILE]...\n", argv[i - 1]); return 1; }
+    if (!ns) od_type(sp, &ns, "o2");
+    for (int k = 0; k < ns; k++) if (!width || width > 4096 || width % (uint64_t)sp[k].size) { p_dprintf(2, "od: the width must be a multiple of %d\n", sp[k].size); return 1; }
+    char *buf;
+    size_t len;
+    int rc = slurp_files("od", argc, argv, i, &buf, &len);
+    if (rc == 130) return 130;
+    if (skip && skip >= len) { p_dprintf(2, "od: cannot skip past end of combined input\n"); kmfree(buf); return 1; }
+    size_t from = skip < len ? (size_t)skip : len, to = count < len - from ? from + (size_t)count : len;
+    int star = 0;
+    int bw_ = (int)width, wpb = 0, aw = radix == 'x' ? 6 : radix == 'n' ? 0 : 7;
+    for (int k = 0; k < ns; k++) if ((sp[k].fw + 1) * (bw_ / sp[k].size) > wpb) wpb = (sp[k].fw + 1) * (bw_ / sp[k].size);
+    struct bw w = { .fd = 1 };
+    uint8_t blk[4096 + 8];
+    for (size_t off = from; off < to; off += (size_t)bw_) {
+        int n = to - off < (size_t)bw_ ? (int)(to - off) : bw_;
+        if (!all && off > from && n == bw_ && !memcmp(buf + off, buf + off - bw_, (size_t)bw_)) {   /* as the line before */
+            if (!star) bw_str(&w, "*\n");
+            star = 1;
+            continue;
+        }
+        star = 0;
+        memset(blk, 0, sizeof blk);
+        memcpy(blk, buf + off, (size_t)n);
+        for (int k = 0; k < ns; k++) {
+            const struct od_spec *x = &sp[k];
+            int fields = bw_ / x->size, used = (n + x->size - 1) / x->size, pad = wpb - (x->fw + 1) * fields, left = pad;
+            if (!k && radix == 'o') bw_printf(&w, "%07llo", (unsigned long long)off);
+            else if (!k && radix == 'd') bw_printf(&w, "%07llu", (unsigned long long)off);
+            else if (!k && radix == 'x') bw_printf(&w, "%06llx", (unsigned long long)off);
+            else bw_printf(&w, "%*s", aw, "");
+            for (int f = 0; f < used; f++) {
+                int next = pad * (fields - f - 1) / fields;
+                od_field(&w, x, blk + f * x->size, x->fw + 1 + left - next);
+                left = next;
+            }
+            if (x->z) {
+                bw_printf(&w, "%*s  >", (fields - used) * (x->fw + 1) + pad * (fields - used) / fields, "");
+                for (int b = 0; b < n; b++) bw_ch(&w, blk[b] >= 32 && blk[b] < 127 ? (char)blk[b] : '.');
+                bw_ch(&w, '<');
+            }
+            bw_ch(&w, '\n');
+        }
+    }
+    if (radix == 'o') bw_printf(&w, "%07llo\n", (unsigned long long)to);
+    else if (radix == 'd') bw_printf(&w, "%07llu\n", (unsigned long long)to);
+    else if (radix == 'x') bw_printf(&w, "%06llx\n", (unsigned long long)to);
+    bw_flush(&w);
+    kmfree(buf);
+    return rc;
+}
+static int od_main(int argc, char **argv) { return od_wants_gnu(argc, argv) ? od_gnu(argc, argv) : dump_main(argc, argv, 0); }
 static int hexdump_main(int argc, char **argv) { return dump_main(argc, argv, 1); }
 static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static int base64_main(int argc, char **argv)
@@ -1958,7 +2122,8 @@ static const struct proc_prog text_progs[] = {
     { "rev", rev_main, "reverse lines characterwise", 0 },
     { "fold", fold_main, "wrap lines to a width", "Usage: fold [-s] [-w WIDTH] [FILE]...\n" },
     { "nl", nl_main, "number lines", 0 },
-    { "od", od_main, "dump files in octal and other formats", "Usage: od [-c | -x | -o | -b] [FILE]...\n" },
+    { "od", od_main, "dump files in octal and other formats", "Usage: od [-c | -x | -o | -b] [FILE]...\n"
+      "       od [-A d|o|x|n] [-t a|c|d|o|u|x[1248][z]]... [-j SKIP] [-N COUNT] [-w[N]] [-v] [FILE]...\n" },
     { "hexdump", hexdump_main, "display file contents in hexadecimal", "Usage: hexdump [-C] [FILE]...\n" },
     { "xxd", hexdump_main, "make a hex dump", 0 },
     { "base64", base64_main, "base64 encode/decode", "Usage: base64 [-d] [-w COLS] [FILE]\n" },

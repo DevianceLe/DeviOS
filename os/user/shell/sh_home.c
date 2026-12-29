@@ -1,4 +1,4 @@
-/* user/login/simple.h): Home on the desktop layer
+/* sh_home.c -- the Simple desktop (docs/accounts.md "Simple desktop"; user/login/simple.h): Home on the desktop layer
  * (a large clock with the day and the date, Text size, big labelled tiles that open with one click), the Help pages,
  * and which account on the screen has it.  Off (simple=0 or no desktop.conf) the desktop is the one it always was.
  * Markers: "home: on (account N, T tiles)", "home: off", "home: tile N", "home: help N", "home: text size P".
@@ -74,12 +74,11 @@ void simple_check(int force)
     if (!same || force) home_changed(was);
 }
 
-/* who helps the account (desktop.conf assistant=, simple.h): with the Help chat DeviBuilder is in none of its lists, also not in the search; without
- * it the Help chat is not listed */
+/* who helps the account (desktop.conf assistant=, simple.h): with the Help chat DeviBuilder is in none of its lists, also not in the search.  The
+ * Help chat itself is listed for every account (not account specific) */
 int sh_assistant_hides(const struct sh_app *a)
 {
     if (!a) return 0;
-    if (!strcmp(a->id, "helpchat")) return sh_sd.assistant != SDA_CHAT;
     return sh_sd.assistant == SDA_CHAT && (!strcmp(a->id, "devibuilder") || !strcmp(a->id, "devibuilder-original") || !strcmp(a->id, "my-devibuilder"));
 }
 
@@ -110,26 +109,22 @@ int sh_sd_app(const char *id)
     return i;
 }
 
-/* the browser for web tiles: the account's list (browser=), else Chrome, Firefox, DeviOS's own; "chrome" is any app with
- * chrome in its id (Google Chrome's package names it as it likes) */
-static int browser_app(void)
+/* the browser for web pages (tiles, icons, the desktop's browser icon): the account's list (browser=; Settings > Programs > Default
+ * browser), then Chrome, Firefox and DeviOS's own Browser (only the web edition has it); "chrome" is any app with chrome in its id
+ * (Google Chrome's package names it as it likes; sd_browser).  Not one whose package went (its manifest is gone).  -1: none is installed */
+static int browser_there(const char *id, char *out, size_t cap)
 {
-    char list[64];
-    strlcpy(list, sh_sd.browser[0] ? sh_sd.browser : "chrome,firefox,browser", sizeof list);
-    for (char *s = list; *s; ) {
-        char *e = s;
-        while (*e && *e != ',') e++;
-        char one[48];
-        size_t l = (size_t)(e - s) < sizeof one - 1 ? (size_t)(e - s) : sizeof one - 1;
-        memcpy(one, s, l);
-        one[l] = 0;
-        int i = app_index(one);
-        if (i < 0 && !strcmp(one, "chrome"))
-            for (int k = 0; k < sh_napps && i < 0; k++) if (strstr(sh_apps[k].id, "chrome") && (sh_apps[k].flags & SH_APP_MANIFEST)) i = k;
-        if (i >= 0) return i;
-        s = *e ? e + 1 : e;
-    }
-    return -1;
+    int i = app_index(id);
+    if (i < 0 && !strcmp(id, "chrome"))
+        for (int k = 0; k < sh_napps && i < 0; k++) if (strstr(sh_apps[k].id, "chrome") && (sh_apps[k].flags & SH_APP_MANIFEST) && sh_app_listed(&sh_apps[k])) i = k;
+    if (i < 0 || !sh_app_listed(&sh_apps[i])) return 0;
+    strlcpy(out, sh_apps[i].id, cap);
+    return 1;
+}
+int sh_browser_app(void)
+{
+    char id[48];
+    return sd_browser(&sh_sd, browser_there, id, sizeof id) ? app_index(id) : -1;
 }
 
 void home_help(int page);
@@ -144,8 +139,8 @@ void sh_sd_open(const struct sd_tile *t)
 {
     if (t->kind == SDT_HELP) { home_help(0); return; }
     if (t->kind == SDT_WEB) {
-        int b = browser_app();
-        if (b < 0) { ui_notify("No web browser", "There is no program for web pages on this computer.", UI_ICON_WARNING); return; }
+        int b = sh_browser_app();
+        if (b < 0) { ui_notify("No web browser", SH_NO_BROWSER, UI_ICON_WARNING); return; }
         sh_launch(sh_apps[b].id, t->target);
         return;
     }

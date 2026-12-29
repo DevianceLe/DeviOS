@@ -29,8 +29,10 @@ ifupdown-ng
 ca-certificates
 ca-certificates-bundle
 
-# DeviOS's own static musl and its headers (the lib-musl)
+# DeviOS's own static musl and its headers (the lib-musl); gcc's musl-dev comes with package dev-gnu, in
+# gcc's own folder (docs/devtools.md), so build-base's libc-dev never puts Alpine's over DeviOS's /usr/include
 musl-dev
+libc-dev
 
 # DeviOS's git
 git

@@ -23,6 +23,7 @@
 struct netp_if {
     struct net_ifinfo i;
     uint8_t admin_up, static_cfg, link_was, has_drv, deaf;
+    uint8_t vpn;                     /* windscribe: a VPN interface (NCF_VPN): its name servers alone */
     uint32_t dhcp_xid, dhcp_server, dhcp_offer;
     uint64_t dhcp_next, dhcp_t1, dhcp_t2, dhcp_end, dhcp_bound_at;
     int dhcp_tries;
@@ -45,6 +46,7 @@ void netp_dhcp_name(const char *t);                      /* the name the router 
 void netp_dhcp_adopt(struct netp_if *n);       /* a lease the kernel already holds */
 /* net_dns.c */
 void netp_dns_flush(void);
+void netp_direct_look(uint64_t now);      /* net_direct.c, what stays out of the VPN */
 
 /* dv_netd.c */
 void netd_lock(void);                          /* the resolver's cache, between its threads */

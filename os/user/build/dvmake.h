@@ -6,7 +6,7 @@
  *           kernel/addons/update/buildhook.c starts; the same core
  *           over libc on the PC.
  *
- * THE BUILD FILE (build.dv at the tree's root)
+ * THE BUILD FILE (build.dv at the tree's root; docs/selfbuild.md)
  *   One statement per line; a backslash at the end of a line joins the next.
  *   '#' starts a comment.  Leading blanks are ignored.
  *

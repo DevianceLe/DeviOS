@@ -97,6 +97,47 @@ static inline void lapic_write(uint32_t reg, uint32_t v) { lapic[reg / 4] = v; }
 
 int smp_cpus(void) { return ready; }
 
+/* discord-perf: the core a CPU belongs to: its local APIC id without the bits that number the threads of one core.
+ * uentry.c's choice of an idle AP keeps work off the busy cores (on the test laptop's Ryzen CPU 1 is CPU 0's second
+ * thread) */
+static int smt_shift = -1;
+static void smt_cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4])
+{
+    __asm__ volatile ("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
+}
+static int smt_bits(void)
+{
+    uint32_t r[4], max;
+    smt_cpuid(0, 0, r);
+    max = r[0];
+    if (r[1] == 0x68747541u) {                           /* "AuthenticAMD": family 17h on, threads of a core in 8000001E */
+        smt_cpuid(0x80000000u, 0, r);
+        if (r[0] >= 0x8000001Eu) {
+            smt_cpuid(1, 0, r);
+            uint32_t fam = (r[0] >> 8 & 15) + ((r[0] >> 8 & 15) == 15 ? (r[0] >> 20 & 255) : 0);
+            if (fam >= 0x17) {
+                smt_cpuid(0x8000001Eu, 0, r);
+                uint32_t t = (r[1] >> 8 & 255) + 1;
+                int s = 0;
+                while ((1u << s) < t && s < 8) s++;
+                return s;
+            }
+        }
+    }
+    if (max >= 0xB) {                                    /* Intel (and others): the SMT level of leaf 0Bh */
+        smt_cpuid(0xB, 0, r);
+        if ((r[2] >> 8 & 255) == 1 && (r[1] & 0xFFFF)) return (int)(r[0] & 31) > 8 ? 0 : (int)(r[0] & 31);
+    }
+    return 0;
+}
+int smp_cpu_core(int cpu);
+int smp_cpu_core(int cpu)
+{
+    if (cpu < 0 || cpu >= SMP_MAX_CPUS || cpu >= ready) return -1;
+    if (smt_shift < 0) smt_shift = smt_bits();
+    return cpu_apic[cpu] >> smt_shift;
+}
+
 /* ------------------------------------------------------------ ACPI */
 static int bytes_eq(const volatile uint8_t *p, const char *s, int n)
 {

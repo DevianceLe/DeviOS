@@ -1,4 +1,4 @@
-/* smb2.h -- an SMB2/3 client for reading shares (smbfs.ko): guest or anonymous sign-in, dialects 2.1, 3.0, 3.0.2 and 3.1.1,
+/* smb2.h -- an SMB2/3 client for reading shares (smbfs.ko, docs/netmount.md): guest or anonymous sign-in, dialects 2.1, 3.0, 3.0.2 and 3.1.1,
  * reads of up to a megabyte at a time (multi-credit), listings, sizes.  No writing, no signing, no encryption: what a read-only guest share needs.
  * Written here from Microsoft's open specifications MS-SMB2 and MS-NLMP; no code of another project is in it.
  *

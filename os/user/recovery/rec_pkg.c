@@ -52,7 +52,9 @@ int  sw_check_print(int repair) { (void)repair; return 1; }
 void sw_check_daemon(int repair) { (void)repair; }
 int  sw_check_busy(void) { return 0; }
 int  sw_apps_now(void) { return 0; }             /* auto-update: Recovery restarts no programs of a desktop */
+int  sw_term_cmd_runs(void) { return 0; }        /* term-hold: Recovery has no Terminal windows */
 int  sw_restart_auto(void) { return 0; }
+void sw_restart_notice(const char *build) { (void)build; }
 int  sw_apps_restart(const char *id, const char *from, const char *to) { (void)id; (void)from; (void)to; return 0; }
 void sw_apps_run_begin(void) { }
 void sw_apps_run_end(void) { }

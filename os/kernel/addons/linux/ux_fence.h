@@ -13,6 +13,7 @@
 
 struct fence;
 struct usock;
+static int fence_lane(struct uthread *t);                     /* smp-linux: 1: t's program is fenced and may use the calls without the kernel's lock: a large program from a known maker (DVFP_BIG) while /proc/lanes says 2 */
 struct saddr;
 struct memfd;
 struct epoll;

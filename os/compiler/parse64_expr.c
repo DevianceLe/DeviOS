@@ -248,6 +248,55 @@ Node *tfield(Node *tmp, const char *name, Token *t)
     return member_named(deref(temp_use(tmp, t), t), name, t);
 }
 
+/* (cc-hosted) C11's _Generic(expr, TYPE: e, ..., default: e): the association whose type is the controlling
+ * expression's (after arrays and functions become pointers, without qualifiers), else default; the controlling
+ * expression is not evaluated.  long and long long are one type here, so the first of the two matches both. */
+static int gen_compat(Type *a, Type *b)
+{
+    if (a == b) return 1;
+    if (!a || !b || a->kind != b->kind) return 0;
+    if (a->is_float != b->is_float || a->is_ldbl != b->is_ldbl || a->is_bool != b->is_bool || a->is_i128 != b->is_i128)
+        return 0;
+    switch (a->kind) {
+    case T_ptr:
+        return a->ptr_to->is_const == b->ptr_to->is_const && a->ptr_to->is_volatile == b->ptr_to->is_volatile &&
+               (a->ptr_to->kind == T_void || b->ptr_to->kind == T_void ? a->ptr_to->kind == b->ptr_to->kind :
+                gen_compat(a->ptr_to, b->ptr_to));
+    case T_array: return gen_compat(a->elem, b->elem) && (!a->arr_len || !b->arr_len || a->arr_len == b->arr_len);
+    case T_struct: return a->strct == b->strct;
+    case T_func: return gen_compat(a->fret, b->fret);
+    default: return a->size == b->size && a->is_signed == b->is_signed;
+    }
+}
+static Node *generic_sel(Token *t)
+{
+    expect(TOK_LPAR, "(");
+    if (perr) return new_intlit(0, ty_int, t);
+    Node *c = assign();
+    if (perr) return new_intlit(0, ty_int, t);
+    Type *ct = c->type;
+    if (ct->kind == T_array) ct = ptr_to(ct->elem);
+    else if (ct->kind == T_func) ct = ptr_to(ct);
+    ct = unqual(ct);
+    Node *pick = 0, *dflt = 0;
+    while (accept(TOK_COMMA)) {
+        Type *at = 0;
+        int isdef = accept(TOK_DEFAULT);
+        if (!isdef) at = type_name();
+        expect(TOK_COLON, ":");
+        if (perr) return new_intlit(0, ty_int, t);
+        Node *e = assign();
+        if (perr) return new_intlit(0, ty_int, t);
+        if (isdef) { if (!dflt) dflt = e; }
+        else if (!pick && gen_compat(ct, unqual(at))) pick = e;
+    }
+    expect(TOK_RPAR, ")");
+    if (perr) return new_intlit(0, ty_int, t);
+    if (!pick) pick = dflt;
+    if (!pick) { err_tok(t, "no association of _Generic matches the type of its expression", 0, 0); return new_intlit(0, ty_int, t); }
+    return pick;
+}
+
 Node *primary(void)
 {
     Token *t = cur();
@@ -331,6 +380,7 @@ Node *primary(void)
             }
             if ((p_streq(t->text, "__func__") || p_streq(t->text, "__FUNCTION__")) && cur_fn)
                 return new_strlit(cur_fn->name, p_slen(cur_fn->name), t);
+            if (p_streq(t->text, "_Generic") && peek() == TOK_LPAR) return generic_sel(t);
             err_tok(t, "undeclared identifier '", t->text, "'");
             return new_intlit(0, ty_int, t);
         }

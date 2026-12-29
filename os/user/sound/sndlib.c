@@ -263,11 +263,15 @@ int16_t *snd_wav_pcm16(const struct snd_wav *w)
     return o;
 }
 
-/* ------------------------------------------------------------ sound.conf */
+/* ------------------------------------------------------------ sound.conf
+ * version= (startup-sound): SND_CONF_VERSION 2 came with the new startup sound, which the owner wants
+ * on.  A file from before it (no version=) gets startup=1 once, whatever it said: snd_conf_load returns 1 and the
+ * caller saves it, with the version, so a later "off" in Settings stays off. */
 int snd_conf_load(int *vol, int *mute, int *events, int *startup)
 {
     char *b;
     size_t len;
+    int ver = 1;
     int r = vfs_read_all(SND_CONF, (void **)&b, &len, 4096);
     if (r < 0) return r;
     for (char *l = b; l && *l;) {
@@ -281,16 +285,20 @@ int snd_conf_load(int *vol, int *mute, int *events, int *startup)
             else if (!strcmp(l, "mute")) *mute = v != 0;
             else if (!strcmp(l, "events")) *events = v != 0;
             else if (!strcmp(l, "startup")) *startup = v != 0;
+            else if (!strcmp(l, "version")) ver = v;
         }
         l = nl;
     }
     kmfree(b);
-    return 0;
+    if (ver >= SND_CONF_VERSION) return 0;
+    *startup = 1;
+    return 1;
 }
 
 int snd_conf_save(int vol, int mute, int events, int startup)
 {
-    char b[80];
-    int n = ksnprintf(b, sizeof b, "volume=%d\nmute=%d\nevents=%d\nstartup=%d\n", vol, mute, events, startup);
+    char b[96];
+    int n = ksnprintf(b, sizeof b, "volume=%d\nmute=%d\nevents=%d\nstartup=%d\nversion=%d\n", vol, mute, events, startup,
+                      SND_CONF_VERSION);
     return vfs_write_all(SND_CONF, b, (size_t)n);
 }

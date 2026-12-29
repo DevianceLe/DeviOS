@@ -1,8 +1,8 @@
-/* dc_link.c -- a web link in Discord opens in Firefox.
+/* dc_link.c -- a web link in Discord opens in the web browser: Chrome, else Firefox (xdg-open; docs/discord.md, docs/fence.md).
  *
  * Discord starts `xdg-open ADDRESS`, as every Linux program does.  Behind the fence that is /usr/lib/discord/xdg-open, this program: it asks the desktop.
  * dv-compositor passes the address on only right after a click or a key in one of Discord's windows (user/comp/wl_fence.h), and only to the starter
- * that stands outside.  The starter looks here where it leads, and Firefox gets it as one word of its command, never through a shell. */
+ * that stands outside.  The starter looks here where it leads, and the browser gets it as one word of its command, never through a shell. */
 #include "discord.h"
 #include "net.h"
 
@@ -74,17 +74,16 @@ void link_open(const char *url)
 {
     char host[256];
     uint32_t a[8];
-    struct vfs_stat st;
     const char *bad = link_bad(url, host, sizeof host);
     if (!bad) {                                         /* a name may stand for an address of the home network: whoever has the name says which */
         int n = net_resolve(host, a, 8, 4000);
         if (n <= 0) bad = "its host was not found";
         for (int i = 0; i < n && !bad; i++) if (!public4(a[i])) bad = "it leads to this computer or the home network";
     }
-    klog(KLOG_INFO, "discord: a web link %s%s", bad ? "is not opened: " : "goes to Firefox", bad ? bad : "");      /* never which one */
+    klog(KLOG_INFO, "discord: a web link %s%s", bad ? "is not opened: " : "goes to the web browser", bad ? bad : "");      /* never which one */
     if (bad) { dc_say(1, "This link was not opened: %s.", bad); return; }
-    if (vfs_stat("/usr/lib/firefox/firefox", &st)) { dc_say(1, "Links open in Firefox, and Firefox is not installed. Software has it."); return; }
-    char *av[] = { "/usr/bin/app", "launch", "firefox", (char *)url, 0 };
-    if (dc_run(av)) dc_say(1, "Firefox could not be started for the link.");
+    char *av[] = { "/usr/bin/xdg-open", (char *)url, 0 };          /* dv-session: the account's browser, else Chrome, else Firefox */
+    int r = dc_run(av);
+    if (r && r != 3) dc_say(1, "The web browser could not be started for the link.");   /* 3: none installed, the session said so */
 }
 #endif

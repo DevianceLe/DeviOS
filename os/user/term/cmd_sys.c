@@ -31,6 +31,8 @@ static int ps_main(int argc, char **argv)
         ksnprintf(t, sizeof t, "%02llu:%02llu:%02llu", (unsigned long long)(s / 3600), (unsigned long long)(s / 60 % 60), (unsigned long long)(s % 60));
         uint64_t up = (now - p->start_ms) / 1000;
         ksnprintf(st, sizeof st, "%02llu:%02llu", (unsigned long long)(up / 3600 % 24), (unsigned long long)(up / 60 % 60));
+        /* An ended process its parent has not waited for. */
+        if (p->state == 'Z') ksnprintf(p->cmdline, sizeof p->cmdline, "[%s] <defunct>", p->name);
         if (bsd) bw_printf(&w, "%-8s %7d  0.0  0.0 %6u %5u %-8s %c    %s %6s %s\n", "user", p->pid, p->rss_kb * 2, p->rss_kb, p->tty, p->state, st, t + 3, p->cmdline);
         else if (full) bw_printf(&w, "%-8s %7d %7d  0 %s %-8s %s %s\n", p->pid == 1 ? "root" : "user", p->pid, p->ppid, st, p->tty, t, p->cmdline);
         else bw_printf(&w, "%7d %-8s %s %s\n", p->pid, p->tty, t, p->name);
@@ -178,7 +180,7 @@ static int hostname_main(int argc, char **argv)
     return 0;
 }
 static int whoami_main(int argc, char **argv) { (void)argc; (void)argv; const char *u = p_getenv("USER"); p_printf("%s\n", u ? u : "user"); return 0; }
-/* USER's line in /etc/passwd (with accounts: theirs): its uid; -1 when it has none */
+/* USER's line in /etc/passwd (with accounts: theirs, docs/accounts.md): its uid; -1 when it has none */
 static int passwd_uid(const char *u)
 {
     void *d = 0;

@@ -94,7 +94,36 @@ extern struct ui_layer *tb_layer, *sm_layer;
 struct sh_win *wm_shwin(uint32_t id);
 void wm_ev_wins(void);
 void wm_ev_deco(uint32_t win, uint32_t map, int stride, int rows);
-void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32_t buttons, uint32_t changed, int clicks);
+void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32_t buttons, uint32_t changed, int clicks,
+                  uint32_t mods);
+void wm_frame_redraw(uint32_t win);           /* sh_wm.c: its title bar again, when it looks different */
+void sh_wop(uint32_t win, int op, int x, int y, int w, int h);   /* sh_wm.c: SHQ_WOP, logical pixels */
+
+/* sh_tile.c (wm-tiling): docking, tiling and tabs */
+void tile_ev_outputs(const uint8_t *p, uint32_t len);
+void tile_wins(void);
+void tile_key(struct sh_win *w, int key);
+void tile_all(void);
+void tile_drag(struct sh_win *w, int sx, int sy, int mods);
+int  tile_drag_unsnap(struct sh_win *w, int sx, int ny, struct ui_rect *r0, int *dx);
+void tile_magnet(const struct sh_win *w, int edges, int mods, struct ui_rect *r);
+int  tile_drop(struct sh_win *w, const struct ui_rect *r0, int sx, int sy);
+void tile_drag_cancel(void);
+int  tile_tabs(uint32_t win);
+uint32_t tile_tab_rev(uint32_t win);
+void tile_tabs_paint(ui_gc *g, const struct sh_win *w, int bw, int active, ui_color tc);
+int  tile_tab_at(const struct sh_win *w, int bw, int fx, int fy, int *close);
+void tile_tab_hover(uint32_t win, int tab, int close);
+uint32_t tile_tab_press(struct sh_win *w, int k, int close);
+void tile_tab_reorder(struct sh_win *w, uint32_t win, int bw, int fx);
+int  tile_tab_join(uint32_t win, uint32_t target);
+void tile_tab_detach(uint32_t win, int aside);
+int  tile_menu_items(const struct sh_win *w, struct ui_menu_item *it, int n);
+void tile_menu_cmd(struct sh_win *w, int command);
+void tile_rescale(void);
+void tile_tick(void);                       /* sh_wm_tick: a drag held at an edge between monitors docks there */
+int  tile_timeout(int t);                   /* the main loop's wait while that is pending */
+void tile_work_at(int sx, int sy, struct ui_rect *r);   /* the work area of the monitor under a point */
 void wm_ev_hotkey(int key);
 void wm_ev_kmenu(const uint8_t *p, uint32_t len);
 void wm_ev_note(const uint8_t *p, uint32_t len);
@@ -103,6 +132,17 @@ void wm_frames_theme(void);
 void wm_grab_sync(void);
 void wm_rescale(void);
 void sh_wm_tick(void);
+/* sh_note.c: the toasts, the notifications socket (user/include/dvnotify.h) and the clock's list of past ones */
+void note_show(const char *title, const char *body, const uint32_t *icon32, int icon);
+void note_rescale(void);
+void note_tick(void);
+int  note_mouse(uint32_t id, const struct input_event *ev, int sx, int sy, int left);
+int  note_fds(struct dv_pollfd *q, int cap);
+void note_ready(const struct dv_pollfd *q, int n);
+void nh_toggle(void);
+void nh_close(void);
+int  nh_is_open(void);
+int  nh_mouse(uint32_t id, const struct input_event *ev, int sx, int sy, int left);
 int  sh_fd(void);
 /* sh_quick.c: the volume and the brightness popup (protocol 3; apart */
 #define QS_VOLUME 1
@@ -163,13 +203,13 @@ int  arrive_waiting(void);            /* 1: not yet (no taskbar, no icons) */
 int  arrive_ms(void);                 /* ms into it while it plays, else -1 */
 int  arrive_timeout(int t);           /* the round's wait */
 void tb_arrive(int ms);               /* sh_taskbar.c: the taskbar at ms of the arrival; -1: in its place */
-/* sh_home.c: the Simple desktop of the account on the screen (user/login/simple.h) */
+/* sh_home.c: the Simple desktop of the account on the screen (docs/accounts.md; user/login/simple.h) */
 #include "../login/simple.h"
 extern int sh_simple_on;
 extern struct sd_conf sh_sd;
 void simple_check(int force);                 /* once a second: the account or its desktop.conf changed */
 int  sh_simple_hides(const struct sh_app *a); /* not in the Simple desktop's lists (the search still finds it) */
-int  sh_assistant_hides(const struct sh_app *a);   /* DeviBuilder for an account with the Help chat (assistant=chat), else the Help chat */
+int  sh_assistant_hides(const struct sh_app *a);   /* DeviBuilder for an account with the Help chat (assistant=chat); the Help chat never */
 void home_paint(ui_gc *g, int W, int H);      /* Home on the desktop layer (logical size) */
 int  home_mouse(const struct input_event *ev, int x, int y);
 void home_leave(void);
@@ -180,6 +220,8 @@ void home_tile_open(int k);
 void home_tile_icon(ui_gc *g, int k, int size, int x, int y);
 int  sh_sd_app(const char *id);            /* the app of a tile or icon (index in sh_apps), -1 none */
 void sh_sd_open(const struct sd_tile *t);  /* an account's tile or icon: its app, or the page in the account's browser */
+int  sh_browser_app(void);                 /* the browser for web pages (index in sh_apps): browser=, Chrome, Firefox; -1 none */
+#define SH_NO_BROWSER "No web browser is installed: install Chrome or Firefox in Software."
 /* the toolkit's icons in the accent (lib/ui/ui_gfx.c): dv-shell asks for them; the teal accent draws them as they are */
 int  ui_icons_accent(uint32_t accent);         /* 1: the pictures changed */
 int  ui_icons_accent_on(void);

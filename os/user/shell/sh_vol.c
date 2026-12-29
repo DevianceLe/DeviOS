@@ -4,7 +4,8 @@
  * have sound open with a volume and mute each, the input with its level, who records, and the way to the mixer.
  * It grows with its content; what does not fit scrolls (wheel beside the sliders, a drag of the content).
  * Everything but the first slider comes from dv-sound's /dev/snd/dvctl (docs/sound-control.md); without it the
- * popup is the first slider alone.
+ * popup is the first slider alone.  sounddevs: a chip of an output or input makes it the default (SCTL_SELECT, kept);
+ * Settings > Sound has the order, the devices not connected and each program's own devices.
  * Markers: "volume: N rows", "volume: item K set N" (K: the kind, no names), "ui: quick \"<part>\" x,y,w,h". */
 #include "sh.h"
 #include "sndctl.h"

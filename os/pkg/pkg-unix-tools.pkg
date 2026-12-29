@@ -1,0 +1,16 @@
+# pkg/pkg-unix-tools.pkg -- a package of DeviOS (docs/packages.md): the everyday Unix tools DeviOS lacked, from Alpine's catalog
+# (docs/unix-tools.md).  No files of its own: each apk:NAME goes into /etc/apk/world when this is installed, and the updater's
+# daemon fetches them (all three parts: about 14 MB, 47 MB on the drive where Alpine's programs are in use already; up to 21 /
+# 65 MB where none are yet).  DeviOS's own commands stay the ones on PATH: where Alpine has a command of the same name
+# (coreutils' ls and od, pciutils' lspci, curl ...) Alpine's goes to /usr/alpine/bin (lib/pkg/apk_put.c).  Taking the package
+# away leaves the tools; `apk del NAME...` removes them.  Tools that cannot run on DeviOS yet are not here (docs/unix-tools.md).
+# Three parts because the updater reads at most 16 depends of a package (PK_DEPS in lib/pkg/pkg.c): this one, -sys and -net.
+name     = pkg-unix-tools
+kind     = meta
+summary  = Unix tools: tar, gzip, xz, zstd, awk, timeout, setsid, strings, file, jq, ssh, rsync, dig, lspci -vv and more
+section  = System
+required = 0
+default  = 1
+depends  = pkg-unix-tools-sys pkg-unix-tools-net \
+           apk:tar apk:gzip apk:xz apk:zstd apk:bzip2 apk:unzip apk:zip \
+           apk:gawk apk:patch apk:less apk:file apk:jq apk:bc apk:diffutils

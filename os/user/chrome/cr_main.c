@@ -1,4 +1,4 @@
-/* cr_main.c -- dv-chrome: starts Google Chrome for the account that asks.
+/* cr_main.c -- dv-chrome: starts Google Chrome for the account that asks (docs/chrome.md, package app-chrome).
  *
  *   dv-chrome [ADDRESS ...]        starts Chrome, or hands the addresses to the Chrome that runs; the first time Chrome is fetched from Google before that
  *   dv-chrome --update             asks Google's repository now, and installs a newer Chrome
@@ -12,6 +12,8 @@
  * Google's repository is asked at most once a day, at a start, by a process of its own: Chrome starts at once with the version there is, and a new one
  * is used from the next start.  What Chrome prints goes nowhere: addresses and names could be in it, and the system's log goes to the PC. */
 #include "chrome.h"
+#include "debdata.h"
+#include "lxlook.h"
 
 #define NR_dup2     33
 #define NR_fork     57
@@ -151,18 +153,43 @@ static const char *why(int e)
 
 /* THE ONE THAT WALKED IN STAYS, and Chrome is its child: with the first process of a fence all the others end.  While it waits it is the sound server
  * (user/discord/dc_pulse.c): Chrome plays and records through PulseAudio, at h->sound */
-static void stay(long pid)
+static void stay(long pid, int rep, int out)
 {
     int st = 0, none = 0, s = 0;
     for (uint64_t look = 0; none < 3; ) {
         long r;
+        char b[1024];
         snd_step(300);
+        while (rep >= 0 && (r = dv_read(rep, b, sizeof b)) > 0) if (out >= 0) dv_write(out, b, (size_t)r);     /* the fence's report: at most 40 lines */
         while ((r = dv_syscall(NR_wait4, -1, (long)&s, 1, 0, 0, 0)) > 0) if (r == pid) { st = s; pid = 0; }
         if (pid || clock_ms() < look) continue;
         look = clock_ms() + 300;
         none = dv_syscall(NR_kill, -1, 0, 0, 0, 0, 0) ? none + 1 : 0;
     }
     dv_exit_group(over(st));
+}
+
+/* the zone DeviOS's own clock shows (tz= in /etc/devios/clock.conf, Eastern when nobody picked one: kernel/clock.c), as TZ=Area/City; 0 when there is none
+ * fit to hand over.  Chrome's pages tell the time by it (ICU has the zones in Chrome's own icudtl.dat); without it they would show UTC */
+static int clock_zone(char *out, size_t cap)
+{
+    void *d = 0;
+    size_t n = 0;
+    char b[512];
+    if (vfs_read_all("/etc/devios/clock.conf", &d, &n, sizeof b - 1)) return 0;
+    memcpy(b, d, n);
+    b[n] = 0;
+    kmfree(d);
+    for (char *l = b; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if (strncmp(l, "tz=", 3)) continue;
+        size_t k = 0;
+        for (const char *z = l + 3; z[k] && z[k] != '\n'; k++)
+            if (!((z[k] >= 'a' && z[k] <= 'z') || (z[k] >= 'A' && z[k] <= 'Z') || (z[k] >= '0' && z[k] <= '9') || z[k] == '/' || z[k] == '_' || z[k] == '-' || z[k] == '+')) return 0;
+        if (!k || k > 60 || l[3] == '/') return 0;                     /* no dots: never a path of its own */
+        ksnprintf(out, cap, "TZ=%.*s", (int)k, l + 3);
+        return 1;
+    }
+    return 0;
 }
 
 /* in the child: walks in and starts Chrome.  Comes back only with an error; tell: the pipe for that */
@@ -186,14 +213,25 @@ static int walk_in(const struct cr_home *h, const char *ver, char **urls, int nu
     ksnprintf(e_run, sizeof e_run, "XDG_RUNTIME_DIR=%s", run);
     ksnprintf(e_wl, sizeof e_wl, "WAYLAND_DISPLAY=%s", wl);
     ksnprintf(prof, sizeof prof, "--user-data-dir=%s", h->prof);
-    char *env[] = { "PATH=/usr/bin:/bin", e_home, e_user, e_logname, "LANG=C.UTF-8", e_run, e_wl, "XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=DeviOS",
-                    e_tmp, e_cache, e_cfg, e_pulse, "ALSA_CONFIG_PATH=" CR_LIB "/alsa.conf", "FONTCONFIG_FILE=" CR_LIB "/fonts.conf",
-                    "GSETTINGS_SCHEMA_DIR=" CR_LIB "/schemas", "GSETTINGS_BACKEND=memory", "NO_AT_BRIDGE=1", "GTK_USE_PORTAL=0",
-                    "DBUS_SESSION_BUS_ADDRESS=disabled:", 0, 0 };
-    if (z && strlen(z) < 70) { strlcat(tz, z, sizeof tz); env[20] = tz; }
+    char *env[26] = { "PATH=/usr/bin:/bin", e_home, e_user, e_logname, "LANG=C.UTF-8", e_run, e_wl, "XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=DeviOS",
+                      e_tmp, e_cache, e_cfg, e_pulse, "ALSA_CONFIG_PATH=" CR_LIB "/alsa.conf", "GSETTINGS_BACKEND=memory", "NO_AT_BRIDGE=1", "GTK_USE_PORTAL=0",
+                      "DBUS_SESSION_BUS_ADDRESS=disabled:" };
+    int ne = 18;
+    /* lib-debian's fonts, GTK's settings schemas and the keyboard's data (debdata.h), shared with Discord; until lib-debian has them, app-chrome's own
+     * copies of before.  The keyboard's data: GTK compiles a keymap by name (evdev, pc105, us) before the desktop's comes; without any, xkbcommon has no
+     * context and GTK ends Chrome at once (xkb_context_ref of nothing): every DeviOS without alpine-base, cin's the test PC first */
+    const char *fc = deb_fonts_env(CR_LIB), *gs = deb_schemas_env(CR_LIB);
+    env[ne++] = (char *)deb_xkb_env(CR_LIB);
+    if (fc) env[ne++] = (char *)fc;
+    if (gs) env[ne++] = (char *)gs;
+    if (z && strlen(z) < 70) { strlcat(tz, z, sizeof tz); env[ne++] = tz; }
+    else if (clock_zone(tz, sizeof tz)) env[ne++] = tz;
+    int dark = lx_look_dark();                          /* the desktop's light or dark (lxlook.h): Chrome's Appearance > Mode "Device" */
+    if (dark) env[ne++] = LX_GTK_DARK;
+    env[ne] = 0;
     /* --no-sandbox: Chrome's own sandbox needs namespaces and seccomp, which linux.ko does not have; the fence stands in its place.  --disable-gpu: the fence
      * has no way to the graphics card; Chrome draws with the processor.  --disable-http-cache: a program has 256 open files at most (PROC_FD_MAX in the core),
-     * and Chromium's network process keeps one open for each file of its cache.  --password-store=basic: no keyring service in DeviOS */
+     * and Chromium's network process keeps one open for each file of its cache (docs/discord.md).  --password-store=basic: no keyring service in DeviOS */
     char *av[48] = { chrome, "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu", "--disable-http-cache", "--password-store=basic",
                      "--no-default-browser-check", "--disable-features=MediaRouter", prof };
     int ac = 9;
@@ -205,6 +243,20 @@ static int walk_in(const struct cr_home *h, const char *ver, char **urls, int nu
         ksnprintf(scale, sizeof scale, "--force-device-scale-factor=%d.%02d", pct / 100, pct % 100);
         av[ac++] = scale;
     }
+    if (dark) av[ac++] = LX_CHROMIUM_DARK;
+#ifdef CR_TEST
+    /* a test build only (make CHROME_CFLAGS="-Ikernel -Iuser/include -DCR_TEST"): DV_CHROME_SHOT=1 draws the first address without a window, behind the same
+     * fence, into Downloads/chrome-shot.png and ends; the account's own Chrome and its window are not touched when HOME is another one */
+    static char shot[300];
+    if (dv_getenv("DV_CHROME_SHOT")) {
+        ksnprintf(shot, sizeof shot, "--screenshot=%s/chrome-shot.png", h->loads);
+        av[ac++] = "--headless=new";
+        av[ac++] = shot;
+        av[ac++] = "--window-size=1280,900";
+        av[ac++] = "--virtual-time-budget=20000";
+        av[ac++] = "--autoplay-policy=no-user-gesture-required";
+    }
+#endif
     if (nurl) av[ac++] = "--";
     for (int i = 0; i < nurl && ac < 46; i++) av[ac++] = urls[i];
     av[ac] = 0;
@@ -219,17 +271,24 @@ static int walk_in(const struct cr_home *h, const char *ver, char **urls, int nu
     p.mem_mb = CR_MEM_MB;
     p.nproc = 1500;
     p.disk_mb = 8192;
-    p.report_fd = -1;
+    /* what the fence refused Chrome, by name, for whoever looks after this computer: HOME/.cache/google-chrome/fence-report.txt, new at each start.  It stays
+     * in the account's own folder; the system's log has only the kind of each refusal (it goes to the PC) */
+    int rp[2] = { -1, -1 };
+    p.report_fd = dv_pipe2(rp, DV_O_CLOEXEC | DV_O_NONBLOCK) ? -1 : rp[1];
     dv_syscall(NR_setsid, 0, 0, 0, 0, 0, 0);
     quiet(0);
     long e = dv_fence(DVF_ENTER, &p);
+    if (rp[1] >= 0) dv_close(rp[1]);                    /* the fence has it now */
     if (e) return e > 0 ? -EIO : (int)e;
     if ((e = dv_syscall(NR_chdir, (long)h->prof, 0, 0, 0, 0, 0)) < 0) return (int)e;
     dv_unlink(h->sound);                                /* one left by a Chrome that ended hard */
     snd_open(h->sound);                                 /* there before Chrome looks for it; without it Chrome runs, silent */
+    char rf[300];
+    ksnprintf(rf, sizeof rf, "%s/fence-report.txt", h->tmp);
+    int out = rp[0] >= 0 ? dv_open(rf, DV_O_WRONLY | DV_O_CREAT | DV_O_TRUNC | DV_O_CLOEXEC, 0600) : -1;
     long pid = dv_syscall(NR_fork, 0, 0, 0, 0, 0, 0);
     if (pid < 0) return (int)pid;
-    if (pid) { dv_close(tell); stay(pid); }
+    if (pid) { dv_close(tell); stay(pid, rp[0], out); }
     return (int)dv_syscall(NR_execve, (long)av[0], (long)av, (long)env, 0, 0, 0);
 }
 

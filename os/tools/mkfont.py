@@ -18,8 +18,10 @@ copy of it and becomes the file's BODY face.
 Coverage: ASCII, Latin-1, U+2010-U+2027, U+20AC and the arrows U+2190-U+21FF
 the face has.  The mono faces also carry box drawing (U+2500-U+257F) and block
 elements (U+2580-U+259F), synthesised here so they fill the cell exactly and
-join up from row to row.  Characters a face lacks are left out (the kernel
-draws a box for them).
+join up from row to row.  Characters a face lacks are left out: programs draw
+them from the installed fonts (Noto: Greek, Cyrillic, CJK, colour emoji ...)
+through the toolkit's fallback chain (lib/ui/font_fb.c, docs/fonts.md), and a
+box only when no font has them; the kernel's own screens draw a box.
 
 Fonts (all freely licensed, installed on the build host):
   Fira Sans (Regular, Medium, SemiBold, Light): Copyright (c) 2012-2015, The

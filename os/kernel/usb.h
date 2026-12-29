@@ -59,7 +59,7 @@ struct xhci {
     int ndevnum;                /* next lsusb device number */
 };
 
-#define XHCI_MAX 4
+#define XHCI_MAX 8              /* usbcore only (rtl8157): room for more */
 extern struct xhci *xhci_ctl[XHCI_MAX];
 extern int xhci_nctl;
 
@@ -207,6 +207,11 @@ int  usb_iso_start(struct usb_ep *ep, usb_iso_cb cb, void *ctx);
 void usb_iso_stop(struct usb_ep *ep);
 void usb_iso_free(struct usb_ep *ep);
 void usb_iso_get_stats(struct usb_ep *ep, struct usb_iso_stats *st);
+/* usbfix: OUT streams (USB audio).  usb_iso_start first calls cb(ctx, buf, 0, USB_ISO_FILL) for every TD: fill it;
+ * each completion's cb (status 0 or < 0) refills the same buf, which goes out again n - 1 TDs later.  Each TD
+ * sends what usb_iso_set_len last said for its buf (at most the stream's bytes per TD, its esit). */
+#define USB_ISO_FILL 1
+int  usb_iso_set_len(struct usb_ep *ep, const uint8_t *buf, uint32_t len);
 
 /* usb.c */
 void usb_poll_all(void);

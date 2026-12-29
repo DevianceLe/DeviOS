@@ -462,16 +462,35 @@ static volatile int nsched;
 
 int sched_ap_count(void) { return nsched; }
 
+/* discord-perf: which idle AP gets the next piece of work.  The lowest number first put it on CPU 1, and on the test
+ * laptop's Ryzen CPU 1 is the second thread of CPU 0's own core: CPU 0 (the main loop, with the kernel's lock) at 95% and
+ * CPU 1 at 82% shared one core while CPUs 4-7 (two cores) slept, so the lock's holder ran slower for everybody.  Now: the
+ * lowest AP whose core has nothing else to do and is not CPU 0's; then the lowest not on CPU 0's core; then the lowest.
+ * So the cores fill one by one (on the test laptop 2, 4, 6, then 3, 5, 7, then 1), and a thread that comes back mostly
+ * finds its CPU again. smp_cpu_core (smp.c) knows the cores from the APIC ids; without that each CPU counts as a core of
+ * its own. */
+int smp_cpu_core(int cpu);
+static int ap_free(int c) { return percpu[c].sched && !percpu[c].away && percpu[c].idle; }
+static int pick_idle_ap(void)
+{
+    int n = smp_cpus(), best = -1, best_cls = 3, c0 = smp_cpu_core(0);
+    for (int c = 1; c < n && best_cls; c++) {
+        if (!ap_free(c)) continue;
+        int core = smp_cpu_core(c), cls = 0;
+        if (core == c0) cls = 2;
+        else for (int s = 1; s < n; s++) if (s != c && smp_cpu_core(s) == core && !ap_free(s)) { cls = 1; break; }
+        if (cls < best_cls) { best = c; best_cls = cls; }
+    }
+    return best;
+}
+
 static int wake_idle_ap(void)
 {
-    int n = smp_cpus();
-    for (int c = 1; c < n; c++)
-        if (percpu[c].sched && !percpu[c].away && percpu[c].idle) {
-            percpu[c].idle = 0;
-            smp_ipi(c, UV_IPI);
-            return 1;
-        }
-    return 0;
+    int c = pick_idle_ap();
+    if (c <= 0) return 0;
+    percpu[c].idle = 0;
+    smp_ipi(c, UV_IPI);
+    return 1;
 }
 
 /* no AP is idle: one that runs a thread of rq[1] takes the thread now in rq[0] (rq_lock) */
@@ -510,10 +529,7 @@ void sched_cpu_add_sys(int cpu, uint64_t us)
 /* an AP halted with no thread to run (task.c offers it a kernel task), -1 */
 int sched_idle_ap(void)
 {
-    int n = smp_cpus();
-    for (int c = 1; c < n; c++)
-        if (percpu[c].sched && !percpu[c].away && percpu[c].idle) return c;
-    return -1;
+    return pick_idle_ap();          /* discord-perf: see there */
 }
 
 static void rq_add(struct uthread *t, int lo)      /* lo: its slice is used up, or it was made to leave */

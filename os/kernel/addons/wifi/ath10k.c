@@ -393,11 +393,9 @@ static void a_log_list(void)
     int n = wlan_sorted(v, WLAN_MAX_BSS);
     klog(KLOG_INFO, "ath10k: scan done in %u ms: %d networks (%u beacons)",
          a_scan.done_ms - a_scan.started_ms, n, wlan_beacons);
-    char line[128];
-    for (int i = 0; i < n; i++) {
-        wlan_bss_line(v[i], line, sizeof line);
-        klog(KLOG_INFO, "wifi: %s", line);
-    }
+    for (int i = 0; i < n; i++)            /* the log goes to the PC and the telemetry: never a network's name or address (`wifi scan` shows them) */
+        klog(KLOG_INFO, "wifi: a network on ch %d %s %d dBm %s%s", v[i]->chan, v[i]->freq >= 5000 ? "5 GHz" : "2.4 GHz", v[i]->rssi,
+             wlan_sec_name[v[i]->sec], v[i]->ssid_len ? "" : " (hidden)");
 }
 
 /* the module's one task: boot the firmware, then run the station until `wifi stop` */

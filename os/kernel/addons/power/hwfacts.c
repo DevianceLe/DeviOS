@@ -17,6 +17,12 @@
  *                                                 vendor, product, revision),
  *                                                 48 bytes each
  *   /sys/bus/pci/devices/0000:BB:DD.F/config      256 bytes of config space
+ *   /sys/bus/pci/devices/0000:BB:DD.F/{vendor,device,class,revision,
+ *       subsystem_vendor,subsystem_device,irq,resource}   the same text as on
+ *                                                 Linux (unix-tools: what
+ *                                                 Alpine's lspci reads next to
+ *                                                 config; without them it
+ *                                                 says "Illegal Vendor ID")
  *   /sys/bus/pci/devices/0000:BB:DD.F/resourceN   a memory BAR's registers:
  *                                                 only single aligned 4-byte
  *                                                 reads (one register per
@@ -224,6 +230,63 @@ static uint64_t pci_node_size(void *ctx)
 }
 static const struct vfs_node_ops pci_node_ops = { 0, pci_node_read, 0, 0, 0, 0, pci_node_size };
 
+/* unix-tools: the small text files of a function, as Linux writes them (pciutils' sysfs method needs vendor, device, class,
+ * irq and resource; it reads the rest from config when they are missing).  resource: the six BARs and the ROM, "start end
+ * flags" with Linux's IORESOURCE_IO 0x100 / _MEM 0x200 / _PREFETCH 0x2000 / _MEM_64 0x100000 and the BAR's own low bits */
+enum { PT_VENDOR, PT_DEVICE, PT_CLASS, PT_REVISION, PT_SVENDOR, PT_SDEVICE, PT_IRQ, PT_RESOURCE, PT_N };
+static const char *const pci_text_name[PT_N] = { "vendor", "device", "class", "revision", "subsystem_vendor", "subsystem_device",
+                                                 "irq", "resource" };
+#define PCI_TCTX(i, k) ((void *)(uintptr_t)((uint32_t)(i) << 4 | (uint32_t)(k)))
+
+static size_t pci_text(void *ctx, char *b, size_t cap)
+{
+    uint32_t c = (uint32_t)(uintptr_t)ctx;
+    const struct pci_dev *d = pci_get((int)(c >> 4));
+    int n = 0;
+    if (!d) return 0;
+    switch (c & 15) {
+    case PT_VENDOR: n = ksnprintf(b, cap, "0x%04x\n", d->vendor); break;
+    case PT_DEVICE: n = ksnprintf(b, cap, "0x%04x\n", d->device); break;
+    case PT_CLASS: n = ksnprintf(b, cap, "0x%02x%02x%02x\n", d->class_code, d->subclass, d->prog_if); break;
+    case PT_REVISION: n = ksnprintf(b, cap, "0x%02x\n", d->revision); break;
+    case PT_SVENDOR: n = ksnprintf(b, cap, "0x%04x\n", d->subsys_vendor); break;
+    case PT_SDEVICE: n = ksnprintf(b, cap, "0x%04x\n", d->subsys_id); break;
+    case PT_IRQ: n = ksnprintf(b, cap, "%u\n", d->irq_line == 0xFF ? 0u : d->irq_line); break;
+    case PT_RESOURCE:
+        for (int k = 0; k < 7; k++) {
+            uint64_t start = 0, end = 0, fl = 0;
+            int hdr = d->header_type & 0x7F, bars = hdr == 0 ? 6 : hdr == 1 ? 2 : 0;
+            if (k < bars && d->bar_size[k] && !(k && d->bar_64[k - 1])) {
+                uint32_t raw = pci_read32(d, (uint16_t)(0x10 + 4 * k));
+                start = d->bar[k];
+                end = start + d->bar_size[k] - 1;
+                fl = d->bar_io[k] ? 0x100 | (raw & 3) : 0x200 | (raw & 0xF) | (raw & 8 ? 0x2000 : 0) | (d->bar_64[k] ? 0x100000 : 0);
+            }
+            n += ksnprintf(b + n, cap - (size_t)n, "0x%016llx 0x%016llx 0x%016llx\n", (unsigned long long)start,
+                           (unsigned long long)end, (unsigned long long)fl);
+            if ((size_t)n >= cap) break;
+        }
+        break;
+    }
+    return n < 0 ? 0 : (size_t)n < cap ? (size_t)n : cap - 1;
+}
+static ssize_t pci_text_read(void *ctx, void *buf, size_t n, uint64_t off, int fl)
+{
+    (void)fl;
+    char t[512];
+    size_t l = pci_text(ctx, t, sizeof t);
+    if (off >= l) return 0;
+    if (n > l - off) n = (size_t)(l - off);
+    memcpy(buf, t + off, n);
+    return (ssize_t)n;
+}
+static uint64_t pci_text_size(void *ctx)
+{
+    char t[512];
+    return pci_text(ctx, t, sizeof t);
+}
+static const struct vfs_node_ops pci_text_ops = { .read = pci_text_read, .size = pci_text_size };
+
 static void pci_nodes(void)
 {
     for (int i = 0; i < pci_count(); i++) {
@@ -231,6 +294,10 @@ static void pci_nodes(void)
         char path[80];
         ksnprintf(path, sizeof path, "/sys/bus/pci/devices/0000:%02x:%02x.%x/config", d->bus, d->dev, d->fn);
         hw_node(path, &pci_node_ops, PCI_CTX(i, 7));
+        for (int k = 0; k < PT_N; k++) {
+            ksnprintf(path, sizeof path, "/sys/bus/pci/devices/0000:%02x:%02x.%x/%s", d->bus, d->dev, d->fn, pci_text_name[k]);
+            hw_node(path, &pci_text_ops, PCI_TCTX(i, k));
+        }
         for (int b = 0; b < 6; b++) {
             if (d->bar_io[b] || !d->bar[b] || !d->bar_size[b]) continue;
             ksnprintf(path, sizeof path, "/sys/bus/pci/devices/0000:%02x:%02x.%x/resource%d", d->bus, d->dev, d->fn, b);

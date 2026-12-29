@@ -9,7 +9,8 @@ static int is_qual_ident(Token *t)
 {
     return t->kind == TOK_IDENT && (p_streq(t->text, "restrict") || p_streq(t->text, "__restrict") ||
            p_streq(t->text, "__restrict__") || p_streq(t->text, "__extension__") ||
-           p_streq(t->text, "_Noreturn"));
+           p_streq(t->text, "_Noreturn") ||
+           (p_streq(t->text, "_Atomic") && t[1].kind != TOK_LPAR));   /* (cc-hosted) the qualifier: taken, not atomic */
 }
 
 int is_type_start(Token *t)
@@ -94,6 +95,15 @@ Type *declspec(DeclSpec *ds)
             other = enum_spec();
         } else if (k == TOK_IDENT && is_qual_ident(t)) {
             P++;
+        } else if (k == TOK_IDENT && p_streq(t->text, "_Atomic")) {
+            /* (cc-hosted) _Atomic(TYPE): TYPE (<stdatomic.h>'s functions are what makes it atomic) */
+            if (other) { err_tok(t, "two types in one declaration", 0, 0); return ty_int; }
+            P++;
+            expect(TOK_LPAR, "(");
+            if (perr) return ty_int;
+            other = type_name();
+            expect(TOK_RPAR, ")");
+            if (perr) return ty_int;
         } else if (k == TOK_IDENT && (p_streq(t->text, "auto") || p_streq(t->text, "register"))) {
             P++;
         } else if (k == TOK_IDENT && (p_streq(t->text, "_Thread_local") || p_streq(t->text, "__thread"))) {

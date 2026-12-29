@@ -414,14 +414,16 @@ PTok *pp_tokenize(const char *text, int fidx)
 
 /* ------------------------------------------------------------------ */
 /* files */
+void (*pp_trace)(const char *path, int found);
+
 char *pp_readfile(const char *path)
 {
     uint32_t cap = 128 * 1024;
     for (;;) {
         char *buf = (char *)heap_alloc(cap + 1);
         uint32_t len = cap;
-        if (syscall_read_file(path, buf, &len) != 0) return 0;
-        if (len < cap) { buf[len] = 0; return buf; }
+        if (syscall_read_file(path, buf, &len) != 0) { if (pp_trace) pp_trace(path, 0); return 0; }
+        if (len < cap) { buf[len] = 0; if (pp_trace) pp_trace(path, 1); return buf; }
         cap *= 4;
         if (cap > 256u * 1024 * 1024) return 0;
     }

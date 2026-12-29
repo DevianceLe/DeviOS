@@ -1,0 +1,46 @@
+NVIDIA's core gives the CPU away while it waits: DeviOS has one kernel lock and no preemption in the kernel.
+
+--- a/src/nvidia/arch/nvalloc/unix/src/os.c
++++ b/src/nvidia/arch/nvalloc/unix/src/os.c
+@@ -807,9 +807,12 @@
+     return;
+ }
+ 
++/* DeviOS: give the CPU away (kernel/addons/nvidia/nvdv_ctx.c) */
++extern void os_dv_breathe(int why);
++
+ void osSpinLoop(void)
+ {
+-
++    os_dv_breathe(1);
+ }
+ 
+ NvU64 osGetMaxUserVa(void)
+@@ -2068,6 +2071,8 @@
+     NvU32 retval = 0;
+     NvBool vgpuHandled = NV_FALSE;
+ 
++    os_dv_breathe(0);
++
+     retval = vgpuDevReadReg032(pGpu, thisAddress, &vgpuHandled);
+     if (vgpuHandled)
+     {
+--- a/src/nvidia/inc/libraries/nvport/inline/util_generic.h
++++ b/src/nvidia/inc/libraries/nvport/inline/util_generic.h
+@@ -247,6 +247,8 @@
+ }
+ #endif
+ 
++extern void os_dv_breathe(int why);    /* DeviOS: give the CPU away */
++
+ static NV_FORCEINLINE void
+ portUtilSpin(void)
+ {
+@@ -255,6 +257,7 @@
+     {
+         NVPORT_DUMMY_LOOP();
+     }
++    os_dv_breathe(1);
+ }
+ 
+ #if NVCPU_IS_FAMILY_X86 && !defined(NV_MODS) && PORT_IS_MODULE_SUPPORTED(atomic) && !defined(NVOC)

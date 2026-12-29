@@ -107,7 +107,7 @@ static void hello(void)
 {
     static const struct { const char *id, *name, *cat; uint32_t fl; } a[] = {
         { "files", "Files", "Accessories", SH_APP_LISTED | SH_APP_PINNED | SH_APP_SPINNED | SH_APP_MANIFEST }, { "term", "Terminal", "System", SH_APP_LISTED | SH_APP_PINNED | SH_APP_SPINNED | SH_APP_MANIFEST },
-        { "browser", "Browser", "Internet", SH_APP_LISTED | SH_APP_SPINNED | SH_APP_MANIFEST }, { "editor", "Editor", "Accessories", SH_APP_LISTED | SH_APP_MANIFEST },
+        { "chrome", "Google Chrome", "Internet", SH_APP_LISTED | SH_APP_SPINNED | SH_APP_MANIFEST }, { "editor", "Editor", "Accessories", SH_APP_LISTED | SH_APP_MANIFEST },
         { "settings", "Settings", "Settings", SH_APP_LISTED | SH_APP_SPINNED | SH_APP_MANIFEST }, { "devibuilder", "DeviBuilder", "Development", SH_APP_LISTED | SH_APP_MANIFEST } };
     int32_t s[4] = { SW, SH, SH - UI_TB_H, UI_TB_H }, lv[4] = { 60, 0, 1, 80 };
     uint32_t none = 0;

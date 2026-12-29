@@ -158,6 +158,30 @@ void comp_set_class(void *h, const char *app_id)
     program_of(cls[slot], prog[slot], sizeof prog[slot]);
 }
 
+/* notresp: the name the Start menu shows for a Wayland window's program, for a notice about it */
+int comp_prog_name(void *h, char *b, size_t cap)
+{
+    int slot = (int)((uintptr_t)h & 0xFF) - 1;
+    char p[128];
+    void *d = 0;
+    size_t len = 0;
+    b[0] = 0;
+    if (slot < 0 || slot >= 64 || !prog[slot][0]) return 0;
+    ksnprintf(p, sizeof p, "/usr/share/applications/%s.desktop", prog[slot]);
+    if (vfs_read_all(p, &d, &len, 65536) || !d) return 0;
+    const char *q = strstr(d, "\nName=");                 /* [Desktop Entry] comes first; Name[xx]= are other lines */
+    if (q) {
+        q += 6;
+        size_t n = 0;
+        while (q[n] && q[n] != '\n' && q[n] != '\r') n++;
+        if (n >= cap) n = cap - 1;
+        memcpy(b, q, n);
+        b[n] = 0;
+    }
+    kmfree(d);
+    return b[0] != 0;
+}
+
 static void kev(struct ckw *k, uint32_t kind, int a, int b, int c, int d, int e, int f, int g)
 {
     struct wm_kev v = { k->kid, kind, a, b, c, d, e, f, g };
@@ -589,13 +613,27 @@ static void input_events(void)
         if (n <= 0) return;
         int k = (int)(n / (long)sizeof ev[0]);
         for (int i = 0; i < k; i++) {
-            if (ev[i].type == INPUT_KEY) comp_input_key_mods(ev[i].key.mods);
             if (put_event(&ev[i])) continue;
+            if (ev[i].type == INPUT_KEY) comp_input_key_mods(ev[i].key.mods);
             lock_activity();
             if (!suspended) wm_route(&ev[i]);
         }
         if (k < 64) return;
     }
+}
+
+/* multimon (comp_outputs_reload): everything that follows the canvas's size */
+void comp_relayout(int was_w, int was_h)
+{
+    gxa_relayout();
+    if (was_w != vga_w || was_h != vga_h) { wm_relayout(); lock_relayout(); }
+    /* the picture again, decoded for each screen, before the next frame: a frame of the gradient first would flash on the
+     * screens that showed the picture (and the monitors that just lit are still finding the signal).  Behind the sign-in
+     * screen it waits for that screen's frame, as at a start */
+    if (wm_wallpaper_is_image() && wp_want[0] && !lock_on() && !ui_wallpaper_apply(wp_want)) wp_due = 0;
+    else if (wm_wallpaper_is_image() && wp_want[0]) { wm_wallpaper_gradient(); wp_due = 1; }
+    else wm_wallpaper_gradient();
+    wm_damage_all();
 }
 
 /* ------------------------------------------------------------------ main */
@@ -613,18 +651,25 @@ static void stats_send(void)
 /* one pass of the loop (also the toolkit's modal dialogs' inner loop) */
 void desktop_iterate(void)
 {
-    struct dv_pollfd pf[80];
+    struct dv_pollfd pf[WLC_MAX + 48];               /* room for every Wayland client (was 80 with 32 of them) */
+    const int npf = (int)(sizeof pf / sizeof pf[0]);
     int np = 0;
     pf[np].fd = comp_wm_fd; pf[np].events = DV_POLLIN; pf[np].revents = 0; np++;
     pf[np].fd = in_fd; pf[np].events = DV_POLLIN; pf[np].revents = 0; np++;
-    np += lock_poll_fds(pf + np, 80 - np);
-    np += wl_poll_fds(pf + np, 80 - np);
+    np += lock_poll_fds(pf + np, npf - np);
+    np += wl_poll_fds(pf + np, npf - np);
     uint32_t wl_ms = 1000;
     int work = wl_step(&wl_ms);
     int ms = (int)wm_next_timer_ms();
     if (ms < 0 || ms > (int)wl_ms) ms = (int)wl_ms;
     if (ms > lock_wait_ms()) ms = lock_wait_ms();
     if (wm_animating()) ms = 8;
+    int wo = comp_outputs_wait_ms();                 /* multimon: heads on their way are taken at once */
+    if (wo >= 0 && ms > wo) ms = wo;
+    int so = comp_shot_wait_ms();                    /* screenshots: the toast soon after the file is written */
+    if (so >= 0 && ms > so) ms = so;
+    int cw = cast_wait_ms();                         /* screen-share: a picture due for a stream */
+    if (cw >= 0 && ms > cw) ms = cw;
     if (work) ms = 0;
     put_flush();
     if (puts_out && ms > 500) ms = 500;
@@ -634,10 +679,13 @@ void desktop_iterate(void)
     wl_step(&wl_ms);
     put_flush();
     wm_tick();
+    comp_outputs_tick();                              /* multimon: heads that came late, a new outputs.conf */
     if (ui_scale_poll()) comp_shell_rescale();       /* Settings changed the display scale */
     comp_shell_tick();
     lock_tick();
     if (!suspended && lock_ready()) wm_compose();   /* the first picture is the sign-in screen's: the intro fades into it */
+    comp_shot_tick();                                /* screenshots: from the frame just composed (comp_shot.c) */
+    cast_tick();                                     /* screen-share: what was just presented, to the streams that show it */
     wm_clear_tick();
     if (wm_build_requested) { wm_build_requested = 0; comp_send(WMQ_BUILD, 0, 0); }
     if (wins_dirty) { wins_dirty = 0; wins_send(); }

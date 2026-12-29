@@ -1,0 +1,12 @@
+# pkg/app-diskuse.pkg -- a package of DeviOS (docs/packages.md): Disk Usage, what takes the room on a drive, folder by
+# folder, the largest first (docs/disk-usage.md)
+name     = app-diskuse
+kind     = app
+summary  = Disk Usage: what takes the room on a drive, folder by folder, the largest first
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = diskuse
+files    = /usr/share/applications/diskuse.desktop=data/usr/share/applications/diskuse.desktop \
+           /usr/bin/dv-diskuse=build/apps/dv-diskuse

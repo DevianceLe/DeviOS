@@ -1,0 +1,11 @@
+# pkg/mod-i2c-dw.pkg -- asus-input: the i2c-dw add-on (kernel/addons/i2c/i2c_dw.c): Synopsys DesignWare I2C controllers as a
+# bus master (AMD's FCH, ACPI AMDI0010).  A library: the module loader loads it for i2c-hid, which depends on it.
+name     = mod-i2c-dw
+kind     = module
+summary  = I2C controllers of AMD computers, DesignWare (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = i2c-dw
+files    = /lib/modules/$(KABI_HASH)/i2c-dw.ko=kernel/mod/i2c-dw.ko

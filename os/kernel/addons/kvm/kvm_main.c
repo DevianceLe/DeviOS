@@ -803,6 +803,7 @@ static int session(struct kvm_vcpu *v, struct percpu *pc, struct uthread *t)
                 break;
             }
             lapic_arm(v, pc);
+            halt_check_owed(pc);                /* kvm_lapic.c: a host interrupt the halt may have taken, within a slice */
         }
         v->n_enter++;
         int x = kops->enter(v);
@@ -816,7 +817,8 @@ static int session(struct kvm_vcpu *v, struct percpu *pc, struct uthread *t)
         v->n_exit[x & 31]++;
         switch (x) {
         case KX_AGAIN: case KX_WINDOW: case KX_PAUSE: break;
-        case KX_INTR: case KX_NMI: rs = RS_AGAIN; break;
+        case KX_INTR: halt_paid(pc->idx); rs = RS_AGAIN; break;    /* the program takes it: the CPU's loop looks */
+        case KX_NMI: rs = RS_AGAIN; break;
         case KX_FAULT:
             if (v->x.gpa >> KVM_MAX_GPA_BITS) goto emul;
             r = npt_map(v, v->x.gpa, v->x.write);
@@ -1034,14 +1036,14 @@ int kvm_fast(struct percpu *pc, struct uthread *t)
         else {
             t->regs.rip -= 2;                   /* whoever wakes it starts the call again */
             int p = ux_park_halt(t, due, lapic_ready, v);
-            if (p > 0) return 2;
+            if (p > 0) { halt_paid(pc->idx); return 2; }  /* parked: the CPU's loop looks (sched_ap_run) */
             if (!p) return 1;
             t->regs.rip += 2;
             rs = RS_EINTR;
         }
         v->run->exit_reason = KVM_EXIT_INTR;
     } else kvm_unclaim(v);
-    if (rs == RS_NEED) return 0;
+    if (rs == RS_NEED) { halt_paid(pc->idx); return 0; }      /* the thread leaves this CPU's thread loop: it looks */
     if (rs == RS_AGAIN) { t->regs.rip -= 2; return 1; }        /* rax is still the call's number */
     t->regs.rax = rs == RS_EINTR ? (uint64_t)(int64_t)-EINTR : 0;
     if (rs == RS_USER) v->n_user++;

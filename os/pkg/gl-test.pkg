@@ -1,4 +1,4 @@
-# pkg/gl-test.pkg -- the OpenGL check program.
+# pkg/gl-test.pkg -- the OpenGL check program (docs/opengl.md).
 # with the "3D test" app (dv-gltest): the same with clicks.
 # optional: only the PC can build glspin (gcc; it is a dynamic musl program), so a rebuild inside DeviOS leaves it out.
 name     = gl-test

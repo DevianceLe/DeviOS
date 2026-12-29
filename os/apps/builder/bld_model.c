@@ -54,7 +54,9 @@ void net_stop(void)
 int  net_fd(short *events) { (void)events; return -1; }      /* the keeper's pipe is watched in bld_link.c */
 void net_run(void) { }
 
-const char *model_name(void) { return talk_model[0] ? talk_model : win_model; }
+/* the one picked in the talk, else the one the settings name (/etc/devios/chat.conf), else the one the server runs: a new install has no settings
+ * and the keeper's address (MAIN's model router) is right, so "No model named" only stands there until the server has answered */
+const char *model_name(void) { return talk_model[0] ? talk_model : win_model[0] ? win_model : talk_found(); }
 
 const char *model_why(int err)                               /* what the owner reads about it; 0: the talk has words of its own */
 {

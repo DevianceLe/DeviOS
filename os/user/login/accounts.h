@@ -1,4 +1,4 @@
-/* accounts.h -- the accounts of this computer.  Shared by dv-compositor (the sign-in screen and the
+/* accounts.h -- the accounts of this computer (docs/accounts.md).  Shared by dv-compositor (the sign-in screen and the
  * lock), dv-login (which draws them), dv-session (the session of the account that signed in), dv-shell (Sign out,
  * Switch account) and Settings > Accounts.
  *

@@ -52,6 +52,7 @@
 #include "clock.h"
 #include "vfs.h"
 #include "pci.h"
+#include "irq.h"         /* telefix: irq_activity */
 #include "usb.h"
 #include "update.h"
 #include "ui.h"
@@ -2529,10 +2530,14 @@ static void live_crash_task(void *arg)
 /* --------------------------------------------- the poller and the reaper */
 static void reap(void)
 {
-    for (int i = 0; i < NGUARD; i++)                         /* guards of tasks that ended inside a module */
-        if (guard_tab[i].g && guard_tab[i].tid > 0 && !task_alive(guard_tab[i].tid)) guard_tab[i].g = 0;
-    if (mod_busy) return;
+    static uint64_t guards_ms;                               /* discord-perf: each guard a walk of every task, each pass: 20 times a second is enough */
     uint64_t now = clock_ms();
+    if (now - guards_ms >= 50) {
+        guards_ms = now;
+        for (int i = 0; i < NGUARD; i++)                     /* guards of tasks that ended inside a module */
+            if (guard_tab[i].g && guard_tab[i].tid > 0 && !task_alive(guard_tab[i].tid)) guard_tab[i].g = 0;
+    }
+    if (mod_busy) return;
     for (struct module *m = mods; m; m = m->next)           /* the rollback window is over */
         if (m->prev && now - m->reload_ms >= ROLLBACK_MS) {
             kmfree(m->prev);
@@ -2616,18 +2621,63 @@ static void pending_reloads(void)
     }
 }
 
+/* discord-perf: what each add-on's pollers cost CPU 0, for the cpu0 report (task.c's kloop_top_text).  The poller
+ * "modules" took 32 us a pass on the test laptop, 20% of CPU 0, and nothing said whose.  By place in the list of
+ * modules; a slot whose module changed starts again. */
+#define MPOLL_N 48
+static struct { const struct module *m; char name[MOD_NAME_MAX]; uint64_t us; } mpoll[MPOLL_N];
+static uint64_t mpoll_self_us, mpoll_passes;
+int mod_poll_text(char *b, size_t cap);
+int mod_poll_text(char *b, size_t cap)
+{
+    int l = ksnprintf(b, cap, " (%llu passes; its own %llu", (unsigned long long)mpoll_passes, (unsigned long long)(mpoll_self_us / 1000));
+    for (int k = 0; k < 6; k++) {
+        int best = -1;
+        for (int i = 0; i < MPOLL_N; i++)
+            if (mpoll[i].m && mpoll[i].us >= 1000 && (best < 0 || mpoll[i].us > mpoll[best].us)) best = i;
+        if (best < 0 || (size_t)l + 40 > cap) break;
+        l += ksnprintf(b + l, cap - (size_t)l, " %s:%llu", mpoll[best].name, (unsigned long long)(mpoll[best].us / 1000));
+        mpoll[best].us = 0;
+    }
+    for (int i = 0; i < MPOLL_N; i++) mpoll[i].us = 0;
+    mpoll_self_us = mpoll_passes = 0;
+    if ((size_t)l + 2 < cap) l += ksnprintf(b + l, cap - (size_t)l, ")");
+    return l;
+}
+
+/* telefix: the main loop goes round once for every wake-up (7,800 a second on the test PC, 3,800 on the idle laptop), and each round
+ * called every add-on's poller through mod_call: 8.0 s of CPU 0 in 30 s on the test PC.  Now a round that a program's wake-up brings runs
+ * them only when 0.9 ms went by (so each 1 kHz tick still does); a device interrupt, and a poller that said it has more to do, run
+ * them at once */
 static int mod_kloop(void *arg)
 {
     (void)arg;
-    int busy = 0;
+    static uint64_t ran_us;
+    static uint32_t irqs;
+    static int was_busy;
+    uint64_t t0 = clock_us();
+    uint32_t ia = irq_activity();
+    if (!was_busy && ia == irqs && t0 - ran_us < 900) return 0;
+    ran_us = t0;
+    irqs = ia;
+    int busy = 0, i = 0;
     reap();
     pending_reloads();
     fanguard_tick();                     /* fans back to the BIOS if the sensors module went quiet */
-    for (struct module *m = mods; m; m = m->next)
-        if (m->state == M_LIVE)
-            for (int i = 0; i < m->npoll; i++)
-                if ((int)mod_call(m, (const void *)(uintptr_t)m->poll[i].fn, (long)(uintptr_t)m->poll[i].arg, 0, 0, 0) > 0)
-                    busy = 1;
+    mpoll_passes++;
+    mpoll_self_us += clock_us() - t0;
+    for (struct module *m = mods; m; m = m->next, i++) {
+        if (m->state != M_LIVE || !m->npoll) continue;
+        uint64_t p0 = clock_us();
+        for (int k = 0; k < m->npoll; k++)
+            if ((int)mod_call(m, (const void *)(uintptr_t)m->poll[k].fn, (long)(uintptr_t)m->poll[k].arg, 0, 0, 0) > 0)
+                busy = 1;
+        if (i < MPOLL_N) {
+            if (mpoll[i].m != m) { mpoll[i].m = m; strlcpy(mpoll[i].name, m->name, sizeof mpoll[i].name); mpoll[i].us = 0; }
+            mpoll[i].us += clock_us() - p0;
+        }
+    }
+    was_busy = busy;
     return busy;
 }
 

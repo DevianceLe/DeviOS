@@ -1,4 +1,4 @@
-/* chrome.h -- dv-chrome, the starter of Google Chrome in DeviOS: cr_main.c starts it behind the fence for the account
+/* chrome.h -- dv-chrome, the starter of Google Chrome in DeviOS (docs/chrome.md, package app-chrome): cr_main.c starts it behind the fence for the account
  * that asks, cr_repo.c brings Chrome from Google's own repository and keeps it new, cr_pgp.c checks Google's signature on that repository.
  * Shared with dv-discord: user/discord/dc_wl.c (notices) and dc_pulse.c (the PulseAudio server behind the fence). */
 #ifndef CHROME_H

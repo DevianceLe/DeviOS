@@ -541,8 +541,12 @@ void task_set_user(int tid, void *p)
     if (t) t->user = p;
 }
 
+/* sweep3: its one caller asks for the running task's (proc.c's cur(), behind every system call's look at the
+ * process), and find walked the whole task list for it: a few hundred tasks with each program thread one, so ~1 us a
+ * look, many looks a call; close_range went over 8,192 numbers with two looks each (17 ms a call on the test PC) */
 void *task_user(int tid)
 {
+    if (!on_ap() && cur->tid == tid) return cur->user;
     struct task *t = find(tid);
     return t ? t->user : 0;
 }
@@ -794,9 +798,13 @@ void task_main_waited(const char *what, uint64_t us)
     static uint64_t last_ms;
     if (us < 50000 || (last_ms && clock_ms() - last_ms < 10000)) return;
     last_ms = clock_ms();
-    char b[320];
-    int l = ksnprintf(b, sizeof b, "disk: the main loop waited %llu ms for %s in", (unsigned long long)(us / 1000), what);
-    callers(b + l, (int)sizeof b - l, 9);
+    char b[600];                                  /* sweep3: 16 frames: at 9 the chain ended in the file system, not at its caller */
+    /* sweep3: also a task that could not sleep (ahci's bounce buffer): it was called the main loop, and the test PC's
+     * NTFS reads by Jellyfin were looked for on the main loop */
+    int l = cur == &t0 ? ksnprintf(b, sizeof b, "disk: the main loop waited %llu ms for %s in", (unsigned long long)(us / 1000), what)
+                       : ksnprintf(b, sizeof b, "disk: %s waited %llu ms for %s on CPU 0 without sleeping, in", task_current_name(),
+                                   (unsigned long long)(us / 1000), what);
+    callers(b + l, (int)sizeof b - l, 16);
     klog(KLOG_WARN, "%s", b);
 }
 
@@ -849,6 +857,7 @@ int task_io_text(char *b, size_t cap)
 static __attribute__((noinline)) void kloop_work(void)
 {
     int busy = 0;
+    klog_com1_drain();                                      /* sweep3: COM1 no longer waits for the UART */
     for (int i = 0; i < npollers; i++) {
         uint64_t p0 = now_us();
         if (pollers[i].fn(pollers[i].arg)) { busy = 1; busy_note('p', pollers[i].name); }
@@ -996,9 +1005,10 @@ int kloop_busy(void)
 }
 
 /* CPU 0's time since the last call: the top tasks and pollers, in ms */
+int mod_poll_text(char *b, size_t cap);     /* module.c (discord-perf) */
 int kloop_top_text(char *b, size_t cap)
 {
-    int l = 0;
+    int l = 0, said = 0;
     l += ksnprintf(b + l, cap - (size_t)l, "tasks");
     for (int k = 0; k < 6; k++) {
         struct task *best = 0;
@@ -1016,9 +1026,14 @@ int kloop_top_text(char *b, size_t cap)
             if (pollers[i].us >= 1000 && (best < 0 || pollers[i].us > pollers[best].us)) best = i;
         if (best < 0 || (size_t)l + 48 > cap) break;
         l += ksnprintf(b + l, cap - (size_t)l, " %s:%llu", pollers[best].name, (unsigned long long)(pollers[best].us / 1000));
+        if (!strcmp(pollers[best].name, "modules")) {               /* discord-perf: whose pollers (module.c) */
+            l += mod_poll_text(b + l, cap - (size_t)l);
+            said = 1;
+        }
         pollers[best].us = 0;
     }
     for (int i = 0; i < npollers; i++) pollers[i].us = 0;
+    if (!said) { char x[160]; mod_poll_text(x, sizeof x); }       /* the same span next time */
     return l;
 }
 

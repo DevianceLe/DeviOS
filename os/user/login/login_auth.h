@@ -1,4 +1,4 @@
-/* login_auth.h -- the accounts' passwords and the sign-in settings.  Used by
+/* login_auth.h -- the accounts' passwords and the sign-in settings (docs/accounts.md).  Used by
  * dv-compositor (which decides), Settings > Accounts and Recovery.  Nothing here logs a password, its length or what is in the files. */
 #ifndef LOGIN_AUTH_H
 #define LOGIN_AUTH_H

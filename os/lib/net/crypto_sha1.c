@@ -1,5 +1,5 @@
 /* crypto_sha1.c -- SHA-1 (FIPS 180-4), for Alpine's package checksums and
- * index signatures: the
+ * index signatures (docs/packages-alpine.md section 2): the
  * index's "C:Q1..." is the SHA-1 of a package's control member, and
  * ".SIGN.RSA.<key>" signs the SHA-1 of the index.  SHA-1 is not used for
  * anything DeviOS signs itself.

@@ -1,0 +1,11 @@
+# pkg/firmware-intel-bt.pkg -- Intel's Bluetooth firmware for the AX210 (8087:0032: the test PC, the test PC): intel/ibt-0041-0041.sfi
+# and .ddc from linux-firmware 20261124 (this PC's package linux-firmware-intel), loaded by dvbt (user/bt/bt_intel.c) at each start of
+# the
+# controller.  Intel's licence (LICENCE.ibt_firmware) lies beside them and goes with them.  Other Intel controllers need their own
+# ibt-<cnvi>-<cnvr> files (dvbt's log names the one it looked for).  Not default: an installation names it.
+name     = firmware-intel-bt
+kind     = data
+summary  = Firmware for Intel AX210 Bluetooth (Copyright Intel Corporation)
+section  = Drivers
+default  = 0
+files    = /firmware/intel/=data/firmware/intel/

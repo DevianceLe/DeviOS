@@ -24,6 +24,7 @@ const char *cc_src_name    = "<input>";
  * '#' lines that are no directive are comments */
 int cc_pp_asm;
 int cc_ldbl64;
+int cc_hosted;
 int cc_no_sse;
 char        cc_errmsg[CC_ERRMSG_MAX];
 int         cc_nerrors;

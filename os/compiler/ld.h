@@ -10,7 +10,7 @@
  * adds archives, weak/strong/common resolution with
  * GNU ld's rules, TLS (PT_TLS, TPOFF, GOTTPOFF relaxed to local-exec), a
  * GOT for GOTPCREL, COMDAT groups, init/fini arrays and the symbols GNU
- * ld defines for a static program.  With a linker script (the
+ * ld defines for a static program (docs/ports-linker.md).  With a linker script (the
  * subset kernel/linker.ld and compiler/linker.ld use) the output matches
  * GNU ld 2.47 byte for byte: input sections are placed in script order,
  * SHF_MERGE sections are merged the way BFD merges them (duplicates and

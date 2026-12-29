@@ -125,6 +125,8 @@ static struct wextra {
     int painted;
     int state_dirty;
     int last_mb;                    /* menu bar height the min size was sent for */
+    uint64_t title_ms;              /* sweep3: when the markers were last logged for a new title; title_due: a newer waits */
+    int title_due;
 } wx[WIN_MAX];
 #define WX(w) (&wx[(w) - wins])
 
@@ -712,6 +714,7 @@ static void title_esc(char *out, const char *t)
 void wm_log_geometry(struct ui_window *w)
 {
     char t[64];
+    if (w >= wins && w < wins + WIN_MAX) WX(w)->title_due = 0;      /* sweep3: the markers carry the title now */
     title_esc(t, w->title);
     ui_mk("ui: surface \"%s\" %s %d,%d,%d,%d", t, app_id, 0, 0, w->cw, w->mb_h + w->ch);
     ui_mk("ui: content \"%s\" surface %d,%d,%d,%d", t, 0, w->mb_h, w->cw, w->ch);
@@ -943,6 +946,12 @@ void ui_window_set_title(ui_window *h, const char *title)
     if (!strcmp(w->title, title ? title : "")) return;
     strlcpy(w->title, title ? title : "", sizeof w->title);
     if (w->L && SURF(w->L)->top) dvwl_send(SURF(w->L)->top, XDG_TOPLEVEL_SET_TITLE, w->title);
+    /* sweep3: a title that changes every second (a spinner in a Terminal's title: 34,000 times in a night on the test PC)
+     * logged the markers each time; a new one within 5 s of the last logged waits: the newest goes 5 s after the last logged (wm_tick) */
+    struct wextra *x = WX(w);
+    uint64_t now = clock_ms();
+    if (x->title_ms && now - x->title_ms < 5000) { x->title_due = 1; return; }
+    x->title_ms = now;
     wm_log_geometry(w);
 }
 
@@ -2074,12 +2083,18 @@ static int loop_timeout(void)
     }
     if (tick >= 0 && (t < 0 || tick < t)) t = tick;
     for (int i = 0; i < WIN_MAX; i++)
-        if (wins[i].used && wx[i].state_dirty) { if (t < 0 || t > 1000) t = 1000; break; }
+        if (wins[i].used && (wx[i].state_dirty || wx[i].title_due)) { if (t < 0 || t > 1000) t = 1000; break; }   /* sweep3: title_due */
     return t;
 }
 
 void wm_tick(void)
 {
+    uint64_t now = clock_ms();
+    for (int i = 0; i < WIN_MAX; i++)                     /* sweep3: a title that waited (ui_window_set_title) */
+        if (wins[i].used && !wins[i].closing && wx[i].title_due && now - wx[i].title_ms >= 5000) {
+            wx[i].title_ms = now;
+            wm_log_geometry(&wins[i]);
+        }
     win_reap();
     timers_tick();
     ui_widgets_tick();
@@ -2200,7 +2215,10 @@ int ui_init(int argc, char **argv, const char *id)
     dvwl_set_dispatch(g_reg, registry_ev, 0);
     dvwl_roundtrip(C);
     if (!g_comp || !g_shm || !g_wmb) {
-        ui_mk("ui: the compositor lacks wl_compositor, wl_shm or xdg_wm_base");
+        if (!g_comp && !g_shm && !g_wmb)          /* nothing at all: it closed the connection ("wl: too many clients") */
+            ui_mk("ui: the compositor closed the connection before it named its globals (in its log: wl: too many clients?)");
+        else
+            ui_mk("ui: the compositor lacks wl_compositor, wl_shm or xdg_wm_base");
         dvwl_disconnect(C);
         C = 0;
         return -EOPNOTSUPP;

@@ -25,6 +25,12 @@
  *   text       a window whose title says that something in it is not saved ("*Untitled - Editor"): a restart through the BIOS does
  *              not open the programs again, so it waits for its owner, without a limit
  *   machine    a virtual machine runs (QEMU, with or without a window): a restart would shut it down.  Without a limit
+ *   job        an installation or a copy runs as a program of its own (dv-install, apk, cp, mv, rsync, dd, tar, unzip).  As long as it does
+ * restart-hold: machine and job are looked for in /proc/procs AND in what they leave (QEMU's -pidfile in each runtime folder), as
+ * /proc/procs holds 256 processes in 60 KB and Chrome's long command lines can fill it.  While one of them runs the computer never
+ * restarts by itself: the restart is only offered (Software's prompt, once).  A computer that starts DeviOS from an image file on
+ * Windows' drive (image-root: its drive /dev/nvme<c>img1 is there) never restarts by itself at all: the firmware starts Windows first,
+ * so it is always only offered.
  *
  * It is cheap: nothing is looked at before a restart waits and the computer has been quiet for a minute less than it
  * takes; then every 5 s /proc/procs, the running programs' /proc/<pid>/stat, /proc/net/dev, /proc/stat, the free space
@@ -171,7 +177,7 @@ static struct prg *prg_of(int pid, uint64_t start)
 }
 
 /* one line of /proc/procs: "pid ppid pgid state ring3 start_ms cpu_ms rss_kb tty name\tcmdline" */
-struct pline { int pid, pgid, ring3, tty; uint64_t start; char name[32]; };       /* tty: N of pts/N, -1 none */
+struct pline { int pid, ppid, pgid, ring3, tty; uint64_t start; char name[32]; };       /* tty: N of pts/N, -1 none */
 static int pline(const char *l, struct pline *p)
 {
     uint64_t v[8];
@@ -184,6 +190,7 @@ static int pline(const char *l, struct pline *p)
     while (*s == ' ') s++;
     if (v[0] == 0) return -1;
     p->pid = (int)v[0];
+    p->ppid = (int)v[1];
     p->pgid = (int)v[2];
     p->ring3 = (int)v[3];
     p->start = v[4];
@@ -272,10 +279,12 @@ static void look(void)
 static uint32_t used(const struct prg *g, int from) { return g->c[sc] - g->c[from]; }
 
 /* ================================================================ what holds */
-enum { H_NONE, H_INSTALL, H_CHECK, H_SOUND, H_MIC, H_TERM, H_FULL, H_COPY, H_NET, H_BUSY, H_TEXT, H_VM };
+enum { H_NONE, H_INSTALL, H_CHECK, H_SOUND, H_MIC, H_TERM, H_FULL, H_COPY, H_NET, H_BUSY, H_TEXT, H_VM, H_JOB };
+#define H_LONG(k) ((k) == H_VM)                                           /* restart-hold: it may run for days: the restart is offered */
 static const char *const h_word[] = { "nothing", "a program is being installed", "DeviOS's files are being checked", "sound is playing", "sound is being recorded",
                                       "a command runs in a Terminal", "a window fills the whole screen",
-                                      "a disk is being written to", "data goes over the network", "a program is busy", "a text is not saved", "a virtual machine runs" };      /* the log's: no names */
+                                      "a disk is being written to", "data goes over the network", "a program is busy", "a text is not saved", "a virtual machine runs",
+                                      "an installation or a copy runs" };      /* the log's: no names */
 static uint64_t idle_now;               /* how long nobody has touched the computer (the daemon knows it), ms */
 
 /* a program is heard, or records; the name to show in who */
@@ -314,23 +323,29 @@ static int is_shell(const char *n)
 }
 
 /* a Terminal's foreground group is not its shell: the kernel says which group it is, the shell is the program that has
- * been there longest */
-static int term_now(void)
+ * been there longest.  windows: only the Terminal windows' own (the shell's parent is a dv-term), not ssh's or another
+ * program's */
+static int term_now(int windows)
 {
     static struct pline q[128];
     char *b = text_of("/proc/procs", 256 * 1024);
-    int n = 0, r = H_NONE;
+    int n = 0, r = H_NONE, terms[16], nt = 0;
     for (char *l = b; l && *l && n < 128; ) {
         char *e = strchr(l, '\n');
-        if (!pline(l, &q[n]) && q[n].tty >= 0) n++;
+        if (!pline(l, &q[n])) {
+            if (q[n].tty >= 0) n++;
+            else if (!strcmp(q[n].name, "dv-term") && nt < 16) terms[nt++] = q[n].pid;
+        }
         l = e ? e + 1 : 0;
     }
     kmfree(b);
     for (int i = 0; i < n && !r; i++) {
-        int first = i, fg = 0, live = 0;
+        int first = i, fg = 0, live = 0, mine = !windows;
         for (int k = 0; k < i; k++) if (q[k].tty == q[i].tty) first = -1;          /* this Terminal had its turn */
         if (first < 0) continue;
         for (int k = 0; k < n; k++) if (q[k].tty == q[i].tty && q[k].start < q[first].start) first = k;
+        for (int k = 0; k < nt; k++) mine |= q[first].ppid == terms[k];
+        if (!mine) continue;
         char path[24];
         ksnprintf(path, sizeof path, "/dev/pts/%d", q[i].tty);
         int fd = dv_open(path, 0400 /* O_NOCTTY */ | DV_O_NONBLOCK | DV_O_CLOEXEC, 0);
@@ -344,19 +359,114 @@ static int term_now(void)
     return r;
 }
 
-/* QEMU runs, whoever started it (Virtual Machines, a Terminal, another computer) */
+/* term-hold: a command runs in a Terminal window (a build, ssh): sw_app_unsaved("terminal") says so, so an
+ * update neither restarts Terminal nor closes it for the new desktop program until the command has ended */
+int sw_term_cmd_runs(void)
+{
+    static int was;
+    int r = term_now(1) == H_TERM;
+    if (r != was)
+        klog(KLOG_NOTICE, r ? "update: a command runs in a Terminal: the update does not close Terminal until it ends"
+                            : "update: no command runs in a Terminal any more");
+    was = r;
+    return r;
+}
+
+/* restart-hold: the number in a pid file, when that process still runs (and its name has comm in it, if one is given) */
+static int pid_runs(const char *file, const char *comm)
+{
+    char *t = text_of(file, 32), p[48];
+    int pid = t ? (int)kstrtol(t, 0, 10) : 0;
+    kmfree(t);
+    if (pid < 2) return 0;
+    ksnprintf(p, sizeof p, comm ? "/proc/%d/comm" : "/proc/%d/stat", pid);
+    t = text_of(p, 256);
+    int r = t && (!comm || strstr(t, comm));
+    kmfree(t);
+    return r;
+}
+
+/* QEMU's own pid file in a runtime folder (Virtual Machines and vmctl start it with -pidfile <XDG_RUNTIME_DIR>/vm-NAME.pid) */
+static int vm_pidfiles(void)
+{
+    static const char *const dirs[] = { "/run/user", "/tmp" };
+    int r = 0;
+    for (size_t d = 0; d < KARRAY_SIZE(dirs) && !r; d++) {
+        char *names = 0, *x, path[160];
+        int n = upd_dir_names(dirs[d], &names);
+        x = names;
+        for (int i = 0; i < n && !r; i++, x += strlen(x) + 1) {
+            if (d == 1) {                                          /* XDG_RUNTIME_DIR unset: /tmp itself */
+                size_t l = strlen(x);
+                if (!strncmp(x, "vm-", 3) && l > 4 && !strcmp(x + l - 4, ".pid")) { ksnprintf(path, sizeof path, "/tmp/%s", x); r = pid_runs(path, "qemu"); }
+                continue;
+            }
+            char *in = 0, *y;
+            ksnprintf(path, sizeof path, "/run/user/%s", x);
+            int m = upd_dir_names(path, &in);
+            y = in;
+            for (int k = 0; k < m && !r; k++, y += strlen(y) + 1) {
+                size_t l = strlen(y);
+                if (strncmp(y, "vm-", 3) || l <= 4 || strcmp(y + l - 4, ".pid")) continue;
+                char f[224];
+                ksnprintf(f, sizeof f, "%s/%s", path, y);
+                r = pid_runs(f, "qemu");
+            }
+            kmfree(in);
+        }
+        kmfree(names);
+    }
+    return r;
+}
+
+static int is_job(const char *n)
+{
+    static const char *const v[] = { "dv-install", "apk", "cp", "mv", "rsync", "dd", "tar", "unzip", "mkfs.ext4", "mke2fs" };
+    for (size_t i = 0; i < KARRAY_SIZE(v); i++) if (!strcmp(n, v[i])) return 1;
+    return 0;
+}
+
+/* QEMU runs, whoever started it (Virtual Machines, vmctl headless, a Terminal, another computer); an installation or a copy.
+ * The first of these that is found, in that order */
 static int vm_now(void)
 {
     char *b = text_of("/proc/procs", 256 * 1024);
     struct pline q;
     int r = H_NONE;
-    for (char *l = b; l && *l && !r; ) {
+    for (char *l = b; l && *l && r != H_VM; ) {
         char *e = strchr(l, '\n');
-        if (!pline(l, &q) && !strncmp(q.name, "qemu-system", 11)) r = H_VM;
+        if (e) *e = 0;
+        const char *cmd = strchr(l, '\t');
+        cmd = cmd ? cmd + 1 : "";
+        if (!pline(l, &q)) {
+            int k = !strncmp(q.name, "qemu-system", 11) || !strncmp(q.name, "qemu-kvm", 8) || strstr(cmd, "qemu-system") ? H_VM :
+                    is_job(q.name) ? H_JOB : H_NONE;
+            if (k && (!r || k < r)) r = k;                         /* H_VM < H_JOB */
+        }
         l = e ? e + 1 : 0;
     }
     kmfree(b);
+    /* what /proc/procs may have left out */
+    if (r != H_VM && vm_pidfiles()) r = H_VM;
     return r;
+}
+
+/* image-root: DeviOS started from an image file on Windows' drive; its drive is /dev/nvme<c>img1 (nvme_img.c).
+ * The firmware starts Windows first there, so a restart would end in Windows: such a computer never restarts by itself */
+static int image_root(void)
+{
+    static int is;
+    static uint64_t at;
+    uint64_t now = clock_ms();
+    if (is || (at && now - at < 60000)) return is;
+    at = now;
+    char *names = 0, *x;
+    int n = upd_dir_names("/dev", &names);
+    x = names;
+    for (int i = 0; i < n && !is; i++, x += strlen(x) + 1) is = !strncmp(x, "nvme", 4) && strstr(x, "img");
+    kmfree(names);
+    if (is) klog(KLOG_NOTICE, "update: DeviOS runs from an image file here (Windows starts first): a restart is only ever offered");
+    return is;
 }
 
 /* a window over the whole screen that has the keyboard.  Nothing tells it to other programs, but the compositor writes it
@@ -459,7 +569,7 @@ static int hold_now(char *why, size_t cap)
         if (who[0] >= 'a' && who[0] <= 'z') who[0] = 0;          /* a command of the Terminal: "play is playing sound" says nothing */
     }
     if (!k) k = vm_now();
-    if (!k) k = term_now();
+    if (!k) k = term_now(0);
     if (!k) {
         static uint64_t at;                 /* asking the session starts a program: every 5 s is enough */
         static int t;
@@ -479,6 +589,7 @@ static int hold_now(char *why, size_t cap)
     case H_TERM: strlcpy(why, "A command is running in a Terminal.", cap); break;
     case H_FULL: strlcpy(why, "A window fills the whole screen.", cap); break;
     case H_VM: strlcpy(why, "A virtual machine is running.", cap); break;
+    case H_JOB: strlcpy(why, "An installation or a copy is running.", cap); break;
     case H_COPY: strlcpy(why, "Files are being copied or saved.", cap); break;
     case H_NET: strlcpy(why, who[0] == 'i' ? "A download is running." : "Something is being sent over the network.", cap); break;
     case H_TEXT: ksnprintf(why, cap, who[0] ? "%s has something that is not saved." : "Something is not saved.", who); break;
@@ -503,7 +614,7 @@ int sw_hold(char *why, size_t cap)
 }
 
 /* ================================================================ the restart by itself */
-int sw_restart_auto(void) { return upd_restart_auto(); }
+int sw_restart_auto(void) { return upd_restart_auto() && !image_root(); }      /* restart-hold: an image-root computer only asks */
 
 static uint64_t cd_end;                         /* the countdown's end (clock_ms), 0: none runs */
 static int cd_said, told;                       /* told: the reason the log has already (H_*) */
@@ -561,7 +672,7 @@ static int own_waits(uint64_t now)
     return is;
 }
 
-/* the Simple desktop: the account on the screen is never asked about a restart.
+/* the Simple desktop (docs/accounts.md, user/login/simple.h): the account on the screen is never asked about a restart.
  * Its restart waits for the night (QUIET_FROM..QUIET_TO local time) or for an account without it on the screen, and then
  * comes with no notice and no window.  Read here without the accounts code: /run/devios/account's home, its desktop.conf */
 #define QUIET_FROM 1
@@ -591,6 +702,22 @@ static int quiet_hours(void)
     struct clock_tm tm;
     clock_localtime((int64_t)(clock_time_ms() / 1000), &tm);
     return tm.year > 2000 && tm.hour >= QUIET_FROM && tm.hour < QUIET_TO;
+}
+
+/* restart-hold: an offered restart (a VM runs, an image-root computer, restart=offer) never opens Software by
+ * itself: one quiet notice for each build, "Restart to finish the update", whose click opens Software, beside the taskbar's update
+ * button.  Not on the Simple desktop (its restart comes at night).  The file keeps it to one over a restart of this daemon too */
+#define N_FILE D_ENG "/restart-told.txt"
+void sw_restart_notice(const char *build)
+{
+    char *had = text_of(N_FILE, 64);
+    int told_it = had && !strcmp(had, build ? build : "");
+    kmfree(had);
+    if (told_it || !build || !build[0] || simple_on_screen()) return;
+    vfs_mkdir_p(D_ENG, 0755);
+    vfs_write_all(N_FILE, build, strlen(build));
+    sw_notify("Restart to finish the update", "DeviOS waits until you restart it. Click here to open Software.", UI_ICON_INSTALLER);
+    klog(KLOG_NOTICE, "update: restart offered quietly for %s (a notice; Software opens only when it is clicked)", build);
 }
 
 static void notice(int s, const char *label)
@@ -639,13 +766,27 @@ int sw_restart_tick(int wait, uint64_t offered, uint64_t idle, const char *label
         told = -2;
         return 0;
     }
+    if (image_root()) {                                          /* restart-hold: the firmware would start Windows */
+        call_off("DeviOS runs from an image file");
+        if (told != -3) klog(KLOG_NOTICE, "update: the restart into %s waits for you: DeviOS runs from an image file and Windows would start first", label);
+        if (told != -3 && !own) sw_restart_notice(upd_sp()->restart_build);
+        told = -3;
+        return 0;
+    }
     if (!sw_restart_auto()) { call_off("restarts are only offered (Settings)"); return 0; }
     char why[96];
     int k = hold_now(why, sizeof why);
     if (k > H_NONE) {
+        static char offered_for[48];
         call_off(h_word[k]);
         if (told != k) klog(KLOG_NOTICE, "update: the restart into %s waits: %s", label, h_word[k]);
         told = k;
+        /* restart-hold: a virtual machine may run for days: the restart is offered (a quiet notice), never done by itself */
+        if (H_LONG(k) && !own && strcmp(offered_for, label)) {
+            strlcpy(offered_for, label, sizeof offered_for);
+            klog(KLOG_NOTICE, "update: the restart into %s is only offered while %s", label, h_word[k]);
+            sw_restart_notice(upd_sp()->restart_build);
+        }
         return 0;
     }
     if (k < 0) { next = now + 1000; return 0; }                  /* no figures yet */
@@ -664,7 +805,7 @@ int sw_restart_tick(int wait, uint64_t offered, uint64_t idle, const char *label
         if (st->number > 0) ksnprintf(b, sizeof b, "Build %s", build_num(x, sizeof x, st->number, UPD_POINT(st)));
         else b[0] = 0;
         notice(COUNT_S, b);
-        if (!simple) sw_offer();                                 /* the window stays on the screen and counts (sw_restart_in) */
+        /* restart-hold: no Software window by itself; the notice above says how to put it off (a key, the mouse) */
         return 0;
     }
     if (now >= cd_end) {

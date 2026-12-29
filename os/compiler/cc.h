@@ -406,6 +406,7 @@ void     cc_pp_reset_options(void);
 char    *cc_preprocess(const char *src, uint32_t *len);
 extern int cc_pp_asm;                  /* preprocessing a .S file */
 extern int cc_ldbl64;                  /* -mlong-double-64: long double is double */
+extern int cc_hosted;                  /* (cc-hosted) a program against the C library: __STDC_HOSTED__ 1 */
 extern int cc_no_sse;                  /* -mgeneral-regs-only / -mno-sse: no floating
                                         * point, no xmm register is touched (the kernel) */
 extern const char *cc_date;

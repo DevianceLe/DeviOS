@@ -24,7 +24,8 @@
 #include "klib.h"
 #include "vfs.h"
 
-#define PROC_FD_MAX     256      /* was 32 (Chromium, Python, Wayland clients) */
+#define PROC_FD_MAX     256      /* was 32 (Chromium, Python, Wayland clients); the fds kept in struct proc */
+#define PROC_FD_LIMIT   8192     /* jellyfin: the fds a program may have (.NET keeps each assembly open); above PROC_FD_MAX in proc.c's fdx */
 #define PROC_ARG_MAX    (128 * 1024)    /* bytes of argv + environ */
 
 /* ------------------------------------------------------------- registry */

@@ -416,6 +416,7 @@ static ssize_t br_text(void *ctx, void *buf, size_t n, uint64_t off, int flags)
     memcpy(buf, b + off, n);
     return (ssize_t)n;
 }
-static const struct vfs_node_ops br_status_ops = { .read = br_text };
+NL_OP_READ(br_text, br_text_nl)                         /* smp-net: with the network's lock (net_lock.c) */
+static const struct vfs_node_ops br_status_ops = { .read = br_text_nl };
 
 static void br_init(struct module *self) { vfs_synth_node_mod(NETBR_STATUS, S_IFREG | 0444, 0, &br_status_ops, 0, self); }

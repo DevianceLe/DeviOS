@@ -18,6 +18,10 @@
 #include <stdint.h>
 
 #define SNDCAP_DEV     "/dev/snd/dvcap"
+/* usbaudio2: the same interface for a USB headset's or microphone's inputs (the module snd-usb-audio, uac_cap.c),
+ * there while one is plugged in; its inputs' nid is SNDCAP_USB_NID + the USB interface number (the card's are below) */
+#define SNDCAP_USB_DEV "/dev/snd/dvcap1"
+#define SNDCAP_USB_NID 0x100
 #define SNDCAP_ABI     1
 #define SNDCAP_RATE    48000
 #define SNDCAP_RING    49152                /* frames the driver holds: 1.024 s */

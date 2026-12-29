@@ -1,13 +1,17 @@
-/* dc_pulse.c -- the sound server for Discord's calls.
+/* dc_pulse.c -- the sound server for Discord's calls (docs/discord.md, "Sound").
  *
  * Discord's own library for calls (discord_voice) plays and records through PulseAudio and nothing else: without a server its calls are silent both ways.
  * So the process of dv-discord that waits behind the fence (dc_main.c: stay) speaks as much of PulseAudio's protocol as that library and Chromium ask for,
  * version 13 of it: playing, recording, the lists of devices, latency.  Each stream is one stream of the ALSA card, which is dv-sound's.
  *
- * WHAT IT HAS AND WHAT NOT.  It is behind the same fence as Discord: it opens the two devices that Discord may open itself, and nothing else.  The system's
- * volume, the microphone's level and the choice of the input are the owner's: asked to change them it says "access denied", and there is one output and one
- * input, by those
- * names.  A stream's own volume is its own (it only makes quieter).  What other programs play cannot be recorded.  Everything else: "not supported".
+ * WHAT IT HAS AND WHAT NOT.  It is behind the same fence as Discord: it opens the devices that Discord may open itself (the ALSA card), and nothing else.  The system's
+ * volume, the microphone's level and the system's defaults are the owner's: asked to change them it says "access denied".  A stream's own volume is its own (it only
+ * makes quieter).  What other programs play cannot be recorded.  Everything else: "not supported".
+ * sounddevs: every output dv-sound has is a sink and every input a source ("devios-out.<key>", "devios-in.<key>", described by their friendly names), as the
+ * card names them (its subdevices: alsa.c); the system's defaults are @DEFAULT_SINK@ and @DEFAULT_SOURCE@ and are named by the server's info.  A stream that asks
+ * for a device opens that subdevice (PCM_PREFER_SUBDEVICE on controlC0, then the PCM), so Discord's own Voice settings pick the headset's microphone; one that asks
+ * for none (or for the old "devios-out"/"devios-in") follows the default.  Devices that come and go, and a new default, are told to those who subscribed.  An
+ * older dv-sound without the subdevices: one sink and one source by the old names, as before.
  *
  * WHO TALKS TO IT may have been taken over.  Every length and tag is looked at before it is used (struct rd: once something is wrong all that follows is 0, and
  * the connection ends).  Limits: 8 connections, 8 streams, 16 KB for a message, 256 KB waiting for a connection that does not read, 512 KB for a stream.
@@ -34,7 +38,7 @@ enum { C_ERROR = 0, C_REPLY = 2, C_PLAY = 3, C_PLAY_END, C_REC, C_REC_END, C_AUT
 #define OUT_NAME "devios-out"
 #define IN_NAME  "devios-in"
 
-struct cl { int fd, hn, authed, bad; uint8_t hd[20]; uint32_t len, got, ch; uint8_t *pk, *out; uint32_t on, op; };
+struct cl { int fd, hn, authed, bad; uint8_t hd[20]; uint32_t len, got, ch, sub; uint8_t *pk, *out; uint32_t on, op; };   /* sub: its subscription */
 struct st {
     int used, cap, corked, filling, muted, pcm, broken;
     struct cl *c;
@@ -42,27 +46,41 @@ struct st {
     uint8_t *ring;                                      /* playing: what it wrote; recording: a piece that is not full yet */
     uint32_t size, rp, len, tlen, preb, minr, frag, asked, draining, drain_tag;
     uint64_t wr, rd;                                    /* bytes since the start */
+    uint32_t q, aim, played;                            /* discord-fix: frames the card held at the last look, what it is to hold, it has played */
+    uint64_t calm_t, hold_t;                            /* discord-delay: since when no dry-out (the aim comes down); since when an idle card waits to start */
     uint32_t frac; int16_t a[2], b[2];                  /* between two frames, when the rates differ */
+    char dkey[64];                                      /* sounddevs: the device it asked for, "" the default */
 };
 static struct cl cls[NCL];
 static struct st sts[NST];
 static int lfd = -1;
 
 /* ------------------------------------------------------------ the sound card */
+/* discord-fix: the card keeps 100 ms queued (PCM_AIM) at first, and 20 ms more after each time it ran dry, up to 200 ms (PCM_AIM_MAX), as PulseAudio
+ * raises its watermark; it was always 30 ms in a buffer of 40. Pid P closed ...: 116736 frames, 114 underruns"): Discord's calls stuttered.  What Discord
+ * is told about the delay (C_PLAY_LATENCY) is the card's queue, so its echo cancelling and its own buffer follow it */
+enum { PCM_PERIOD = 480, PCM_BUF = 12480, PCM_AIM = 4800, PCM_AIM_STEP = 960, PCM_AIM_MAX = 9600, PCM_CAPBUF = 7680 };
+/* the aim only ever grew, so a call that ran dry a few times early (right after a start,
+ * when the machine is busiest) kept ~200 ms of delay for its whole length; PulseAudio lowers its watermark again.  Now it is PCM_AIM_STEP less
+ * after PCM_CALM_MS without a dry-out, never below PCM_AIM.  And an idle card (a stream's start, or after a dry-out) starts only once the aim is
+ * buffered, or after PCM_HOLD_MS */
+enum { PCM_CALM_MS = 25000, PCM_HOLD_MS = 60 };
 #ifndef DC_PULSE_TEST
-enum { PCM_PERIOD = 480, PCM_BUF = 1920 };
 static void iv(uint32_t *hp, int p, uint32_t lo, uint32_t hi) { uint32_t *v = hp + (260 + (p - 8) * 12) / 4; v[0] = lo; v[1] = hi; v[2] = lo == hi ? 4 : 0; }
-static int pcm_open(int cap)
+static int pcm_open(int cap, int sub)                   /* sub: the card's subdevice (sounddevs), 0 the default */
 {
     static uint32_t hp[152];                            /* snd_pcm_hw_params, 608 bytes */
     static uint64_t sw[17];                             /* snd_pcm_sw_params, 136 bytes */
+    int cfd = sub > 0 ? dv_open("/dev/snd/controlC0", 0 | DV_O_CLOEXEC, 0) : -1;
+    if (cfd >= 0) { int32_t v = sub; dv_syscall(NR_ioctl, cfd, 0x40045532, (long)&v, 0, 0, 0); }     /* PCM_PREFER_SUBDEVICE: for this process's next open */
     int fd = dv_open(cap ? "/dev/snd/pcmC0D0c" : "/dev/snd/pcmC0D0p", 2 | DV_O_NONBLOCK | DV_O_CLOEXEC, 0);
+    if (cfd >= 0) dv_close(cfd);
     if (fd < 0) return fd;
     memset(hp, 0, sizeof hp);
     memset(sw, 0, sizeof sw);
     hp[1] = 1u << 3; hp[9] = 1u << 2; hp[17] = 1;       /* read and written, signed 16 bits, plain */
     for (int p = 8; p < 20; p++) iv(hp, p, 0, NONE);
-    iv(hp, 10, 2, 2); iv(hp, 11, 48000, 48000); iv(hp, 13, PCM_PERIOD, PCM_PERIOD); iv(hp, 17, cap ? 4 * PCM_BUF : PCM_BUF, cap ? 4 * PCM_BUF : PCM_BUF);
+    iv(hp, 10, 2, 2); iv(hp, 11, 48000, 48000); iv(hp, 13, PCM_PERIOD, PCM_PERIOD); iv(hp, 17, cap ? PCM_CAPBUF : PCM_BUF, cap ? PCM_CAPBUF : PCM_BUF);
     hp[128] = NONE;
     long r = dv_syscall(NR_ioctl, fd, 0xC2604111, (long)hp, 0, 0, 0);
     ((uint32_t *)sw)[1] = 1;
@@ -85,6 +103,27 @@ static int pcm_there(void)                              /* is there an input to 
     dv_close(fd);
     return r >= 0;
 }
+/* sounddevs: the card's devices of one way (its subdevices 1..: dv-sound's outputs or inputs in their order), the default's key (subdevice 0's
+ * reserved bytes): how many, 0 an older dv-sound without them, -1 no card */
+static int pcm_devs(int cap, char (*key)[64], char (*name)[80], int *sub, int max, char *dflt)
+{
+    static uint32_t info[72];
+    int fd = dv_open("/dev/snd/controlC0", 0 | DV_O_CLOEXEC, 0), n = 0;
+    uint32_t total = 1;
+    if (fd < 0) return -1;
+    for (uint32_t k = 0; k < total && n < max; k++) {
+        memset(info, 0, sizeof info);
+        info[1] = k; info[2] = (uint32_t)cap;
+        if (dv_syscall(NR_ioctl, fd, 0xC1205531, (long)info, 0, 0, 0) < 0) { if (!k) n = -1; break; }
+        const char *b = (const char *)info;
+        if (!k) { total = KMIN(info[50], 32u); strlcpy(dflt, b + 224, 64); if (info[1] != 0 || b[224] == 0) total = 1; continue; }   /* an older dv-sound: one */
+        strlcpy(key[n], b + 16, 64);
+        strlcpy(name[n], b + 80, 80);
+        sub[n++] = (int)k;
+    }
+    dv_close(fd);
+    return n;
+}
 static long pcm_delay(int fd)                           /* frames not heard yet, or not read yet; -EPIPE: it has run dry */
 {
     int64_t d = 0;
@@ -100,7 +139,101 @@ static long pcm_move(int fd, int cap, int16_t *f, uint32_t n)
 }
 #else
 #include "pulse_fake.h"                                 /* this PC, no sound card */
+#define bus_fds(q, cap) 0                               /* ... and the sound server alone, without the bus (dc_bus.c) */
+#define bus_ready(q, n) ((void)0)
+#ifndef PULSE_FAKE_DEVS                                 /* an older fake: no devices of its own */
+static int pcm_devs(int cap, char (*key)[64], char (*name)[80], int *sub, int max, char *dflt) { (void)cap; (void)key; (void)name; (void)sub; (void)max; dflt[0] = 0; return 0; }
+#define pcm_open(cap, sub) pcm_open(cap)
 #endif
+#endif
+
+/* ------------------------------------------------------------ the devices (sounddevs) */
+enum { NDEV = 16, DEV_LOOK_MS = 1000, DEV_ASK_MS = 200 };
+enum { F_SINK = 0, F_SOURCE = 1, F_SERVER = 7, E_NEW = 0, E_CHANGE = 0x10, E_REMOVE = 0x20, C_EVENT = 66 };
+struct pdev { int used, there, sub; uint32_t idx; char key[64], name[80], pa[80]; };
+static struct pdev pd[2][NDEV];                         /* [0] sinks, [1] sources; idx stays while this server runs */
+static char pd_dflt[2][64];
+static int pd_old[2];                                   /* an older dv-sound: one device, by the old names */
+static uint32_t pd_next = 1;
+static uint64_t pd_looked;
+static void events(uint32_t ev, uint32_t idx);
+static void devs_look(int force)
+{
+    static char key[NDEV][64], name[NDEV][80];
+    static int sub[NDEV];
+    uint64_t now = clock_ms();
+    if (pd_looked && now - pd_looked < (force ? (uint64_t)DEV_ASK_MS : (uint64_t)DEV_LOOK_MS)) return;
+    pd_looked = now;
+    for (int cap = 0; cap < 2; cap++) {
+        char dflt[64];
+        int n = pcm_devs(cap, key, name, sub, NDEV, dflt), was = pd_old[cap];
+        pd_old[cap] = n == 0 && (!cap || pcm_there());
+        if (n == 0 && pd_old[cap]) {                    /* one by the old names */
+            strlcpy(key[0], "", 64);
+            strlcpy(name[0], cap ? "Microphone" : "DeviOS sound", 80);
+            sub[0] = 0;
+            n = 1;
+            strlcpy(dflt, "", 64);
+        }
+        if (n < 0) n = 0;
+        for (int i = 0; i < NDEV; i++) {
+            if (pd[cap][i].used && was != pd_old[cap]) { events((uint32_t)(cap ? F_SOURCE : F_SINK) | E_REMOVE, pd[cap][i].idx); pd[cap][i].used = 0; }   /* dv-sound changed its kind */
+            pd[cap][i].there = 0;
+        }
+        for (int j = 0; j < n; j++) {
+            struct pdev *d = 0;
+            for (int i = 0; i < NDEV && !d; i++) if (pd[cap][i].used && !strcmp(pd[cap][i].key, key[j])) d = &pd[cap][i];
+            if (!d) {
+                for (int i = 0; i < NDEV && !d; i++) if (!pd[cap][i].used) d = &pd[cap][i];
+                if (!d) break;
+                memset(d, 0, sizeof *d);
+                d->used = 1;
+                d->idx = pd_next++;
+                strlcpy(d->key, key[j], sizeof d->key);
+                if (pd_old[cap]) strlcpy(d->pa, cap ? IN_NAME : OUT_NAME, sizeof d->pa);
+                else ksnprintf(d->pa, sizeof d->pa, "%s.%s", cap ? IN_NAME : OUT_NAME, key[j]);
+                events((uint32_t)(cap ? F_SOURCE : F_SINK) | E_NEW, d->idx);
+            } else if (strcmp(d->name, name[j])) events((uint32_t)(cap ? F_SOURCE : F_SINK) | E_CHANGE, d->idx);
+            strlcpy(d->name, name[j], sizeof d->name);
+            d->there = 1;
+            d->sub = sub[j];
+        }
+        for (int i = 0; i < NDEV; i++)
+            if (pd[cap][i].used && !pd[cap][i].there) { events((uint32_t)(cap ? F_SOURCE : F_SINK) | E_REMOVE, pd[cap][i].idx); pd[cap][i].used = 0; }
+        if (strcmp(dflt, pd_dflt[cap])) { strlcpy(pd_dflt[cap], dflt, 64); events(F_SERVER | E_CHANGE, NONE); }
+    }
+}
+static struct pdev *dev_by(int cap, uint32_t idx, const char *nm)       /* by index or name; 0 none */
+{
+    for (int i = 0; i < NDEV; i++) {
+        struct pdev *d = &pd[cap][i];
+        if (d->used && ((idx != NONE && d->idx == idx) || (nm && !strcmp(nm, d->pa)))) return d;
+    }
+    return 0;
+}
+static struct pdev *dev_dflt(int cap)                   /* the default now; 0 none */
+{
+    struct pdev *f = 0;
+    for (int i = 0; i < NDEV; i++) {
+        struct pdev *d = &pd[cap][i];
+        if (!d->used) continue;
+        if (pd_old[cap] || !strcmp(d->key, pd_dflt[cap])) return d;
+        if (!f || d->sub < f->sub) f = d;
+    }
+    return f;
+}
+static int is_dflt_name(int cap, const char *nm) { return !nm || !*nm || !strcmp(nm, cap ? "@DEFAULT_SOURCE@" : "@DEFAULT_SINK@") || !strcmp(nm, cap ? IN_NAME : OUT_NAME); }
+static int any_dev(int cap) { for (int i = 0; i < NDEV; i++) if (pd[cap][i].used) return 1; return 0; }
+static int sub_of(const struct st *s)                   /* the card's subdevice for a stream now: 0 the default (or its device is gone) */
+{
+    for (int i = 0; s->dkey[0] && i < NDEV; i++) if (pd[s->cap][i].used && !strcmp(pd[s->cap][i].key, s->dkey)) return pd[s->cap][i].sub;
+    return 0;
+}
+static struct pdev *dev_of_st(const struct st *s)       /* what to say a stream plays on */
+{
+    for (int i = 0; s->dkey[0] && i < NDEV; i++) if (pd[s->cap][i].used && !strcmp(pd[s->cap][i].key, s->dkey)) return &pd[s->cap][i];
+    return dev_dflt(s->cap);
+}
 
 /* ------------------------------------------------------------ messages */
 struct rd { const uint8_t *p; uint32_t n; int bad; };
@@ -171,6 +304,15 @@ static void w_end(struct cl *c) { if (w.full) c->bad = 1; else queue(c, NONE, w.
 static void fail(struct cl *c, uint32_t tag, uint32_t why) { w_begin(C_ERROR, tag); w_u32(why); w_end(c); }
 static void done(struct cl *c, uint32_t tag) { w_begin(C_REPLY, tag); w_end(c); }
 static void tell(struct st *s, uint32_t cmd, int more, uint32_t v) { w_begin(cmd, NONE); w_u32((uint32_t)(s - sts)); if (more) w_u32(v); w_end(s->c); }
+static void events(uint32_t ev, uint32_t idx)           /* to every connection that subscribed to that kind */
+{
+    uint32_t f = ev & 0xF, mask = f == F_SINK ? 0x1 : f == F_SOURCE ? 0x2 : f == F_SERVER ? 0x80 : 0;
+    for (int i = 0; i < NCL; i++) {
+        struct cl *c = &cls[i];
+        if (c->fd < 0 || !c->authed || !(c->sub & mask)) continue;
+        w_begin(C_EVENT, NONE); w_u32(ev); w_u32(idx); w_end(c);
+    }
+}
 
 /* ------------------------------------------------------------ samples */
 static int f_to_s(uint32_t u)                           /* a float, -1 to 1, as 16 bits */
@@ -216,9 +358,16 @@ static void st_free(struct st *s)
 }
 static void st_kill(struct st *s) { tell(s, s->cap ? C_REC_KILLED : C_PLAY_KILLED, 0, 0); st_free(s); }
 
-static void ask_more(struct st *s, int now)             /* how much it may write */
+/* discord-fix: how much it may write.  What it has here, what it was asked for and what the card still holds of it is kept at its tlength, but at least
+ * the card's aim and AHEAD_MS more: Discord's library asks for 20 ms in all (WebRTC's PulseAudio part), Chromium for three of its buffers, and with only that a program that is
+ * itself woken 30 ms late (as anything on DeviOS can be) has nothing left to give when the card needs it.  The 20 ms were also counted without what the
+ * card held, so the card was all there was */
+#define AHEAD_MS 80
+static void ask_more(struct st *s, int now)
 {
-    uint32_t have = s->len + s->asked, miss = have < s->tlen ? s->tlen - have : 0;
+    uint32_t sec = s->rate * s->fsz, aim = KMAX(s->tlen, (uint32_t)((uint64_t)s->aim * s->rate / 48000) * s->fsz + sec / 1000 * AHEAD_MS);
+    uint32_t card = (uint32_t)((uint64_t)s->q * s->rate / 48000) * s->fsz;
+    uint32_t have = s->len + s->asked + card, miss = have < aim ? aim - have : 0;
     miss -= miss % s->fsz;
     if (!miss || (miss < s->minr && !now)) return;
     s->asked += miss;
@@ -231,10 +380,25 @@ static void play(struct st *s)
     if (s->filling && !s->corked && s->len >= s->fsz && (s->len >= s->preb || s->draining)) { s->filling = 0; tell(s, C_STARTED, 0, 0); }
     if (s->draining && s->filling && s->len < s->fsz) { s->draining = 0; done(s->c, s->drain_tag); }
     if (s->corked || s->filling) { ask_more(s, 0); return; }
-    if (s->pcm < 0 && (s->pcm = pcm_open(0)) < 0) { st_kill(s); return; }
+    if (s->pcm < 0 && (s->pcm = pcm_open(0, sub_of(s))) < 0) { st_kill(s); return; }
     long q = pcm_delay(s->pcm);
     if (q < 0) { if (q != -EPIPE || pcm_again(s->pcm) < 0) { st_kill(s); return; } q = 0; }
-    uint32_t n = 0, room = q < 3 * PCM_PERIOD ? 3 * PCM_PERIOD - (uint32_t)q : 0, step = (uint32_t)((uint64_t)s->rate * 65536 / 48000), g = gain(s);
+    uint64_t now = clock_ms();
+    if (!q && s->played) {                              /* it ran dry: hold more from now on, once a dry */
+        s->played = 0;
+        if (s->aim < PCM_AIM_MAX) s->aim += PCM_AIM_STEP;
+        s->calm_t = now;
+    } else if (s->aim > PCM_AIM && now - s->calm_t >= PCM_CALM_MS) { s->aim -= PCM_AIM_STEP; s->calm_t = now; }   /* calm: back down */
+    if (!q && !s->played && !s->draining) {             /* an idle card starts with the aim queued, or after PCM_HOLD_MS */
+        uint32_t want = (uint32_t)((uint64_t)s->aim * s->rate / 48000) * s->fsz;
+        if (s->len < want) {
+            if (!s->hold_t) s->hold_t = now ? now : 1;
+            if (now - s->hold_t < PCM_HOLD_MS) { ask_more(s, 0); return; }
+        }
+    }
+    s->hold_t = 0;
+    s->q = (uint32_t)q;
+    uint32_t n = 0, room = q < s->aim ? s->aim - (uint32_t)q : 0, step = (uint32_t)((uint64_t)s->rate * 65536 / 48000), g = gain(s);
     for (; n < room; n++, s->frac += step) {
         while (s->frac >= 65536 && s->len >= s->fsz) { s->a[0] = s->b[0]; s->a[1] = s->b[1]; ring_take(s, s->b); s->frac -= 65536; }
         if (s->frac >= 65536) break;
@@ -246,6 +410,8 @@ static void play(struct st *s)
         if (r < 0) { st_kill(s); return; }
         if (!r) break;
         at += (uint32_t)r;
+        s->q += (uint32_t)r;
+        s->played = 1;
     }
     if (!n && !q && s->len < s->fsz) {                  /* dry */
         if (s->draining) { s->draining = 0; done(s->c, s->drain_tag); }
@@ -273,7 +439,7 @@ static void record(struct st *s)
 {
     static int16_t in[2 * 960];
     if (s->corked) return;
-    if (s->pcm < 0 && (s->pcm = pcm_open(1)) < 0) { st_kill(s); return; }
+    if (s->pcm < 0 && (s->pcm = pcm_open(1, sub_of(s))) < 0) { st_kill(s); return; }
     uint32_t step = (uint32_t)(48000ull * 65536 / s->rate);
     for (int turn = 0; turn < 4; turn++) {
         long n = pcm_move(s->pcm, 1, in, 960);
@@ -323,8 +489,10 @@ static void st_new(struct cl *c, uint32_t tag, struct rd *r, int cap)
     rd_props(r);
     if (cap) direct = rd_u32(r);
     if (r->bad) return;
-    if ((dev != NONE && dev) || (name && strcmp(name, cap ? IN_NAME : OUT_NAME) && strcmp(name, cap ? "@DEFAULT_SOURCE@" : "@DEFAULT_SINK@")) || (cap && !pcm_there())) {
-        fail(c, tag, E_NOENTITY); return; }
+    devs_look(1);
+    struct pdev *want = dev != NONE ? dev_by(cap, dev, 0) : is_dflt_name(cap, name) ? 0 : dev_by(cap, NONE, name);
+    if ((dev != NONE || !is_dflt_name(cap, name)) && !want) { fail(c, tag, E_NOENTITY); return; }
+    if (!any_dev(cap)) { fail(c, tag, E_NOENTITY); return; }
     if (ch != m || !ch || ch > 2 || (fmt != 3 && fmt != 5) || rate < 4000 || rate > 192000 || direct != NONE || (cap && b)) { fail(c, tag, E_NOTSUPPORTED); return; }
     for (int i = 0; i < NST && !s; i++) if (!sts[i].used) s = &sts[i];
     if (!s) { fail(c, tag, E_TOOLARGE); return; }
@@ -332,7 +500,9 @@ static void st_new(struct cl *c, uint32_t tag, struct rd *r, int cap)
     s->size = cap ? 32768 : RING_MAX;
     if (!(s->ring = kmalloc(s->size + 16))) { fail(c, tag, E_TOOLARGE); return; }
     s->used = 1; s->c = c; s->cap = cap; s->fmt = fmt; s->ch = ch; s->rate = rate; s->corked = corked; s->muted = muted; s->vol = vol; s->pcm = -1;
-    s->filling = 1; s->frac = cap ? 0 : 65536;
+    s->filling = 1; s->frac = cap ? 0 : 65536; s->aim = PCM_AIM; s->calm_t = clock_ms(); s->hold_t = 0;
+    if (want && !pd_old[cap]) strlcpy(s->dkey, want->key, sizeof s->dkey);
+    struct pdev *on = dev_of_st(s);
     uint32_t no = (uint32_t)(s - sts);
     if (cap) s->frag = size_or(a[1], rate / 50 * s->fsz, s->fsz, 16384, s->fsz);
     else { attrs(s, a[0], a[1], a[2], a[3]); s->asked = s->tlen; }
@@ -340,20 +510,21 @@ static void st_new(struct cl *c, uint32_t tag, struct rd *r, int cap)
     w_u32(no); w_u32(no);
     if (!cap) { w_u32(s->asked); w_u32(s->size); w_u32(s->tlen); w_u32(s->preb); w_u32(s->minr); }
     else { w_u32(s->size); w_u32(s->frag); }
-    w_spec(fmt, ch, rate); w_map(ch); w_u32(0); w_str(cap ? IN_NAME : OUT_NAME); w_bool(0);
+    w_spec(fmt, ch, rate); w_map(ch); w_u32(on ? on->idx : 0); w_str(on ? on->pa : cap ? IN_NAME : OUT_NAME); w_bool(0);
     w_64('U', 30000);
     w_end(c);
 }
 
 static void st_input(struct st *s)
 {
-    w_u32((uint32_t)(s - sts)); w_str("Discord"); w_u32(NONE); w_u32((uint32_t)(s->c - cls)); w_u32(0);
+    struct pdev *on = dev_of_st(s);
+    w_u32((uint32_t)(s - sts)); w_str("Discord"); w_u32(NONE); w_u32((uint32_t)(s->c - cls)); w_u32(on ? on->idx : 0);
     w_spec(s->fmt, s->ch, s->rate); w_map(s->ch); w_vol(s->ch, s->vol); w_64('U', 0); w_64('U', 0); w_str("linear"); w_str("dv-sound");
     w_bool(s->muted); w_8('P'); w_8('N');
 }
-static void device(int cap)
+static void device(int cap, const struct pdev *d)
 {
-    w_u32(0); w_str(cap ? IN_NAME : OUT_NAME); w_str(cap ? "Microphone" : "DeviOS sound");
+    w_u32(d->idx); w_str(d->pa); w_str(d->name);
     w_spec(3, 2, 48000); w_map(2); w_u32(NONE); w_vol(2, NORM); w_bool(0); w_u32(NONE); w_str(0); w_64('U', 0); w_str("dv-sound"); w_u32(6);
     w_8('P'); w_8('N'); w_64('U', 30000);
 }
@@ -405,25 +576,34 @@ static void message(struct cl *c)
         w_begin(C_REPLY, tag); w_u32(VERSION); w_end(c);
         return;
     case C_NAME: rd_props(&r); if (r.bad) break; w_begin(C_REPLY, tag); w_u32((uint32_t)(c - cls)); w_end(c); return;
-    case C_SERVER:
+    case C_SERVER: {
+        devs_look(1);
+        struct pdev *o = dev_dflt(0), *i = dev_dflt(1);
         w_begin(C_REPLY, tag);
-        w_str("DeviOS"); w_str("1.0"); w_str("user"); w_str("devios"); w_spec(3, 2, 48000); w_str(OUT_NAME); w_str(pcm_there() ? IN_NAME : ""); w_u32(0);
-        w_end(c); return;
-    case C_FIND_SINK: case C_FIND_SOURCE:
+        w_str("DeviOS"); w_str("1.0"); w_str("user"); w_str("devios"); w_spec(3, 2, 48000); w_str(o ? o->pa : OUT_NAME); w_str(i ? i->pa : ""); w_u32(0);
+        w_end(c); return; }
+    case C_FIND_SINK: case C_FIND_SOURCE: {
+        int cap = cmd == C_FIND_SOURCE;
         nm = rd_str(&r);
         if (r.bad) break;
-        if (nm && strcmp(nm, cmd == C_FIND_SINK ? OUT_NAME : IN_NAME)) { fail(c, tag, E_NOENTITY); return; }
-        if (cmd == C_FIND_SOURCE && !pcm_there()) { fail(c, tag, E_NOENTITY); return; }
-        w_begin(C_REPLY, tag); w_u32(0); w_end(c); return;
+        devs_look(1);
+        struct pdev *d = is_dflt_name(cap, nm) ? dev_dflt(cap) : dev_by(cap, NONE, nm);
+        if (!d) { fail(c, tag, E_NOENTITY); return; }
+        w_begin(C_REPLY, tag); w_u32(d->idx); w_end(c); return; }
     case C_SINK: case C_SOURCE: {
         int cap = cmd == C_SOURCE;
         v = rd_u32(&r); nm = rd_str(&r);
         if (r.bad) break;
-        if ((v != NONE && v) || (nm && *nm && strcmp(nm, cap ? IN_NAME : OUT_NAME) && strcmp(nm, cap ? "@DEFAULT_SOURCE@" : "@DEFAULT_SINK@")) || (cap && !pcm_there())) {
-            fail(c, tag, E_NOENTITY); return; }
-        w_begin(C_REPLY, tag); device(cap); w_end(c); return; }
-    case C_SINKS: w_begin(C_REPLY, tag); device(0); w_end(c); return;
-    case C_SOURCES: w_begin(C_REPLY, tag); if (pcm_there()) device(1); w_end(c); return;
+        devs_look(1);
+        struct pdev *d = v != NONE ? dev_by(cap, v, 0) : is_dflt_name(cap, nm) ? dev_dflt(cap) : dev_by(cap, NONE, nm);
+        if (!d) { fail(c, tag, E_NOENTITY); return; }
+        w_begin(C_REPLY, tag); device(cap, d); w_end(c); return; }
+    case C_SINKS: case C_SOURCES: {
+        int cap = cmd == C_SOURCES;
+        devs_look(1);
+        w_begin(C_REPLY, tag);
+        for (int i = 0; i < NDEV; i++) if (pd[cap][i].used) device(cap, &pd[cap][i]);
+        w_end(c); return; }
     case C_INPUT:
         no = rd_u32(&r);
         if (r.bad) break;
@@ -433,7 +613,7 @@ static void message(struct cl *c)
         w_begin(C_REPLY, tag);
         for (int i = 0; i < NST; i++) if (sts[i].used && !sts[i].cap) st_input(&sts[i]);
         w_end(c); return;
-    case C_SUBSCRIBE: rd_u32(&r); if (r.bad) break; done(c, tag); return;            /* nothing changes here that it would have to hear of */
+    case C_SUBSCRIBE: v = rd_u32(&r); if (r.bad) break; c->sub = v; done(c, tag); devs_look(1); return;     /* sounddevs: devices come and go, the default changes */
     case C_SINK_VOL: case C_SOURCE_VOL: case C_SINK_MUTE: case C_SOURCE_MUTE: fail(c, tag, E_ACCESS); return;       /* the owner's */
     case C_PLAY: case C_REC: st_new(c, tag, &r, cmd == C_REC); if (r.bad) break; return;
     case C_PLAY_END: case C_REC_END: st_free(s); done(c, tag); return;
@@ -548,16 +728,30 @@ int snd_open(const char *path)                          /* 0, or -errno: then th
     return 0;
 }
 
+/* discord-perf: the card is looked at once a period (PCM_STEP_MS), not after every message as well.  Each look is 2 or 3
+ * requests to dv-sound (how much is queued, the frames each way), and a call sends a message every few milliseconds: with a
+ * 5 ms wait besides, 300 to 400 looks a second, which kept dv-sound and the kernel's main loop awake.  What is queued for
+ * the card stays between 100 and 200 ms (discord-fix; it was 20 to 30); recorded sound goes out in pieces of 20 ms as before */
+#define PCM_STEP_MS 10
 void snd_step(int ms)                                   /* serves once, after waiting ms at most */
 {
-    struct dv_pollfd q[1 + NCL];
-    int n = 0, busy = 0, who[1 + NCL];
-    if (lfd < 0) { dv_sleep_ms((uint32_t)ms); return; }
+    static uint64_t looked;
+    struct dv_pollfd q[1 + NCL + BUS_POLL];
+    int n = 0, nb, busy = 0, who[1 + NCL];
+    if (lfd < 0) {                                      /* no sound: the bus still is served (dc_bus.c) */
+        if (!(nb = bus_fds(q, BUS_POLL))) { dv_sleep_ms((uint32_t)ms); return; }
+        if (dv_poll(q, nb, ms) > 0) bus_ready(q, nb);
+        return;
+    }
     for (int i = 0; i < NST; i++) busy |= sts[i].used && !sts[i].corked && (sts[i].cap || !sts[i].filling || sts[i].len);
     q[n].fd = lfd; q[n].events = DV_POLLIN; q[n].revents = 0; who[n++] = -1;
     for (int i = 0; i < NCL; i++) if (cls[i].fd >= 0) {
         q[n].fd = cls[i].fd; q[n].events = (short)(DV_POLLIN | (cls[i].on > cls[i].op ? DV_POLLOUT : 0)); q[n].revents = 0; who[n++] = i; }
-    if (dv_poll(q, n, busy ? KMIN(ms, 5) : ms) > 0) for (int i = 0; i < n; i++) {
+    uint64_t now = clock_ms(), due = looked + PCM_STEP_MS;
+    int wait = !busy ? ms : now >= due ? 0 : KMIN(ms, (int)(due - now)), got;
+    nb = bus_fds(q + n, BUS_POLL);
+    if ((got = dv_poll(q, n + nb, wait)) > 0 && nb) bus_ready(q + n, nb);
+    if (got > 0) for (int i = 0; i < n; i++) {
         if (!q[i].revents) continue;
         if (who[i] >= 0) { cl_read(&cls[who[i]]); continue; }
         int fd = (int)dv_syscall(NR_accept4, lfd, 0, 0, DV_O_NONBLOCK | DV_O_CLOEXEC, 0, 0), k = 0;
@@ -568,6 +762,13 @@ void snd_step(int ms)                                   /* serves once, after wa
         memset(&cls[k], 0, sizeof cls[k]);
         cls[k].fd = fd; cls[k].pk = pk; cls[k].out = out;
     }
-    for (int i = 0; i < NST; i++) if (sts[i].used) { if (sts[i].cap) record(&sts[i]); else play(&sts[i]); }
+    now = clock_ms();
+    int subs = 0;
+    for (int i = 0; i < NCL; i++) subs |= cls[i].fd >= 0 && cls[i].authed && cls[i].sub;
+    if (subs) devs_look(0);                             /* sounddevs: once a second while someone listens for devices */
+    if (now - looked >= PCM_STEP_MS || !busy) {
+        looked = now;
+        for (int i = 0; i < NST; i++) if (sts[i].used) { if (sts[i].cap) record(&sts[i]); else play(&sts[i]); }
+    }
     for (int i = 0; i < NCL; i++) if (cls[i].fd >= 0) { cl_write(&cls[i]); if (cls[i].bad) cl_end(&cls[i]); }
 }

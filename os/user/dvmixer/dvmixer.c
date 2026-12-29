@@ -4,9 +4,11 @@
  *
  * Mouse: drag a fader, the wheel over a strip, click Mute; outputs have a balance, inputs a boost where the chip
  * has one; "Use" takes an output or input until something is plugged in or out.
+ * app-audio: a program's strip has Output and Input: a menu of the outputs (inputs) it can be heard on (record from)
+ * apart from the one in use, as `mixer app NAME output|input` (docs/sound-routes.md).  O and I open them.
  * Keys: Left/Right the strip, Up/Down 5, PageUp/PageDown 20, Home/End 100 and 0, M mute, , and . balance or boost,
  * Enter use, R the programs to 100 %.
- * Markers: "mixer: open N strips", "mixer: strip K set N|mute N|side N|use" (K: the kind), "ui: mixer
+ * Markers: "mixer: open N strips", "mixer: strip K set N|mute N|side N|use" (K: the kind), "mixer: route NAME output|input KEY", "ui: mixer
  * \"<part>\" x,y,w,h" (content coordinates; a program by its file's name). */
 #include "ui.h"
 #include "klib.h"
@@ -18,8 +20,9 @@
 #define SW     104                      /* a strip's width */
 #define TOP    14
 #define BAR    56                       /* the row of buttons at the bottom */
-enum { C_RESET = 1, C_TEST, T_TICK = 1 };
-enum { P_NONE, P_FADER, P_MUTE, P_SIDE, P_USE, P_SCROLL };
+enum { C_RESET = 1, C_TEST, C_PICK = 100, T_TICK = 1 };     /* C_PICK + j: the menu's choice j (0: the one in use) */
+enum { P_NONE, P_FADER, P_MUTE, P_SIDE, P_USE, P_SCROLL, P_ROUT, P_RIN };
+#define NOPT 12
 
 static struct {
     ui_window *win;
@@ -34,6 +37,11 @@ static struct {
     uint64_t sent_t, lv_t;
     int testing;                        /* the microphone test: 1 */
     uint64_t test_end;
+    struct sctl_route rt[MAXI];         /* app-audio: each program's route (its id 0: none asked) */
+    int has_route;                      /* dv-sound knows routes */
+    uint32_t menu_id;                   /* the program whose menu is open */
+    int menu_in;                        /* its input's menu (else its output's) */
+    char opt[NOPT][16];                 /* the menu's keys, 0 "" */
 } g;
 
 static ui_color al(ui_color c, int a) { return (c & 0x00FFFFFFu) | (ui_color)a << 24; }
@@ -94,6 +102,14 @@ static void load(void)
         for (int k = 0; k < wn; k++) if (was[k].id == g.it[i].id) { g.meter[i][0] = m[k][0]; g.meter[i][1] = m[k][1]; }
     }
     if (g.sel >= n) g.sel = n ? n - 1 : 0;
+    g.has_route = 0;                                                    /* app-audio: the routes */
+    for (int i = 0; i < n; i++) {
+        memset(&g.rt[i], 0, sizeof g.rt[i]);
+        if (g.it[i].kind != SCTL_APP) continue;
+        long r = sctl_route(g.fd, g.it[i].id, 0, 0, 0, 0, &g.rt[i]);
+        if (r == -ENOTTY) break;                                        /* a dv-sound before app-audio */
+        if (r >= 0) g.has_route = 1;
+    }
     int max = n * SW + 12 - g.w;
     if (g.off > max) g.off = max < 0 ? 0 : max;
     show_buttons();
@@ -152,6 +168,51 @@ static struct ui_rect r_bar(void)
     return (struct ui_rect){ 10 + (w - t) * g.off / (all - g.w), g.h - BAR - 4, t, 6 };
 }
 static int hit(struct ui_rect r, int x, int y) { return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
+static int routable(int i) { return g.has_route && g.it[i].kind == SCTL_APP; }
+
+/* app-audio: the name of an output's or input's key ("" the one in use) */
+static const char *name_of(int kind, const char *key)
+{
+    if (!*key) return "In use";
+    for (int i = 0; i < g.n; i++) if (g.it[i].kind == kind && sctl_dev_is(&g.it[i], key)) return g.it[i].name;     /* its key, or "#" and its id (abi 2) */
+    return key;                                                         /* not there now */
+}
+
+/* app-audio: the menu of program i's outputs or inputs, under its button */
+static void route_menu(int i, int in)
+{
+    static struct ui_menu_item m[NOPT + 1];
+    const char *cur = in ? g.rt[i].in : g.rt[i].out;
+    int kind = in ? SCTL_INPUT : SCTL_OUTPUT, k = 0, n = 0;
+    g.menu_id = g.it[i].id;
+    g.menu_in = in;
+    memset(m, 0, sizeof m);
+    strlcpy(g.opt[0], "", sizeof g.opt[0]);
+    m[n++] = (struct ui_menu_item){ in ? "The input in use" : "The output in use", C_PICK, 0, 0, !*cur ? UI_MI_CHECKED : 0, 0, 0 };
+    m[n++] = (struct ui_menu_item){ 0, 0, 0, 0, 0, 0, 0 };
+    for (int j = 0; j < g.n && k + 1 < NOPT; j++) {
+        if (g.it[j].kind != kind) continue;
+        k++;
+        sctl_dev_ref(&g.it[j], g.opt[k]);                              /* sounddevs' keys may be longer than a route holds */
+        m[n++] = (struct ui_menu_item){ g.it[j].name, C_PICK + k, 0, 0, sctl_dev_is(&g.it[j], cur) ? UI_MI_CHECKED : 0, 0, 0 };
+    }
+    struct ui_rect r = in ? r_use(i) : r_side(i);
+    ui_popup_menu(g.win, r.x, r.y + r.h, m, n);
+}
+
+static void route_pick(int j)
+{
+    int i = -1;
+    for (int k = 0; k < g.n; k++) if (g.it[k].id == g.menu_id) i = k;
+    if (i < 0 || j < 0 || j >= NOPT || g.fd < 0) return;
+    struct sctl_route *r = &g.rt[i];
+    const char *o = g.menu_in ? r->out : g.opt[j], *in = g.menu_in ? g.opt[j] : r->in;
+    long rc = sctl_route(g.fd, g.it[i].id, 0, 1, o, in, r);
+    const char *b = strrchr(g.it[i].key, '/');
+    klog(KLOG_INFO, "mixer: route %s %s %s: %ld", b ? b + 1 : g.it[i].key, g.menu_in ? "input" : "output", g.opt[j][0] ? g.opt[j] : "auto", rc);
+    if (rc == -ENODEV) lost();
+    ui_window_invalidate(g.win, 0, 0, -1, -1);
+}
 
 /* ------------------------------------------------------------ paint */
 static void meter(ui_gc *c, int i)
@@ -175,7 +236,7 @@ static void strip(ui_gc *c, int i)
     int x = sx(i), h = g.h - BAR - TOP - 6;
     char s[32];
     ui_fill_round(c, x, TOP, SW - 8, h, 12, ui_color_of(UI_C_SURFACE));
-    ui_gradient(c, x + 1, TOP + 12, SW - 10, 60, al(acc, (t->flags & (SCTLF_PLAYS | SCTLF_IN_USE)) ? 40 : 14), al(acc, 0));
+    ui_gradient(c, x + 1, TOP + 12, SW - 10, 60, al(acc, (t->flags & (SCTLF_PLAYS | SCTLF_IN_USE | SCTLF_APART)) ? 40 : 14), al(acc, 0));
     ui_frame_round(c, x, TOP, SW - 8, h, 12, i == g.sel && g.focus ? 2 : 1, i == g.sel && g.focus ? acc : ui_color_of(UI_C_BORDER));
     int ic = ui_app_theme_icon(t->icon);
     if (t->kind == SCTL_INPUT) {                                       /* a microphone */
@@ -216,9 +277,25 @@ static void strip(ui_gc *c, int i)
     }
     r = r_use(i);
     int use = (t->flags & SCTLF_IN_USE) != 0;
-    if (can_use(i)) {
-        ui_fill_round(c, r.x, r.y, r.w, r.h, 8, use ? al(acc, 110) : ui_color_of(UI_C_RAISED));
-        ui_text_box(c, fs, r, use ? "In use" : "Use", text, UI_ALIGN_CENTER | UI_VALIGN_MIDDLE);
+    if (routable(i)) {                                                  /* app-audio: its output and its input */
+        const struct sctl_route *q = &g.rt[i];
+        for (int w = 0; w < 2; w++) {
+            struct ui_rect b = w ? r_use(i) : r_side(i);
+            const char *k = w ? q->in : q->out;
+            int apart = q->flags & (w ? SCTLR_IN_APART : SCTLR_OUT_APART), main = q->flags & (w ? SCTLR_IN_MAIN : SCTLR_OUT_MAIN);
+            ui_fill_round(c, b.x, b.y, b.w, b.h, 7, *k && apart ? al(acc, 110) : ui_color_of(UI_C_RAISED));
+            if (*k && !apart && !main) ui_frame_round(c, b.x, b.y, b.w, b.h, 7, 1, UI_HEX(0xE8C24A));   /* chosen, not usable now */
+            int dot = w && (t->flags & SCTLF_RECORDS);
+            if (dot) ui_fill_round(c, b.x + 5, b.y + b.h / 2 - 3, 6, 6, 3, red);
+            char lb[48];
+            ksnprintf(lb, sizeof lb, "%s %s", w ? "In:" : "Out:", name_of(w ? SCTL_INPUT : SCTL_OUTPUT, k));
+            ui_text_box(c, fs, (struct ui_rect){ b.x + (dot ? 13 : 4), b.y, b.w - (dot ? 16 : 8), b.h }, lb, text,
+                        (dot ? 0 : UI_ALIGN_CENTER) | UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+        }
+    } else if (can_use(i)) {
+        int apart = !use && (t->flags & SCTLF_APART);
+        ui_fill_round(c, r.x, r.y, r.w, r.h, 8, use ? al(acc, 110) : apart ? al(acc, 50) : ui_color_of(UI_C_RAISED));
+        ui_text_box(c, fs, r, use ? "In use" : apart ? "Apart" : "Use", text, UI_ALIGN_CENTER | UI_VALIGN_MIDDLE);
     } else if (t->flags & SCTLF_RECORDS) {
         ui_fill_round(c, r.x, r.y + 9, 8, 8, 4, red);
         ui_text_box(c, fs, (struct ui_rect){ r.x + 12, r.y, SW - 34, r.h }, "Records", text, UI_VALIGN_MIDDLE);
@@ -267,7 +344,8 @@ static int at(int x, int y, int *what)
         if (x < sx(i) || x >= sx(i) + SW - 8) continue;
         struct ui_rect f = r_fader(i);
         f.w += 8 + r_meter(i).w;                                       /* the meter belongs to the fader */
-        *what = hit(f, x, y) ? P_FADER : hit(r_mute(i), x, y) ? P_MUTE : hit(r_use(i), x, y) && can_use(i) ? P_USE :
+        *what = hit(f, x, y) ? P_FADER : hit(r_mute(i), x, y) ? P_MUTE : hit(r_use(i), x, y) && routable(i) ? P_RIN :
+                hit(r_side(i), x, y) && routable(i) ? P_ROUT : hit(r_use(i), x, y) && can_use(i) ? P_USE :
                 hit(r_side(i), x, y) && side_what(&g.it[i]) ? P_SIDE : P_NONE;
         return i;
     }
@@ -310,6 +388,8 @@ static int key(const struct input_key *k)
     case KEY_COMMA: set_side(i, side - 10); break;
     case KEY_DOT: set_side(i, side + 10); break;
     case KEY_ENTER: use(i); break;
+    case KEY_O: if (routable(i)) route_menu(i, 0); break;
+    case KEY_I: if (routable(i)) route_menu(i, 1); break;
     case KEY_R: if (g.fd >= 0) sctl_put(g.fd, 0, SCTL_RESET, 0); klog(KLOG_INFO, "mixer: reset"); break;
     default: return 0;
     }
@@ -408,11 +488,13 @@ static int on_event(const struct ui_event *ev)
             else if (d == P_SIDE) klog(KLOG_INFO, "mixer: strip %d side %d", g.it[k].kind, g.it[k].flags & SCTLF_BALANCE ? g.it[k].balance : g.it[k].boost);
             else if (i == k && what == d && d == P_MUTE) mute(k);
             else if (i == k && what == d && d == P_USE) use(k);
+            else if (i == k && what == d && (d == P_ROUT || d == P_RIN)) route_menu(k, d == P_RIN);
         }
         g.drag = P_NONE;
         ui_window_invalidate(g.win, 0, 0, -1, -1);
         return 1; }
     case UI_EV_COMMAND:
+        if (ev->command.id >= C_PICK && ev->command.id < C_PICK + NOPT) { route_pick(ev->command.id - C_PICK); return 1; }
         if (ev->command.id == C_RESET) { if (g.fd >= 0) sctl_put(g.fd, 0, SCTL_RESET, 0); klog(KLOG_INFO, "mixer: reset"); return 1; }
         if (ev->command.id == C_TEST) {
             if (g.fd < 0) return 1;

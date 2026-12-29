@@ -25,6 +25,7 @@
 #include "r3apps.h"
 #include "session.h"
 #include "net_priv.h"
+#include "../spawnwarm.h"          /* the daemon's file read by a task before the main loop starts it */
 #include "netctl.h"
 #include "module.h"
 
@@ -84,7 +85,8 @@ static void if_rec(struct netp_if *n, int how, struct nc_if *r)
     r->idx = (uint32_t)(n - netp_ifs);
     r->how = (uint32_t)how;
     r->flags = (n->i.link_up ? NCF_LINK : 0) | (n->admin_up ? NCF_ADMIN : 0) | (n->static_cfg ? NCF_STATIC : 0) |
-               (n->i.configured ? NCF_CONF : 0) | (n->drv ? NCF_DRV : 0) | (netp_deaf(n) ? NCF_DEAF : 0);
+               (n->i.configured ? NCF_CONF : 0) | (n->drv ? NCF_DRV : 0) | (netp_deaf(n) ? NCF_DEAF : 0) |
+               (vpn_is_if(n) ? NCF_VPN : 0);
     memcpy(r->mac, n->i.mac, 6);
     memcpy(r->name, n->i.name, sizeof r->name);
     r->dhcp_state = n->i.dhcp_state;
@@ -339,8 +341,10 @@ static int nc_poll(void *ctx)
     return VFS_POLLOUT | (c->evn ? VFS_POLLIN : 0);
 }
 
-static const struct vfs_node_ops nc_ops = { .read = nc_read, .write = nc_write, .poll = nc_poll, .close = nc_close,
-                                            .open_priv = nc_open };
+NL_OP_READ(nc_read, nc_read_nl) NL_OP_WRITE(nc_write, nc_write_nl) NL_OP_POLL(nc_poll, nc_poll_nl) NL_OP_CLOSE(nc_close, nc_close_nl)
+NL_OP_OPENP(nc_open, nc_open_nl)                         /* smp-net: with the network's lock (net_lock.c) */
+static const struct vfs_node_ops nc_ops = { .read = nc_read_nl, .write = nc_write_nl, .poll = nc_poll_nl, .close = nc_close_nl,
+                                            .open_priv = nc_open_nl };
 
 /* ------------------------------------------------------------ the supervisor */
 struct dmn {
@@ -363,6 +367,7 @@ static int file_ok(const char *p)
 static void d_start(struct dmn *d, uint64_t now)
 {
     const char *exe = d->exe;
+    if (!sw_ready(net_self, exe)) return;                 /* spawnwarm.h: a task reads its file; the next pass starts it */
     if (d->ends[2] && now - d->ends[2] < 600000 && file_ok(d->prev)) {
         exe = d->prev;
         klog(KLOG_WARN, "netd: %s ended 3 times in 10 minutes: the previous version runs", d->name);

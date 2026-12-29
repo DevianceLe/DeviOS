@@ -112,6 +112,7 @@ static void begin(void)                                      /* the first pictur
     up = 1;
     link_say(W_UP, 0);
     spec_load();
+    if (!win_model[0]) talk_find_model();                    /* a new install names none: the server's own */
     if (win_chat) return;                                    /* the Help chat: no projects, nothing about DeviOS */
     about_load();
     proj_refresh(0);

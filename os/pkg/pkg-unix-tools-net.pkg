@@ -1,0 +1,11 @@
+# pkg/pkg-unix-tools-net.pkg -- a package of DeviOS (docs/unix-tools.md): part of pkg-unix-tools, Alpine's network tools (nc,
+# traceroute, dig, rsync, ssh/scp/sftp, and curl with every option in /usr/alpine/bin).  No files of its own; it comes with
+# pkg-unix-tools (see there).
+name     = pkg-unix-tools-net
+kind     = meta
+summary  = Unix network tools: nc, traceroute, dig, rsync, ssh, scp, sftp, and Alpine's curl beside DeviOS's
+section  = System
+required = 0
+default  = 0
+depends  = sys-linux \
+           apk:netcat-openbsd apk:traceroute apk:bind-tools apk:rsync apk:openssh-client-default apk:curl

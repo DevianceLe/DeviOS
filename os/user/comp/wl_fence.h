@@ -374,7 +374,8 @@ static int fence_session(struct wlc *c, int op, struct wla *a, int icon)      /*
         const char *no = fence_link(c, a[1].s);
         klog(KLOG_INFO, "wl: client %d is fenced: a web address %s%s", c->idx, no ? "refused: " : "goes to its starter", no ? no : "");     /* never which one */
     }
-    else klog(KLOG_WARN, "wl: client %d is fenced: %s refused", c->idx, op == 3 ? "to keep an open file" : "to open a program, a file or an address");
+    else klog(KLOG_WARN, "wl: client %d is fenced: %s refused", c->idx, op == 3 ? "to keep an open file" : op == 6 ? "to have windows activated again" :
+              "to open a program, a file or an address");
     return 1;
 }
 

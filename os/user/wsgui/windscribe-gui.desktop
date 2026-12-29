@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Windscribe
+Comment=Windscribe's own app (VPN with WireGuard, OpenVPN and more), fetched from Windscribe at the first start; you sign in yourself
+Exec=/usr/bin/dv-windscribe-gui
+Icon=/var/lib/devios/windscribe-gui/windscribe.png
+Categories=Network;
+StartupWMClass=Windscribe
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

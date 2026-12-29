@@ -329,6 +329,10 @@ static int regular(struct e4_ino *ip)              /* its blocks may be changed 
     if (!links(ip) && !ip->orphan) return -ENOENT;  /* it was deleted */
     return 0;
 }
+/* chattr +i and +a as Linux keeps them.  DeviOS's image file on another system's ext4 is +i: nothing in DeviOS may change,
+ * rename or delete it (devios.efi starts the image from its blocks).  -EPERM:
+ * the file (or folder) is fixed; append: +a counts too (a folder: names may come, never go) */
+static int fixed(const struct e4_ino *ip, int append) { return e4_iflags(ip) & (EF_IMMUTABLE | (append ? EF_APPEND : 0)) ? -EPERM : 0; }
 /* what lies behind byte `size` in its last block becomes zeros (before the file grows over it) */
 static int zero_tail(struct e4_fs *fs, struct e4_ino *ip, uint64_t size)
 {
@@ -368,6 +372,7 @@ static uint64_t goal_of(struct e4_fs *fs, struct e4_ino *ip, uint64_t lb)
 static ssize_t w_write(struct e4_fs *fs, struct e4_ino *ip, const uint8_t *src, size_t n, uint64_t off)
 {
     int rc = regular(ip);
+    if (!rc) rc = fixed(ip, off < e4_size(ip));     /* +a: at its end only */
     if (rc || (rc = e4_iload(fs, ip))) return rc;
     if (!n) return 0;
     uint64_t size = e4_size(ip), pos = off, end = off + n, last = 0;
@@ -414,6 +419,7 @@ static ssize_t w_write(struct e4_fs *fs, struct e4_ino *ip, const uint8_t *src, 
 static int w_truncate(struct e4_fs *fs, struct e4_ino *ip, uint64_t len)
 {
     int rc = regular(ip), r2 = 0;
+    if (!rc) rc = fixed(ip, 1);
     if (rc || (rc = e4_iload(fs, ip))) return rc;
     uint64_t size = e4_size(ip);
     if ((len + fs->bs - 1) >> fs->blog >= 0xffffffffull) return -EFBIG;
@@ -433,6 +439,7 @@ static int w_truncate(struct e4_fs *fs, struct e4_ino *ip, uint64_t len)
 static int w_prealloc(struct e4_fs *fs, struct e4_ino *ip, uint64_t len)
 {
     int rc = regular(ip);
+    if (!rc) rc = fixed(ip, 1);
     if (!S_ISREG(e4_mode(ip))) return -EINVAL;
     if (rc || (rc = e4_iload(fs, ip))) return rc;
     if (!len) return 0;
@@ -690,6 +697,7 @@ static int w_create(struct e4_fs *fs, uint64_t dir, const char *name, size_t nl,
     if (!S_ISDIR(e4_mode(dp))) return -ENOTDIR;
     if (!nl || nl > 255) return -ENAMETOOLONG;
     if (!links(dp)) return -ENOENT;
+    if ((rc = fixed(dp, 0))) return rc;
     rc = e4_dlookup(fs, dp, name, nl, &ino, 0);
     if (!rc) return -EEXIST;
     if (rc != -ENOENT) return rc;
@@ -736,6 +744,7 @@ static int w_unlink(struct e4_fs *fs, uint64_t dir, const char *name, size_t nl,
     uint32_t ino;
     int rc = e4_iget(fs, dir, &dp);
     if (rc || (rc = e4_dlookup(fs, dp, name, nl, &ino, 0)) || (rc = e4_iget(fs, ino, &ip))) return rc;
+    if ((rc = fixed(dp, 1)) || (rc = fixed(ip, 1))) return rc;
     int isdir = S_ISDIR(e4_mode(ip));
     if (isdir && !is_rmdir) return -EISDIR;
     if (!isdir && is_rmdir) return -ENOTDIR;
@@ -757,6 +766,7 @@ static int w_rename(struct e4_fs *fs, uint64_t sdir, const char *sn, size_t sl, 
     if (rc) return rc;
     if (!dl || dl > 255) return -ENAMETOOLONG;
     if (!S_ISDIR(e4_mode(dp))) return -ENOTDIR;
+    if ((rc = fixed(sp, 1)) || (rc = fixed(ip, 1)) || (rc = fixed(dp, 0))) return rc;
     int isdir = S_ISDIR(e4_mode(ip));
     uint8_t ft = mode_ft(e4_mode(ip));
     if (isdir && sdir != ddir)                      /* not into itself */
@@ -770,7 +780,7 @@ static int w_rename(struct e4_fs *fs, uint64_t sdir, const char *sn, size_t sl, 
     int exists = !rc;
     if (exists) {
         if (old == ino) return 0;
-        if ((rc = e4_iget(fs, old, &op)) || (rc = e4_iload(fs, op))) return rc;
+        if ((rc = e4_iget(fs, old, &op)) || (rc = fixed(dp, 1)) || (rc = fixed(op, 1)) || (rc = e4_iload(fs, op))) return rc;
         int odir = S_ISDIR(e4_mode(op));
         if (isdir && !odir) return -ENOTDIR;
         if (!isdir && odir) return -EISDIR;
@@ -795,6 +805,7 @@ static int w_rename(struct e4_fs *fs, uint64_t sdir, const char *sn, size_t sl, 
 static int w_setattr(struct e4_fs *fs, struct e4_ino *ip, int what, uint32_t mode, int64_t mtime)
 {
     if (!links(ip) && !ip->orphan) return -ENOENT;
+    if (fixed(ip, 1)) return -EPERM;
     if (what & VFS_SET_MODE) put_le16(ip->raw + I_MODE, (uint16_t)((e4_mode(ip) & S_IFMT) | (mode & 07777)));
     if (what & VFS_SET_MTIME) put_time(fs, ip->raw, I_MTIME, I_MTIMEX, mtime);
     touch(fs, ip, 0);

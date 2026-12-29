@@ -6,10 +6,12 @@
 # missing or ends.  It replaces pkg-taskbar (the kernel's shell); base depends on it.
 name     = pkg-shell
 kind     = program
-summary  = The desktop shell: taskbar, Start menu, desktop, window frames, Alt+Tab, menus, notifications
+summary  = The desktop shell: taskbar, Start menu, desktop, window frames, Alt+Tab, menus, notifications (dv-notify, devios-restart)
 section  = System
 required = 1
 default  = 1
 depends  = core
 files    = /usr/bin/dv-shell=build/apps/dv-shell \
+           /usr/bin/dv-notify=build/apps/dv-notify \
+           /usr/bin/devios-restart=build/apps/devios-restart \
            /usr/share/applications/dvshell.desktop=data/usr/share/applications/dvshell.desktop

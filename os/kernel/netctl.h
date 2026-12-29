@@ -49,6 +49,7 @@
 #define NCF_CONF     0x08  /* has an address */
 #define NCF_DRV      0x10  /* a driver is attached */
 #define NCF_DEAF     0x20  /* a link, but the gateway does not answer */
+#define NCF_VPN      0x40  /* windscribe: a VPN interface (tun0): its name servers alone while it has some */
 
 struct nc_if {
     uint32_t idx, how, flags;

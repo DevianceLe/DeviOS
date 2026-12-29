@@ -1,4 +1,4 @@
-/* lock.h -- the sign-in screen and the lock in dv-compositor (lock.c) */
+/* lock.h -- the sign-in screen and the lock in dv-compositor (lock.c; docs/accounts.md) */
 #ifndef COMP_LOCK_H
 #define COMP_LOCK_H
 struct input_event;
@@ -8,6 +8,7 @@ struct ui_layer;
 #define LK_LOCK 10                                /* its layer: over everything (ui_priv.h's LK_* end at 9) */
 extern int lock_is_on;                            /* 1: only the lock's picture is composed, nobody gets input */
 static inline int lock_on(void) { return lock_is_on; }
+void lock_relayout(void);                         /* multimon: the canvas changed size: the lock's picture again */
 void lock_start(void);                            /* before HELLO: login screen, still locked, or open */
 void lock_restarted(void);                        /* not the first compositor of this start: no waiting for the picture */
 int  lock_ready(void);                            /* 0: the first picture is not there yet (a bounded wait) */
@@ -22,8 +23,11 @@ int  lock_poll_fds(struct dv_pollfd *p, int max);
 int  lock_wait_ms(void);
 void lock_suspend(int on);                        /* the kernel's rescue screen has the display */
 struct ui_layer *lock_layer(void);
+struct ui_rect;
 
 /* wm.c */
+extern int wm_blank_on;                           /* black, no pointer, until input or "unblank" */
+void wm_blank(int on, const char *why);
 void wm_lock(int on);                             /* ends drags, menus, grabs; the focus goes, and comes back */
 void wm_lock_damage(int x, int y, int w, int h);
 int  wm_lock_busy(void);                          /* windows that are open */

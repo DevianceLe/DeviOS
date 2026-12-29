@@ -215,6 +215,8 @@ typedef int (*ui_handler)(const struct ui_event *ev);
 #define UI_WIN_NO_TASKBAR  0x40    /* no taskbar button */
 #define UI_WIN_SELF_FILL   0x80    /* the PAINT handler fills the background itself (wm.c does not) */
 #define UI_WIN_PRIVATE_TITLE 0x100 /* a Linux program's window: logs show "title (N chars)" */
+#define UI_WIN_NO_FRAME    0x200   /* deco-csd: no DeviOS frame (no title bar, no outline): a Wayland program
+                                      that draws its own title bar (dv-compositor sets it, wm_frame_set) */
 struct module;
 struct ui_window_desc {
     const char *title;

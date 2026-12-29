@@ -1,4 +1,4 @@
-/* lock.c -- the sign-in screen and the lock, in dv-compositor.
+/* lock.c -- the sign-in screen and the lock, in dv-compositor (docs/accounts.md).
  *
  * This file decides whether the desktop is open, and for which account.  While lock_is_on, wm.c composes lock_layer()
  * alone and wm_route hands every event here; with a linux.ko that has /dev/dvlock the keys come from there, which gives
@@ -9,7 +9,7 @@
  *
  * Markers: "lock: on (why)", "lock: open, account N (why)", "lock: picture ready", "lock: dv-login ended (N)",
  * "lock: plain field (why)", "lock: wrong password", "lock: wait N s", "lock: signed out, account N",
- * "lock: new password for account N". */
+ * "lock: new password for account N", "lock: another account from a viewer: refused". */
 #include "ui_priv.h"
 #include "input.h"
 #include "clock.h"
@@ -21,6 +21,8 @@
 #include "../login/lock_proto.h"
 #include "../login/accounts.h"
 #include "comp_sess.h"
+#include "comp_out.h"
+#include "fence.h"
 
 #define FIRST_MS   15000                /* dv-login must show something within this (a slow disk) ... */
 #define PAINT_MS   4000                 /* ... and answer a new view within this */
@@ -61,6 +63,8 @@ static uint8_t in_buf[sizeof(struct lock_msg)];
 static int in_n, view_due;
 
 struct ui_layer *lock_layer(void) { return L; }
+
+static int remote_refused(int i) { (void)i; return 0; }     /* every key here is this computer's own */
 
 /* ------------------------------------------------------------------ the keys' way here */
 static int seat_say(const char *c)
@@ -515,6 +519,7 @@ static void mode_read(void)
 
 static void pick(int i)                           /* an account is chosen (-1: back to the list) */
 {
+    if (remote_refused(i)) { changed(); return; }
     pw_clear();
     new_clear();
     step = 0;
@@ -593,6 +598,7 @@ static void submit(void)
         if (v.mode == LV_NONE && v.state == LS_IDLE) open_up("no password is set");     /* one click on its tile */
         return;
     }
+    if (remote_refused(v.sel)) { pw_clear(); return; }
     mode_read();
     if (v.mode == LV_NONE) { open_up("no password is set"); return; }
     if (v.mode == LV_NEW1) {
@@ -760,7 +766,13 @@ static void lock_key(const struct input_key *k)
     changed();
 }
 
+static void lock_input_one(const struct input_event *ev);
 void lock_input(const struct input_event *ev)
+{
+    lock_input_one(ev);
+}
+
+static void lock_input_one(const struct input_event *ev)
 {
     input_t = clock_ms();
     if (ev->type == INPUT_KEY) { lock_key(&ev->key); return; }
@@ -898,7 +910,9 @@ static uint64_t idle_ms(void)
 
 void lock_activity(void) { active_t = clock_ms(); }
 
-/* ------------------------------------------------------------------ the socket: "lock", "reload", "signout", "switch" */
+/* ------------------------------------------------------------------ the socket: "lock", "outputs", "reload", "signout", "switch", "blank", "unblank",
+ * "shot" ["screen" | "window"]: not from a program inside the fence (fence.h: it may connect to every socket of ours), nor from
+ * one that is gone before it is read (it may be such a one: linux.ko cannot tell) */
 static void sock_open(void)
 {
     struct dv_sockaddr_un a;
@@ -927,11 +941,32 @@ static void sock_read(void)
     }
     long n = dv_read(cl, b, sizeof b - 1);
     if (n == -11 && clock_ms() - cl_t < 500) return;
+    struct { int pid, uid, gid; } cr = { 0, 0, 0 };
+    uint32_t crl = sizeof cr;
+    long f = 0;                                   /* 1: fenced or gone; asked before the close: our senders wait for it (la_ask) */
+    if (n > 0) {
+        dv_syscall(55, cl, 1, 17, (long)&cr, (long)&crl, 0);      /* SO_PEERCRED: who asked */
+        f = dv_fence(DVF_ASK, cr.pid);
+        if (f == -ENOSYS) f = 0;                  /* a linux.ko without the fence: nobody is fenced */
+    }
     dv_close(cl);
     cl = -1;
     if (n <= 0) return;
     b[n] = 0;
-    if (!strncmp(b, "lock", 4)) lock_now("asked");
+    /* A fenced app (Discord, Chrome, with Wayland) may connect here.  It never locks, signs out, switches or takes a shot,
+     * nor does a sender that is gone (it may have been such an app); the harmless words are refused only while it lives fenced */
+    int strong = !strncmp(b, "lock", 4) || !strncmp(b, "signout", 7) || !strncmp(b, "switch", 6) || !strncmp(b, "shot", 4);
+    if (f && (strong || !dv_kill(cr.pid, 0))) {
+        static uint64_t said;
+        if (clock_ms() - said > 10000) { said = clock_ms(); klog(KLOG_WARN, "lock: a word from pid %d refused: it is fenced or gone", cr.pid); }
+        return;
+    }
+    if (!strncmp(b, "unblank", 7)) wm_blank(0, "asked");
+    else if (!strncmp(b, "blank", 5)) wm_blank(1, "asked");
+    else if (!strncmp(b, "outputs", 7)) comp_outputs_reload("asked (Settings > Displays)");   /* multimon: outputs.conf is new */
+    else if (!strncmp(b, "shot", 4))                                                           /* screenshots (comp_shot.c) */
+        comp_shot_take(!strncmp(b + 4, " window", 7) ? SHOT_WINDOW : !strncmp(b + 4, " screen", 7) ? SHOT_SCREEN : SHOT_DESKTOP);
+    else if (!strncmp(b, "lock", 4)) lock_now("asked");
     else if (!strncmp(b, "signout", 7)) sign_out();
     else if (!strncmp(b, "switch", 6)) switch_account();
     else if (!strncmp(b, "reload", 6)) {
@@ -970,7 +1005,7 @@ int lock_drawn(void) { return !lock_is_on || ready || plain; }
 
 int lock_ready(void) { return !lock_is_on || !first_pic || ready || plain || clock_ms() - start_t > 2500; }
 
-/* the lock after so long unused: the account's own (desktop.conf lock_after_min, 0 never), else the
+/* the lock after so long unused: the account's own (desktop.conf lock_after_min, 0 never; docs/accounts.md), else the
  * computer's login.conf */
 static int lock_minutes(void)
 {
@@ -1024,6 +1059,27 @@ void lock_tick(void)
             if (has_pw(cur) && since(now, active_t) > ms && (!suspended_on || idle_ms() > ms)) lock_now("nobody was here");
         }
     }
+}
+
+/* multimon: the canvas has a new size (comp_outputs_reload, e.g. the monitors' add-on came after us at a start): the lock's
+ * picture is the canvas's size, so dv-login starts again with the new one (child_tick) and the plain field shows meanwhile */
+void lock_relayout(void)
+{
+    if (W == vga_w && H == vga_h) return;
+    int on = lock_is_on;
+    if (on) child_drop();                         /* unmaps its picture at the old size */
+    if (L) { wm_layer_free(L); L = 0; }
+    if (plain_px) { kmfree(plain_px); plain_px = 0; }
+    W = vga_w;
+    H = vga_h;
+    if (on) {
+        plain_px = kmalloc((size_t)W * (size_t)H * 4);
+        if (plain_px) layer_set(plain_px);
+        plain_draw(plain);
+        ends_t = 0;
+        klog(KLOG_INFO, "lock: the screens changed: the sign-in picture again at %dx%d", W, H);
+    }
+    wm_damage_all();
 }
 
 void lock_start(void)

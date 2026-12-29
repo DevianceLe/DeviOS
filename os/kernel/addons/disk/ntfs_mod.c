@@ -25,7 +25,7 @@
  *   - off for every volume until the owner switches it on in Settings ("Allow changes to ..."), which writes the
  *     volume's serial number to /etc/devios/ntfs-write ("allow <16 hex digits>" a line) and asks for a remount;
  *   - never, whatever is switched on: an EFI system partition (GPT type or MBR type 0xEF), and a volume whose root
- *     holds a folder "cachyos" (any case);
+ *     holds a folder "devios" (any case);
  *   - read only, with the reason, when the volume is marked dirty, when Windows is hibernated or stopped with fast
  *     startup (hiberfil.sys begins "hibr"), or when its $LogFile is not empty.  Nothing is "fixed" (no ntfsfix -d);
  *   - the write gate (blk.c, blk_allow_write, its rule 6) must open this one partition: never a whole disk (an NTFS
@@ -109,8 +109,8 @@ static int never_write(struct ntm *x, char *why, size_t cap)
         strlcpy(why, "never writable: it is an EFI system partition", cap);
         return 1;
     }
-    if (nt_top_has(&x->fs, "cachyos")) {
-        strlcpy(why, "never writable: it holds a cachyos folder", cap);
+    if (nt_top_has(&x->fs, "devios")) {
+        strlcpy(why, "never writable: it holds a devios folder", cap);
         return 1;
     }
     return 0;

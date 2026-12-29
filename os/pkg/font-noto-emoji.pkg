@@ -1,0 +1,9 @@
+# pkg/font-noto-emoji.pkg -- written by tools/alpine/fontpkg.py from Alpine v3.25 (verified apks; docs/fonts.md);
+# its files come from the release tool (pkg/alpine-files.txt, tagged fonts/), at Alpine's own paths.
+name     = font-noto-emoji
+kind     = data
+summary  = Colour emoji: Noto Color Emoji (version 2.051, from Alpine; SIL Open Font License 1.1)
+section  = Data
+required = 0
+default  = 1
+files    = /usr/share/fonts/noto/NotoColorEmoji.ttf=@deployer

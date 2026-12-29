@@ -38,6 +38,7 @@
 #include "sh.h"
 #include "../login/accounts.h"     /* each account's programs at sign-in */
 #include "../login/login_auth.h"   /* LA_WAIT */
+#include "utf8cut.h"                /* window titles cut at a character */
 
 #define EVBUF (1024 * 1024)
 #define PENDING_MAX (2 * 1024 * 1024)
@@ -61,7 +62,7 @@ static int shfd = -1, sessfd = -1;
 static uint8_t *evbuf;
 static uint8_t *pend;                  /* events read while waiting for a layer */
 static uint32_t npend;
-static int got_screen, got_theme;
+static int got_screen, got_theme, shell_up;          /* shell_up: the taskbar and the desktop are made (a new size makes them again) */
 static int ptr_x, ptr_y;
 static uint64_t last_paint;
 
@@ -305,8 +306,10 @@ static void ev_wins(const uint8_t *p, uint32_t len)
         w->flags = rd32(e + 8);
         w->icon = (int)rd32(e + 12);
         w->state = rd32(e + 16);
-        memcpy(w->title, e + 20, 64);
-        w->title[63] = 0;
+        char t[65];                                     /* the record's 64 bytes; a title an older part cut inside a */
+        memcpy(t, e + 20, 64);                          /* character loses that piece (utf8cut.h) */
+        t[64] = 0;
+        utf8_cpy(w->title, t, sizeof w->title);
         w->x = gfx_lx((int)rd32(e + 84));
         w->y = gfx_lx((int)rd32(e + 88));
         w->pcw = (int)rd32(e + 92);
@@ -358,6 +361,9 @@ static void ev_mouse(const uint8_t *p, uint32_t len)
     ptr_x = sx;
     ptr_y = sy;
     if (ui_menu_open_any() && ui_menu_route_mouse(&ev, sx, sy)) return;   /* a menu holds the pointer */
+    if (!(id && tb_layer && id == sh_layer_id(tb_layer)) && nh_mouse(id, &ev, sx, sy, lx == -1)) return;   /* the list of past
+                                                                              notifications (sh_note.c); the taskbar's own clicks close it */
+    if (id && note_mouse(id, &ev, sx, sy, lx == -1)) return;               /* a toast's buttons */
     if (qs_is_open() && qs_mouse(&ev, sx, sy, id)) return;                 /* the volume and brightness popups */
     if (sm_holds()) { if (lx != -1 || !id) sm_mouse(&ev, sx, sy); return; }   /* a drag that left the menu */
     if (id && tb_layer && id == sh_layer_id(tb_layer)) {
@@ -383,17 +389,23 @@ static void ev_theme(const uint8_t *p, uint32_t len)
     desk_theme(&old);
 }
 
+static void screen_changed(void);
 static void dispatch(uint32_t op, const uint8_t *p, uint32_t len)
 {
     switch (op) {
-    case SHE_SCREEN:
+    case SHE_SCREEN: {
         if (len < 16) break;
-        scr_pw = (int)rd32(p);
-        scr_ph = (int)rd32(p + 4);
-        work_ph = (int)rd32(p + 8);
+        int nw = (int)rd32(p), nh = (int)rd32(p + 4), nwork = (int)rd32(p + 8);
+        if (nw < 320 || nh < 200 || nw > 4096 || nh > 4096 || nwork <= 0 || nwork > nh) break;
+        int changed = got_screen && (nw != scr_pw || nh != scr_ph || nwork != work_ph);
+        scr_pw = nw;
+        scr_ph = nh;
+        work_ph = nwork;
         screen_logical();
         got_screen = 1;
+        if (changed && shell_up) screen_changed();
         break;
+    }
     case SHE_THEME: ev_theme(p, len); break;
     case SHE_APP: ev_app(p, len); break;
     case SHE_WINS: ev_wins(p, len); break;
@@ -425,12 +437,13 @@ static void dispatch(uint32_t op, const uint8_t *p, uint32_t len)
         break;
     case SHE_WINPTR:
         if (len >= 40) wm_ev_winptr(rd32(p), (int)rd32(p + 4), gfx_lx((int)rd32(p + 8)), gfx_lx((int)rd32(p + 12)), gfx_lx((int)rd32(p + 16)),
-                                    gfx_lx((int)rd32(p + 20)), rd32(p + 24), rd32(p + 28), (int)rd32(p + 32));
+                                    gfx_lx((int)rd32(p + 20)), rd32(p + 24), rd32(p + 28), (int)rd32(p + 32), rd32(p + 36));
         break;
     case SHE_DECO: if (len >= 16) wm_ev_deco(rd32(p), rd32(p + 4), (int)rd32(p + 8), (int)rd32(p + 12)); break;
     case SHE_KMENU: wm_ev_kmenu(p, len); break;
     case SHE_NOTE: wm_ev_note(p, len); break;
     case SHE_HOTKEY: if (len >= 4) wm_ev_hotkey((int)rd32(p)); break;
+    case SHE_OUTPUTS: tile_ev_outputs(p, len); break;          /* wm-tiling: the monitors (sh_tile.c) */
     case SHE_BYE:
         klog(KLOG_WARN, "dv-shell: the kernel took the desktop back (%s)", len ? (const char *)p : "");
         dv_exit_group(0);
@@ -707,7 +720,7 @@ static int desktop_autostart(const char *id)
     return yes;
 }
 
-/* /etc/devios/autostart.conf, "ID=on|off" lines: what the user decided;
+/* /etc/devios/autostart.conf, "ID=on|off" lines (docs/settings-list.md): what the user decided;
  * without a line for it the program's own file does.  Settings > Programs and the Task Manager write it. */
 static int wants_autostart(const char *id)
 {
@@ -722,7 +735,7 @@ static int wants_autostart(const char *id)
 }
 
 static void autostart(void);
-/* the accounts: each one's programs start at its first sign-in of this start of the computer; its
+/* the accounts (docs/accounts.md): each one's programs start at its first sign-in of this start of the computer; its
  * autostart.conf is the system's while it is on the screen (dv-compositor swaps it) */
 static int auto_uids[ACCT_MAX], n_auto;
 static uint64_t auto_t;
@@ -786,6 +799,21 @@ static void sess_answer(void)                      /* the session's prepare (an 
 
 /* scaling: Settings (or the session) wrote another scale: once a second UI_SCALE_FILE is read again; on a change the
  * popups close (at the old scale), then everything is laid out and drawn again at the new one */
+/* the main screen's size changed (several monitors: dv-compositor gives the primary output's size, docs/multi-monitor.md):
+ * the taskbar, the desktop and the menus are made again at the new size, as for a new display scale */
+static void screen_changed(void)
+{
+    ui_menu_close_all();
+    qs_close();
+    sm_close();
+    if (wins_raw_len) ev_wins(wins_raw, wins_raw_len);
+    ui_mk("shell: screen %dx%d", sh_scr_w, sh_scr_h);
+    wm_rescale();
+    desk_rescale();
+    tb_rescale();
+    wm_grab_sync();
+}
+
 static void scale_check(void)
 {
     static uint64_t at;
@@ -821,15 +849,18 @@ static void scale_check(void)
 
 static void iterate(int timeout_ms)
 {
-    struct dv_pollfd pf[3];
+    struct dv_pollfd pf[3 + 12];
     int n = 0;
     pf[n].fd = shfd; pf[n].events = DV_POLLIN; pf[n].revents = 0; n++;
     if (sessfd >= 0) { pf[n].fd = sessfd; pf[n].events = DV_POLLIN; pf[n].revents = 0; n++; }
-    int sess = n, snd = vp_fd();
+    int sess = n, snd = vp_fd(), sndi = n;
     if (snd >= 0) { pf[n].fd = snd; pf[n].events = DV_POLLIN; pf[n].revents = 0; n++; }     /* dv-sound's news */
+    int nv0 = n, nnv = note_fds(pf + n, 12);                 /* the notifications socket (sh_note.c) */
+    n += nnv;
     if (npend) timeout_ms = 0;
     dv_poll(pf, n, timeout_ms);
-    vp_tick(snd >= 0 ? pf[n - 1].revents : 0);
+    vp_tick(snd >= 0 ? pf[sndi].revents : 0);
+    if (nnv) note_ready(pf + nv0, nnv);
     if (npend || (pf[0].revents & (DV_POLLIN | DV_POLLHUP | DV_POLLERR))) read_events();
     if (pf[0].revents & (DV_POLLHUP | DV_POLLERR)) { klog(KLOG_WARN, "dv-shell: /dev/shell hung up"); dv_exit_group(0); }
     if (sess > 1 && (pf[1].revents & DV_POLLIN)) sess_answer();
@@ -1021,13 +1052,14 @@ int main(int argc, char **argv)
     tb_init();
     sh_request(SHQ_READY, 0, 0);
     sm_prepare();
+    shell_up = 1;
     autostart_at = wm_now() + 1500;                  /* after the kernel's app list and a session restore */
     desk_wallpaper();                                /* the kernel's copy of the picture */
     for (;;) {
         uint64_t now = wm_now();
         int t = 250;
         if (now - last_paint < 1000) t = 100;
-        iterate(arrive_timeout(t));
+        iterate(arrive_timeout(tile_timeout(t)));
         last_paint = now;
     }
     return 0;

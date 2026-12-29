@@ -6,7 +6,7 @@
  *           and reaches it through vga.h (vga_attach, backlight_register).
  *
  * WHAT IT DOES, IN STAGES (each writing stage behind its own switch until it
- * was proven on the test laptop;
+ * was proven on the test laptop; see docs/radeon-driver.md for what is default):
  *   1. read only: finds the GPU, maps its registers (BAR5), reads the VBIOS
  *      (legacy shadow at 0xC0000) and its ATOM tables, the display state VBE
  *      left behind (timing generator, pipe, scanout address), and logs all of

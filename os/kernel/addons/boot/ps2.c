@@ -23,6 +23,7 @@
 #include "debug.h"
 #include "module.h"
 #include "bootmods.h"      /* MOD_F_STAYS */
+#include "clock.h"         /* telefix: clock_ms */
 
 static int has_mouse, has_kbd, mouse_id;
 
@@ -192,15 +193,32 @@ static void mouse_byte(uint8_t b)
     input_push_mouse_rel(dx, -dy, wheel, 0, btn, INPUT_SRC_PS2);
 }
 
-/* Drain the 8042 into the input queue (each round of the main loop). */
+/* Drain the 8042 into the input queue (each round of the main loop).
+ * telefix: one look at port 0x64 cost 14 us on the test PC (the firmware plays the 8042 there: 3.3 s of CPU 0 in 30 s,
+ * the most expensive poller).  So an 8042 that sent nothing for a second is looked at every 8 ms (a USB keyboard's own pace);
+ * the first byte brings back a look on every round.  Nothing is lost meanwhile: the keyboard and the mouse wait while the
+ * 8042 holds a byte. */
+#define PS2_IDLE_MS 1000
+#define PS2_SLOW_MS 8
+static uint64_t ps2_last_ms, ps2_next_ms;
 static int ps2_drain(void *arg)
 {
     (void)arg;
+    /* No keyboard and no mouse answered at the bring-up: nothing to drain. Polled every pass of the main loop, it took
+     * 75 s of CPU 0 in 20 minutes and stretched the loop's gaps to 825 ms, so a USB keyboard's key-ups came late. */
+    if (!has_kbd && !has_mouse) return 0;
+    /* an 8042 quiet for a while is read every PS2_SLOW_MS; its first byte brings back reading on every pass */
+    uint64_t now = clock_ms();
+    if (now - ps2_last_ms > PS2_IDLE_MS) {
+        if (now < ps2_next_ms) return 0;
+        ps2_next_ms = now + PS2_SLOW_MS;
+    }
     mlen = mouse_id >= 3 ? 4 : 3;
     for (int n = 0; n < 64; n++) {
         uint8_t st = inb(0x64);
         if (!(st & 0x01)) break;
         uint8_t b = inb(0x60);
+        ps2_last_ms = now;
         if (st & 0x20) mouse_byte(b);
         else kbd_byte(b);
     }
@@ -211,6 +229,7 @@ static int ps2_drain(void *arg)
 static int ps2_mod_init(struct module *self)
 {
     ps2_bringup();
+    if (!has_kbd && !has_mouse) { klog(KLOG_INFO, "input: no PS/2 keyboard or mouse: the 8042 is not polled"); return 0; }
     return mod_poller_add(self, ps2_drain, 0);
 }
 

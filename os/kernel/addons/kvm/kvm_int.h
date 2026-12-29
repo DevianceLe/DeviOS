@@ -14,7 +14,10 @@
  *  - A HOST INTERRUPT is not handled in here.  The guest exits, the interrupt STAYS PENDING in the local APIC (VMX: no
  *    "acknowledge interrupt on exit"; SVM: STGI with IF=0), the session ends, the system call is wound back by its two
  *    bytes and the CPU returns to the program, where the interrupt arrives at once like in any program: the scheduler,
- *    a signal, a job for the CPU, all as usual.  Then the program runs into KVM_RUN again.
+ *    a signal, a job for the CPU, all as usual.  Then the program runs into KVM_RUN again.  The halt in place
+ *    (lapic_halt) is the one place that takes host interrupts (`sti; hlt`, where the kernel's stubs only EOI): it must
+ *    give each one back to the CPU (a self-IPI, kvm_lapic.c: "THE HOST'S INTERRUPTS IN THE HALT"), or a smp_run job waits
+ *    for this CPU for ever.
  *  - An NMI (the live patcher's stop, a panic that halts the other CPUs, the watchdog): the machine's enter leaves the
  *    guest, ends with virtualization OFF, gives the NMI to the kernel's handler (VMX: `int $2`; SVM: STGI does it), and
  *    returns KX_NMI: the common part ends the session.  ops->end must then be harmless (v->hw_on is 0).

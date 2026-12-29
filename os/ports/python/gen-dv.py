@@ -5,7 +5,9 @@
   python3 -I ports/python/gen-dv.py CONFIGURED-PYTHON-DIR --config > ports/python/config.c
   python3 -I ports/python/gen-dv.py CONFIGURED-PYTHON-DIR --sysconfig ports/python/pyconfig.h \
       > ports/python/_sysconfigdata.py
-against musl, on the PC; only its Makefile's
+
+CONFIGURED-PYTHON-DIR is an unpacked Python-3.15.3 where `./configure` ran once
+(docs/ports.md says how: against musl, on the PC; only its Makefile's
 object lists are read).  The OS's build (ports/python/python.dv) needs no PC tool:
 this script only writes the lists that are committed.
 

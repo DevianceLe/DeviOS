@@ -6,7 +6,7 @@
  * Left and Right move a slider or take the next choice, Page Up/Down and Home/End scroll. */
 #include "set.h"
 
-enum { R_HEAD, R_NOTE, R_STATE, R_SWITCH, R_CHOICE, R_SLIDER, R_BUTTON, R_COLORS, R_PICS, R_ITEM, R_BAR };
+enum { R_HEAD, R_NOTE, R_STATE, R_SWITCH, R_CHOICE, R_SLIDER, R_BUTTON, R_COLORS, R_PICS, R_ITEM, R_BAR, R_DRAW };
 #define MAXR 420
 #define ARENA (96 * 1024)
 #define MARGIN 28
@@ -20,6 +20,7 @@ struct row {
     const char *const *opts;
     const uint32_t *rgb;
     const struct image *imgs;
+    const struct f_drawn *draw;                                 /* R_DRAW: the page paints and takes the mouse */
     int y, h, card;                                             /* card: 1 first, 2 last of its card (bits) */
 };
 struct form { struct row r[MAXR]; int n, used, height; char a[ARENA]; };
@@ -85,6 +86,11 @@ void f_item(int id, int arg, int icon, const char *name, const char *note, const
     struct row *r = add(R_ITEM, id, arg, name, note);
     r->icon = icon; r->right = keep(right); r->b1 = keep(b1); r->b2 = keep(b2); r->press = press;
 }
+void f_draw(int id, int h, const struct f_drawn *d, int sig)
+{
+    struct row *r = add(R_DRAW, id, 0, 0, 0);
+    r->draw = d; r->min = h; r->v = sig;
+}
 void f_bar(const char *l, const char *note, int pm) { add(R_BAR, 0, 0, l, note)->v = pm < 0 ? 0 : pm > 1000 ? 1000 : pm; }
 void f_pic(const struct image *img) { if (nxt && nxt->n && img && img->px) { nxt->r[nxt->n - 1].imgs = img; nxt->r[nxt->n - 1].icon = -1; } }
 void f_busy(int on) { if (nxt && nxt->n) nxt->r[nxt->n - 1].busy = !!on; }
@@ -138,6 +144,7 @@ static int row_h(const struct row *r)
     case R_HEAD: return ui_font_height(ui_font(UI_FONT_BOLD)) + 34;
     case R_NOTE: return wrapped(r->note, w) + 20;
     case R_COLORS: return 60;
+    case R_DRAW: return r->min;
     case R_PICS: return (r->n + cols() - 1) / cols() * (THUMB_H + 38) + 10;
     case R_BAR: return fh + 14 + 8 + (r->note[0] ? wrapped(r->note, w) + 6 : 0) + 20;
     case R_STATE:
@@ -171,6 +178,7 @@ static int parts(const struct row *r)
     case R_SWITCH: case R_CHOICE: case R_SLIDER: case R_BUTTON: return 1;
     case R_COLORS: case R_PICS: return r->n;
     case R_ITEM: return r->b1[0] ? (r->b2[0] ? 2 : 1) : r->press ? 1 : 0;
+    case R_DRAW: return r->draw ? 1 : 0;
     }
     return 0;
 }
@@ -178,6 +186,7 @@ static struct ui_rect part_rect(const struct row *r, int k)
 {
     int x0 = MARGIN, w = col_w(), xr = x0 + w - PADX, cy = r->y + r->h / 2;
     switch (r->kind) {
+    case R_DRAW: return (struct ui_rect){ x0 + PADX, r->y + 10, w - 2 * PADX, r->h - 20 };
     case R_SWITCH: return (struct ui_rect){ xr - 46, cy - 13, 46, 26 };
     case R_CHOICE: { int cw = right_w(r); return (struct ui_rect){ xr - cw, cy - 17, cw, 34 }; }
     case R_SLIDER: return (struct ui_rect){ xr - slw() - 76, cy - 16, slw(), 32 };
@@ -201,7 +210,7 @@ static int rows_same(const struct form *a, const struct form *b)
     for (int i = 0; i < a->n; i++) {
         const struct row *p = &a->r[i], *q = &b->r[i];
         if (p->kind != q->kind || p->id != q->id || p->arg != q->arg || p->icon != q->icon || p->min != q->min || p->max != q->max ||
-            p->v != q->v || p->n != q->n || p->press != q->press || p->busy != q->busy || p->off != q->off || p->imgs != q->imgs ||
+            p->v != q->v || p->n != q->n || p->press != q->press || p->busy != q->busy || p->off != q->off || p->imgs != q->imgs || p->draw != q->draw ||
             strcmp(p->label, q->label) || strcmp(p->note, q->note) || strcmp(p->right, q->right) || strcmp(p->b1, q->b1) || strcmp(p->b2, q->b2))
             return 0;
     }
@@ -314,6 +323,12 @@ static void paint_row(ui_gc *g, int i)
     if (!(r->card & 2)) ui_fill(g, x, r->y + r->h - 1, w - 2 * PADX, 1, ui_color_of(UI_C_BORDER));
     if (r->id && r->id == mark_id) ui_fill_round(g, x0 + 5, r->y + 8, 4, r->h - 16, 2, acc);
     int np = parts(r);
+    if (r->kind == R_DRAW) {
+        struct ui_rect a = part_rect(r, 0);
+        if (r->draw && r->draw->paint) r->draw->paint(g, a);
+        if (fr == i && fkeys && has_focus) ring(g, a, 7);
+        return;
+    }
     if (r->kind == R_ITEM && !r->b1[0] && r->press && over(i)) ui_fill_round(g, x0 + 4, r->y + 3, w - 8, r->h - 6, 8, gfx_alpha(ui_color_of(UI_C_TEXT), 16));
     if (r->kind != R_PICS && r->imgs) { ui_image_scaled(g, x, cy - 20, 40, 40, r->imgs); x += 52; }   /* f_pic: a round picture */
     else if (r->icon) { if (r->icon >= UI_ICON_DYN || r->icon > 0) ui_icon(g, r->icon, 32, x, cy - 16); x += 44; }
@@ -532,10 +547,18 @@ static int on_event(const struct ui_event *ev)
         if (i < 0) return 1;
         fr = held = i; fpart = held_part = k;
         if (cur->r[i].kind == R_SLIDER) slide(i, ev->mouse.x);
+        if (cur->r[i].kind == R_DRAW && cur->r[i].draw->mouse) cur->r[i].draw->mouse(0, ev->mouse.x, ev->mouse.y, part_rect(&cur->r[i], 0));
         ui_canvas_invalidate(cv, 0, cur->r[i].y, view_w(), cur->r[i].h);
         return 1;
     case UI_EV_MOUSE_MOVE:
-        if (held >= 0) { if (cur->r[held].kind == R_SLIDER) slide(held, ev->mouse.x); return 1; }
+        if (held >= 0) {
+            if (cur->r[held].kind == R_SLIDER) slide(held, ev->mouse.x);
+            if (cur->r[held].kind == R_DRAW && cur->r[held].draw->mouse) {
+                cur->r[held].draw->mouse(1, ev->mouse.x, ev->mouse.y, part_rect(&cur->r[held], 0));
+                ui_canvas_invalidate(cv, 0, cur->r[held].y, view_w(), cur->r[held].h);
+            }
+            return 1;
+        }
         i = hit(ev->mouse.x, ev->mouse.y, &k);
         if (i != hot || k != hot_part) { hot = i; hot_part = k; ui_canvas_invalidate(cv, 0, 0, -1, -1); }
         ui_window_set_cursor(set_win, i >= 0 ? UI_CURSOR_HAND : UI_CURSOR_ARROW);
@@ -544,6 +567,13 @@ static int on_event(const struct ui_event *ev)
         int h = held, hp = held_part;
         held = -1;
         if (h < 0) return 1;
+        if (cur->r[h].kind == R_DRAW) {
+            mark_id = -1;
+            if (cur->r[h].draw->mouse) cur->r[h].draw->mouse(2, ev->mouse.x, ev->mouse.y, part_rect(&cur->r[h], 0));
+            ui_canvas_invalidate(cv, 0, 0, -1, -1);
+            form_refresh();
+            return 1;
+        }
         if (cur->r[h].kind == R_SLIDER) { ui_canvas_invalidate(cv, 0, 0, -1, -1); klog(KLOG_INFO, "settings: slider %s %d.%d %d", page->id, cur->r[h].id, cur->r[h].arg, cur->r[h].v); if (cur->r[h].late && page->event) page->event(cur->r[h].id, cur->r[h].arg, cur->r[h].v); form_refresh(); return 1; }
         i = hit(ev->mouse.x, ev->mouse.y, &k);
         if (i == h && k == hp) press(i, k);

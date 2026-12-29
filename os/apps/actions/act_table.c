@@ -518,6 +518,38 @@ static int m_clean(struct card *c, struct val *v, struct sb *why)
     return 0;
 }
 
+/* ------------------------------------------------------------ building: dv-build (user/devbuild) */
+#ifndef DV_BUILD
+#define DV_BUILD "/usr/bin/dv-build"                    /* a test's own dv-actions may name another one (-DDV_BUILD=...) */
+#endif
+static int m_compile(struct card *c, struct val *v, struct sb *why)
+{
+    char p[ACT_PATH], dir[ACT_PATH];
+    struct vfs_stat st;
+    const char *is, *how = v[2].set ? v[2].s.p : 0;
+    int run = v[1].set && v[1].i, folder;
+    if (v[0].s.p[0] != '/' || act_resolve(v[0].s.p, p, sizeof p) || !plain_text(p, (int)strlen(p), 0)) return no(why, "%.300s is not a full path.", v[0].s.p);
+    if ((is = never_touch(p))) { sb_fmt(why, "%.300s is not built: %s." NEVER, p, is); return -EACCES; }
+    if (vfs_stat(p, &st) || (!S_ISDIR(st.mode) && !S_ISREG(st.mode))) return no(why, "There is no file or folder %.300s.", p);
+    folder = S_ISDIR(st.mode);
+    strlcpy(dir, p, sizeof dir);
+    if (!folder) *(strrchr(dir, '/') + (strrchr(dir, '/') == dir)) = 0;
+    if ((is = never_write(dir, 0))) { sb_fmt(why, "Nothing is built in %.300s: %s." NEVER, dir, is); return -EACCES; }
+    set(&c->title, run ? "Compile and run" : "Compile");
+    set(&c->what, "dv-build looks at the %s, takes the tools that work on this computer (gcc or DeviOS's cc, make, CMake, Meson ...) and builds it%s into "
+        "the folder's build/. %s%s", folder ? "folder" : "file", how ? !strcmp(how, "debug") ? " without optimisation, for debugging," : " optimised" : "",
+        folder ? "A project's own build files (a Makefile, a configure script) can run any command, with all rights. " : "",
+        run ? "Then the program it made runs, with all rights, for 30 minutes at most." : "Nothing it builds is started.");
+    set(&c->undo, "Delete the folder build/ it made. A build in place (make, configure) also leaves its files beside the sources.");
+    set(&c->yes, run ? "Compile and run" : "Compile");
+    set(&c->past, "%s %.900s", run ? "Compiled and ran" : "Compiled", p);
+    c->strong = folder || run;
+    prog(c, DV_BUILD, p, run ? "--run" : 0, how ? !strcmp(how, "debug") ? "--debug" : "--release" : 0);
+    strlcpy(c->p.dir, dir, sizeof c->p.dir);
+    c->p.limit_s = 1800;
+    return 0;
+}
+
 /* ------------------------------------------------------------ the last one */
 static int m_shell(struct card *c, struct val *v, struct sb *why)
 {
@@ -583,6 +615,9 @@ static const struct action table[] = {
     { "delete_file", "Delete one file. A copy is kept.", { { "path", 's', 1, "the full path", 0 } }, m_delete },
     { "restore_file", "Put back a copy that write_file or delete_file kept.", { { "copy", 's', 1, "the copy's name from that answer", 0 } }, m_back },
     { "restart", "Restart or shut down the computer.", { { "how", 's', 1, "which", "restart|shut_down" } }, m_restart },
+    { "compile", "Compile a source file or a folder with dv-build: C, C++, a Makefile, CMake, Meson, configure, Rust, Go, Node.js, Python. It picks the tools that "
+      "work here and builds into the folder's build/. The answer has the build's first errors; a missing tool is named with what installs it (then install_program).",
+      { { "path", 's', 1, "full path of the file or folder", 0 }, { "run", 'b', 0, "also run the program it made", 0 }, { "how", 's', 0, "optimised or for debugging; the project's own way if left out", "release|debug" } }, m_compile },
     { "run_command", "One shell command, only when no other action does it. Plain commands joined by | && || ; with > and < only: no variables, $(...), loops, cd or &. It starts DeviOS's programs and short scripts of the owner's, never what was made here.",
       { { "command", 's', 1, "the command", 0 }, { "folder", 's', 0, "where it runs; /home/user if left out", 0 } }, m_shell },
 };

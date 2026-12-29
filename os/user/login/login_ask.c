@@ -18,6 +18,10 @@ int la_ask(const char *what)
         struct dv_msghdr m = { 0, 0, &v, 1, 0, 0, 0 };
         long s = dv_sendmsg(fd, &m, DV_MSG_NOSIGNAL);
         r = s == (long)v.len ? 0 : s < 0 ? (int)s : -EIO;
+        if (!r) {                                 /* until the compositor has read it and closed: it asks the fence about us first */
+            struct dv_pollfd p = { fd, DV_POLLIN, 0 };
+            if (dv_poll(&p, 1, 1000) > 0) { char c; dv_read(fd, &c, 1); }
+        }
     }
     dv_close(fd);
     return r;

@@ -3,7 +3,8 @@
  * /dev/dri/card0 (226:0) and /dev/dri/renderD128 (226:128): every open is a DRM file with its own
  * GPU VM (gpu_vm.c), GEM handles, contexts and syncobjs.  Programs use the Linux ABI's ioctl()
  * (vfs.h's VFS_IOC_LINUX hands us the request, the argument and the program's memory) and mmap()
- * (VFS_IOC_MMAP).  The ioctls are the ones RADV (Mesa 26.3) and libdrm_amdgpu issue.
+ * (VFS_IOC_MMAP).  The ioctls are the ones RADV (Mesa 26.3) and libdrm_amdgpu issue; the list
+ * and each one's status are in docs/radeon-3d.md.
  *
  * Fences are (ring, sequence) pairs of gpu_gfx.c's rings; a ring that is off counts as signalled.
  * Waits poll every millisecond from the calling task (CPU 0, cooperative).

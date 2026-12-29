@@ -1,0 +1,12 @@
+# A port of Linux 7.3's rtw89 driver (drivers/net/wireless/realtek/rtw89): GPL-2.0 OR BSD-3-Clause, Copyright (c) 2019-2025
+# Realtek Corporation.  Loads on the PCI id, brings the chip up and scans (passive); joining a network is not done yet.
+# Its firmware is firmware-rtw89.  Not required and not default.
+name     = mod-rtw89
+kind     = module
+summary  = Realtek RTL8851BE Wi-Fi driver (module; GPL-2.0 OR BSD-3-Clause, ported from Linux 7.3 rtw89, (c) Realtek Corporation)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core firmware-rtw89
+module   = rtw89
+files    = /lib/modules/$(KABI_HASH)/rtw89.ko=kernel/mod/rtw89.ko

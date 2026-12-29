@@ -732,7 +732,8 @@ static void wm_rq_done(struct wmc *c)
 static void detach(struct wmc *c, const char *why)
 {
     if (c != wm_cur) return;
-    klog(KLOG_WARN, "wm: dv-compositor pid %d detached (%s)", c->pid, why);
+    if (desk_swap_now()) klog(KLOG_INFO, "wm: dv-compositor pid %d detached (%s): the planned swap of an update", c->pid, why);
+    else klog(KLOG_WARN, "wm: dv-compositor pid %d detached (%s)", c->pid, why);
     wm_cur = 0;
     evn = 0;
     wl_count = 0;

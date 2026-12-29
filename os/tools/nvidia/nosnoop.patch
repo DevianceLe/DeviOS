@@ -1,0 +1,16 @@
+DeviOS keeps the card's DMA snooped: NVIDIA's core never turns PCIe No Snoop on (docs/nvidia.md, "Caches and No Snoop").
+
+--- a/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c
++++ b/src/nvidia/src/kernel/platform/chipset/chipset_pcie.c
+@@ -1288,6 +1288,11 @@
+ 
+     _objClIsPciePowerControlPresent(pGpu, pKernelBif);
+ 
++    /* DeviOS: the kernel's own mappings of system memory are always cached (kernel/addons/nvidia/nvdv_mem.c), memory asked for
++     * as uncached too, so every request of the card has to be snooped.  With No Snoop an AMD root complex (an AMD FX desktop) writes
++     * past the caches, and the CPU reads its own stale line (memmgrTestCeUtils: sysmemData == vidmemData).  So never No Snoop. */
++    pCl->setProperty(pCl, PDB_PROP_CL_NOSNOOP_NOT_CAPABLE, NV_TRUE);
++
+     //
+     // Now that chipset capabilities have been initialized, configure the
+     // device's config space device control status bits to match. This should

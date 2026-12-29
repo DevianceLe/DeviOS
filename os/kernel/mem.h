@@ -47,6 +47,11 @@ void *kalloc_big_aligned(uint64_t size, uint64_t align);
 /* bytes the arenas can still hand out (low + high), and the end of
  * the identity map. */
 uint64_t mem_arena_free(void);
+/* sweep3: [base, base + len) comes back from vm.c's frame pool (whole free chunks) for kalloc_big; 0 taken, -1 not
+ * (no room to note it).  vm_heap_room (vm.c): the heap's grow found the arenas short: the pool gives back a run of
+ * free chunks of at least bytes if it can spare one; 1 when it did */
+int mem_give_back(uint64_t base, uint64_t len);
+int vm_heap_room(uint64_t bytes);
 uint64_t mem_top(void);
 uint64_t mem_fb_high(void);     /* image-root (fbinfo.h): the picture's memory above 4 GiB, mapped for the kernel; 0: none */
 

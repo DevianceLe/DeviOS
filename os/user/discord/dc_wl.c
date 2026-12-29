@@ -5,6 +5,12 @@ static int fd = -1;
 static uint8_t in[8192];
 static int nin;
 static uint32_t name;                                   /* dv_session_v1's number in the registry */
+#ifdef DC_SESSION_V2                                    /* version 2 when the desktop has it (activate_again) */
+static uint32_t ver;
+#define SESS_VER (ver >= 2 ? 2u : 1u)
+#else                                                   /* dv-discord and dv-chrome: version 1, as before */
+#define SESS_VER 1u
+#endif
 enum { REG = 2, SYNC = 3, SESS = 4, SYNC2 = 5 };
 
 static int put(uint32_t id, int op, const char *sig, __builtin_va_list ap)
@@ -83,7 +89,12 @@ static int wait_for(uint32_t sync)                      /* until the desktop has
         if (!r) { if (more(200) < 0) return -1; continue; }
         if (id == 1 && !op) return -1;                  /* wl_display.error */
         if (id == sync) return 0;
-        if (id == REG && !op && n > 24 && !strncmp((char *)b + 8, "dv_session_v1", 14)) memcpy(&name, b, 4);
+        if (id == REG && !op && n > 24 && !strncmp((char *)b + 8, "dv_session_v1", 14)) {
+            memcpy(&name, b, 4);
+#ifdef DC_SESSION_V2
+            if (n >= 28) memcpy(&ver, b + 24, 4);
+#endif
+        }
     }
     return -1;
 }
@@ -94,12 +105,18 @@ int wl_join(void)
     if (fd >= 0) return fd;
     nin = 0;
     name = 0;
+#ifdef DC_SESSION_V2
+    ver = 0;
+#endif
     ksnprintf(a.path, sizeof a.path, "%s/%s", dir ? dir : "/run/user/0", sock ? sock : "wayland-0");
     if ((fd = dv_socket(DV_AF_UNIX, DV_SOCK_STREAM | DV_SOCK_CLOEXEC, 0)) < 0) { fd = -1; return -1; }
     if (dv_connect(fd, &a, (uint32_t)(2 + strlen(a.path) + 1)) || say(1, 1, "u", REG) || say(1, 0, "u", SYNC) || wait_for(SYNC) || !name ||
-        say(REG, 0, "usuu", name, "dv_session_v1", 1u, (uint32_t)SESS)) wl_leave();
+        say(REG, 0, "usuu", name, "dv_session_v1", SESS_VER, (uint32_t)SESS)) wl_leave();
     return fd;
 }
+#ifdef DC_SESSION_V2
+int wl_session_ver(void) { return fd >= 0 ? (int)SESS_VER : 0; }      /* 2: activate_again (6) is there */
+#endif
 void wl_leave(void)
 {
     if (fd >= 0) dv_close(fd);

@@ -23,6 +23,8 @@
 #include "wl.h"
 #include "input.h"
 #include "comp.h"
+#include "comp_out.h"
+#include "nvheads_io.h"   /* multimon: the heads of nvidia-heads.ko */
 
 /* ------------------------------------------------------------------ the screen */
 int vga_w, vga_h;
@@ -30,6 +32,356 @@ static uint32_t *bb;
 static struct fbio_rects pv;
 static int batching;
 static int cur_shape = -2;
+/* multimon (docs/multi-monitor.md): with a layout of several outputs the canvas (bb) is ours, and each
+ * frame's rectangles are copied to the outputs they touch: the fb output's part into the kernel's back
+ * buffer (kbb, then FBIO_PRESENTV), a fake output's into its own memory.  Without one, bb is kbb. */
+static uint32_t *kbb;
+static int kbb_w, kbb_h;
+static struct fbio_rects kpv;
+static struct ui_rect *mpend;
+static int nmpend;
+#define MPEND_MAX 256
+
+static const char *outputs_text(void **freeme)
+{
+    *freeme = 0;
+    const char *v = kcmdline_get("comp.outputs");
+    if (v && *v) return v;
+    void *d = 0;
+    size_t n = 0;
+    if (!vfs_read_all("/etc/devios/outputs.conf", &d, &n, 16384) && d) { *freeme = d; return d; }
+    return 0;
+}
+
+/* multimon: the heads of a display add-on (nvidia-heads.ko), if it has them up: their number, *info filled */
+static int nvh_fd = -1;
+static struct nvh_info nvh;
+/* nvidia-heads with one monitor (no nvidia-heads.on): its one head shows the kernel's screen, which /dev/fb draws as ever, so
+ * that is one screen as without the add-on: no canvas of its own, the kernel's pointer, the engine's copies (gfxaccel) */
+static int lone_console(const struct nvh_info *in) { return in->n == 1 && (in->h[0].flags & NVH_CONSOLE); }
+static int heads_up(void)
+{
+    nvh_fd = dv_open(NVH_DEV, 2 | DV_O_CLOEXEC, 0);
+    if (nvh_fd < 0) return 0;
+    memset(&nvh, 0, sizeof nvh);
+    if (dv_syscall(16, nvh_fd, NVH_INFO, (long)&nvh, 0, 0, 0) < 0 || nvh.stage < 2 || !nvh.n || nvh.n > NVH_MAX || lone_console(&nvh)) {
+        dv_close(nvh_fd);
+        nvh_fd = -1;
+        return 0;
+    }
+    return (int)nvh.n;
+}
+
+/* a dev output gets its head by name (a size of its own in the layout gives way to the head's mode) */
+static void dev_attach(struct comp_out *o)
+{
+    if (o->dev < 0) {
+        for (int k = 0; k < (int)nvh.n; k++) if (!strcmp(nvh.h[k].name, o->name)) o->dev = k;
+    }
+    if (o->dev < 0 || o->dev >= (int)nvh.n) {
+        o->dev = -1;
+        klog(KLOG_WARN, "comp: outputs: %s: no head of that name (%s): it stays dark", o->name, NVH_DEV);
+        return;
+    }
+    const struct nvh_head *h = &nvh.h[o->dev];
+    if (h->flags & NVH_CONSOLE) {              /* it shows the kernel's screen: drawn through /dev/fb, as an fb output */
+        if (h->w != kbb_w || h->h != kbb_h || o->w != kbb_w || o->h != kbb_h) {
+            klog(KLOG_WARN, "comp: outputs: %s shows the kernel's screen but is %dx%d in the layout: it stays dark", o->name, o->w, o->h);
+            o->dev = -1;
+            return;
+        }
+        o->kind = OUT_FB;
+        o->px = kbb;
+        o->stride = kbb_w;
+        if (!o->mm_w && h->mm_w) { o->mm_w = (int)h->mm_w; o->mm_h = (int)h->mm_h; }
+        return;
+    }
+    if (h->w != o->w || h->h != o->h)
+        klog(KLOG_WARN, "comp: outputs: %s is %dx%d in the layout, its head shows %dx%d: the head's part of the desktop only", o->name, o->w, o->h, h->w, h->h);
+    size_t b = ((size_t)h->pitch * (size_t)h->h + 4095) & ~(size_t)4095;
+    void *m = dv_mmap(0, b, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_SHARED, nvh_fd, (long)NVH_MMAP_OFF(o->dev));
+    if (m == DV_MAP_FAILED || ((long)m < 0 && (long)m > -4096)) {
+        klog(KLOG_WARN, "comp: outputs: %s: its head's picture cannot be mapped: it stays dark", o->name);
+        o->dev = -1;
+        return;
+    }
+    o->px = m;
+    o->stride = (int)(h->pitch / 4);
+    if (h->w < o->w) o->w = h->w;              /* never past the head's picture */
+    if (h->h < o->h) o->h = h->h;
+    if (!o->mm_w && h->mm_w) { o->mm_w = (int)h->mm_w; o->mm_h = (int)h->mm_h; }
+}
+
+/* a head that no output shows (not in the layout, or the layout fell back to one screen): black, not the last desktop it had */
+static void dev_blank_unused(void)
+{
+    for (int k = 0; nvh_fd >= 0 && k < (int)nvh.n; k++) {
+        const struct nvh_head *h = &nvh.h[k];
+        int used = (h->flags & NVH_CONSOLE) != 0;
+        for (int i = 0; i < comp_nout && !used; i++) used = comp_outs[i].kind == OUT_DEV && comp_outs[i].dev == k && comp_outs[i].px;
+        if (used || h->w <= 0 || h->h <= 0) continue;
+        size_t b = ((size_t)h->pitch * (size_t)h->h + 4095) & ~(size_t)4095;
+        void *m = dv_mmap(0, b, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_SHARED, nvh_fd, (long)NVH_MMAP_OFF(k));
+        if (m == DV_MAP_FAILED || ((long)m < 0 && (long)m > -4096)) continue;
+        memset(m, 0, (size_t)h->pitch * (size_t)h->h);
+        dv_munmap(m, b);
+        klog(KLOG_INFO, "comp: outputs: %s shows no part of the desktop: black", h->name);
+    }
+}
+
+static void outputs_setup(int fb_w, int fb_h)
+{
+    void *fm;
+    const char *why, *t = outputs_text(&fm);
+    int nh = heads_up();
+    comp_out_devs = nh > 0;
+    int r = comp_out_parse(t, fb_w, fb_h, &why);
+    if (fm) kmfree(fm);
+    if (r < 0) klog(KLOG_WARN, "comp: outputs: the layout was refused (%s): %s", why, nh ? "the heads side by side" : "one screen");
+    if (r && nh) {                             /* no layout (or a refused one) but heads: side by side */
+        struct comp_out_head hd[NVH_MAX];
+        int idx[NVH_MAX], m = 0;
+        for (int k = 0; k < nh; k++) if (nvh.h[k].flags & NVH_CONSOLE) idx[m++] = k;    /* the kernel's screen first: at 0,0, the shell's place */
+        for (int k = 0; k < nh; k++) if (!(nvh.h[k].flags & NVH_CONSOLE)) idx[m++] = k;
+        for (int j = 0; j < nh; j++) {
+            const struct nvh_head *e = &nvh.h[idx[j]];
+            hd[j] = (struct comp_out_head){ e->name, e->w, e->h, (int)e->mhz, (int)e->mm_w, (int)e->mm_h };
+        }
+        r = comp_out_auto(hd, nh, &why) ? 1 : 0;
+        for (int j = 0; !r && j < nh; j++) comp_outs[j].dev = idx[j];
+        if (r) { klog(KLOG_WARN, "comp: outputs: the heads cannot be used (%s): one screen", why); comp_out_single(fb_w, fb_h); }
+    }
+    if (r) return;
+    size_t cb = ((size_t)comp_canvas_w * (size_t)comp_canvas_h * 4 + 4095) & ~(size_t)4095;
+    void *c = dv_mmap(0, cb, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_PRIVATE | DV_MAP_ANON, -1, 0);
+    mpend = kmalloc(MPEND_MAX * sizeof *mpend);
+    if (c == DV_MAP_FAILED || ((long)c < 0 && (long)c > -4096) || !mpend) {
+        klog(KLOG_WARN, "comp: outputs: no memory for a %dx%d canvas: one screen", comp_canvas_w, comp_canvas_h);
+        comp_out_single(fb_w, fb_h);
+        return;
+    }
+    for (int i = 0; i < comp_nout; i++) {
+        struct comp_out *o = &comp_outs[i];
+        if (o->kind == OUT_FB) {
+            o->px = kbb;
+            o->stride = kbb_w;
+            int con = 0;
+            for (int k = 0; k < nh; k++) con |= (nvh.h[k].flags & NVH_CONSOLE) != 0;
+            if (nh && !con) klog(KLOG_WARN, "comp: outputs: %s is the kernel's screen, which no monitor shows while %s has the heads", o->name, NVH_DEV);
+            continue;
+        }
+        if (o->kind == OUT_DEV) { dev_attach(o); continue; }
+        size_t ob = ((size_t)o->w * (size_t)o->h * 4 + 4095) & ~(size_t)4095;
+        void *m = dv_mmap(0, ob, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_PRIVATE | DV_MAP_ANON, -1, 0);
+        o->px = m == DV_MAP_FAILED || ((long)m < 0 && (long)m > -4096) ? 0 : m;   /* no memory: it shows nothing */
+        o->stride = o->w;
+    }
+    const struct comp_out *pr = &comp_outs[comp_out_primary()];
+    if (nh && (pr->x || pr->y))
+        klog(KLOG_WARN, "comp: outputs: the shell draws at 0,0, the primary %s is %dx%d+%d+%d (docs/multi-monitor.md)",
+             pr->name, pr->w, pr->h, pr->x, pr->y);
+    else if (nh && (pr->w != fb_w || pr->h != fb_h))
+        klog(KLOG_INFO, "comp: outputs: the shell takes the primary %s's size %dx%d (the kernel's screen is %dx%d)", pr->name, pr->w, pr->h, fb_w, fb_h);
+    bb = c;
+    vga_w = comp_canvas_w;
+    vga_h = comp_canvas_h;
+    struct fbio_size bnd = { vga_w, vga_h, vga_w, 32 };
+    if (dv_syscall(16, comp_fb_fd, FBIO_BOUNDS, (long)&bnd, 0, 0, 0) < 0)
+        klog(KLOG_WARN, "comp: outputs: the kernel keeps the pointer on the first screen (no FBIO_BOUNDS)");
+    comp_ptr_force = 1;                      /* the kernel's pointer knows one screen: ours draws it (comp_ptr.c) */
+    for (int i = 0; i < comp_nout; i++) {
+        const struct comp_out *o = &comp_outs[i];
+        klog(KLOG_INFO, "comp: output %d %s %dx%d+%d+%d%s %s", i, o->name, o->w, o->h, o->x, o->y, o->primary ? " primary" : "",
+             o->kind == OUT_FB ? "fb" : o->kind == OUT_FAKE ? "fake" : o->dev >= 0 ? "dev" : "dev (dark)");
+    }
+    klog(KLOG_INFO, "comp: outputs: %d, the desktop %dx%d", comp_nout, comp_canvas_w, comp_canvas_h);
+}
+
+/* ------------------------------------------------------------------ multimon: the layout again, live */
+/* What the layout depends on: the text (comp.outputs= or outputs.conf) and the heads that are up (/dev/nvheads).  When it
+ * changes (nvidia-heads.ko comes after the compositor at a start, Settings > Displays writes outputs.conf) the outputs are
+ * set up again in place: the canvas, the wallpaper, the lock's picture and the pointer follow (comp_relayout), the
+ * programs stay open.  Asked for once a second (comp_outputs_tick) and on "outputs" at the lock's socket (lock.c). */
+static uint32_t lay_hash(uint32_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    while (n--) { h ^= *b++; h *= 16777619u; }
+    return h;
+}
+
+static uint32_t lay_now(void)
+{
+    void *fm;
+    const char *t = outputs_text(&fm);
+    uint32_t h = lay_hash(2166136261u, t ? t : "", t ? strlen(t) : 0);
+    if (fm) kmfree(fm);
+    struct nvh_info in;
+    memset(&in, 0, sizeof in);
+    int fd = nvh_fd >= 0 ? nvh_fd : dv_open(NVH_DEV, 2 | DV_O_CLOEXEC, 0);
+    if (fd >= 0) {
+        if (dv_syscall(16, fd, NVH_INFO, (long)&in, 0, 0, 0) < 0 || in.stage < 2 || in.n > NVH_MAX || lone_console(&in)) memset(&in, 0, sizeof in);
+        if (fd != nvh_fd) dv_close(fd);
+    }
+    h = lay_hash(h, &in.n, sizeof in.n);
+    for (uint32_t k = 0; k < in.n; k++) {
+        const struct nvh_head *e = &in.h[k];
+        h = lay_hash(h, e->name, sizeof e->name);
+        h = lay_hash(h, &e->w, sizeof e->w);
+        h = lay_hash(h, &e->h, sizeof e->h);
+        h = lay_hash(h, &e->pitch, sizeof e->pitch);
+        h = lay_hash(h, &e->flags, sizeof e->flags);
+    }
+    return h;
+}
+static uint32_t lay_sig;
+
+static void outputs_teardown(void)
+{
+    wm_worker_wait();
+    for (int i = 0; i < comp_nout; i++) {
+        struct comp_out *o = &comp_outs[i];
+        if (!o->px) continue;
+        if (o->kind == OUT_DEV && o->dev >= 0 && o->dev < (int)nvh.n)
+            dv_munmap(o->px, ((size_t)nvh.h[o->dev].pitch * (size_t)nvh.h[o->dev].h + 4095) & ~(size_t)4095);
+        else if (o->kind == OUT_FAKE) dv_munmap(o->px, ((size_t)o->w * (size_t)o->h * 4 + 4095) & ~(size_t)4095);
+        o->px = 0;
+    }
+    if (bb && bb != kbb) dv_munmap(bb, ((size_t)comp_canvas_w * (size_t)comp_canvas_h * 4 + 4095) & ~(size_t)4095);
+    if (mpend) kmfree(mpend);
+    mpend = 0;
+    nmpend = 0;
+    if (nvh_fd >= 0) dv_close(nvh_fd);
+    nvh_fd = -1;
+    memset(&nvh, 0, sizeof nvh);
+    bb = kbb;
+    vga_w = kbb_w;
+    vga_h = kbb_h;
+}
+
+int comp_outputs_reload(const char *why)
+{
+    uint32_t sig = lay_now();
+    if (sig == lay_sig) return 0;
+    int was_n = comp_nout, was_w = vga_w, was_h = vga_h;
+    klog(KLOG_INFO, "comp: outputs: set up again (%s)", why);
+    outputs_teardown();
+    outputs_setup(kbb_w, kbb_h);
+    dev_blank_unused();
+    lay_sig = lay_now();                     /* the heads as they were read in outputs_setup */
+    if (!mpend) {                            /* one screen again: the kernel's back buffer, its pointer */
+        struct fbio_size bnd = { kbb_w, kbb_h, kbb_w, 32 };
+        dv_syscall(16, comp_fb_fd, FBIO_BOUNDS, (long)&bnd, 0, 0, 0);
+        comp_ptr_force = 0;
+        klog(KLOG_INFO, "comp: outputs: one screen %dx%d", vga_w, vga_h);
+    }
+    comp_relayout(was_w, was_h);
+    comp_shell_screen();                     /* the main screen's size may have changed */
+    klog(KLOG_INFO, "comp: outputs: %d -> %d, the desktop %dx%d -> %dx%d, programs kept", was_n, comp_nout, was_w, was_h, vga_w, vga_h);
+    return 1;
+}
+
+/* Settings > Displays writes a layout that only fits the heads after nvidia-heads takes them again (a new console monitor, new
+ * resolutions: nvidia-heads.on, at the next start) to outputs.conf.next, so the monitors in use do not go dark meanwhile.  It
+ * becomes outputs.conf as soon as the heads that are up fit it: its fb output the head that shows the kernel's screen, each dev
+ * output a head of that name and size. */
+#define OUT_NEXT "/etc/devios/outputs.conf.next"
+static int next_fits(const char *t, const struct nvh_info *in)
+{
+    int lines = 0;
+    for (const char *l = t; l && *l; ) {
+        const char *e = strchr(l, '\n');
+        size_t n = e ? (size_t)(e - l) : strlen(l);
+        char b[160], *w[6];
+        if (n >= sizeof b) n = sizeof b - 1;
+        memcpy(b, l, n);
+        b[n] = 0;
+        l = e ? e + 1 : 0;
+        char *h = strchr(b, '#');
+        if (h) *h = 0;
+        int k = 0;
+        for (char *c = b; *c && k < 6; ) {
+            while (*c == ' ' || *c == '\t' || *c == '\r') *c++ = 0;
+            if (!*c) break;
+            w[k++] = c;
+            while (*c && *c != ' ' && *c != '\t' && *c != '\r') c++;
+        }
+        if (k < 3) continue;
+        char *x;
+        int ww = (int)kstrtol(w[1], &x, 10), hh = *x == 'x' ? (int)kstrtol(x + 1, 0, 10) : 0;
+        int fb = !strcmp(w[2], "fb"), ok = 0;
+        for (uint32_t i = 0; i < in->n; i++) {
+            const struct nvh_head *d = &in->h[i];
+            if (strcmp(d->name, w[0])) continue;
+            ok = fb ? (d->flags & NVH_CONSOLE) && d->w == kbb_w && d->h == kbb_h && ww == kbb_w && hh == kbb_h
+                    : !(d->flags & NVH_CONSOLE) && d->w == ww && d->h == hh;
+        }
+        if (!ok) return 0;
+        lines++;
+    }
+    return lines > 0;
+}
+static void outputs_next(void)
+{
+    struct vfs_stat st;
+    if (vfs_stat(OUT_NEXT, &st)) return;
+    void *d = 0;
+    size_t n = 0;
+    if (vfs_read_all(OUT_NEXT, &d, &n, 16384) || !d) return;
+    struct nvh_info in;
+    memset(&in, 0, sizeof in);
+    int fd = nvh_fd >= 0 ? nvh_fd : dv_open(NVH_DEV, 2 | DV_O_CLOEXEC, 0), fits = 0;
+    if (fd >= 0) {
+        if (dv_syscall(16, fd, NVH_INFO, (long)&in, 0, 0, 0) >= 0 && in.stage >= 2 && in.n <= NVH_MAX) fits = next_fits(d, &in);
+        if (fd != nvh_fd) dv_close(fd);
+    }
+    kmfree(d);
+    if (!fits) return;
+    int r = vfs_rename(OUT_NEXT, "/etc/devios/outputs.conf");
+    klog(r ? KLOG_WARN : KLOG_INFO, "comp: outputs: the heads fit outputs.conf.next: %s (%d)", r ? "it could not be taken" : "it is the layout now", r);
+}
+
+/* nvidia-heads' heads are on their way (nvidia-heads.on is there, they are not up, the machine started less than 3 minutes ago):
+ * /dev/nvheads is looked for every 100 ms and taken as soon as it is there.  Its monitors are still finding the signal after
+ * the mode set, so the desktop is on them when they show a picture, not up to a second of black later. */
+static int heads_due(uint64_t now)
+{
+    static int on = -1;
+    static uint64_t on_t;
+    if (nvh_fd >= 0 || now > 180000) return 0;
+    if (on < 0 || now - on_t >= 1000) {
+        struct vfs_stat st;
+        on = !vfs_stat("/etc/devios/nvidia-heads.on", &st);
+        on_t = now;
+    }
+    return on;
+}
+
+int comp_outputs_wait_ms(void) { return heads_due(clock_ms()) ? 100 : -1; }
+
+void comp_outputs_tick(void)
+{
+    static uint64_t next, look;
+    static int seen;
+    uint64_t now = clock_ms();
+    if (now >= look && heads_due(now)) {
+        struct vfs_stat st;
+        int has = !vfs_stat(NVH_DEV, &st);
+        if (has && !seen) next = 0;          /* nvidia-heads has just lit them */
+        seen = has;
+        look = now + 100;
+    }
+    if (now < next) return;
+    next = now + 1000;
+    outputs_next();
+    for (int i = 0; i < comp_nout; i++) {    /* held by a power-off that did not happen after all: ours again */
+        struct comp_out *o = &comp_outs[i];
+        struct nvh_damage dm = { (uint32_t)o->dev, 0 };
+        if (!o->held || nvh_fd < 0 || dv_syscall(16, nvh_fd, NVH_DAMAGE, (long)&dm, 0, 0, 0) == NVH_HELD) continue;
+        o->held = 0;
+        wm_damage_all();
+    }
+    comp_outputs_reload("the heads or outputs.conf changed");
+}
 
 int comp_fb_init(void)
 {
@@ -44,8 +396,13 @@ int comp_fb_init(void)
     size_t bytes = ((size_t)sz.stride * (size_t)sz.h * 4 + 4095) & ~(size_t)4095;
     void *p = dv_mmap(0, bytes, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_SHARED, comp_fb_fd, 0);
     if (p == DV_MAP_FAILED || ((long)p < 0 && (long)p > -4096)) { klog(KLOG_ERR, "comp: mmap /dev/fb failed"); return -1; }
-    bb = p;
+    bb = kbb = p;
+    kbb_w = sz.w;
+    kbb_h = sz.h;
     if (sz.stride != sz.w) klog(KLOG_WARN, "comp: back buffer stride %d for width %d", sz.stride, sz.w);
+    outputs_setup(sz.w, sz.h);
+    dev_blank_unused();
+    lay_sig = lay_now();
     return 0;
 }
 
@@ -53,21 +410,72 @@ uint32_t *vga_backbuf_rw(void) { return bb; }
 const uint32_t *vga_backbuf(void) { return bb; }
 int vga_driver_in_module(void) { return 0; }
 
+static void kpv_flush(void)
+{
+    if (!kpv.n) return;
+    dv_syscall(16, comp_fb_fd, FBIO_PRESENTV, (long)&kpv, 0, 0, 0);
+    kpv.n = 0;
+}
+
+/* multimon: the canvas's rectangles to every output they touch */
+static void multi_flush(void)
+{
+    for (int k = 0; k < nmpend; k++) {
+        const struct ui_rect *r = &mpend[k];
+        for (int i = 0; i < comp_nout; i++) {
+            struct comp_out *o = &comp_outs[i];
+            int x = r->x, y = r->y, w = r->w, h = r->h;
+            if (!o->px || o->held || !comp_out_clip(i, &x, &y, &w, &h)) continue;
+            int ostride = o->stride ? o->stride : o->w;
+            for (int row = 0; row < h; row++)
+                memcpy(o->px + (size_t)(y - o->y + row) * (size_t)ostride + (size_t)(x - o->x),
+                       bb + (size_t)(y + row) * (size_t)vga_w + (size_t)x, (size_t)w * 4);
+            o->rects++;
+            if (o->kind == OUT_FB) {
+                if (kpv.n == FB_RECTS_MAX) kpv_flush();
+                kpv.r[kpv.n++] = (struct fbio_rect){ x - o->x, y - o->y, w, h };
+            }
+        }
+    }
+    if (nmpend) for (int i = 0; i < comp_nout; i++) {
+        struct comp_out *o = &comp_outs[i];
+        if (o->kind == OUT_DEV && o->dev >= 0 && o->rects != o->frames_rects) {     /* counted in /proc/driver/nvidia/heads */
+            struct nvh_damage dm = { (uint32_t)o->dev, (uint32_t)(o->rects - o->frames_rects) };
+            if (dv_syscall(16, nvh_fd, NVH_DAMAGE, (long)&dm, 0, 0, 0) == NVH_HELD && !o->held) {
+                o->held = 1;                     /* the machine stops: the kernel fades this monitor with its own screen */
+                klog(KLOG_INFO, "comp: outputs: %s is the kernel's now (the machine stops): nothing more drawn there", o->name);
+            }
+            o->frames_rects = o->rects;
+        }
+        o->frames++;
+    }
+    if (nmpend) comp_presents++;
+    nmpend = 0;
+    kpv_flush();
+}
+
 void comp_present_flush(void)
 {
+    if (mpend) { multi_flush(); return; }
     if (!pv.n) return;
     dv_syscall(16, comp_fb_fd, FBIO_PRESENTV, (long)&pv, 0, 0, 0);
     pv.n = 0;
+    comp_presents++;
 }
 
-int vga_present_begin(void) { batching = 1; pv.n = 0; return 1; }
+int vga_present_begin(void) { batching = 1; pv.n = 0; nmpend = 0; return 1; }
 void vga_present_end(void) { batching = 0; comp_present_flush(); }
 
 void vga_present_rect(int x, int y, int w, int h)
 {
     if (w <= 0 || h <= 0) return;
-    if (pv.n == FB_RECTS_MAX) comp_present_flush();
-    pv.r[pv.n++] = (struct fbio_rect){ x, y, w, h };
+    if (mpend) {
+        if (nmpend == MPEND_MAX) multi_flush();
+        mpend[nmpend++] = (struct ui_rect){ x, y, w, h };
+    } else {
+        if (pv.n == FB_RECTS_MAX) comp_present_flush();
+        pv.r[pv.n++] = (struct fbio_rect){ x, y, w, h };
+    }
     if (!batching) comp_present_flush();
 }
 
@@ -275,6 +683,7 @@ uint64_t memfd_size(struct memfd *m)
 /* an ordinary client's pictures are read where they lie, and it can make their memory shorter while we read.
  * That read (a bus error) then finds zeros and we go on; every other fault ends this program as before. */
 static volatile uint64_t rd_lo, rd_hi;                        /* what memfd_ptr gave out last; only the main thread reads there */
+static volatile int rd_prot = DV_PROT_READ;                   /* comp_bus_guard's range is written to */
 __asm__(".globl comp_restorer\ncomp_restorer:\n\tmovl $15, %eax\n\tsyscall\n");
 void comp_restorer(void);
 static void bus_action(uint64_t handler)
@@ -286,14 +695,25 @@ static void on_bus(int sig, const uint64_t *info, void *uc)
 {
     (void)sig; (void)uc;
     uint64_t at = info[2], lo = rd_lo, hi = rd_hi;            /* si_addr */
-    if (at >= lo && at < hi && dv_syscall(9, (long)lo, (long)(hi - lo), DV_PROT_READ, 0x32, -1, 0) == (long)lo) return;   /* PRIVATE FIXED ANONYMOUS */
+    if (at >= lo && at < hi && dv_syscall(9, (long)lo, (long)(hi - lo), rd_prot, 0x32, -1, 0) == (long)lo) return;   /* PRIVATE FIXED ANONYMOUS */
     bus_action(0);
 }
+
+/* a client's buffer, mapped to write, is written next; a client that made it shorter meanwhile
+ * gets zeros there (and its picture is its own fault), not an end of the desktop.  Size: the file's now, or -errno */
+void comp_bus_guard(void *p, size_t len)
+{
+    rd_prot = DV_PROT_READ | DV_PROT_WRITE;
+    rd_lo = (uint64_t)(uintptr_t)p;
+    rd_hi = rd_lo + len;
+}
+int64_t comp_fd_size(int fd) { return fd_size(fd); }
 
 const void *memfd_ptr(struct memfd *m, uint64_t off, uint64_t n)
 {
     if (off + n > m->len && m_map(m, off + n)) return 0;     /* the pool grew: map it again */
     if (off + n > m->len) return 0;
+    rd_prot = DV_PROT_READ;
     rd_lo = (uint64_t)(uintptr_t)m->map;
     rd_hi = rd_lo + m->len;
     return (const uint8_t *)m->map + off;
@@ -348,6 +768,19 @@ void memfd_rows(struct memfd *m, uint64_t off, uint64_t step, void *dst, uint64_
         if (r == (long)want) continue;
         for (int k = y0 + (r > 0 ? (int)((uint64_t)r / step) : 0); k < y; k++) memset(d + (uint64_t)k * dstep, 0, k == rows - 1 ? last : len);
     }
+}
+
+/* screen-share (wl_cast.h): shared memory that we write and give to a client to read; 0 when there is none */
+struct pfile *memfd_rw(const char *name, size_t n, void **map)
+{
+    int fd = dv_shm_create(name, n);
+    if (fd < 0) return 0;
+    void *p = dv_mmap(0, n, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_SHARED, fd, 0);
+    if (p == DV_MAP_FAILED || ((long)p < 0 && (long)p > -4096)) { dv_close(fd); return 0; }
+    struct pfile *f = pf_new(fd);
+    if (!f) { dv_munmap(p, n); return 0; }
+    *map = p;
+    return f;
 }
 
 struct pfile *memfd_kernel(const char *name, const void *data, size_t n)

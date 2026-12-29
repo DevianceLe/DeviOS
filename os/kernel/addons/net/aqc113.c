@@ -597,7 +597,19 @@ static int tx_room(int k)
     return tx_free() >= k;
 }
 
-static int a_tx(struct netp_if *n, const void *frame, int len)
+/* smp-net: net.ko's own CPU and programs' threads call a_tx and a_rx without the kernel's lock (under net.ko's lock, which
+ * a reload's save_state does not take): a_save closes the rings to them and waits for the call inside to end */
+static volatile int a_saving, a_inside;
+static int a_in(void)
+{
+    __atomic_add_fetch(&a_inside, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&a_saving, __ATOMIC_SEQ_CST)) return 1;
+    __atomic_sub_fetch(&a_inside, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+static void a_out(void) { __atomic_sub_fetch(&a_inside, 1, __ATOMIC_RELEASE); }
+
+static int a_tx_ring(struct netp_if *n, const void *frame, int len)
 {
     (void)n;
     if (st != S_RUN || !mbps || gone) return -ENOBUFS;       /* without a link nothing leaves the ring */
@@ -624,7 +636,7 @@ static int a_tx(struct netp_if *n, const void *frame, int len)
     return 0;
 }
 
-static int a_rx_ready(struct netp_if *n) { (void)n; return mmio && st == S_RUN && (rxr[rx_i].b & RX_DD); }
+static int a_rx_ready(struct netp_if *n) { (void)n; return mmio && st == S_RUN && !a_saving && (rxr[rx_i].b & RX_DD); }
 
 /* the frame at rx_i, in one or more descriptors: its length, 0 when it is not complete yet, -1 when it was dropped */
 static int rx_one(uint8_t *buf, int cap)
@@ -654,13 +666,13 @@ static int rx_one(uint8_t *buf, int cap)
         said |= SAID_BAD;
     } else if (big) {
         n_big++;
-        if (!(said & SAID_BIG)) klog(KLOG_WARN, "aqc113: a frame of %d bytes is too large for us (%d): dropped, as all like it", total, cap);
+        if (!(said & SAID_BIG)) klog(KLOG_INFO, "aqc113: a frame of %d bytes is too large for us (%d): dropped, as all like it", total, cap);
         said |= SAID_BIG;
     }
     return bad || big ? -1 : total;
 }
 
-static int a_rx(struct netp_if *n, uint8_t *buf, int cap)
+static int a_rx_ring(struct netp_if *n, uint8_t *buf, int cap)
 {
     if (st != S_RUN) {
         if (mmio && st != S_OFF) step();
@@ -687,6 +699,21 @@ static int a_rx(struct netp_if *n, uint8_t *buf, int cap)
     }
     if (rx_due) rx_tail();
     return 0;
+}
+
+static int a_tx(struct netp_if *n, const void *frame, int len)
+{
+    if (!a_in()) return -ENOBUFS;
+    int r = a_tx_ring(n, frame, len);
+    a_out();
+    return r;
+}
+static int a_rx(struct netp_if *n, uint8_t *buf, int cap)
+{
+    if (!a_in()) return 0;
+    int r = a_rx_ring(n, buf, cap);
+    a_out();
+    return r;
 }
 
 /* net_bridge.c looks this up by name and asks again twice a second */
@@ -781,6 +808,11 @@ static long a_save(struct module *self, void *buf, size_t cap)
     (void)self;
     struct a_state *s = buf;
     if (!mmio || gone || !pdev || st != S_RUN || cap < sizeof *s) return -1;
+    __atomic_store_n(&a_saving, 1, __ATOMIC_SEQ_CST);       /* smp-net: no call of another CPU in the rings from here on */
+    for (uint64_t t0 = clock_us(); __atomic_load_n(&a_inside, __ATOMIC_SEQ_CST);) {
+        if (clock_us() - t0 > 20000) { __atomic_store_n(&a_saving, 0, __ATOMIC_SEQ_CST); return -1; }  /* the next one starts cold */
+        __asm__ volatile ("pause");
+    }
     rx_tail();
     memset(s, 0, sizeof *s);
     s->magic = A_STATE_MAGIC;

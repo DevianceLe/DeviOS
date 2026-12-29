@@ -21,6 +21,7 @@
 #include "ui_priv.h"
 #include "session.h"
 #include "sessctl.h"
+#include "desk_int.h"
 #include "devshell.h"
 #include "devwm.h"
 #include "proc.h"
@@ -28,6 +29,7 @@
 #include "uproc.h"
 #include "sound.h"
 #include "svc.h"
+#include "../spawnwarm.h"          /* a program's file read by a task before the main loop starts it */
 
 void taskbar_widget_add(const char *app, const char *icon, const char *label);   /* devshell.c */
 void taskbar_widget_remove(const char *app);
@@ -82,11 +84,21 @@ static char *rs_blob;                  /* a record to restore once dv-session sa
 static uint32_t rs_len;
 static struct { int used; char id[48]; char arg[256]; int has_arg; uint64_t t; } wd[WD_MAX];   /* system launches dv-session owes */
 static struct { int used; char id[48]; char arg[256]; int has_arg; } later[LATER_MAX];
+/* spawnwarm.h: starts that wait until a task has read the program's file (k_launch's, and dv-session's spawn requests) */
+static struct { int used; char id[48]; char arg[256]; int has_arg; } klater[LATER_MAX];
+static struct { uint8_t *p; uint32_t len; } sp_later[LATER_MAX];
+/* updhold (telemetry): app updates that came while dv-session was away.  They are kept here, one per app (the first from, the last to),
+ * and given to dv-session after its hello.  At file level with names of their own: desktop.ko is a live add-on */
+#define UPDHOLD_MAX 32
+static struct { int used; char id[48]; char from[24]; char to[24]; } updhold[UPDHOLD_MAX];
+static int updhold_given;              /* how many the last hello gave, for its log line */
 
 static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
 static int up(void) { return dm && dm->hello; }
+/* bootsettle (kdisp.c): 2 dv-session said hello, 1 it is there (its hello may come), 0 it is not */
+static int sr_daemon_state(void) { return up() ? 2 : dsvc ? 1 : 0; }
 
 /* ------------------------------------------------------------ events to dv-session */
 static int ev_push_locked(uint32_t op, const void *a, uint32_t alen, const void *b, uint32_t blen)
@@ -243,6 +255,19 @@ static int k_launch(const char *id, const char *arg)
     char buf[512], *argv[24], e_id[64];
     int n = exec_argv(a->exec, arg, buf, sizeof buf, argv, 24);
     if (n < 1) return n;
+    if (!sw_ready(desk_self, argv[0])) {                 /* a task reads its file first; sr_poll starts it after */
+        kspin_lock(&lk);
+        for (int i = 0; i < LATER_MAX; i++)
+            if (!klater[i].used) {
+                klater[i].used = 1;
+                strlcpy(klater[i].id, id, sizeof klater[i].id);
+                strlcpy(klater[i].arg, arg ? arg : "", sizeof klater[i].arg);
+                klater[i].has_arg = arg != 0;
+                kspin_unlock(&lk);
+                return 0;
+            }
+        kspin_unlock(&lk);                                /* no place: at once, as before */
+    }
     ksnprintf(e_id, sizeof e_id, "DV_APP_ID=%s", id);
     char *envp[] = { "PATH=/usr/bin:/bin", "HOME=/home/user", "USER=user", "WAYLAND_DISPLAY=wayland-0",
                      "XDG_RUNTIME_DIR=/run/user/0", "DV_SESSION_DEV=/dev/dvsession",
@@ -366,13 +391,59 @@ static void se_app(uint32_t op, const char *id, const char *from, const char *to
     ev_push(SE_APP, &e, sizeof e, 0, 0);
 }
 
+/* updhold: keep an update for dv-session's next hello, one per app: the first from, the last to.  With lk held.  0 no room */
+static int updhold_keep_locked(const struct se_app *e)
+{
+    int at = -1;
+    for (int i = 0; i < UPDHOLD_MAX && at < 0; i++)
+        if (updhold[i].used && !strcmp(updhold[i].id, e->id)) at = i;
+    for (int i = 0; i < UPDHOLD_MAX && at < 0; i++)
+        if (!updhold[i].used) {
+            at = i;
+            updhold[i].used = 1;
+            strlcpy(updhold[i].id, e->id, sizeof updhold[i].id);
+            updhold[i].from[0] = 0;
+        }
+    if (at < 0) return 0;
+    if (!updhold[at].from[0]) strlcpy(updhold[at].from, e->from, sizeof updhold[at].from);
+    strlcpy(updhold[at].to, e->to, sizeof updhold[at].to);
+    return 1;
+}
+
+/* updhold: an update goes to dv-session now, or is kept for its hello while svc.c brings it back; one look under the lock, so a hello
+ * in between cannot miss it.  An update dv-session's queue has no room for is kept too.  1 given, 2 kept, 0 neither */
+static int updhold_relay(const char *id, const char *from, const char *to)
+{
+    struct se_app e;
+    memset(&e, 0, sizeof e);
+    e.op = SA_UPDATE;
+    strlcpy(e.id, id, sizeof e.id);
+    strlcpy(e.from, from && *from ? from : "", sizeof e.from);
+    strlcpy(e.to, to && *to ? to : "", sizeof e.to);
+    int r = 0;
+    kspin_lock(&lk);
+    struct dcl *c = dm;
+    if (up()) {
+        if (!strcmp(e.id, "dvcomp")) desk_swap_planned();     /* dv-session ends the running one for the new version: no crash */
+        if (!ev_push_locked(SE_APP, &e, sizeof e, 0, 0)) r = 1;
+    }
+    if (!r && dsvc && updhold_keep_locked(&e)) r = 2;
+    kspin_unlock(&lk);
+    if (r == 1 && c) waitq_wake_all(&c->q);
+    return r;
+}
+
 int session_app_update(const char *app_id, const char *old_ver, const char *new_ver)
 {
     ui_app_scan_manifests();                      /* the Start menu; a new app's manifest may have come with it */
     if (!app_id || ui_app_find(app_id) < 0) return -ENOENT;
-    if (up()) { se_app(SA_UPDATE, app_id, old_ver, new_ver); return 0; }
-    klog(KLOG_INFO, "app: updated %s %s -> %s: no session manager, it takes the new files when it next starts",
-         app_id, old_ver && *old_ver ? old_ver : "-", new_ver && *new_ver ? new_ver : "-");
+    int r = updhold_relay(app_id, old_ver, new_ver);
+    if (r == 1) return 0;
+    const char *f = old_ver && *old_ver ? old_ver : "-", *t = new_ver && *new_ver ? new_ver : "-";
+    if (r == 2) klog(KLOG_INFO, "app: updated %s %s -> %s: dv-session is away; it is told when it is back", app_id, f, t);
+    else if (dsvc) klog(KLOG_INFO, "app: updated %s %s -> %s: dv-session is away and %d updates wait already; it takes the new files "
+                        "when it next starts", app_id, f, t, UPDHOLD_MAX);
+    else klog(KLOG_INFO, "app: updated %s %s -> %s: no session manager, it takes the new files when it next starts", app_id, f, t);
     return 0;
 }
 
@@ -689,11 +760,29 @@ static void ph_cb(void *arg, int button)
     ev_push(SE_GHBTN, b, sizeof b, 0, 0);
 }
 
+/* the program a spawn request names (its first string), or 0 */
+static const char *spawn_prog(const uint8_t *p, uint32_t len)
+{
+    if (len <= sizeof(struct cq_spawn)) return 0;
+    const char *a = (const char *)p + sizeof(struct cq_spawn);
+    return memchr(a, 0, len - sizeof(struct cq_spawn)) ? a : 0;
+}
 static void do_spawn(const uint8_t *p, uint32_t len)
 {
     struct cq_spawn s;
     struct se_spawned r = { 0, -EINVAL };
     if (len < sizeof s) return;
+    if (!sw_ready(desk_self, spawn_prog(p, len))) {      /* a task reads its file first; sr_poll answers after */
+        uint8_t *c = kmalloc(len);
+        for (int i = 0; c && i < LATER_MAX; i++)
+            if (!sp_later[i].p) {
+                memcpy(c, p, len);
+                sp_later[i].p = c;
+                sp_later[i].len = len;
+                return;
+            }
+        kmfree(c);                                        /* no place: at once, as before */
+    }
     memcpy(&s, p, sizeof s);
     s.id[sizeof s.id - 1] = s.cwd[sizeof s.cwd - 1] = 0;
     r.token = s.token;
@@ -927,6 +1016,22 @@ static int sr_poll(void *arg)
         kspin_unlock(&lk);
         if (go) session_launch(id, has ? a : 0);
     }
+    for (int i = 0; i < LATER_MAX; i++) {                 /* spawnwarm.h: their files are read by now */
+        kspin_lock(&lk);
+        int go = klater[i].used;
+        char id[48], a[256];
+        int has = klater[i].has_arg;
+        if (go) { strlcpy(id, klater[i].id, sizeof id); strlcpy(a, klater[i].arg, sizeof a); klater[i].used = 0; }
+        kspin_unlock(&lk);
+        if (go) k_launch(id, has ? a : 0);                /* not read yet: back into klater */
+    }
+    for (int i = 0; i < LATER_MAX; i++) {
+        uint8_t *p = sp_later[i].p;
+        if (!p || !sw_ready(desk_self, spawn_prog(p, sp_later[i].len))) continue;
+        sp_later[i].p = 0;
+        do_spawn(p, sp_later[i].len);
+        kmfree(p);
+    }
     for (int i = 0; i < WD_MAX; i++) {
         kspin_lock(&lk);
         int go = wd[i].used && (now - wd[i].t >= 2000 || !up());
@@ -974,6 +1079,21 @@ static void replay_locked(void)
         kmfree(rs_blob);
         rs_blob = 0;
     }
+    /* updhold: after the processes, clients and windows above, so dv-session restarts the running ones as at the update */
+    updhold_given = 0;
+    for (int i = 0; i < UPDHOLD_MAX; i++) {
+        if (!updhold[i].used) continue;
+        struct se_app e;
+        memset(&e, 0, sizeof e);
+        e.op = SA_UPDATE;
+        strlcpy(e.id, updhold[i].id, sizeof e.id);
+        strlcpy(e.from, updhold[i].from, sizeof e.from);
+        strlcpy(e.to, updhold[i].to, sizeof e.to);
+        if (!strcmp(e.id, "dvcomp")) desk_swap_planned();
+        if (ev_push_locked(SE_APP, &e, sizeof e, 0, 0)) break;     /* no room: the rest wait for the next hello */
+        updhold[i].used = 0;
+        updhold_given++;
+    }
 }
 
 static void sr_rec(struct dcl *c, uint32_t op, const uint8_t *p, uint32_t len)
@@ -984,9 +1104,11 @@ static void sr_rec(struct dcl *c, uint32_t op, const uint8_t *p, uint32_t len)
         kspin_lock(&lk);
         c->hello = 1;
         replay_locked();
+        int given = updhold_given;
         kspin_unlock(&lk);
         waitq_wake_all(&c->q);
         klog(KLOG_INFO, "session: dv-session is up (pid %d, protocol %u)", c->pid, proto);
+        if (given) klog(KLOG_INFO, "session: %d app update%s that came while dv-session was away given to it", given, given == 1 ? "" : "s");
         return;
     }
     case CQ_ANSWER:
@@ -1044,10 +1166,24 @@ static void sc_close(void *ctx)
 {
     struct dcl *c = ctx;
     if (!c) return;
+    int rescued = 0;
     kspin_lock(&lk);
     if (dm == c) dm = 0;
+    /* updhold: updates it had not read yet (svc.c's SIGTERM came first) go to the next one, not away with this queue */
+    for (uint32_t k = 0; dsvc && k + 8 <= c->evn;) {
+        uint32_t l = get32(c->ev + k + 4);
+        if (k + 8 + l > c->evn) break;
+        if (get32(c->ev + k) == SE_APP && l >= sizeof(struct se_app)) {
+            struct se_app e;
+            memcpy(&e, c->ev + k + 8, sizeof e);
+            e.id[sizeof e.id - 1] = e.from[sizeof e.from - 1] = e.to[sizeof e.to - 1] = 0;
+            if (e.op == SA_UPDATE && updhold_keep_locked(&e)) rescued++;
+        }
+        k += 8 + l;
+    }
     kspin_unlock(&lk);
     if (c->hello) klog(KLOG_WARN, "session: dv-session (pid %d) let go: apps keep running; no restarts or session saving until it is back", c->pid);
+    if (rescued) klog(KLOG_INFO, "session: %d app update%s dv-session had not read kept for the next one", rescued, rescued == 1 ? "" : "s");
     waitq_wake_all(&c->q);
     kmfree(c->ev);
     kmfree(c);

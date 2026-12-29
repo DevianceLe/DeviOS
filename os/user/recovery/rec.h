@@ -95,7 +95,7 @@ int  rec_run(const char *const *av, void (*line)(void *a, char *l), void *a);
 int  rec_root(char *dev, size_t dcap, char *fs, size_t fcap, int *ro);   /* what "/" is: 1: a drive */
 int  rec_ctl(const char *s);                                         /* a word to /proc/devctl */
 
-/* rec_move.c: this drive from XFS to ext4 */
+/* rec_move.c: this drive from XFS to ext4 (docs/ext4-root.md, section 5) */
 int  rec_move_ask(char *why, size_t cap);                            /* dv-recovery next ext4: 0, or -errno and why */
 const char *rec_move_files(void);                                    /* files that have to move first, "  NAME" lines */
 void rec_move_forget(void);                                          /* the next start does not do it */

@@ -209,8 +209,10 @@ const struct kobj_ops epoll_ops;
 static void item_unlink(struct epitem *it)
 {
     struct epoll *ep = it->ep;
+    ln_get();                                           /* smp-linux: an epoll_wait without the kernel's lock walks ep->items */
     for (struct epitem **pp = &ep->items; *pp; pp = &(*pp)->next)
         if (*pp == it) { *pp = it->next; break; }
+    ln_put();
     for (struct epitem **pp = &all_items; *pp; pp = &(*pp)->gnext)
         if (*pp == it) { *pp = it->gnext; break; }
     ep->n--;
@@ -219,6 +221,7 @@ static void item_unlink(struct epitem *it)
 
 void kobj_file_gone(struct pfile *f)
 {
+    if (ln_on && proc_pfile_kind(f) == 2) ln_drop_obj(f);  /* smp-linux: a pipe's end that a lane of poll names (ux_lane_poll.c); off: none does */
     if (pcmf_n) pcm_gone(proc_pfile_vfs(f));    /* ux_pcm.c */
     if (flk_n) flk_gone(f);                     /* ux_lock.c */
     for (struct epitem *it = all_items, *nx; it; it = nx) {
@@ -242,6 +245,7 @@ static int ep_slow(void *o)
 static void ep_release(void *o)
 {
     struct epoll *ep = o;
+    ln_drop_obj(ep);                                    /* smp-linux: no lane names it, and none is in the middle of a call on it */
     while (ep->items) item_unlink(ep->items);
     kmfree(ep);
 }
@@ -354,8 +358,10 @@ static long sys_epoll_ctl(struct uthread *t, int epfd, int op, int fd, uint64_t 
             it->data = data;
             it->fresh = 1;
             struct epitem **pp = &ep->items;
+            ln_get();                                   /* smp-linux */
             while (*pp) pp = &(*pp)->next;
             *pp = it;
+            ln_put();
             it->gnext = all_items;
             all_items = it;
             ep->n++;
@@ -365,15 +371,19 @@ static long sys_epoll_ctl(struct uthread *t, int epfd, int op, int fd, uint64_t 
     else {
         if ((events & EPOLLEXCLUSIVE) || (it->events & EPOLLEXCLUSIVE)) r = -EINVAL;
         else {
+            ln_get();                                   /* smp-linux */
             it->events = events;
             it->data = data;
             it->disabled = 0;
             it->fresh = 1;
             it->last_ready = 0;
+            ln_put();
         }
     }
     proc_pfile_put(f);                                /* the item's reference is weak */
-    if (!r) kpoll_kick();                             /* nested epolls and waiters re-check (all: nested ones watch ~0) */
+    /* nested epolls and waiters re-check: those of ep watch it, nested ones and poll on an epoll watch ~0 (proc_pfile_kobj).  smp-linux:
+     * not kpoll_kick, which woke every wait without the kernel's lock on the computer, each MOD of a one-shot item */
+    if (!r) kpoll_kick_obj(ep);
     return r;
 }
 
@@ -391,12 +401,15 @@ static long sys_epoll_wait(struct uthread *t, int epfd, uint64_t uev, int max, i
         struct ksnap sn;
         ksnap_take(&sn);
         int slow = 0;
+        int lb = ln_on;                                 /* smp-linux: the scan moves items and writes their state */
+        if (lb) { ln_get(); ln_ep_busy++; ln_put(); }
         int n = ep_scan(ep, k, cap, &slow);
+        if (lb) { ln_get(); ln_ep_busy--; ln_put(); }
         if (n) { res = n; break; }
         if (timeout_ns == 0 || (deadline && clock_ns() >= deadline)) { res = 0; break; }
         struct kpset ks = { 0 };                    /* its items (and epoll_ctl on it) */
         kpset_add(&ks, ep);
-        for (struct epitem *it = ep->items; it && ks.mask != ~0ull; it = it->next) kpset_add(&ks, proc_pfile_kobj(it->f));
+        for (struct epitem *it = ep->items; it && ks.mask != ~0ull; it = it->next) kpset_add(&ks, ux_pfile_kobj(it->f));
         if (ksnap_sleep(t, &sn, deadline, slow, &ks)) { res = -EINTR; break; }
         if (!proc_fd_obj(epfd, &epoll_ops)) { res = -EBADF; break; }
     }
@@ -533,6 +546,24 @@ const struct kobj_ops inotify_ops = {
     .name = "anon_inode:inotify", .kind = KO_INOTIFY,
     .read = ino_read, .poll = ino_poll, .release = ino_release, .seq = ino_seq,
 };
+/* What a wait on f names (kobj.h): the core's answer, but an inotify its own object.  The core gives a kind it does not know
+ * KPOLL_ANY ("wake me for any kick"), and since nothing ever arrives on an inotify, its waiters (Chromium's and GLib's file
+ * watchers: Discord, Firefox, Electron programs) were woken by every kick on the computer and looked again on CPU 0: "Discord
+ * tid 79: system call 7 (...
+ * NOTE-poll-wakeups).  Nothing kicks it: they sleep until their timeout, a signal or another of their files, as on Linux while
+ * no file changes.  Once inotify reports events, whatever queues one kicks this object. */
+const void *ux_pfile_kobj(struct pfile *f)
+{
+    void *o = 0;
+    if (f && proc_pfile_ops(f, &o) == &inotify_ops && o) return o;
+    return proc_pfile_kobj(f);
+}
+const void *ux_fd_kobj(int fd)
+{
+    void *o = 0;
+    if (proc_fd_ops(fd, &o) == &inotify_ops && o) return o;
+    return proc_fd_kobj(fd);
+}
 
 static long sys_inotify_init(int flags)
 {
@@ -812,11 +843,11 @@ long ux_sys_event(struct uthread *t, long nr)
     case 213: return sys_epoll_create(0, (int)a0);
     case 291: return sys_epoll_create((int)a0, -1);
     case 233: return sys_epoll_ctl(t, (int)a0, (int)a1, (int)a2, a3);
-    case 232: return sys_epoll_wait(t, (int)a0, a1, (int)a2, ms_ns((int)a3));
+    case 232: return sys_epoll_wait(t, (int)a0, a1, (int)a2, ln_left(t, nr, ms_ns((int)a3)));
     case 281: {
         int r = ux_temp_sigmask(t, a4, a5);
         if (r) return r;
-        return sys_epoll_wait(t, (int)a0, a1, (int)a2, ms_ns((int)a3)); }
+        return sys_epoll_wait(t, (int)a0, a1, (int)a2, ln_left(t, nr, ms_ns((int)a3))); }
     case 441: {
         int64_t ns = ts_to_ns(t, a3);
         if (ns == -2) return -EFAULT;

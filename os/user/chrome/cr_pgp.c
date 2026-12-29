@@ -1,13 +1,19 @@
 /* cr_pgp.c -- Google's signature on its repository for Chrome, checked the way apt checks it with gpgv: the detached OpenPGP signature `Release.gpg` over
  * the file `Release` (RFC 4880, a version 4 signature of a binary document, RSA, SHA-256 or SHA-512), by one of the keys of Google's Linux package signing
- * key that cr_keys.h carries (tools/chrome/mkkeys.py writes it from Google's key file.
+ * key that cr_keys.h carries (tools/chrome/mkkeys.py writes it from Google's key file; docs/chrome.md says how that file was checked).
  *
  * What it takes: binary or ASCII-armoured, several signatures in one file (one good one is enough, as for gpgv).  What it refuses: another kind of signature,
  * another algorithm, a key it does not have, a key that had expired when it signed or has expired now (when the clock can be believed), a signature that has
  * expired, a critical part of the signature it does not know.  Everything it reads is looked at before it is used: the file comes from the network. */
+#ifndef PGP_KEYS
 #include "chrome.h"
-#include "crypto.h"
 #include "cr_keys.h"
+#define PGP_KEYS  cr_keys
+#define PGP_KEY   cr_key
+#define PGP_WHO   "Google's"
+#define PGP_CHECK cr_pgp_check
+#endif
+#include "crypto.h"
 
 static int unb64(const uint8_t *s, size_t n, uint8_t *out, size_t cap, size_t *got)
 {
@@ -114,16 +120,16 @@ static const char *one(const uint8_t *msg, size_t n, const uint8_t *p, size_t le
     if (!sl || o + 4 + sl > len || sl > 512) return "a broken signature";
     if (!made) return "a signature without a date";
 
-    const struct cr_key *k = 0;
-    for (unsigned i = 0; i < KARRAY_SIZE(cr_keys) && !k; i++) {
-        if (fpr[0] && !strcmp(fpr, cr_keys[i].fpr)) k = &cr_keys[i];
-        else if (!fpr[0] && kid[0] && !strcmp(kid, cr_keys[i].fpr + 24)) k = &cr_keys[i];
+    const struct PGP_KEY *k = 0;
+    for (unsigned i = 0; i < KARRAY_SIZE(PGP_KEYS) && !k; i++) {
+        if (fpr[0] && !strcmp(fpr, PGP_KEYS[i].fpr)) k = &PGP_KEYS[i];
+        else if (!fpr[0] && kid[0] && !strcmp(kid, PGP_KEYS[i].fpr + 24)) k = &PGP_KEYS[i];
     }
-    if (!k) return "signed with a key that is not Google's";
+    if (!k) return "signed with a key that is not " PGP_WHO;
     int64_t now = clock_time();
-    if (made < k->made) return "signed before Google's key was made";
-    if (k->expires && made > k->expires) return "signed with an expired key of Google's";
-    if (now > k->made && k->expires && now > k->expires) return "signed with a key of Google's that has expired";       /* a clock far behind: not believed */
+    if (made < k->made) return "signed before " PGP_WHO " key was made";
+    if (k->expires && made > k->expires) return "signed with an expired key of " PGP_WHO;
+    if (now > k->made && k->expires && now > k->expires) return "signed with a key of " PGP_WHO " that has expired";       /* a clock far behind: not believed */
     if (lasts && now > made && now > made + lasts) return "the signature has expired";
 
     union crypto_hash_ctx c;
@@ -138,7 +144,7 @@ static const char *one(const uint8_t *msg, size_t n, const uint8_t *p, size_t le
     return 0;
 }
 
-const char *cr_pgp_check(const uint8_t *msg, size_t n, const uint8_t *sig, size_t slen)
+const char *PGP_CHECK(const uint8_t *msg, size_t n, const uint8_t *sig, size_t slen)
 {
     static uint8_t bin[16384];
     const char *why = "no signature";

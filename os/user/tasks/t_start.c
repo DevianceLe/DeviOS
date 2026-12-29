@@ -5,7 +5,7 @@
  * a failure.  Without it, Restart ends the process and the kernel starts it again: that does count, and three ends in ten
  * minutes make the kernel start the previous version, so the Task Manager allows two in ten minutes (/run/dv-tasks.restarts).
  *
- * The switches are /etc/devios/autostart.conf: `ID=on` or `ID=off`, the last line
+ * The switches are /etc/devios/autostart.conf (docs/settings-list.md): `ID=on` or `ID=off`, the last line
  * of an ID counts, no line: what X-DeviOS-Autostart in its .desktop file says.  A dv-shell that does not read that file
  * yet gets no switches here, only the list. */
 #include "tasks.h"

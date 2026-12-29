@@ -93,6 +93,19 @@
  *                                               (both grab the keys for the shell), 3 Alt+F4,
  *                                               4 Super+Up, 5 Super+Down
  *
+ * Window tiling and tabs (wm-tiling, from dv-compositor; the kernel relays both ways as it is, and an
+ * older shell or compositor leaves out what it does not know):
+ *  Requests                                 Events
+ *  22 WOP op 10 TABHIDE x = 1: the window   120 OUTPUTS u32 n, n x { i32 x, y, w, h (the monitor),
+ *           is a tab behind another: its        wx, wy, ww, wh (its work area: the taskbar left
+ *           layer goes, no task button, the     out) } in screen pixels, the primary first; at
+ *           focus moves on; x = 0: it shows     the hello and whenever the monitors change
+ *           again, raised and focused       118 HOTKEY 6 Super+Left, 7 Super+Right, 8 Super+PageUp
+ *                                               (the tab before), 9 Super+PageDown (the next
+ *                                               tab), 10 Super+T (tile the windows),
+ *                                               11 Super+Shift+Left, 12 Super+Shift+Right
+ *                                               (the window to the monitor beside)
+ *
  * Protocol 3 (HELLO version >= 3): the quick-settings popup's
  * levels.  An older shell never sees 119; a protocol-3 shell on an older
  * kernel gets no 119 and keeps the Volume button's old click (mute).
@@ -162,6 +175,7 @@ struct ui_layer;
 #define SHE_NOTE     117
 #define SHE_HOTKEY   118
 #define SHE_LEVELS   119    /* protocol 3 */
+#define SHE_OUTPUTS  120    /* wm-tiling: the monitors and their work areas */
 
 #define SH_WOP_FOCUS 1
 #define SH_WOP_MIN   2
@@ -172,6 +186,7 @@ struct ui_layer;
 #define SH_WOP_GEOM  7
 #define SH_WOP_LOG   8
 #define SH_WOP_UNMAX_AT 9
+#define SH_WOP_TABHIDE 10    /* wm-tiling: x = 1 hidden as a tab behind another, 0 shown again */
 
 #define SH_APP_LISTED   1
 #define SH_APP_PINNED   2      /* the taskbar's pinned apps */
@@ -218,6 +233,9 @@ struct fbio_blit { uint32_t handle; int32_t sx, sy, dx, dy, w, h; };
 #define FBIO_CURSOR   0x46420006u  /* arg = the shape */
 #define FB_RECTS_MAX  64
 struct fbio_rects { uint32_t n, pad; struct fbio_rect r[FB_RECTS_MAX]; };
+/* multimon (docs/multi-monitor.md): the pointer's range, struct fbio_size in (w, h; the rest 0): the
+ * compositor's desktop when it spans several outputs.  Given back to the screen's size at release. */
+#define FBIO_BOUNDS   0x46420007u
 
 /* /dev/input ioctl */
 #define DVIN_GRAB 0x44490001u      /* arg = 1: events stop reaching the kernel desktop (not the rescue key) */

@@ -1,14 +1,19 @@
-/* pg_programs.c -- Programs: what is installed (the .desktop files), its size and removal (package records in
- * /var/lib/dvpkg, the pkg and apk commands), what starts by itself (autostart.conf) and what opens a kind of file
- * (openwith.conf). */
+/* pg_programs.c -- Programs: the default web browser of this account (its desktop.conf browser=, docs/accounts.md),
+ * what is installed (the .desktop files), its size and removal (package records in /var/lib/dvpkg, the pkg and apk commands), what
+ * starts by itself (autostart.conf) and what opens a kind of file (openwith.conf; the default browser). */
 #include "set.h"
+#include "../login/simple.h"
 #define DBDIR "/var/lib/dvpkg/installed"
 #define ALPDIR "/var/lib/dvpkg/alpine/installed"
 #define AUTO  "/etc/devios/autostart.conf"
 #define OPENW "/etc/devios/openwith.conf"
 
-enum { ID_APP = 1, ID_AUTO, ID_OPEN, ID_MORE };
+enum { ID_APP = 1, ID_AUTO, ID_OPEN, ID_MORE, ID_WEB };     /* the search knows them by number (pg_ext.c set_index) */
 #define MAXA 64
+#define MAXW 8
+#define WEB_PICK "web-browser"                  /* openwith.conf: this kind of file opens in the default browser */
+static char web[MAXW][48], wshow[MAXW + 1][48]; /* the installed web browsers (by name), and the rows shown */
+static int nweb, nwshow;
 static struct prog { char id[48], pkg[64]; uint64_t size; int required, alpine, known; } pr[MAXA];
 static int npr, scanned, scanning, removing = -1;
 static const struct { const char *name, *exts; } kind[] = {
@@ -95,6 +100,45 @@ static void scan(struct job *j)
     }
 }
 static void scan_done(struct job *j) { (void)j; scanning = 0; scanned = 1; }
+
+/* the "key=" line of a desktop entry has the word w (between ';') */
+static int has_word(const char *t, const char *key, const char *w)
+{
+    size_t kl = strlen(key), wl = strlen(w);
+    for (const char *l = t; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if (strncmp(l, key, kl) || l[kl] != '=') continue;
+        for (const char *s = l + kl + 1; *s && *s != '\n' && *s != '\r'; ) {
+            const char *e = s;
+            while (*e && *e != ';' && *e != '\n' && *e != '\r') e++;
+            if ((size_t)(e - s) == wl && !strncmp(s, w, wl)) return 1;
+            s = *e == ';' ? e + 1 : e;
+        }
+    }
+    return 0;
+}
+/* a web browser: its desktop entry's Categories has WebBrowser, or its MimeType x-scheme-handler/https or text/html (Chrome, Firefox
+ * */
+static int is_browser(const char *id)
+{
+    char p[128];
+    ksnprintf(p, sizeof p, "/usr/share/applications/%s.desktop", id);
+    char *t = rd(p, 16384);
+    int yes = t && (has_word(t, "Categories", "WebBrowser") || has_word(t, "MimeType", "x-scheme-handler/https") || has_word(t, "MimeType", "text/html"));
+    kmfree(t);
+    return yes;
+}
+/* sd_browser's question in Settings: an installed app of this id ("chrome": any with chrome in its id) */
+static int web_there(const char *id, char *out, size_t cap)
+{
+    const struct ui_app_rec *a = rec_of(id);
+    for (int i = 0; !a && !strcmp(id, "chrome") && i < ui_app_count(); i++) {
+        const struct ui_app_rec *b = usable(i);
+        if (b && strstr(b->app.id, "chrome")) a = b;
+    }
+    if (!a) return 0;
+    strlcpy(out, a->app.id, cap);
+    return 1;
+}
 static void enter(int on)
 {
     if (!on || scanning) return;
@@ -112,6 +156,8 @@ static void enter(int on)
         }
         strlcpy(pr[k].id, a->app.id, sizeof pr[0].id);
     }
+    nweb = 0;
+    for (int i = 0; i < npr && nweb < MAXW; i++) if (is_browser(pr[i].id)) strlcpy(web[nweb++], pr[i].id, sizeof web[0]);
     scanning = job_work(scan, scan_done, 0) == 0;
 }
 
@@ -132,9 +178,33 @@ static void first_ext(int k, char *b, size_t cap)
     while (kind[k].exts[i] && kind[k].exts[i] != ' ' && i < cap - 1) { b[i] = kind[k].exts[i]; i++; }
     b[i] = 0;
 }
+/* the account's default browser: the one web links open in (sd_browser: its browser= list, then Chrome, Firefox) */
+static void build_web(void)
+{
+    struct sd_conf c;
+    char now[48];
+    sd_load_current(&c, 0, 0);
+    if (!sd_browser(&c, web_there, now, sizeof now)) now[0] = 0;
+    f_head("Default browser");
+    nwshow = 0;
+    for (int k = 0; k < nweb; k++) strlcpy(wshow[nwshow++], web[k], sizeof wshow[0]);
+    int listed = !now[0];
+    for (int k = 0; k < nwshow; k++) listed |= !strcmp(wshow[k], now);
+    if (!listed) strlcpy(wshow[nwshow++], now, sizeof wshow[0]);       /* browser= names a program that is no browser by its entry */
+    for (int k = 0; k < nwshow; k++) {
+        const struct ui_app_rec *a = rec_of(wshow[k]);
+        if (!a) continue;
+        int icon = ui_app_icon_id(wshow[k]), on = !strcmp(wshow[k], now);
+        f_item(ID_WEB, k, icon > 0 ? icon : UI_ICON_BROWSER, a->app.name, a->comment, on ? "Default" : 0, on ? 0 : "Make default", 0, 0);
+    }
+    if (!nwshow) { f_button(ID_WEB, 0, "None installed: get Chrome or Firefox in Software", 0, "Software"); return; }
+    f_note("Web links open in it: from programs, the desktop's and Home's web pictures, and web pages (.html) unless Open files with says "
+           "otherwise. For this account. If it is removed, links go to the next one.");
+}
 static void build(void)
 {
     char s[24], c[16], e[16], v[48];
+    build_web();
     f_head("Installed");
     for (int i = 0; i < npr; i++) {
         const struct ui_app_rec *a = rec_of(pr[i].id);
@@ -159,6 +229,7 @@ static void build(void)
         int n = 0, sel = 0;
         first_ext(k, e, sizeof e);
         if (!conf(OPENW, e, v, sizeof v)) v[0] = 0;
+        if (!strcmp(e, ".html")) { oid[k][n] = WEB_PICK; oname[k][n++] = "Default browser"; }    /* also when nothing is chosen (ui_app.c) */
         for (int i = 0; i < ui_app_count() && n < 14; i++) {
             const struct ui_app_rec *a = usable(i);
             if (!a || !a->app.exts) continue;
@@ -223,6 +294,19 @@ static void event(int id, int arg, int v)
         break;
     }
     case ID_MORE: ui_app_launch("update", "catalog"); break;
+    case ID_WEB: {
+        struct sd_conf c;
+        char home[128], f[180];
+        if (!nwshow) { ui_app_launch("update", "catalog"); break; }          /* none installed: Software */
+        if (arg < 0 || arg >= nwshow) break;
+        int r = sd_load_current(&c, home, sizeof home);
+        ksnprintf(f, sizeof f, "%s/.config/devios/" SD_NAME, home);
+        if (r && exists(f)) { cmd_say("default browser (desktop.conf unreadable)", -EIO); break; }    /* never written over */
+        sd_browser_choose(&c, wshow[arg]);
+        ksnprintf(m, sizeof m, "default browser %s", wshow[arg]);
+        cmd_say(m, sd_save_home(home, &c));
+        break;
+    }
     }
 }
-const struct page pg_programs = { "programs", "Programs", G_PROGS, "programs apps applications install remove uninstall autostart startup start open with default file size", build, event, enter };
+const struct page pg_programs = { "programs", "Programs", G_PROGS, "programs apps applications install remove uninstall autostart startup start open with default file size browser web", build, event, enter };

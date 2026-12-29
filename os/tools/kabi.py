@@ -41,7 +41,10 @@ def host_tool():
     if not fresh:
         os.makedirs(os.path.dirname(exe), exist_ok=True)
         tmp = exe + ".%d" % os.getpid()
-        if subprocess.run(["gcc", "-O1", "-o", tmp, srcs[0]]).returncode:
+        # DeviOS's gcc (the test PC) has libc.a and crt1.o but no Scrt1.o, rcrt1.o, libc.so or libssp_nonshared: a PIE
+        # does not link there, and builders copied kabi-host in by hand.  Then a static program without the default libraries
+        if subprocess.run(["gcc", "-O1", "-o", tmp, srcs[0]], stderr=subprocess.DEVNULL).returncode and \
+           subprocess.run(["gcc", "-O1", "-static", "-no-pie", "-nodefaultlibs", "-o", tmp, srcs[0], "-lc", "-lgcc"]).returncode:
             sys.exit("kabi.py: cannot build " + exe)
         os.replace(tmp, exe)
     return exe

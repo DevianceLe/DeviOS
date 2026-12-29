@@ -31,7 +31,8 @@
 #define FENCE_SOCKS    64                         /* an app's sockets */
 #define FENCE_NET      24                         /* those for the internet, */
 #define FENCE_NET_ALL  32                         /* the ones of all fenced apps together, */
-#define FENCE_NET_USED 44                         /* and none more when so many of the network's 64 are in use */
+#define FENCE_NET_USED 44                         /* and none more when so many of the network's 64 are in use (a net.ko
+                                                   * whose table grows has no 64: netp_sock_grows) */
 #define FENCE_PIECE    (256ull << 20)             /* so much of its addresses in one go, then others get the CPU */
 #define FENCE_EPOLL    1024                       /* files a process watches with epoll */
 #define FENCE_TIMERS   32                         /* of the core's 128 timers, for all fenced apps together */
@@ -73,12 +74,20 @@ static uint32_t fence_ram;                        /* st.dev of /tmp, ~0: it is a
 #define FBIG(f) ((f)->flags & DVFP_BIG)           /* a large program with its own processes, sockets and shared memory */
 #ifndef FENCE_BIG_BY
 #define FENCE_BIG_BY   "/usr/bin/dv-discord"      /* the programs that may set it */
-#define FENCE_BIG_BY2  "/usr/bin/dv-chrome"       /* chrome: Google Chrome */
+#define FENCE_BIG_BY2  "/usr/bin/dv-chrome"       /* chrome: Google Chrome (docs/chrome.md) */
+#define FENCE_BIG_BY4  "/usr/bin/dv-signal"       /* signal: Signal Desktop, Signal's (docs/signal.md) */
 #endif
 #ifndef FENCE_BIG_BY2
 #define FENCE_BIG_BY2  FENCE_BIG_BY
 #endif
+#ifndef FENCE_BIG_BY3
+#define FENCE_BIG_BY3  FENCE_BIG_BY2
+#endif
+#ifndef FENCE_BIG_BY4
+#define FENCE_BIG_BY4  FENCE_BIG_BY3
+#endif
 #define FKEEPS(f)      ((f)->flags & DVFP_BIG)    /* its deleted files that are still open are its own: the disk keeps them until the last close */
+#define FWIDE(f)       ((f)->flags & DVFP_BIG)    /* as many addresses, areas and sockets as a large program needs */
 #define BIG_AREAS      60000
 #define BIG_LINKS      200
 #define BIG_SOCKS      1024
@@ -171,14 +180,94 @@ static int fence_tell(struct fence *f, const char *line, size_t n)
     return ok;
 }
 
-/* it was refused: a line for whoever started the app, each new one once; one for the log, each kind once and without
- * a name.  Returns e */
+/* chrome-fix: what the log may say about a name that was refused.  The system's own names as they are (at most 4 parts, numbers as N); in a home folder
+ * only a program's own dot folder ("/home/ * /.pki"), never a name of the owner's files; anything else only by its class */
+static size_t fence_part(const char *p) { size_t l = 0; while (p[l] && p[l] != '/') l++; return l; }
+/* at file level with a name of its own: a new static local renumbers linux.c's (name.N), and a live update then gives them fresh data */
+static const char *const fence_log_sys_dirs[] = { "/etc", "/proc", "/sys", "/dev", "/run", "/usr", "/lib", "/lib64", "/bin", "/sbin", "/opt", "/var", "/boot", "/srv", 0 };
+static void fence_class(const char *p, char *out, size_t cap)
+{
+    const char *const *sys = fence_log_sys_dirs;
+    size_t n = 0;
+    out[0] = 0;
+    if (*p == '@') { strlcpy(out, "an abstract socket name", cap); return; }
+    if (*p != '/') { strlcpy(out, "a name of its own", cap); return; }
+    if (fence_below(p, "/dev/shm")) { strlcpy(out, "/dev/shm/*", cap); return; }
+    if (fence_below(p, "/media") || fence_below(p, "/mnt")) { strlcpy(out, "a file on a drive", cap); return; }
+    if (fence_below(p, "/tmp")) { strlcpy(out, "/tmp/*", cap); return; }
+    const char *q = 0;
+    if (fence_below(p, "/home")) {
+        q = p[5] ? strchr(p + 6, '/') : 0;
+        n = strlcpy(out, "/home/*", cap);
+    } else if (fence_below(p, "/root")) {
+        q = p + 5;
+        n = strlcpy(out, "/root", cap);
+    }
+    if (n) {                                                            /* one dot folder of a program, or nothing */
+        if (q && q[0] == '/' && q[1] == '.') {
+            size_t l = fence_part(q + 1);
+            if (l > 32) l = 32;
+            if (n + 2 + l < cap) { out[n++] = '/'; memcpy(out + n, q + 1, l); n += l; out[n] = 0; }
+        } else if (q && q[0] == '/' && q[1]) strlcat(out, "/(a file of the account)", cap);
+        return;
+    }
+    int in = 0;
+    for (int i = 0; sys[i] && !in; i++) in = fence_below(p, sys[i]) != 0;
+    if (!in) { strlcpy(out, "a file elsewhere", cap); return; }
+    for (int part = 0; *p == '/' && part < 4 && n + 2 < cap; part++) {
+        size_t l = fence_part(p + 1), k = 0;
+        while (k < l && p[1 + k] >= '0' && p[1 + k] <= '9') k++;
+        out[n++] = '/';
+        if (l && k == l) out[n++] = 'N';
+        else for (size_t j = 0; j < l && j < 32 && n + 1 < cap; j++) out[n++] = (uint8_t)p[1 + j] < 32 || p[1 + j] == 127 ? '?' : p[1 + j];
+        p += 1 + l;
+    }
+    if (*p == '/' && n + 4 < cap) { memcpy(out + n, "/...", 4); n += 4; }
+    out[n] = 0;
+}
+
+/* the log's line for a refusal: each new one once for each app, at most FENCE_LOGS of them, all apps together at most FENCE_LOG_MIN a minute */
+#define FENCE_LOGS 24
+static struct { int pid, n; uint32_t h[FENCE_LOGS]; } fence_seen[8];
+static int fence_seen_next;
+static void fence_log_no(struct fence *f, int kind, const char *arg)
+{
+    char d[120];
+    d[0] = 0;
+    if (f->logged == ~0u) return;                                       /* fence_shut: it ends now */
+    if (arg && *arg) {
+        size_t x = 0;
+        while ((arg[x] >= '0' && arg[x] <= '9') || (arg[x] >= 'a' && arg[x] <= 'f')) x++;
+        if (!arg[x]) strlcpy(d, arg, sizeof d);                         /* a number, also in hex (fence_no_nr) */
+        else if (*arg == '/' || *arg == '@') fence_class(arg, d, sizeof d);
+        else if ((*arg >= '0' && *arg <= '9') || !strncmp(arg, "a ", 2) || !strncmp(arg, "an ", 3) || !strncmp(arg, "the ", 4) || !strncmp(arg, "to ", 3) ||
+                 !strncmp(arg, "this ", 5) || !strncmp(arg, "port ", 5) || !strncmp(arg, "socket ", 7))
+            strlcpy(d, arg, sizeof d);                                  /* fence_no's own words and numbers */
+        else strlcpy(d, "a name of its own", sizeof d);
+    }
+    uint32_t h = 5381u + (uint32_t)kind;
+    for (const char *c = d; *c; c++) h = h * 33 + (uint8_t)*c;
+    int s = -1;
+    for (int i = 0; i < 8 && s < 0; i++) if (fence_seen[i].pid == f->pid) s = i;
+    if (s < 0) {
+        s = fence_seen_next;
+        fence_seen_next = (fence_seen_next + 1) & 7;
+        fence_seen[s].pid = f->pid;
+        fence_seen[s].n = 0;
+    }
+    for (int i = 0; i < fence_seen[s].n; i++) if (fence_seen[s].h[i] == h) return;
+    if (fence_seen[s].n >= FENCE_LOGS) return;
+    if (fence_hush()) return;                                           /* a later one may still get its line */
+    fence_seen[s].h[fence_seen[s].n++] = h;
+    f->logged |= 1u << kind;
+    klog(KLOG_NOTICE, "fence: pid %d was refused: %s%s%s", f->pid, fence_word[kind], d[0] ? " " : "", d);
+}
+
+/* it was refused: a line for whoever started the app, each new one once; one for the log, each new one once (fence_log_no)
+ * and without a name of the owner's.  Returns e */
 static long fence_no(struct fence *f, long e, int kind, const char *arg)
 {
-    if (!(f->logged & (1u << kind))) {
-        f->logged |= 1u << kind;
-        if (!fence_hush()) klog(KLOG_NOTICE, "fence: pid %d was refused: %s", f->pid, fence_word[kind]);
-    }
+    fence_log_no(f, kind, arg);
     if (!f->rep || f->nsaid >= FENCE_LINES) return e;
     char b[FENCE_LINE + 4];
     int n = ksnprintf(b, FENCE_LINE, "refused %s%s%s", fence_word[kind], arg && *arg ? " " : "", arg ? arg : "");
@@ -671,7 +760,7 @@ static long fence_disk(struct fence *f, uint64_t more)
 static int fence_has_open(const struct vfs_stat *st)
 {
     struct vfs_stat s;
-    for (int i = 0; i < PROC_FD_MAX; i++) {
+    for (int i = 0; i < PROC_FD_LIMIT; i++) {
         vfs_file *vf = p_file(i);
         struct pfile *pin = vf ? proc_fd_get(i) : 0;
         int is = pin && !vfs_fstat(vf, &s) && s.ino == st->ino && s.dev == st->dev;
@@ -927,10 +1016,62 @@ static uint64_t fence_mem_used(struct fence *f)
     kspin_unlock(&fence_lock);
     return n;
 }
+/* discord-perf: what fence_mem_used and fence_wide counted, for a while.  Both walk areas: fence_mem_used every area of every
+ * process of the app, fence_wide every area of one, and mmap, mprotect, madvise, mremap and brk ask at each call, with the
+ * kernel's lock.  Discord (7 processes, thousands of areas each) spent 0.8 ms in each of these calls, 5.5 s of CPU 0 in
+ * 30 s on the test laptop.  Now a count stands for FMC_MS, with what was let in since then added: the sum can only be more
+ * than the truth (what was given back comes off at the next count), and a call that does not fit counts again before it says
+ * no. Keyed by the fence and its leader's pid, by the mm and its id; fence_free forgets its own. */
+#define FMC_N   8
+#define FMC_MS  200
+static struct fmc { struct fence *f; int pid; uint64_t used, at_ms; } fmc_tab[FMC_N];
+static struct fwc { struct mm *mm; uint32_t id; int n; uint64_t span, at_ms; } fwc_tab[FMC_N];
+static uint64_t fmc_hits, fmc_counts;
+
+static struct fmc *fmc_of(struct fence *f, uint64_t now)
+{
+    for (int i = 0; i < FMC_N; i++)
+        if (fmc_tab[i].f == f && fmc_tab[i].pid == f->pid) return now - fmc_tab[i].at_ms < FMC_MS ? &fmc_tab[i] : 0;
+    return 0;
+}
+static void fmc_put(struct fence *f, uint64_t used, uint64_t now)
+{
+    struct fmc *c = &fmc_tab[0];
+    for (int i = 0; i < FMC_N; i++) {
+        if (fmc_tab[i].f == f && fmc_tab[i].pid == f->pid) { c = &fmc_tab[i]; break; }
+        if (fmc_tab[i].at_ms < c->at_ms) c = &fmc_tab[i];
+    }
+    c->f = f;
+    c->pid = f->pid;
+    c->used = used;
+    c->at_ms = now;
+}
+static int fence_perf_text(char *b, size_t cap)        /* /proc/cpustat */
+{
+    return ksnprintf(b, cap, "fence memory checks: %llu from the kept count, %llu counted\n",
+                     (unsigned long long)fmc_hits, (unsigned long long)fmc_counts);
+}
+static void fmc_forget(struct fence *f)
+{
+    for (int i = 0; i < FMC_N; i++) if (fmc_tab[i].f == f) memset(&fmc_tab[i], 0, sizeof fmc_tab[i]);
+}
+
 static long fence_mem(struct fence *f, uint64_t more, uint64_t less)
 {
+    uint64_t now = clock_ms() | 1;
+    struct fmc *c = more <= f->mem && !less ? fmc_of(f, now) : 0;
+    if (c && c->used + more <= f->mem) {
+        c->used += more;
+        fmc_hits++;
+        return 0;
+    }
     uint64_t have = more > f->mem ? 0 : fence_mem_used(f);
-    if (more <= f->mem && have - (less < have ? less : have) + more <= f->mem) return 0;
+    fmc_counts++;
+    if (more <= f->mem && have - (less < have ? less : have) + more <= f->mem) {
+        fmc_put(f, have - (less < have ? less : have) + more, now);
+        return 0;
+    }
+    if (more <= f->mem) fmc_put(f, have, now);
     char b[24];
     ksnprintf(b, sizeof b, "%llu MB", (unsigned long long)(f->mem >> 20));
     return fence_no(f, -ENOMEM, NO_MEM, b);
@@ -941,10 +1082,30 @@ static long fence_mem(struct fence *f, uint64_t more, uint64_t less)
 static int fence_wide(struct mm *mm, uint64_t more)
 {
     struct uthread *t = ux_cur();
-    int n = 0, big = t && FENCED(t) && FBIG(UFENCE(t->up));
+    int n = 0, big = t && FENCED(t) && FWIDE(UFENCE(t->up));
+    uint64_t now = clock_ms() | 1, span = 0;
+    struct fwc *c = &fwc_tab[0];                    /* discord-perf: see fmc_tab; each call counts as two more areas (a split) */
+    for (int i = 0; i < FMC_N; i++) {
+        if (fwc_tab[i].mm == mm && fwc_tab[i].id == mm->id) { c = &fwc_tab[i]; break; }
+        if (fwc_tab[i].at_ms < c->at_ms) c = &fwc_tab[i];
+    }
+    if (c->mm == mm && c->id == mm->id && now - c->at_ms < FMC_MS &&
+        (big ? c->n + 2 <= BIG_AREAS : c->span + more <= FENCE_SPACE && c->n + 2 <= FENCE_AREAS)) {
+        c->n += 2;
+        c->span += more;
+        fmc_hits++;
+        return 0;
+    }
     kspin_lock(&mm->lock);
-    for (struct vma *v = mm->vmas; v; v = v->next, n++) more += v->end - v->start;
+    for (struct vma *v = mm->vmas; v; v = v->next, n++) span += v->end - v->start;
     kspin_unlock(&mm->lock);
+    fmc_counts++;
+    c->mm = mm;
+    c->id = mm->id;
+    c->n = n + 2;
+    c->span = span + more;
+    c->at_ms = now;
+    more += span;
     return big ? n > BIG_AREAS : more > FENCE_SPACE || n > FENCE_AREAS;
 }
 static long fence_no_space(struct fence *f) { return fence_no(f, -ENOMEM, NO_MEM, "8192 MB of addresses"); }
@@ -1182,6 +1343,7 @@ static void fence_vfork(int pid, uint64_t *w)
 
 static void fence_free(struct fence *f)
 {
+    fmc_forget(f);
     for (struct fence **p = &fences; *p; p = &(*p)->next) if (*p == f) { *p = f->next; break; }
     for (;;) {                                                          /* memory files the compositor still has: nobody's */
         struct fence_mf *x = 0;
@@ -1304,7 +1466,7 @@ static int fence_owner(void)
 static int fence_links(struct fence *f, int more, int socks)
 {
     void *o;
-    for (int i = 0; i < PROC_FD_MAX; i++) {
+    for (int i = 0; i < PROC_FD_LIMIT; i++) {
         int k = proc_fd_kind(i);
         if (k == 2 || (k == 4 && proc_fd_ops(i, &o) == &sock_ops)) more++;
     }
@@ -1320,6 +1482,7 @@ static int fence_net(struct fence *f)
 /* the network's sockets are few, and one that was closed keeps its place until the other side has said so too */
 static int fence_net_full(void)
 {
+    if (mod_symbol("netp_sock_grows")) return 0;                 /* socks-grow: net.ko makes more when they are taken */
     int (*used)(void) = (int (*)(void))mod_symbol("netp_sock_count");
     return used && used() >= FENCE_NET_USED;
 }
@@ -1431,7 +1594,16 @@ static int fence_may_pass(struct usock *s, struct pfile **fds, int n)
         if (ops == &sock_ops || ops == &epoll_ops || proc_pfile_kind(fds[i]) == 1) ok = 0;     /* nor a file: who maps it there asks nobody */
     }
     if (ok) return 1;
-    fence_no(UFENCE(t->up), -EPERM, NO_PASS, 0);
+    const char *what = "a file", *to = !s->peer ? "over a socket without a peer" : s->family != AF_UNIX ? "over a network socket" :
+                       fence_watches(s->peer_pid) ? "to the desktop" : "to a program outside";
+    for (int i = 0; i < n; i++) {                                       /* chrome-fix: what, and to whom */
+        const struct kobj_ops *ops = proc_pfile_ops(fds[i], &o);
+        if (ops == &sock_ops) what = "a socket";
+        else if (ops == &epoll_ops) what = "an epoll";
+    }
+    char b[96];
+    ksnprintf(b, sizeof b, "%s %s", what, to);
+    fence_no(UFENCE(t->up), -EPERM, NO_PASS, b);
     return 0;
 }
 /* a memory file that comes in is another program's, often every program's (the keymap): for reading only */
@@ -1454,7 +1626,7 @@ static int fence_crowd(struct epoll *ep, struct pfile *f)
     if (proc_pfile_ops(f, &in) == &epoll_ops)
         for (struct epitem *i = all_items; i; i = i->gnext)
             if (proc_pfile_ops(i->f, &o) == &epoll_ops && (o == ep || i->ep == in)) return 1;
-    for (int i = 0; i < PROC_FD_MAX; i++) {
+    for (int i = 0; i < PROC_FD_LIMIT; i++) {
         struct epoll *e = proc_fd_obj(i, &epoll_ops);
         if (e) n += e->n;
     }
@@ -1478,9 +1650,17 @@ static int fence_fast(struct uthread *t)
     case 202: case 229: case 96: case 201: case 35: case 230: case 39: case 186: case 110: case 24: case 14: case 102: 
     case 104: case 107: case 108: case 218: case 158: return 1;
     case 228: return (int)UARG0(t) >= 0;                                /* below 0: another process's time */
+    /* what these answer without the kernel's lock is about a socket or an eventfd that the program has, and the old way judged it (ln_note, ask_note) */
+    case 0: case 1: case 7: case 44: case 45: case 46: return fence_lane(t);
+    case 232: case 281: case 271: return fence_lane(t);                 /* smp-linux: waits on its pipes, sockets and eventfds (ux_lane_poll.c) */
     }
     return 0;
 }
+/* smp-linux: Discord and Chrome (DVFP_BIG: never what a model wrote) took the kernel's lock for every wait, send and
+ * receive between their own processes.  Their calls 0, 1, 7, 44-46, 232, 281 and 271 go through fence_call unchanged (NEED), so the lanes
+ * judge the same fds the old way judged; still it is more code that such a program can reach without the lock, so only on request:
+ * "2" into /proc/lanes (ln_big), "1" is as before */
+static int fence_lane(struct uthread *t) { const struct fence *f = UFENCE(t->up); return ln_big && FBIG(f); }
 
 /* the open file that a call is about: it stays open until the call is over, as on Linux.  Without that a thread that waits
  * in a call holds on to memory that is no longer there once another one has closed the file */
@@ -1544,7 +1724,11 @@ static long fence_call(struct uthread *t, long nr, struct pfile **pin)
     case 41:
         if (a0 == AF_INET || a0 == AF_INET6) {
             if (!(f->flags & DVFP_NET)) return fence_no(f, -EACCES, NO_NET, 0);
-            if (((a1 & 15) != SOCK_STREAM && (a1 & 15) != SOCK_DGRAM) || a2 == 1 || a2 == 58) return fence_no_nr(f, -EPERM, NO_CALL, nr, 0);
+            if (((a1 & 15) != SOCK_STREAM && (a1 & 15) != SOCK_DGRAM) || a2 == 1 || a2 == 58) {
+                char b[64];
+                ksnprintf(b, sizeof b, "socket family %d type %d protocol %d", (int)a0, (int)(a1 & 15), (int)a2);
+                return fence_no(f, -EPERM, NO_CALL, b);
+            }
             if (!fence_net(f)) return -EMFILE;
         }
         return fence_links(f, 1, 1) ? NEED : -EMFILE;
@@ -1584,7 +1768,7 @@ static long fence_call(struct uthread *t, long nr, struct pfile **pin)
     case 304: case 305: case 308: case 310: case 311: case 313: case 320: case 321: case DV_SYS_FENCE:
         return fence_no_nr(f, -EPERM, NO_CALL, nr, 0);
     }
-    return -ENOSYS;
+    return fence_no_nr(f, -ENOSYS, NO_CALL, nr, 0);                     /* chrome-fix: one that has no rule here, said by its number too */
 }
 
 /* ------------------------------------------------------------ walking in */
@@ -1619,7 +1803,8 @@ static long fence_fill(struct fence *f, const struct dvf_policy *p)
     int r = 0;
     if (p->size != sizeof *p || (p->flags & ~63u) || p->mem_mb > (1u << 20) || p->nproc > 4096 || p->disk_mb > (1u << 20)) return -EINVAL;
     if (!memchr(p->project, 0, sizeof p->project) || !memchr(p->data, 0, sizeof p->data) || !memchr(p->tmp, 0, sizeof p->tmp)) return -EINVAL;
-    if ((p->flags & DVFP_BIG) && !fence_asker(FENCE_BIG_BY) && !fence_asker(FENCE_BIG_BY2)) return -EPERM;
+    if ((p->flags & DVFP_BIG) && !fence_asker(FENCE_BIG_BY) && !fence_asker(FENCE_BIG_BY2) && !fence_asker(FENCE_BIG_BY3) && !fence_asker(FENCE_BIG_BY4))
+        return -EPERM;
     f->ver = FENCE_VER;
     f->size = sizeof *f;
     f->flags = p->flags;
@@ -1667,7 +1852,7 @@ static long fence_enter(struct uthread *t, uint64_t upol)
              ucopy_in(up->mm, p, upol, sizeof *p, 1) ? -EFAULT : fence_fill(f, p);
     if (!r && (up->nthreads > 1 || up->mm->users > 1)) r = -EBUSY;      /* fence_fill may have slept */
     if (r) { kmfree(p); if (f) fence_free(f); return r; }
-    for (int i = 3; i < PROC_FD_MAX; i++) if (proc_fd_kind(i)) proc_fd_cloexec(i, 1);
+    for (int i = 3; i < PROC_FD_LIMIT; i++) if (proc_fd_kind(i)) proc_fd_cloexec(i, 1);
     f->pid = proc_pid(t->p);
     f->leader = up;
     f->refs = 1;

@@ -167,6 +167,13 @@ int main(int argc, char **argv)
         upd_ring3_init();
         return apk_selftest_main() ? 1 : 0;
     }
+    if (ac == 3 && !strcmp(av[1], "--unsaved")) {   /* term-hold: would an update wait for this program (dv-software --unsaved terminal)? */
+        sw_mode = SW_CLI;
+        upd_ring3_init();
+        int r = sw_app_unsaved(av[2]);
+        p_printf("%s: %s\n", av[2], r ? "busy: an update waits for it (unsaved work, or a command runs in it)" : "an update may restart it");
+        return r ? 0 : 1;
+    }
     if (ac == 3 && !strcmp(av[1], "--files")) {   /* the check of DeviOS's files, in the background (sw_check.c) */
         sw_mode = SW_CLI;
         upd_ring3_init();
@@ -186,6 +193,7 @@ int main(int argc, char **argv)
             char w[200];
             if (own_updated(0, w, sizeof w) < 0) klog(KLOG_WARN, "update: the owner's own changes: %s", w);
         }
+        if (pkg_efi_after) pkg_efi_after();             /* efi-update: a devios.efi that the last start could not put on the EFI partition */
         return upd_ring3_daemon(ac, av);
     }
     if (cli) {

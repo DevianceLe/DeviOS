@@ -746,8 +746,12 @@ static int start(struct nvc *c)
 /* ------------------------------------------------------------ the Linux on it */
 #define MNTS 8
 static char shown[MNTS][16];                              /* the disks this add-on mounted */
+static const char *img_host_name(blk_dev *d);             /* nvme_img.c: "host" for the ext4 that holds DeviOS's image file, else 0 */
 
 static int of_drive(blk_dev *d, struct nvc *c) { return d->ops == &nops && ((struct nvns *)d->drv)->c == c; }
+
+static int host_win_of(blk_dev *d, struct nvc *c);       /* below: always 0 in this source */
+static int host_hide(blk_dev *d);                         /* below: always 0 in this source */
 
 static void show_linux(struct nvc *c)
 {
@@ -755,12 +759,12 @@ static void show_linux(struct nvc *c)
     int n = 0;
     uint8_t *b = kmalloc(1024);
     if (!b || !kcmdline_int("nvme.mount", 1)) { kmfree(b); return; }
-    for (int i = 0; i < blk_count() && n < MNTS; i++) if (of_drive(blk_get(i), c)) strlcpy(nm[n++], blk_get(i)->name, sizeof nm[0]);
+    for (int i = 0; i < blk_count() && n < MNTS; i++) if (of_drive(blk_get(i), c) || host_win_of(blk_get(i), c)) strlcpy(nm[n++], blk_get(i)->name, sizeof nm[0]);
     for (int i = 0; i < n; i++) {
         blk_dev *d = blk_find(nm[i]);
         int k = 0, there = 0;
         for (int j = 0; j < MNTS; j++) there |= !strcmp(shown[j], nm[i]);
-        if (there || !d || (d->flags & BLK_BOOT) || d->sectors < 8 || blk_read(d, 2, 2, b) || get_le16(b + 56) != 0xEF53) continue;      /* ext2, 3, 4 */
+        if (there || !d || (d->flags & BLK_BOOT) || host_hide(d) || d->sectors < 8 || blk_read(d, 2, 2, b) || get_le16(b + 56) != 0xEF53) continue;      /* ext2, 3, 4 */
         while (k < MNTS && shown[k][0]) k++;
         if (k == MNTS) break;
         if (!mod_find("ext4") && mod_load("ext4", 0, msg, sizeof msg)) {
@@ -768,9 +772,9 @@ static void show_linux(struct nvc *c)
             break;
         }
         ksnprintf(src, sizeof src, "/dev/%s", nm[i]);
-        ksnprintf(at, sizeof at, "/media/%s", nm[i]);
+        ksnprintf(at, sizeof at, "/media/%s", img_host_name(d) ? img_host_name(d) : nm[i]);
         vfs_mkdir_p(at, 0755);
-        int rc = vfs_mount(src, at, "ext4", VFS_MNT_RDONLY);
+        int rc = vfs_mount(src, at, "ext4", host_win_of(d, c) ? 0 : VFS_MNT_RDONLY);
         if (!rc) strlcpy(shown[k], nm[i], sizeof shown[k]);
         else {
             vfs_rmdir(at);
@@ -788,7 +792,7 @@ static void unshow(void *arg)
     for (int k = 0; k < MNTS; k++) {
         blk_dev *d = shown[k][0] ? blk_find(shown[k]) : 0;
         if (!shown[k][0] || (d && c && !of_drive(d, c))) continue;
-        ksnprintf(at, sizeof at, "/media/%s", shown[k]);
+        ksnprintf(at, sizeof at, "/media/%s", d && img_host_name(d) ? img_host_name(d) : shown[k]);
         int rc = vfs_umount(at);
         if (rc == -EBUSY) continue;
         if (!rc) vfs_rmdir(at);
@@ -838,6 +842,16 @@ static void show_all(void *arg)
 }
 
 #include "nvme_img.c"
+/* the image file's own partitions only: no view of the drive that holds it, in this source */
+static int host_win_dev(blk_dev *d) { (void)d; return 0; }
+static int host_win_of(blk_dev *d, struct nvc *c) { (void)d; (void)c; return 0; }
+static uint64_t host_view_root(void) { return ~0ull; }
+static void host_free(void) { }
+static int host_io(struct nvimg *m, uint64_t lba, uint32_t count, uint8_t *b, int wrt) { (void)m; (void)lba; (void)count; (void)b; (void)wrt; return -EIO; }
+static void host_decide(const struct area_info *a) { (void)a; }
+static void host_register(void) { }
+static int host_hide(blk_dev *d) { (void)d; return 0; }
+static void host_poll(struct module *self) { (void)self; }
 #include "nvme_own.c"
 
 /* something is mounted from the disk or one of its partitions (a mount keeps a pointer to its disk) */
@@ -861,6 +875,7 @@ static int n_poll(void *arg)
 {
     if (t_main) test_main(arg);
     if (show_due && mod_task_spawn(arg, "nvme", show_all, 0, 0) >= 0) show_due = 0;
+    host_poll(arg);
     for (int i = 0; i < MAXC; i++) {
         struct nvc *c = ctrl[i];
         if (!c || c->state != ST_DEAD || !c->dead_ms || c->calls || clock_ms() - c->dead_ms < 2000) continue;
@@ -1018,6 +1033,7 @@ static int n_busy(struct module *self, int reload, char *msg, int cap)
 }
 static const struct mod_hook n_hooks[] = { { "busy", (const void *)n_busy }, { 0, 0 } };
 
+#include "nvme_esp.c"
 #include "nvme_info.c"
 
 static int n_init(struct module *self)

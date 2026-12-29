@@ -155,6 +155,7 @@ static void own_decide(const struct area_info *a)
         struct nvc *c = it->c;
         if (img_start()) img->dev.flags |= BLK_BOOT;
         else it->dev.flags |= BLK_BOOT;
+        if (img_start()) host_decide(a);
         c->own.sq = mod_dma_alloc(c->self, PG, PG);
         c->own.cq = mod_dma_alloc(c->self, PG, PG);
         c->own.prp = mod_dma_alloc(c->self, PG, PG);
@@ -170,6 +171,7 @@ static void own_decide(const struct area_info *a)
         for (int k = 0; ctrl[i] && ctrl[i]->state == ST_LIVE && k < ctrl[i]->nns; k++)
             if (!blk_register(&ctrl[i]->ns[k].dev)) ctrl[i]->ns[k].reg = 1;
     if (img) img_register(img->ns->c);
+    if (n == 1 && img_start()) host_register();
     show_due = 1;                                         /* the file systems are not there yet: n_poll */
 }
 
@@ -186,5 +188,5 @@ static int nvme_count(void)
 
 /* install.ko asks (mod_symbol): the bytes in a sector of the drive itself */
 int nvme_sector_bytes(blk_dev *d);
-int nvme_sector_bytes(blk_dev *d) { return d && d->bus == BLK_BUS_NVME && d->drv && d->ops != &iops ? 512 << ((struct nvns *)d->drv)->shift : 512; }
+int nvme_sector_bytes(blk_dev *d) { return d && d->bus == BLK_BUS_NVME && d->drv && d->ops == &nops ? 512 << ((struct nvns *)d->drv)->shift : 512; }
 MOD_EXPORT(nvme_sector_bytes)

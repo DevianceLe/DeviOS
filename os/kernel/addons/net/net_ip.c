@@ -11,6 +11,7 @@
 #include "task.h"
 #include "clock.h"
 #include "net_priv.h"
+#include "net_mcast.h"                     /* hub: multicast to the group's own address */
 
 struct arp_ent { uint32_t ip; uint8_t mac[6], state, tries; struct netp_if *n; uint64_t t; };
 enum { A_FREE, A_WAIT, A_OK };
@@ -19,6 +20,12 @@ static struct { struct netp_if *n; uint32_t hop; int len; uint8_t f[NETP_FRAME];
 static int pq_used[8];
 static uint16_t ip_id;
 static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+/* windscribe (net_vpn.c): VPN interfaces, routes and rules */
+static uint32_t vpn_mark_now;            /* the mark (SO_MARK) of the socket whose packet is being routed or sent */
+static int vpn_route(uint32_t dst, uint32_t mark, struct netp_if **pn, uint32_t *hop, uint32_t *src);
+static int vpn_is_if(const struct netp_if *n);
+static int vpn_if_mtu(const struct netp_if *n);
+static uint8_t vpn_no_tun;               /* netp_route_main for a destination left out of the VPN: never a VPN interface */
 
 uint16_t netp_csum(const void *p, int len, uint32_t sum)
 {
@@ -52,6 +59,12 @@ int netp_ours(struct netp_if *n, uint32_t ip)
 {
     return (n->i.configured && ip == n->i.addr) || (ip && netp_holder(ip) == n);   /* or taken over */
 }
+/* wg-laptop: dst is n's subnet broadcast.  A /31 or /32 has none: before, a /32's own address counted as its broadcast, so TCP and
+ * ping to it were dropped (a VPN interface's address is a /32 in Windscribe's WireGuard files and in wg-quick's usual ones) */
+static int netp_bcast_of(const struct netp_if *n, uint32_t dst)
+{
+    return n->i.configured && n->i.netmask && n->i.netmask < 0xFFFFFFFEu && dst == (n->i.addr | ~n->i.netmask);
+}
 
 /* with wired and Wi-Fi both configured (often on the same home
  * network), an interface whose link is up wins, and wired wins over Wi-Fi
@@ -61,12 +74,12 @@ int netp_ours(struct netp_if *n, uint32_t ip)
  * a subnet whose own interface has no link (or, for the
  * gateway itself, does not answer) is tried through the default route. */
 
-int netp_route(uint32_t dst, struct netp_if **pn, uint32_t *hop, uint32_t *src)
+static int netp_route_main(uint32_t dst, struct netp_if **pn, uint32_t *hop, uint32_t *src)
 {
     struct netp_if *gw = 0, *on = 0;
     for (int i = 0; i < netp_nifs; i++) {
         struct netp_if *n = &netp_ifs[i];
-        if (!n->i.configured || !n->admin_up) continue;
+        if (!n->i.configured || !n->admin_up || (vpn_no_tun && vpn_is_if(n))) continue;    /* left out of the VPN */
         if ((dst == 0xFFFFFFFFu || !((dst ^ n->i.addr) & n->i.netmask)) && (!on || netp_if_rank(n) > netp_if_rank(on))) on = n;
         if (n->i.gateway && (!gw || netp_if_rank(n) > netp_if_rank(gw))) gw = n;
     }
@@ -79,6 +92,12 @@ int netp_route(uint32_t dst, struct netp_if **pn, uint32_t *hop, uint32_t *src)
     if (!gw) return -ENETUNREACH;
     *pn = gw; *hop = gw->i.gateway; *src = gw->i.addr;
     return 0;
+}
+/* windscribe: the rules and routes of a VPN first (net_vpn.c); without any, the interfaces as before */
+int netp_route(uint32_t dst, struct netp_if **pn, uint32_t *hop, uint32_t *src)
+{
+    int rc = vpn_route(dst, vpn_mark_now, pn, hop, src);
+    return rc <= 0 ? rc : netp_route_main(dst, pn, hop, src);
 }
 
 /* what is sent from one of our addresses leaves on the interface that holds it (with two networks the
@@ -219,13 +238,18 @@ int netp_ip_out(struct netp_if *n, uint32_t src, uint32_t dst, uint32_t hop, int
     if (len > netp_mtu(n) - 20) return -EMSGSIZE;
     uint8_t *ip = buf + 14;
     ip[0] = 0x45; ip[1] = 0; put_be16(ip + 2, (uint16_t)(20 + len)); put_be16(ip + 4, ip_id++);
-    put_be16(ip + 6, 0x4000); ip[8] = 64; ip[9] = (uint8_t)proto; put_be16(ip + 10, 0);
+    put_be16(ip + 6, 0x4000); ip[8] = netp_mcast(dst) ? 1 : 64; ip[9] = (uint8_t)proto; put_be16(ip + 10, 0);   /* hub: TTL 1 to a group */
     put_be32(ip + 12, src); put_be32(ip + 16, dst);
     put_be16(ip + 10, netp_csum(ip, 20, 0));
     memcpy(buf + 6, n->i.mac, 6);
     put_be16(buf + 12, 0x0800);
     int flen = NETP_IPH + len;
-    if (dst == 0xFFFFFFFFu || (n->i.configured && n->i.netmask && dst == (n->i.addr | ~n->i.netmask))) {
+    if (vpn_is_if(n)) return netp_tx(n, buf, flen);        /* windscribe: a VPN interface has no ARP */
+    if (netp_mcast(dst)) {                                  /* hub: a group's own address (net_mcast.h), never the gateway's */
+        netp_mcast_mac(dst, buf);
+        return netp_tx(n, buf, flen);
+    }
+    if (dst == 0xFFFFFFFFu || netp_bcast_of(n, dst)) {
         memcpy(buf, bcast, 6);
         return netp_tx(n, buf, flen);
     }
@@ -244,6 +268,13 @@ int netp_ip_out(struct netp_if *n, uint32_t src, uint32_t dst, uint32_t hop, int
 int netp_udp_out(struct netp_if *n, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport,
                  uint32_t hop, uint8_t *buf, int len)
 {
+    /* to one of this computer's own addresses: delivered here, as Linux's "lo" does; on the wire nobody would answer the ARP.  From the
+     * address itself unless the socket is bound to another of ours.  linux.ko loops back to its own sockets before this */
+    struct netp_if *own = netp_holder(dst);
+    if (own) {
+        if (src == NETP_SRC_NONE || !netp_holder(src)) src = dst;
+        n = own;
+    }
     if (!n) {
         uint32_t rs;
         int rc = src && !route_from(src, dst, &n, &hop) ? 0 : netp_route(dst, &n, &hop, &rs);
@@ -256,6 +287,7 @@ int netp_udp_out(struct netp_if *n, uint32_t src, uint16_t sport, uint32_t dst, 
     put_be16(u, sport); put_be16(u + 2, dport); put_be16(u + 4, (uint16_t)(8 + len)); put_be16(u + 6, 0);
     uint16_t c = netp_csum(u, 8 + len, netp_pseudo(psrc, dst, 17, 8 + len));
     put_be16(u + 6, c ? c : 0xFFFF);
+    if (own) { netp_udp_input(own, psrc, dst, u, 8 + len); return 0; }
     return netp_ip_out(n, src, dst, hop, 17, buf, 8 + len);
 }
 
@@ -339,7 +371,7 @@ static void ip_input(struct netp_if *n, const uint8_t *f, int len)
     uint32_t src = get_be32(ip + 12), dst = get_be32(ip + 16);
     const uint8_t *p = ip + ihl;
     int pl = tot - ihl;
-    int bc = dst == 0xFFFFFFFFu || (n->i.configured && n->i.netmask && dst == (n->i.addr | ~n->i.netmask));
+    int bc = dst == 0xFFFFFFFFu || netp_bcast_of(n, dst);
     int dhcp = ip[9] == 17 && pl >= 8 && get_be16(p + 2) == 68;
     if (!bc && !dhcp && !netp_ours(n, dst)) {
         if (!netp_lent(n, dst)) return;

@@ -38,6 +38,7 @@
  * cold start (first load, modreload -c, a restart after a crash) resets the
  * controller and sets the codec up again. */
 #include "hda.h"
+#include "snddev.h"
 #include "sound.h"
 #include "pci.h"
 #include "klib.h"
@@ -781,13 +782,67 @@ static int dma_get(void)
     return 0;
 }
 
+/* usbfix: sound.ko plays another device (a USB headset): stop the stream where it is (0), or run it again (1).  The
+ * position stands still while it is stopped; sound.ko starts over from it (snddev.h). */
+static int hda_active(int on)
+{
+    if (!mmio)
+        return -ENODEV;
+    uint32_t c = r32(sd + SD_CTL);
+    if (on && !(c & 2))
+        w32(sd + SD_CTL, (c & 0x00FFFFFFu) | 2);
+    else if (!on && (c & 2)) {
+        w32(sd + SD_CTL, c & 0x00FFFFFDu);
+        waitreg(sd + SD_CTL, 4, 2, 0, 2000);
+    }
+    klog(KLOG_INFO, "hda: stream %s", on ? "runs (it plays again)" : "stopped (another device plays)");
+    return 0;
+}
+static const struct sound_drv_ext hda_ext = { sizeof(struct sound_drv_ext), SND_PRIO_CARD, hda_active, 0 };
+/* usbaudio2: sound.ko asks for the extras of a driver attached the old way (an update reloaded us before sound.ko, so
+ * the older sound.ko had no sound_attach_ex yet): SND_EXT_PREFIX + the module's name (snddev.h) */
+const struct sound_drv_ext *snd_ext_snd_hda(const struct sound_drv *d);
+const struct sound_drv_ext *snd_ext_snd_hda(const struct sound_drv *d) { return d == &drv_now ? &hda_ext : 0; }
+#ifdef MODULE
+MOD_EXPORT(snd_ext_snd_hda);
+#endif
+
 static int attach(int resumed)
 {
     drv_now = drv;
     drv_now.ring = ring;
-    int rc = sound_attach(&drv_now, self_m, resumed);
+    sound_attach_ex_fn ax = (sound_attach_ex_fn)(uintptr_t)mod_symbol(SOUND_ATTACH_EX);   /* an older sound.ko has none */
+    int rc = ax ? ax(&drv_now, self_m, resumed, &hda_ext) : sound_attach(&drv_now, self_m, resumed);
     attached = rc == 0;
     return rc;
+}
+
+/* usbaudio3: a controller we do not use after all (no codec with an output, a failed start): everything it could still
+ * do stopped and waited for -- every stream, the command DMA, the position buffer, interrupts --, into reset, and bus
+ * mastering off, so it reads and writes no memory any more (its CORB/RIRB pointed at the same DMA page the next
+ * controller then uses). */
+static void ctl_abandon(const struct pci_dev *d)
+{
+    if (!mmio)
+        return;
+    int ns = ((gcap >> 8) & 15) + ((gcap >> 12) & 15) + ((gcap >> 3) & 31);
+    for (int i = 0; i < ns && i < 30; i++) {
+        int o = 0x80 + i * 0x20;
+        if (r32(o + SD_CTL) & 2) {
+            w32(o + SD_CTL, r32(o + SD_CTL) & 0x00FFFFE1u);
+            waitreg(o + SD_CTL, 4, 2, 0, 2000);
+        }
+    }
+    w8(CORBCTL, 0);
+    w8(RIRBCTL, 0);
+    waitreg(CORBCTL, 1, 2, 0, 2000);
+    waitreg(RIRBCTL, 1, 2, 0, 2000);
+    w32(DPLBASE, 0);
+    w32(DPUBASE, 0);
+    w32(INTCTL, 0);
+    w32(GCTL, r32(GCTL) & ~1u);
+    waitreg(GCTL, 4, 1, 0, 100000);
+    pci_write16(d, 4, (uint16_t)(pci_read16(d, 4) & ~PCI_EN_MASTER));
 }
 
 /* a cold start on controller d */
@@ -807,8 +862,7 @@ static int start_cold(const struct pci_dev *d)
         rc = stream_start();
     }
     if (rc) {
-        if (mmio)
-            w32(GCTL, r32(GCTL) & ~1u);   /* leave the controller in reset */
+        ctl_abandon(d);                 /* usbaudio3: stopped, in reset, no bus mastering */
         mmio = 0;
         pdev = 0;
         return rc;
@@ -913,7 +967,8 @@ static int take_over(const struct pci_dev *d)
         corb_wp = (uint16_t)(r16(CORBWP) % corb_n);
         rirb_rp = (uint16_t)(r16(RIRBWP) % rirb_n);
     }
-    if (!(r32(sd + SD_CTL) & 2) || r32(sd + SD_BDPL) != (uint32_t)(uintptr_t)bdl) {
+    /* usbfix: a stream stopped because another device plays (hda_active) is taken over stopped; sound.ko runs it */
+    if (r32(sd + SD_BDPL) != (uint32_t)(uintptr_t)bdl) {
         klog(KLOG_WARN, "hda: the stream was not running any more; starting cold");
         mmio = 0;
         pdev = 0;
@@ -935,6 +990,14 @@ static int hda_mod_init(struct module *self)
 static int hda_probe(struct module *self, const struct pci_dev *d)
 {
     (void)self;
+    /* usbaudio3: an NVIDIA card's HDMI/DisplayPort sound function is left untouched (DeviOS plays nothing through it,
+     * and nvidia.ko brings the card up, with this function, right after us;
+     * snd-hda.nvidia=1 tries it all the same. */
+    if (d->vendor == 0x10de && !kcmdline_int("snd-hda.nvidia", 0)) {
+        klog(KLOG_INFO, "hda: %02x:%02x.%x %04x:%04x is the graphics card's HDMI sound: left alone", d->bus, d->dev,
+             d->fn, d->vendor, d->device);
+        return -ENODEV;
+    }
     if (mmio)
         return -EBUSY;                  /* one controller plays; the others stay free */
     if (adopt && take_over(d) == 0) {

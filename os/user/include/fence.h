@@ -84,7 +84,8 @@ enum { DVF_ENTER = 1,                            /* (const struct dvf_policy *):
        DVF_WATCH = 3,                            /* I ask DVF_ASK about each of my clients: fenced programs may connect to the sockets I listen on */
        DVF_WHO   = 4 };                          /* (pid): the pid of the process that walked in with it, 0 not fenced; an older linux.ko says -EINVAL */
 enum { DVFP_NET = 1, DVFP_SOUND = 2, DVFP_TTY = 4, DVFP_RO_PROJECT = 8, DVFP_WAYLAND = 16,
-       DVFP_BIG = 32 };                          /* a large program from a known maker, of several processes (docs/fence.md, "Large programs"): never for what a model wrote.  ENTER says -EPERM to anybody but /usr/bin/dv-discord and /usr/bin/dv-chrome */
+       DVFP_BIG = 32 };                          /* a large program from a known maker, of several processes (docs/fence.md, "Large programs"): never for what
+                                                  * a model wrote. */
 struct dvf_policy {
     uint32_t size, flags;
     char project[256], data[256], tmp[256];      /* "" = none; read and write below them */

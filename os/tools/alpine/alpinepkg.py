@@ -348,8 +348,8 @@ def main():
     for x in addon:
         more.update(addon_files(a, ADDON[x], x, pk, prov, chosen, files, links, own))
     listed = os.path.join(a.tree, "pkg", "alpine-files.txt")
-    with open(listed) as f:                 # Debian's libraries of app-discord (tools/discord/mkpkg.py) stay
-        debian = [ln for ln in f if " debian/" in ln]
+    with open(listed) as f:                 # Debian's libraries of app-discord (tools/discord/mkpkg.py), the fonts (fontpkg.py) and dev-gnu's musl-dev (gnupkg.py) stay
+        debian = [ln for ln in f if " debian/" in ln or " fonts/" in ln or " gnu/" in ln]
     with open(listed, "w") as f:
         f.write("# pkg/alpine-files.txt -- written by tools/alpine/alpinepkg.py: the Alpine bytes of\n"
                 "# alpine-base and %s (<disk path> <size> <sha256> <mode> <apk>); the deployer puts\n"

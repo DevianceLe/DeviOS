@@ -26,6 +26,14 @@
  * that is already mixed.  When the DMA passes appl the stream has run dry: it
  * waits for more (st_update), or a drain ends.
  *
+ * DEVICES (sounddevs).  hw:0,0 has a subdevice for each connected output (playback) or input (capture), in their order
+ * of preference, after subdevice 0, the default: a program picks one as ALSA has it, PCM_PREFER_SUBDEVICE on controlC0
+ * and then the open of the PCM by the same process (hw:0,0,N).  PCM_INFO of subdevice N names it: id the device's key
+ * (devs.c), name and subname its friendly name; subdevice 0's reserved bytes (offset 224) carry the key of the device
+ * the default is now, so dv-discord's PulseAudio server can name it.  A recorder hears the input it picked (else its
+ * program's, else the default: cap.c); a player that picked an output is heard on it apart where sound.ko can (another
+ * output of a USB device: app-audio's side rings), else on the one in use (the card plays one output at a time).
+ *
  * A blocking WRITEI or DRAIN is answered when it is done (DVS_DEFER: the loop
  * asks again every cycle, ~5 ms).  poll() readiness is pushed to the kernel
  * (UCHR_POLL) after every request and cycle.
@@ -40,6 +48,7 @@
 
 #define SND_MAXBUF   PCM_RING_FRAMES /* 683 ms */
 #define SND_MAXOPEN  12
+#define PERIOD_MIN   240             /* discord-perf: frames, 5 ms */
 #define EBADFD_      77
 #define POLL_IN      0x1
 #define POLL_OUT     0x4
@@ -72,6 +81,9 @@ enum { P_ACCESS, P_FORMAT, P_SUBFORMAT, P_SAMPLE_BITS = 8, P_FRAME_BITS, P_CHANN
 
 struct spcm {
     int used, ctl, cap, state, nonblock, pid;  /* cap: records (pcmC0D0c) */
+    int prefer;                               /* a control file: PCM_PREFER_SUBDEVICE, -1 none */
+    int sub, rdev;                            /* sounddevs: the subdevice it opened; a recorder: the capture device it hears (-1 none) */
+    char dev[DS_KEY];                         /* the device it picked ("": the default) */
     uint32_t fid, mask;
     uint32_t period, periods, bufsz;          /* frames */
     uint64_t avail_min, start_thr, stop_thr, boundary;
@@ -170,7 +182,7 @@ static void st_update(struct spcm *s)
 {
     if (s->cap || (s->state != ST_RUNNING && s->state != ST_DRAINING)) return;     /* alsa_captured moves a recorder's hw */
     if (s->voice < 0) { if (s->state == ST_DRAINING) s->state = ST_SETUP; return; }
-    uint64_t now = mx_now();
+    uint64_t now = mx_vnow(s->voice);           /* app-audio: its output's clock (it may play apart) */
     uint64_t end = s->t0 + s->appl;
     /* the DMA position moves in steps (QEMU: ~10 ms); between them hw runs on the
      * clock (at most 20 ms past the last step), so the program's audio clock, which
@@ -210,7 +222,7 @@ static void st_feed(struct spcm *s)
     if (s->cap || s->state != ST_RUNNING) return;
     if (s->voice >= 0) { mx_stream_end(s->voice, s->appl); return; }
     if (s->appl - s->hw < KMIN((uint64_t)s->period, (uint64_t)s->bufsz / 2)) return;
-    mx_stream v = mx_stream_start(s->ring, s->bufsz, s->hw, &s->t0, prog_g(s->prog));
+    mx_stream v = mx_stream_start_dev(s->ring, s->bufsz, s->hw, &s->t0, prog_g(s->prog), s->dev);   /* sounddevs: the output it picked */
     if (v < 0) return;
     s->voice = v;
     gap_end(s);
@@ -227,7 +239,7 @@ static int st_start(struct spcm *s)
         cap_kick();
         return 0;
     }
-    mx_stream v = mx_stream_start(s->ring, s->bufsz, s->hw, &s->t0, prog_g(s->prog));
+    mx_stream v = mx_stream_start_dev(s->ring, s->bufsz, s->hw, &s->t0, prog_g(s->prog), s->dev);   /* sounddevs: the output it picked */
     if (v < 0) return v;
     s->voice = v;
     s->state = ST_RUNNING;
@@ -322,9 +334,12 @@ static int hp_refine(uint8_t *hp, uint32_t *cmask)
     R(P_FRAME_BITS, 32, 0, 32, 0);
     R(P_CHANNELS, 2, 0, 2, 0);
     R(P_RATE, 48000, 0, 48000, 0);
-    R(P_PERIOD_SIZE, 32, 0, 16384, 0);
+    /* discord-perf: a period of 5 ms at least, as alsa-lib's own defaults (minperiodtime 5000).  32 frames (0.7 ms) was the
+     * smallest here, and a program that leaves the period open gets the smallest: it was woken 1,500 times a second, and
+     * each of its requests woke dv-sound and the kernel.  "near" asks (set_period_time_near, set_params) still fit */
+    R(P_PERIOD_SIZE, PERIOD_MIN, 0, 16384, 0);
     R(P_PERIODS, 2, 0, 1024, 0);
-    R(P_BUFFER_SIZE, 64, 0, SND_MAXBUF, 0);
+    R(P_BUFFER_SIZE, 2 * PERIOD_MIN, 0, SND_MAXBUF, 0);
     v[P_PERIOD_SIZE].integer = v[P_BUFFER_SIZE].integer = v[P_PERIODS].integer = 1;
     v[P_PERIOD_BYTES].integer = v[P_BUFFER_BYTES].integer = 1;
     for (int round = 0; round < 32; round++) {
@@ -381,15 +396,43 @@ static int hp_choose(uint8_t *hp)
 }
 
 /* ------------------------------------------------------------ ioctls */
-static void fill_info(uint8_t *k, int stream)
+/* sounddevs: subdevice sub of a stream's direction: 0 the default, then each connected device in the order */
+static int sub_count(int dir)
 {
+    int n = 1;
+    for (int i = 0; i < DS_N; i++) n += ds_dev[dir][i].used && ds_dev[dir][i].present;
+    return n;
+}
+static struct sdev *sub_dev(int dir, int sub)
+{
+    for (int r = 0, k = 0; sub > 0; r++) {
+        struct sdev *d = ds_nth(dir, r);
+        if (!d) return 0;
+        if (d->present && ++k == sub) return d;
+    }
+    return 0;
+}
+
+static void fill_info(uint8_t *k, int stream, int sub)
+{
+    int dir = stream ? DS_IN : DS_OUT, n = sub_count(dir);
+    struct sdev *d = sub_dev(dir, sub);
     memset(k, 0, 288);
+    put32(k + 4, (uint32_t)sub);
     put32(k + 8, (uint32_t)stream);
-    strlcpy((char *)k + 16, "DeviOS", 64);
-    strlcpy((char *)k + 80, "DeviOS HD Audio", 80);
-    strlcpy((char *)k + 160, "subdevice #0", 32);
-    put32(k + 200, 1);                              /* subdevices_count */
-    put32(k + 204, 1);                              /* subdevices_avail */
+    if (d) {
+        strlcpy((char *)k + 16, d->key, 64);
+        strlcpy((char *)k + 80, d->name[0] ? d->name : d->key, 80);
+        strlcpy((char *)k + 160, d->name[0] ? d->name : d->key, 32);
+    } else {
+        int p = ds_pick(dir);
+        strlcpy((char *)k + 16, "DeviOS", 64);
+        strlcpy((char *)k + 80, "DeviOS HD Audio", 80);
+        strlcpy((char *)k + 160, "subdevice #0", 32);
+        if (p >= 0) strlcpy((char *)k + 224, ds_dev[dir][p].key, 64);      /* reserved: the default's key now */
+    }
+    put32(k + 200, (uint32_t)n);                    /* subdevices_count */
+    put32(k + 204, (uint32_t)n);                    /* subdevices_avail */
 }
 
 static void put_ts(uint8_t *k, uint64_t ns) { put64(k, ns / 1000000000ull); put64(k + 8, ns % 1000000000ull); }
@@ -488,11 +531,26 @@ int alsa_recording(void)
     return n;
 }
 
-void alsa_captured(const int16_t *f, uint32_t n)
+/* sounddevs: cap.c asks each recording stream which input it wants and says which device it hears */
+int alsa_route(void) { return SND_MAXOPEN; }
+int alsa_route_dev(int i)
+{
+    struct spcm *s = &pcms[i];
+    if (!s->used || !s->cap || s->state != ST_RUNNING) return -2;
+    return ds_resolve(DS_IN, s->dev, s->prog ? s->prog->in : "");
+}
+void alsa_route_set(int i, int k) { pcms[i].rdev = k; }
+int alsa_route_none(void)
+{
+    for (int i = 0; i < SND_MAXOPEN; i++) if (pcms[i].used && pcms[i].cap && pcms[i].state == ST_RUNNING && pcms[i].rdev < 0) return 1;
+    return 0;
+}
+
+void alsa_captured(int dev, const int16_t *f, uint32_t n)
 {
     for (int i = 0; i < SND_MAXOPEN; i++) {
         struct spcm *s = &pcms[i];
-        if (!s->used || !s->cap || s->state != ST_RUNNING || !s->bufsz) continue;
+        if (!s->used || !s->cap || s->state != ST_RUNNING || !s->bufsz || s->rdev != dev) continue;
         pg_pull(s);
         uint64_t used = s->hw - s->appl, max = (s->stop_thr > 1 && s->stop_thr < s->bufsz ? s->stop_thr : s->bufsz) - 1, room = used < max ? max - used : 0;
         uint32_t c = n < room ? n : (uint32_t)room;
@@ -519,7 +577,7 @@ static long pcm_ioctl(struct spcm *s, struct dvs_req *r)
     int have = r->inlen >= sz;
     switch (nr) {
     case 0x00: { uint32_t v = 0x0002000E; return answer(r, &v, 4); }                           /* PVERSION 2.0.14 */
-    case 0x01: fill_info(k, s->cap); return answer(r, k, 288);                                       /* INFO */
+    case 0x01: fill_info(k, s->cap, s->dev[0] && ds_find(s->cap ? DS_IN : DS_OUT, s->dev) ? s->sub : 0); return answer(r, k, 288);  /* INFO */
     case 0x02: case 0x03: case 0x04: return 0;                                                   /* TSTAMP, TTSTAMP, USER_PVERSION */
     case 0x10: case 0x11: {                                                                      /* HW_REFINE, HW_PARAMS */
         if (sz != HP_SIZE) return -EINVAL;
@@ -693,7 +751,7 @@ static long pcm_ioctl(struct spcm *s, struct dvs_req *r)
     return -ENOTTY;
 }
 
-static long card_ioctl(struct dvs_req *r)
+static long card_ioctl(struct spcm *cs, struct dvs_req *r)
 {
     uint32_t req = r->req, nr = req & 0xFF, sz = (req >> 16) & 0x3FFF;
     uint8_t k[376];
@@ -715,7 +773,13 @@ static long card_ioctl(struct dvs_req *r)
         put32(k + 8, 0);
         put32(k + 12, 0);
         return answer(r, k, sz < sizeof k ? sz : (uint32_t)sizeof k); }
-    case 0x16: case 0x32: case 0xD0: return 0;                                                   /* SUBSCRIBE_EVENTS, PCM_PREFER_SUBDEVICE, POWER */
+    case 0x32: {                                                                                 /* PCM_PREFER_SUBDEVICE: for this process's next open */
+        if (r->inlen < 4) return -EFAULT;
+        int32_t v;
+        memcpy(&v, k, 4);
+        cs->prefer = v < 0 ? -1 : v;
+        return 0; }
+    case 0x16: case 0xD0: return 0;                                                              /* SUBSCRIBE_EVENTS, POWER */
     case 0xD1: { uint32_t v = 0; return answer(r, &v, 4); }                                     /* POWER_STATE: D0 */
     case 0x20: case 0x30: case 0x40: case 0x41: {                                                /* *_NEXT_DEVICE */
         if (r->inlen < 4) return -EFAULT;
@@ -725,8 +789,9 @@ static long card_ioctl(struct dvs_req *r)
         return answer(r, &d, 4); }
     case 0x31: {                                                                                 /* PCM_INFO */
         if (r->inlen < 12) return -EFAULT;
-        if (get32(k) != 0 || get32(k + 4) != 0 || get32(k + 8) > (cap_ninputs() ? 1u : 0u)) return -ENOENT;
-        fill_info(k, (int)get32(k + 8));
+        uint32_t sub = get32(k + 4), st = get32(k + 8);
+        if (get32(k) != 0 || st > (cap_ninputs() ? 1u : 0u) || (sub != 0xFFFFFFFFu && sub >= (uint32_t)sub_count(st ? DS_IN : DS_OUT))) return -ENOENT;
+        fill_info(k, (int)st, sub == 0xFFFFFFFFu ? 0 : (int)sub);
         return answer(r, k, 288); }
     }
     return -ENOTTY;
@@ -748,13 +813,20 @@ void *alsa_open(int ctl, int cap, uint32_t fid, int pid, int flags, int *err)
     s->voice = -1;
     s->nonblock = (flags & 04000) != 0;             /* O_NONBLOCK */
     s->pid = pid;
+    s->prefer = -1;
+    s->rdev = -1;
     if (!ctl) {
+        for (int i = 0; i < (int)(sizeof ctls / sizeof ctls[0]); i++)    /* the subdevice this process asked for */
+            if (ctls[i].used && ctls[i].pid == pid && ctls[i].prefer > 0) {
+                struct sdev *d = sub_dev(cap ? DS_IN : DS_OUT, ctls[i].prefer);
+                if (d) { strlcpy(s->dev, d->key, sizeof s->dev); s->sub = ctls[i].prefer; }
+            }
         if (!(s->ring = dvs_shbuf(fid, PCM_BUF_BYTES))) { s->used = 0; *err = -ENOMEM; return 0; }
         pg_push(s);
         s->prog = ctl_prog(pid);
         ctl_opened(s->prog, pid);
         if (!cap && s->prog) s->prog->plays_too = 1;
-        klog(KLOG_INFO, "snd: pid %d opened hw:0,0%s%s", s->pid, cap ? " (capture)" : "", s->nonblock ? " (non-blocking)" : "");
+        klog(KLOG_INFO, "snd: pid %d opened hw:0,0%s%s%s%s", s->pid, cap ? " (capture)" : "", s->nonblock ? " (non-blocking)" : "", s->dev[0] ? ", device " : "", s->dev);
         s->mask = POLL_ERR | (cap ? POLL_IN : POLL_OUT);     /* OPEN */
         dvs_poll(fid, s->mask);
     }
@@ -809,7 +881,7 @@ void alsa_tick(void *f)
 long alsa_ioctl(void *f, struct dvs_req *r)
 {
     struct spcm *s = f;
-    if (s->ctl) return card_ioctl(r);
+    if (s->ctl) return card_ioctl(s, r);
     pg_pull(s);
     long e = pcm_ioctl(s, r);
     if (e != DVS_DEFER) alsa_tick(s);

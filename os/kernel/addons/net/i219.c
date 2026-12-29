@@ -11,7 +11,8 @@
  *
  *  - THE PHY IS SHARED with the management engine (ME).  Its bus (MDIO) is used only while EXTCNF_CTRL.SWFLAG is ours
  *    (own/disown).  FWSM.RSPCIPHY 0: the ME holds the PHY (a remote session), no reset of it from here.
- *  - ULP, the PHY's deepest sleep: Linux leaves the PHY there on a shutdown with wake-on-LAN by magic packet.
+ *  - ULP, the PHY's deepest sleep: Linux leaves the PHY there on a shutdown with wake-on-LAN by magic packet, and so do
+ *    we (stop(1), from the power-off's net_arm_wol): the PHY wakes the computer on a magic packet.
  *  - A PHY that does not answer: its bus as SMBus, then a pulse on LANPHYPC (its power pin).
  *  - MAC AND PHY ARE RESET TOGETHER: after a reset of the MAC alone the way between them is not in order.
  *  - THE SENDER goes on only when there is a link and MAC and PHY are set for its speed.
@@ -157,7 +158,7 @@
 #define PH_STAT2    0, 26
 #define PH_OEM      768, 25          /* 4: lowest speed, 0x40: no 1 Gbit, 0x400: negotiate again */
 #define PH_SMB_ADDR 768, 26
-#define PH_PORT_GEN 769, 17          /* 0x10: the host's wake-up registers are open */
+#define PH_PORT_GEN 769, 17          /* 4: the wake-up page (800) open, 0x10: the PHY wakes the host */
 #define PH_SMB_CTRL 769, 23          /* 1: SMBus only */
 #define PH_PM       770, 17          /* 0x200: K1 clock request, 0x4000: K1 on */
 #define PH_LPI      772, 20
@@ -195,8 +196,13 @@ static int is_spt, is_test;          /* 100/200 series (needs two more workaroun
 static int link_on, tuned, had_link; /* STATUS.LU as last seen; the PHY is set for this link; since the last start */
 static int steps;                    /* what was tried since the last start without a link */
 static uint64_t t_link, t_start, t_tick, t_hang;     /* the last change; the last start; ... */
+/* sweep3: a port with no cable was reset in full every 5 minutes for ever (MAC and PHY, 66-107 ms on the main loop and
+ * 12 log lines each time: the test PC and the test PC use their 10-gigabit card).  The wait doubles after each, up to
+ * an hour; a link brings it back to 5 minutes */
+static uint64_t relink_ms = 300000;
 static uint32_t hang_tdh;
 static int gone, ecc;
+static int armed;                    /* the power goes off, wake-up is armed: nothing more from this driver */
 static uint64_t t_dmoff;             /* since when a link waits for the MAC's memory */
 static int tune_tries;
 static uint32_t n_tx, n_rx, c_tx, c_rx, c_crc, c_mpc, c_rnbc, c_me;      /* since the start: frames here, the card's counts */
@@ -479,7 +485,8 @@ static void no_link(uint64_t now)
         klog(KLOG_WARN, "i219: still no link: starting again");
         hw_start(1);
         steps = 2;
-    } else if (t >= 300000) {
+    } else if (t >= relink_ms) {
+        if (relink_ms < 3600000) relink_ms = relink_ms * 2 < 3600000 ? relink_ms * 2 : 3600000;    /* sweep3 */
         hw_start(1);
         steps = 2;
     }
@@ -525,7 +532,7 @@ static int link_up(uint32_t s, uint64_t now)
 static int e_link(struct netp_if *n)
 {
     (void)n;
-    if (!mmio || gone) return 0;
+    if (!mmio || gone || armed) return 0;
     uint32_t s = rd(STATUS);
     uint64_t now = clock_ms();
     if (s == 0xFFFFFFFFu) {
@@ -537,6 +544,7 @@ static int e_link(struct netp_if *n)
     if (up != link_on) {
         link_on = up;
         t_link = t_hang = now;
+        if (up) relink_ms = 300000;                          /* sweep3 */
         tuned = steps = tune_tries = 0;
         t_dmoff = 0;
         if (!up) {
@@ -635,7 +643,7 @@ static int e_rx(struct netp_if *n, uint8_t *buf, int cap)
 int i219_promisc(struct netp_if *n, int on)
 {
     (void)n;
-    if (!mmio || gone) return -ENODEV;
+    if (!mmio || gone || armed) return -ENODEV;
     rx_all_macs = on ? RCTL_ALL : 0;
     uint32_t v = rd(RCTL);
     if ((v & RCTL_ALL) != rx_all_macs) wr(RCTL, (v & ~RCTL_ALL) | rx_all_macs);
@@ -643,11 +651,54 @@ int i219_promisc(struct netp_if *n, int on)
 }
 MOD_EXPORT(i219_promisc)
 
-/* power off, restart or unloaded: as Linux closes it: the rings empty, all reset, the port the ME's again */
-static void e_off(struct netp_if *n)
+/* The power goes off (Linux's e1000_shutdown, the card already quiet as e1000e_pm_freeze leaves it): __e1000_shutdown with
+ * wake-up by magic packet, then the port the ME's again and no more bus mastering.  No reset: the PHY would forget.
+ * The order is Linux's: no new bus master requests, ADVD3WUC, the PHY on and negotiating (e1000e_power_up_phy), the
+ * workarounds for Sx (no 1 Gbit while asleep), the PHY's wake-up (addresses, filter, WUC/WUFC in MAC and PHY), ULP.
+ * PME_En: WUC's PME_EN stands for it; set in config space too if it did not show there, as acpi.ko looks for it */
+static void wake_arm(void)
 {
-    (void)n;
-    if (!mmio || gone) return;
+    uint16_t cfg = 0;
+    set(CTRL, C_GIO_DIS);                                    /* e1000e_disable_pcie_master */
+    if (wait_reg(STATUS, S_GIO_EN, 0, 160)) klog(KLOG_WARN, "i219: bus mastering did not stop (STATUS %08x)", rd(STATUS));
+    set(CTRL, C_D3WUC);
+    int rc = own(1000), ulp = -1;                            /* without the PHY's flag nothing below can be done: one wait */
+    if (!rc) {
+        disown();
+        setup_link();
+        sx_workarounds();
+        if (!(rc = own(1000))) {
+            rc = phy_wakeup(WF_MAG, &cfg);
+            disown();
+        }
+    }
+    if (!rc) ulp = ulp_on();
+    clr(CTRL_EXT, X_DRV_LOAD);                               /* e1000e_release_hw_control */
+    pci_write16(pdev, 4, (uint16_t)(pci_read16(pdev, 4) & ~4));     /* pci_clear_master */
+    int pm = pci_find_cap(pdev, PCI_CAP_PM);
+    uint16_t pmcsr = pm ? pci_read16(pdev, (uint16_t)(pm + 4)) : 0;
+    if (!rc && pm && !(pmcsr & 0x100)) pci_write16(pdev, (uint16_t)(pm + 4), (uint16_t)((pmcsr & ~0x8000u) | 0x100));
+    if (pm) pmcsr = pci_read16(pdev, (uint16_t)(pm + 4));
+    if (rc) klog(KLOG_WARN, "i219: stopped; wake on magic packet NOT armed: the PHY did not take it (%d, EXTCNF_CTRL %08x FWSM %08x)",
+                 rc, rd(EXTCNF), rd(FWSM));
+    else klog(KLOG_INFO, "i219: stopped; wake on magic packet armed (PHY wake-up %04x, WUFC %08x, WUC %08x, PCI PM %04x, CTRL %08x, "
+              "PHY_CTRL %08x, deepest sleep %s)", cfg, rd(WUFC), rd(WUC), pmcsr, rd(CTRL), rd(PHY_CTRL),
+              ulp ? "not taken" : rd(FWSM) & F_VALID ? "asked of the engine" : "on");
+}
+
+/* Nothing in or out any more.  power_off: the power goes now (net_arm_wol: this driver's wol): wake_arm.  Else an unload or
+ * the end before a restart, as Linux closes it: the rings empty, all reset, the port the ME's again */
+static void stop(int power_off)
+{
+    if (!mmio || gone || armed) return;
+    if (power_off && !is_test) {
+        armed = 1;                                           /* e_link and the rest stay out from now on */
+        link_on = tuned = 0;
+        latency(0);
+        quiet();
+        wake_arm();
+        return;
+    }
     if (!is_test) latency(0);
     quiet();
     reset_hw();
@@ -657,7 +708,9 @@ static void e_off(struct netp_if *n)
     klog(KLOG_INFO, "i219: stopped");
 }
 
-static const struct netp_drv drv = { "i219", e_tx, e_rx, e_rx_ready, e_link, e_off, 0 };
+static void e_wol(struct netp_if *n) { (void)n; stop(1); }
+
+static const struct netp_drv drv = { "i219", e_tx, e_rx, e_rx_ready, e_link, e_wol, 0 };
 
 /* ------------------------------------------------- the state of a reload
  * as e1000.c: the card runs on, the next instance goes on at the same descriptors */
@@ -824,7 +877,7 @@ static void e_remove(struct module *self, const struct pci_dev *d, int handover)
     if (d != pdev) return;
     irq_off();
     netp_detach(nif);
-    if (!handover) e_off(nif);
+    if (!handover) stop(0);
     nif = 0;
     mmio = 0;
     pdev = 0;

@@ -5,9 +5,13 @@
  * started them.  Their names and icons come from /usr/share/applications.  Reading those files can hold the
  * mixer for longer than a program's buffer lasts, so another process does it (`dv-sound names`) and leaves one
  * small file, NAMES; dv-sound reads that at its start and when the other process has written it anew.
- * OUTPUTS.  The driver's /dev/snd/dvout says which there are and which is in use (looked at every 50 ms).  Each
- * keeps its own volume, mute and balance; the kernel holds the values of the one in use (the volume keys).  An
- * output without good saved values takes over those of the one before: it never starts louder.
+ * OUTPUTS.  The driver's /dev/snd/dvout says which there are and which is in use (looked at every 50 ms); usbfix: sound.ko's
+ * /dev/snd/dvdev adds the USB ones and says which plays.  sounddevs: each is a device of devs.c with a key that stays, the
+ * default and the order there; this file makes the one ds_pick says play.  Each keeps its own volume, mute and balance;
+ * the kernel holds the values of the one in use (the volume keys).  An output without good saved values takes over those
+ * of the one before: it never starts louder.  A program can be set to an output and an input of its own (out,
+ * in): its recordings come from that input (cap.c); its sound plays apart on its output where sound.ko can (app-audio: another
+ * output of a USB device, a side ring; docs/sound-routes.md), else on the one in use.
  * KEPT in /etc/devios/mixer.conf, 1.5 s after the last change.
  * The log gets a program's file name only. */
 #include "snd.h"
@@ -21,10 +25,12 @@
 #include "dvsys.h"
 #include "fence.h"
 
+#ifndef MIXER_CONF                   /* app-audio: a test points these elsewhere */
 #define MIXER_CONF  "/etc/devios/mixer.conf"
 #define APPS_DIR    "/usr/share/applications"
 #define NAMES       "/etc/devios/mixer.names"
 #define DVOUT       "/dev/snd/dvout"
+#endif
 #define SAVE_MS     1500
 #define GONE_MS     30000            /* a program without a stream stays in the list this long */
 #define NPROG       96
@@ -184,7 +190,7 @@ static struct prog *prog_get(const char *key)
     for (int pass = 0; pass < 2 && !o; pass++)
         for (int i = 0; i < NPROG; i++) {
             struct prog *p = &progs[i];
-            if (p->opens || mx_uses(&p->g) || (!pass && (p->volume != 100 || p->muted))) continue;
+            if (p->opens || mx_uses(&p->g) || (!pass && (p->volume != 100 || p->muted || p->out[0] || p->in[0]))) continue;
             if (!o || p->use < o->use) o = p;
         }
     if (!o) return 0;
@@ -217,6 +223,25 @@ static int small_file(const char *path, char *b, size_t cap)
     if (n <= 0) return -1;
     b[n] = 0;
     return (int)n;
+}
+
+/* a root process outside the fence (real and effective uid 0): netaudio's tap is only for such a one (it hears everything) */
+int ctl_root(int pid)
+{
+    char p[40], b[1024];
+    if (pid <= 0) return 0;
+    ksnprintf(p, sizeof p, "/proc/%d/status", pid);
+    if (small_file(p, b, sizeof b) < 0) return 0;
+    char *u = strstr(b, "\nUid:");
+    if (!u) return 0;
+    char *s = u + 5;
+    for (int k = 0; k < 2; k++) {                                             /* real, effective */
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s != '0' || (s[1] != ' ' && s[1] != '\t')) return 0;
+        s++;
+    }
+    long in = dv_fence(DVF_WHO, pid);
+    return in == 0 || in == -EINVAL;                                          /* -EINVAL: an older linux.ko, no fence */
 }
 
 static int parent_of(int pid)
@@ -263,6 +288,7 @@ void ctl_opened(struct prog *p, int pid)
     p->opens++;
     p->pid = pid;
     p->use = ++use_no;
+    if (p->out[0] && p->opens == 1) mx_routes_changed();                       /* app-audio: its side ring, before its first stream */
     changed(0);
 }
 
@@ -270,6 +296,7 @@ void ctl_closed(struct prog *p)
 {
     if (!p) return;
     if (p->opens > 0) p->opens--;
+    if (p->out[0] && !p->opens) mx_routes_changed();                           /* app-audio: its side may stop */
     p->gone_ms = clock_ms();
     changed(0);
 }
@@ -293,13 +320,29 @@ static void prog_set(struct prog *p, int volume, int muted)
 }
 
 /* ================================================================ outputs */
-static const char *const out_key[4] = { "", "speaker", "headphones", "line" };
-static const char *const out_name[4] = { "", "Speaker", "Headphones", "Line out" };
-static struct { int known, volume, muted, balance; } outs[4];
-static int out_cur, out_have, out_want, out_sense, out_plugged, out_fd = -1;
-static uint64_t out_next;
+/* sounddevs: every output is a device of devs.c: the card's from snd-hda's /dev/snd/dvout ("speaker", "headphones",
+ * "line"), each USB one from sound.ko's /dev/snd/dvdev ("usb.<its name>").  ds_pick says which one plays: a USB one is
+ * picked in dvdev ("k<slot>", kept over plugs, on a sound.ko that knows it; else "<slot>"), the card by its slot there,
+ * and inside the card the jack decides (dvout "0") unless one of its outputs was chosen by hand and no jack has changed
+ * since (dvout "<n>").  The kernel holds the volume of the one in use (the keys); each device keeps its own here. */
+#ifndef DVDEV                            /* a test points it elsewhere: it writes the picks */
+#define DVDEV   "/dev/snd/dvdev"
+#endif
+#define NUSB    4
+#define HW_USB  16                       /* a USB output's hw: HW_USB + its dvdev slot; the card's: 1..3 */
+static const char *const card_key[4] = { "", "speaker", "headphones", "line" };
+static const char *const card_name[4] = { "", "Speaker", "Headphones", "Line out" };
+static int cur = -1;                     /* ds_dev[DS_OUT] index in use, -1 none */
+static int out_fd = -1, dev_fd = -1, dev_keep, card_slot = -1;
+static int o_want, o_sense = -1, o_plugged = -1;
+static int card_hold;                    /* the card's output chosen by hand (1..3) until a jack changes; 0: by its jacks */
+static uint64_t out_next, pick_next;
+static int pick_tries;                   /* picks that did not take (a driver that cannot stop): each waits twice as long, up to 32 s */
+static struct { int at, ms; int back; } otest = { -1, 0, -1 };    /* SCTL_TEST: the output used for it, until when, the one before */
+static uint64_t otest_until;
 
-int ctl_balance(void) { return out_cur ? outs[out_cur].balance : 0; }
+int ctl_balance(void) { return cur >= 0 ? ds_dev[DS_OUT][cur].balance : 0; }
+void ctl_save(void) { changed(1); }
 
 static int num_after(const char *s, const char *w)
 {
@@ -310,22 +353,195 @@ static int num_after(const char *s, const char *w)
 /* the output n is in use now */
 static void out_switch(int n)
 {
-    int o = out_cur;
-    out_cur = n;
-    if (!outs[n].known) {                                                     /* never seen: as loud as the one before */
-        outs[n].known = 1;
-        dvs_master(&outs[n].volume, &outs[n].muted);
-        outs[n].balance = 0;
+    int o = cur;
+    cur = n;
+    if (n < 0) { changed(0); return; }
+    struct sdev *d = &ds_dev[DS_OUT][n];
+    if (!d->known) {                                                          /* never seen: as loud as the one before */
+        d->known = 1;
+        dvs_master(&d->volume, &d->muted);
+        d->balance = 0;
     }
-    if (o) klog(KLOG_INFO, "dv-sound: output %s -> %s, volume %d%%%s", out_key[o], out_key[n], outs[n].volume, outs[n].muted ? " (muted)" : "");
-    dvs_master_set(outs[n].volume, outs[n].muted);
+    if (o < 0 && d->hw >= HW_USB)   /* bootsettle: the USB device was there before dv-sound (it starts with the desktop, after the boot settled) */
+        klog(KLOG_INFO, "dv-sound: output %s from the start (the USB device plays already), volume %d%%%s", d->key, d->volume, d->muted ? " (muted)" : "");
+    else klog(KLOG_INFO, "dv-sound: output %s -> %s, volume %d%%%s", o >= 0 ? ds_dev[DS_OUT][o].key : "none", d->key, d->volume, d->muted ? " (muted)" : "");
+    mx_routes_changed();            /* app-audio: a program's own output may be this one now, or no longer */
+    dvs_master_set(d->volume, d->muted);
     changed(1);
+}
+
+/* /dev/snd/dvdev: the slots of the USB outputs (highest prio first) with their labels, the card's; the slot playing, the one
+ * picked (-1) */
+static int usb_slot[NUSB], nusb;
+static char usb_label[NUSB][48];
+static void dev_look(int *now, int *pick)
+{
+    char b[512];
+    int uprio[NUSB];
+    *now = *pick = -1;
+    nusb = 0;
+    card_slot = -1;
+    if (dev_fd < 0) dev_fd = dv_open(DVDEV, 2 | DV_O_CLOEXEC, 0);
+    long n = dev_fd >= 0 ? dv_syscall(17, dev_fd, (long)b, sizeof b - 1, 0, 0, 0) : -1;     /* pread */
+    if (n <= 0) {
+        if (dev_fd >= 0) { dv_close(dev_fd); dev_fd = -1; }                     /* sound.ko changed, or an older one */
+        return;
+    }
+    b[n] = 0;
+    char *e;
+    const char *p = strstr(b, "now ");
+    if (p) *now = (int)kstrtol(p + 4, 0, 10);
+    p = strstr(b, "pick ");
+    if (p) *pick = (int)kstrtol(p + 5, 0, 10);
+    dev_keep = strstr(b, " keep ") != 0;                                       /* a sound.ko that keeps a pick over plugs */
+    for (char *l = strchr(b, '\n'); l && l[1]; l = strchr(l + 1, '\n')) {
+        int slot = (int)kstrtol(l + 1, &e, 10);
+        if (e == l + 1) continue;
+        int prio = (int)kstrtol(e, &e, 10);
+        if (prio > 0 && nusb < NUSB) {
+            int j = nusb++;
+            while (j > 0 && uprio[j - 1] < prio) {                             /* by prio, the highest first */
+                usb_slot[j] = usb_slot[j - 1]; uprio[j] = uprio[j - 1];
+                memcpy(usb_label[j], usb_label[j - 1], sizeof usb_label[0]);
+                j--;
+            }
+            usb_slot[j] = slot;
+            uprio[j] = prio;
+            const char *bar = strchr(e, '|'), *nl = strchr(e, '\n');
+            size_t k = bar && (!nl || bar < nl) ? (size_t)((nl ? nl : bar + strlen(bar)) - bar - 1) : 0;
+            if (k >= sizeof usb_label[0]) k = sizeof usb_label[0] - 1;
+            memcpy(usb_label[j], bar ? bar + 1 : "", k);
+            usb_label[j][k] = 0;
+        } else if (prio <= 0 && card_slot < 0) card_slot = slot;
+    }
+    static int was[NUSB + 2];                                                  /* app-audio: the routes' slots moved */
+    int is[NUSB + 2] = { nusb, card_slot };
+    for (int j = 0; j < nusb; j++) is[2 + j] = usb_slot[j];
+    if (memcmp(is, was, sizeof is)) { memcpy(was, is, sizeof is); mx_routes_changed(); }
+}
+
+static struct sdev *out_hw(int hw)
+{
+    for (int i = 0; i < DS_N; i++) if (ds_dev[DS_OUT][i].used && ds_dev[DS_OUT][i].present && ds_dev[DS_OUT][i].hw == hw) return &ds_dev[DS_OUT][i];
+    return 0;
+}
+
+/* ---- a program's own output (app-audio's routes, docs/sound-routes.md; sounddevs' "set to").  sound.ko's slot an output
+ * that is there plays on: a USB one its own, the card's all the card's (they play only as the one in use) */
+static int out_slot_of(const struct sdev *d)
+{
+    if (!d || !d->present) return -1;
+    return d->hw >= HW_USB ? d->hw - HW_USB : d->hw >= 1 && d->hw <= 3 ? card_slot : -1;
+}
+/* the slot an output's streams go to when it plays apart; -1: the one in use (none, not there, or it is the one in use) */
+int ctl_dev_route(const char *key)
+{
+    struct sdev *d = key && *key ? ds_find(DS_OUT, key) : 0;
+    if (!d || !d->present || ds_index(DS_OUT, d) == cur) return -1;
+    return out_slot_of(d);
+}
+static int route_slot(const struct prog *p) { return ctl_dev_route(p->out); }
+
+/* the volume, mute and balance an output plays apart with: its own, else the one in use's */
+static int dev_values(const struct sdev *d, int *volume, int *muted, int *balance)
+{
+    const struct sdev *c = cur >= 0 ? &ds_dev[DS_OUT][cur] : 0;
+    *volume = d->known ? d->volume : c ? c->volume : 100;
+    *muted = d->known ? d->muted : c ? c->muted : 0;
+    *balance = d->known ? d->balance : 0;
+    return 1;
+}
+int ctl_dev_values(const char *key, int *volume, int *muted, int *balance)
+{
+    struct sdev *d = key && *key ? ds_find(DS_OUT, key) : 0;
+    return d ? dev_values(d, volume, muted, balance) : 0;
+}
+
+int ctl_route(const struct gramp *g)
+{
+    for (int i = 0; i < NPROG; i++) if (progs[i].used && &progs[i].g == g) return route_slot(&progs[i]);
+    return -1;
+}
+
+/* a program that has sound open is set to the output on slot k: 1 and that output's volume, mute and balance (a side ring
+ * plays only while one does: nothing to mix for one that is not running) */
+int ctl_side_want(int k, int *volume, int *muted, int *balance)
+{
+    struct sdev *d = 0;
+    for (int i = 0; i < NPROG && !d; i++)
+        if (progs[i].used && progs[i].opens && progs[i].out[0] && route_slot(&progs[i]) == k) d = ds_find(DS_OUT, progs[i].out);
+    return d ? dev_values(d, volume, muted, balance) : 0;
+}
+
+/* app-audio's keys in an older mixer.conf ("usb", "usb2", "usb3": its USB outputs by prio; "in103": a USB input by its
+ * interface): the key of the device that has it, once that is there */
+static void routes_alias(void)
+{
+    static const char *const ok[3] = { "usb", "usb2", "usb3" };
+    for (int i = 0; i < NPROG; i++) {
+        struct prog *p = &progs[i];
+        if (!p->used || (!p->out[0] && !p->in[0])) continue;
+        if (p->out[0] && !ds_find(DS_OUT, p->out))
+            for (int j = 0; j < 3 && j < nusb; j++) {
+                struct sdev *d = out_hw(HW_USB + usb_slot[j]);
+                if (strcmp(p->out, ok[j]) || !d) continue;
+                klog(KLOG_INFO, "dv-sound: %s: its output %s is %s", base(p->key), p->out, d->key);
+                strlcpy(p->out, d->key, sizeof p->out);
+                mx_routes_changed();
+                changed(1);
+            }
+        char key[DS_KEY];
+        if (p->in[0] && !ds_find(DS_IN, p->in) && cap_alias(p->in, key, sizeof key)) {
+            klog(KLOG_INFO, "dv-sound: %s: its input %s is %s", base(p->key), p->in, key);
+            strlcpy(p->in, key, sizeof p->in);
+            cap_kick();
+            changed(1);
+        }
+    }
+}
+
+static int dev_write(char c, int slot)
+{
+    char b[2] = { c, (char)('0' + slot) };
+    int k = c ? 1 : 0;
+    long r = dev_fd < 0 ? -ENODEV : dv_syscall(18, dev_fd, (long)(b + 1 - k), (long)(1 + k), 0, 0, 0);    /* pwrite: "k3" or "3" */
+    return r < 0 ? (int)r : 0;
+}
+
+/* make the device ds_pick says play */
+static void out_apply(int dnow, int dpick)
+{
+    int p = ds_pick(DS_OUT);
+    if (otest.at >= 0) p = otest.at;
+    if (p < 0) return;
+    struct sdev *d = &ds_dev[DS_OUT][p];
+    uint64_t t = clock_ms();
+    int slot = d->hw >= HW_USB ? d->hw - HW_USB : card_slot;
+    /* sound.ko: a pick that holds over plugs where it can (then also for the card alone: a headset that comes does not play
+     * before we say so), else only when several are there */
+    if (dnow == slot) pick_tries = 0;
+    if (slot >= 0 && dev_fd >= 0 && (dpick != slot || dnow != slot) && (dev_keep || nusb) && t >= pick_next) {
+        pick_next = t + (1000ull << KMIN(pick_tries, 5));
+        if (dnow != slot) pick_tries++;
+        dev_write(dev_keep ? 'k' : 0, slot);
+    }
+    if (d->hw >= 1 && d->hw <= 3 && out_fd >= 0) {                            /* inside the card */
+        int w = card_hold >= 1 && card_hold <= 3 ? card_hold : 0;
+        if (w != o_want) {
+            char c = (char)('0' + w);
+            dv_syscall(18, out_fd, (long)&c, 1, 0, 0, 0);                      /* pwrite */
+            o_want = w;
+        }
+    }
 }
 
 static void out_look(int fallback)
 {
     char b[96];
+    char key[DS_KEY];
+    int dnow, dpick;
     int now = 0, have = 0, want = 0, sense = 0, plugged = 0;
+    dev_look(&dnow, &dpick);
     if (out_fd < 0) out_fd = dv_open(DVOUT, 2 | DV_O_CLOEXEC, 0);
     long n = out_fd >= 0 ? dv_syscall(17, out_fd, (long)b, sizeof b - 1, 0, 0, 0) : -1;     /* pread */
     if (n > 0) {
@@ -337,34 +553,72 @@ static void out_look(int fallback)
         plugged = num_after(b, "plugged ");
     } else {
         if (out_fd >= 0) { dv_close(out_fd); out_fd = -1; }                    /* the add-on was changed, or is an older one */
-        if (out_cur && !fallback) return;                                      /* it will be back */
+        if (cur >= 0 && !fallback && !nusb) return;                            /* it will be back */
         now = fallback;
-        have = 1 << fallback;
+        have = fallback ? 1 << fallback : 0;
+        want = o_want;
     }
-    if (now < 1 || now > 3) return;
-    if (have != out_have || want != out_want || sense != out_sense || plugged != out_plugged) {
-        out_have = have; out_want = want; out_sense = sense; out_plugged = plugged;
-        changed(0);
+    if (o_sense >= 0 && (sense != o_sense || plugged != o_plugged) && card_hold) {
+        card_hold = 0;                                                        /* a jack changed: the card by its jacks again */
+        klog(KLOG_INFO, "dv-sound: a jack changed: the card chooses by itself again");
     }
-    if (now != out_cur) out_switch(now);
+    if (sense != o_sense || plugged != o_plugged || want != o_want) changed(0);
+    o_sense = sense; o_plugged = plugged; o_want = want;
+    ds_scan_begin(DS_OUT);
+    for (int i = 1; i <= 3; i++) if (have & 1 << i) ds_seen(DS_OUT, card_key[i], card_name[i], i, 1);
+    for (int j = 0; j < nusb; j++) {
+        ds_usb_key(key, sizeof key, usb_label[j]);
+        struct sdev *d = ds_seen(DS_OUT, key, usb_label[j][0] ? usb_label[j] : "USB output", HW_USB + usb_slot[j], 0);
+        if (d && d->fresh) { d->fresh = 0; klog(KLOG_INFO, "dv-sound: a new output, %s%s", d->key, d->rank ? "" : ": the default now"); }
+    }
+    if (ds_scan_end(DS_OUT)) { changed(1); pick_next = 0; pick_tries = 0; mx_routes_changed(); }
+    routes_alias();
+    if (otest.at >= 0 && !ds_dev[DS_OUT][otest.at].present) otest.at = -1;
+    out_apply(dnow, dpick);
+    struct sdev *pl = dnow >= 0 && dnow != card_slot ? out_hw(HW_USB + dnow) : now >= 1 && now <= 3 ? out_hw(now) : 0;
+    int pi = ds_index(DS_OUT, pl);
+    if (cur >= 0 && !ds_dev[DS_OUT][cur].used) cur = -1;                      /* forgotten meanwhile */
+    if (pl && pi != cur) out_switch(pi);
 }
 
 /* the kernel's volume or mute changed (the keys, the tray, Settings) */
 void ctl_master(int volume, int muted)
 {
-    if (!out_cur || (outs[out_cur].volume == volume && outs[out_cur].muted == muted)) return;
-    outs[out_cur].volume = volume;
-    outs[out_cur].muted = muted;
+    if (cur < 0) return;
+    struct sdev *d = &ds_dev[DS_OUT][cur];
+    if (d->volume == volume && d->muted == muted) return;
+    d->volume = volume;
+    d->muted = muted;
     changed(1);
 }
 
-static long out_select(int n)
+/* the default (keep 1) or for the moment (0); i -1: the moment's choice ends */
+static long out_choose(int i, int keep)
 {
-    char c = (char)('0' + n);
-    if (out_fd < 0) return -ENODEV;
-    long r = dv_syscall(18, out_fd, (long)&c, 1, 0, 0, 0);                     /* pwrite */
+    if (i >= 0 && !ds_dev[DS_OUT][i].present && !keep) return -ENOENT;
+    if (i >= 0 && keep) ds_set_default(DS_OUT, i);
+    else ds_use(DS_OUT, i);
+    int hw = i >= 0 ? ds_dev[DS_OUT][i].hw : 0;
+    card_hold = hw >= 1 && hw <= 3 ? hw : 0;
+    pick_next = 0;
+    pick_tries = 0;
+    klog(KLOG_INFO, "dv-sound: output %s %s", i >= 0 ? ds_dev[DS_OUT][i].key : "choice", i < 0 ? "ends: the order decides" : keep ? "is the default" : "used for now");
+    changed(1);
     out_look(0);
-    return r < 0 ? r : 0;
+    return 0;
+}
+
+/* SCTL_TEST: the output plays a short sound; it is used for those seconds, then the one before again */
+static void play_test(void) { dvs_test_sound(); }
+static long out_test(int i)
+{
+    if (!ds_dev[DS_OUT][i].present) return -ENOENT;
+    otest.at = i;
+    otest_until = clock_ms() + 2200;
+    pick_next = 0;
+    out_look(0);
+    play_test();
+    return 0;
 }
 
 /* ================================================================ mixer.conf */
@@ -384,23 +638,48 @@ static const char *nums(const char *s, int *v, int n)
     return s;
 }
 
-static char last_out[16];
+static int route_key(int dir, const char *ref, char *key);
+static char last_out[DS_KEY];
 static void conf_load(void)
 {
     char *b = 0;
     size_t len;
-    if (vfs_read_all(MIXER_CONF, (void **)&b, &len, 32768) < 0) return;
+    if (vfs_read_all(MIXER_CONF, (void **)&b, &len, 65536) < 0) return;
+    ds_conf_begin();
     for (char *l = b; l && *l; ) {
         char *nl = strchr(l, '\n');
         if (nl) *nl++ = 0;
         int v[3];
-        if (!strncmp(l, "app ", 4)) {
+        if (ds_conf_line(l)) { }
+        else if (!strncmp(l, "app ", 4)) {
             const char *key = nums(l + 4, v, 2);
             struct prog *p = ok_line(v[0], v[1]) && *key ? prog_get(key) : 0;
             if (p) {
                 p->volume = v[0];
                 p->muted = v[1];
                 p->g.from = p->g.to = prog_gain(p);
+                p->use = ++use_no;
+            }
+        } else if (!strncmp(l, "route ", 6)) {                                 /* app-audio: "route OUT IN PROGRAM" ("-": the one in use) */
+            char w[2][DS_KEY];
+            const char *q = l + 6;
+            int ok = 1;
+            for (int k = 0; k < 2 && ok; k++) {
+                size_t n = 0;
+                while (*q == ' ') q++;
+                while (*q && *q != ' ') { if (n + 1 < sizeof w[k]) w[k][n++] = *q; q++; }
+                w[k][n] = 0;
+                ok = n && *q == ' ';
+            }
+            while (*q == ' ') q++;
+            int one = ok && (!strcmp(w[0], "out") || !strcmp(w[0], "in"));     /* sounddevs' "route out|in DEVICE PROGRAM" (never shipped) */
+            char ko[DS_KEY], ki[DS_KEY];                                       /* a device that is no output's or input's: the line is dropped */
+            if (one) ok = route_key(w[0][0] == 'o' ? DS_OUT : DS_IN, w[1], w[0][0] == 'o' ? ko : ki) == 0;
+            else ok = ok && route_key(DS_OUT, strcmp(w[0], "-") ? w[0] : "", ko) == 0 && route_key(DS_IN, strcmp(w[1], "-") ? w[1] : "", ki) == 0;
+            struct prog *p = ok && *q ? prog_get(q) : 0;
+            if (p) {
+                if (one) strlcpy(w[0][0] == 'o' ? p->out : p->in, w[0][0] == 'o' ? ko : ki, sizeof p->out);
+                else { strlcpy(p->out, ko, sizeof p->out); strlcpy(p->in, ki, sizeof p->in); }
                 p->use = ++use_no;
             }
         } else if (!strncmp(l, "events ", 7)) {
@@ -412,43 +691,50 @@ static void conf_load(void)
             }
         } else if (!strncmp(l, "last ", 5)) strlcpy(last_out, l + 5, sizeof last_out);
         else if (!strncmp(l, "in ", 3)) cap_conf(l + 3);
-        else if (!strncmp(l, "out ", 4))
-            for (int i = 1; i < 4; i++) {
-                size_t k = strlen(out_key[i]);
-                if (strncmp(l + 4, out_key[i], k) || l[4 + k] != ' ') continue;
-                nums(l + 4 + k, v, 3);
-                if (!ok_line(v[0], v[1])) break;                               /* broken: as if never seen */
-                outs[i].known = 1;
-                outs[i].volume = v[0];
-                outs[i].muted = v[1];
-                outs[i].balance = v[2] >= -100 && v[2] <= 100 ? v[2] : 0;
-            }
+        else if (!strncmp(l, "out ", 4)) {                                    /* before sounddevs: "out KEY VOLUME MUTED BALANCE" */
+            const char *k = l + 4, *sp = strchr(k, ' ');
+            char key[DS_KEY];
+            if (!sp || (size_t)(sp - k) >= sizeof key) { l = nl; continue; }
+            memcpy(key, k, (size_t)(sp - k));
+            key[sp - k] = 0;
+            nums(sp, v, 3);
+            if (ok_line(v[0], v[1])) ds_legacy(DS_OUT, key, v[0], v[1], v[2] >= -100 && v[2] <= 100 ? v[2] : 0, 0);
+        }
         l = nl;
     }
+    ds_conf_done();
     kmfree(b);
 }
 
+static int kept_prog(const struct prog *p) { return p->used && (p->volume != 100 || p->muted || p->out[0] || p->in[0]); }
+
 static void conf_save(void)
 {
-    static char b[16384];
-    int n = ksnprintf(b, sizeof b, "last %s\nevents %d %d\n", out_key[out_cur], evprog.volume, evprog.muted);
-    for (int i = 1; i < 4; i++)
-        if (outs[i].known) n += ksnprintf(b + n, sizeof b - (size_t)n, "out %s %d %d %d\n", out_key[i], outs[i].volume, outs[i].muted, outs[i].balance);
+    static char b[24576];
+    int n = ksnprintf(b, sizeof b, "last %s\nevents %d %d\n", cur >= 0 ? ds_dev[DS_OUT][cur].key : "", evprog.volume, evprog.muted);
+    for (int i = 1; i <= 3; i++) {                                             /* for an older dv-sound: the card's outputs as it had them */
+        struct sdev *d = ds_find(DS_OUT, card_key[i]);
+        if (d && d->known) n += ksnprintf(b + n, sizeof b - (size_t)n, "out %s %d %d %d\n", d->key, d->volume, d->muted, d->balance);
+    }
     n += cap_conf_put(b + n, (int)sizeof b - n);
+    n += ds_conf_put(b + n, (int)sizeof b - n);
     uint32_t from = 0;                                                         /* the 64 used last, oldest first */
     int cnt = 0;
-    for (int i = 0; i < NPROG; i++) cnt += progs[i].used && (progs[i].volume != 100 || progs[i].muted);
+    for (int i = 0; i < NPROG; i++) cnt += kept_prog(&progs[i]);
     for (;;) {
         struct prog *p = 0;
         for (int i = 0; i < NPROG; i++) {
             struct prog *q = &progs[i];
-            if (q->used && (q->volume != 100 || q->muted) && q->use > from && (!p || q->use < p->use)) p = q;
+            if (kept_prog(q) && q->use > from && (!p || q->use < p->use)) p = q;
         }
         if (!p) break;
         from = p->use;
         if (cnt-- > 64) continue;
-        n += ksnprintf(b + n, sizeof b - (size_t)n, "app %d %d %s\n", p->volume, p->muted, p->key);
+        if (p->volume != 100 || p->muted) n += ksnprintf(b + n, sizeof b - (size_t)n, "app %d %d %s\n", p->volume, p->muted, p->key);
+        if (p->out[0] || p->in[0])                                             /* app-audio's line; a key longer than 15: an older dv-sound skips it */
+            n += ksnprintf(b + n, sizeof b - (size_t)n, "route %s %s %s\n", p->out[0] ? p->out : "-", p->in[0] ? p->in : "-", p->key);
     }
+    if (n >= (int)sizeof b) n = (int)sizeof b - 1;
     if (vfs_write_all(MIXER_CONF ".new", b, (size_t)n) < 0 || dv_rename(MIXER_CONF ".new", MIXER_CONF) < 0)
         klog(KLOG_WARN, "dv-sound: could not save " MIXER_CONF);
 }
@@ -487,39 +773,68 @@ static void put_prog(struct sctl_item *t, const struct prog *p, int kind)
     memset(t, 0, sizeof *t);
     t->id = kind == SCTL_EVENTS ? id_of(SCTL_EVENTS, "events") : p->id;
     t->kind = kind;
-    t->flags = (p->plays ? SCTLF_PLAYS : 0) | (p->recs ? SCTLF_RECORDS : 0) | (p != &evprog && !p->plays_too ? SCTLF_ONLYREC : 0);
+    t->flags = (p->plays ? SCTLF_PLAYS : 0) | (p->recs ? SCTLF_RECORDS : 0) | (p != &evprog && !p->plays_too ? SCTLF_ONLYREC : 0) |
+               (p->out[0] || p->in[0] ? SCTLF_ROUTED : 0);
     t->volume = p->volume;
     t->muted = p->muted;
     t->pid = p->opens && kind == SCTL_APP ? p->pid : 0;
     strlcpy(t->name, p->name, sizeof t->name);
     strlcpy(t->icon, p->icon, sizeof t->icon);
     strlcpy(t->key, p->key, sizeof t->key);
+    if (kind != SCTL_APP) return;
+    struct sdev *o = p->out[0] ? ds_find(DS_OUT, p->out) : 0, *i = p->in[0] ? ds_find(DS_IN, p->in) : 0;
+    t->balance = (int32_t)(o ? o->id : 0);                                    /* sctl_app_out */
+    t->boost = (int32_t)(i ? i->id : 0);                                      /* sctl_app_in */
+    int k = route_slot(p);
+    if (o && o->present && ds_index(DS_OUT, o) != cur && (k < 0 || !mx_side_on(k))) t->flags |= SCTLF_ELSEWHERE;
 }
 
-/* item no. want, or (id) that one: how many there are */
-static int items(int want, struct sctl_item *t)
+/* a device as an item */
+static void put_dev(struct sctl_item *t, int dir, struct sdev *d)
+{
+    int i = ds_index(dir, d);
+    memset(t, 0, sizeof *t);
+    t->id = d->id;
+    t->kind = dir == DS_OUT ? SCTL_OUTPUT : SCTL_INPUT;
+    t->volume = d->known ? d->volume : cur >= 0 ? ds_dev[DS_OUT][cur].volume : 100;
+    t->muted = d->known ? d->muted : 0;
+    t->flags = (d->rank == 0 ? SCTLF_DEFAULT : 0) | (!d->present ? SCTLF_GONE : 0) | (d->noauto ? SCTLF_NOAUTO : 0) | (ds_temp(dir) == i ? SCTLF_NOW : 0);
+    if (dir == DS_OUT) {
+        t->balance = d->known ? d->balance : 0;
+        t->flags |= SCTLF_BALANCE | (i == cur ? SCTLF_IN_USE : 0) |
+                    (d->present && d->hw >= 1 && d->hw <= 3 && card_hold == d->hw ? SCTLF_CHOSEN : 0) |
+                    (d->present && d->hw == 2 && o_sense ? SCTLF_JACK | (o_plugged ? SCTLF_PLUGGED : 0) : 0) |
+                    (i != cur && out_slot_of(d) >= 0 && mx_side_on(out_slot_of(d)) ? SCTLF_APART : 0);
+    } else {
+        t->boost = d->boost;
+        if (d->present) t->flags |= cap_flags(d);
+    }
+    strlcpy(t->name, d->name[0] ? d->name : d->key, sizeof t->name);
+    strlcpy(t->key, d->key, sizeof t->key);
+}
+
+/* item no. want, or (id) that one: how many there are.  all: also the devices that are not connected */
+static int items(int want, struct sctl_item *t, int all)
 {
     int n = 0;
     uint64_t now = clock_ms();
-    for (int i = 1; i < 4; i++) {
-        if (!(out_have & 1 << i)) continue;
-        if (n++ != want) continue;
-        int k = outs[i].known, use = i == out_cur;
-        memset(t, 0, sizeof *t);
-        t->id = id_of(SCTL_OUTPUT, out_key[i]);
-        t->kind = SCTL_OUTPUT;
-        t->flags = SCTLF_BALANCE | (use ? SCTLF_IN_USE : 0) | (out_want == i ? SCTLF_CHOSEN : 0) |
-                   (i == 2 && out_sense ? SCTLF_JACK | (out_plugged ? SCTLF_PLUGGED : 0) : 0);
-        t->volume = k ? outs[i].volume : outs[out_cur].volume;
-        t->muted = k ? outs[i].muted : outs[out_cur].muted;
-        t->balance = k ? outs[i].balance : 0;
-        strlcpy(t->name, out_name[i], sizeof t->name);
-        strlcpy(t->key, out_key[i], sizeof t->key);
-    }
-    for (int i = 0; i < cap_ninputs(); i++) if (n++ == want) cap_item(i, t);
+    for (int dir = 0; dir < 2; dir++)
+        for (int r = 0; ; r++) {
+            struct sdev *d = ds_nth(dir, r);
+            if (!d) break;
+            if (!d->present && !all) continue;
+            if (n++ == want) put_dev(t, dir, d);
+        }
     for (int i = 0; i < NPROG; i++) if (prog_listed(&progs[i], now) && n++ == want) put_prog(t, &progs[i], SCTL_APP);
     if (n++ == want) put_prog(t, &evprog, SCTL_EVENTS);
     return n;
+}
+
+static struct prog *prog_by_id(uint32_t id)
+{
+    if (id == id_of(SCTL_EVENTS, "events")) return &evprog;
+    for (int i = 0; i < NPROG; i++) if (progs[i].used && progs[i].id == id) return &progs[i];
+    return 0;
 }
 
 static long do_set(const struct sctl_set *s)
@@ -528,38 +843,159 @@ static long do_set(const struct sctl_set *s)
     if (s->what == SCTL_RESET && !s->id) {
         for (int i = 0; i < NPROG; i++) if (progs[i].used) prog_set(&progs[i], 100, 0);
         prog_set(&evprog, 100, 0);
-        for (int i = 1; i < 4; i++) if (outs[i].balance) { outs[i].balance = 0; if (i == out_cur) dvs_master_set(outs[i].volume, outs[i].muted); changed(1); }
+        for (int i = 0; i < DS_N; i++) if (ds_dev[DS_OUT][i].used && ds_dev[DS_OUT][i].balance) {
+            ds_dev[DS_OUT][i].balance = 0;
+            if (i == cur) dvs_master_set(ds_dev[DS_OUT][i].volume, ds_dev[DS_OUT][i].muted);
+            changed(1);
+        }
         return 0;
     }
-    if (s->what == SCTL_SELECT && !s->id) return v == SCTL_OUTPUT ? out_select(0) : v == SCTL_INPUT ? cap_select(-1) : -EINVAL;
+    if (s->what == SCTL_SWITCHNEW && !s->id) { ds_switchnew = v != 0; changed(1); return 0; }
+    if (s->what == SCTL_SELECT && !s->id) {                                    /* the moment's choice ends */
+        if (v == SCTL_OUTPUT) return out_choose(-1, 0);
+        if (v != SCTL_INPUT) return -EINVAL;
+        ds_use(DS_IN, -1);
+        cap_kick();
+        changed(0);
+        return 0;
+    }
     if (s->what == SCTL_VOLUME && (v < 0 || v > 100)) return -EINVAL;
     if (s->what == SCTL_MUTE && (v < -1 || v > 1)) return -EINVAL;
-    for (int i = 1; i < 4; i++) {
-        if (!(out_have & 1 << i) || s->id != id_of(SCTL_OUTPUT, out_key[i])) continue;
-        if (s->what == SCTL_SELECT) return out_select(i);
-        if (!outs[i].known) { outs[i] = outs[out_cur]; outs[i].known = 1; outs[i].balance = 0; }
-        if (s->what == SCTL_VOLUME) outs[i].volume = v;
-        else if (s->what == SCTL_MUTE) outs[i].muted = v < 0 ? !outs[i].muted : v;
-        else if (s->what == SCTL_BALANCE && v >= -100 && v <= 100) outs[i].balance = v;
+    for (int dir = 0; dir < 2; dir++) {
+        struct sdev *d = ds_by_id(dir, s->id);
+        if (!d) continue;
+        int i = ds_index(dir, d);
+        switch (s->what) {
+        case SCTL_SELECT: case SCTL_USE:
+            if (dir == DS_OUT) return out_choose(i, s->what == SCTL_SELECT);
+            if (s->what == SCTL_USE && ds_use(DS_IN, i)) return -ENOENT;
+            if (s->what == SCTL_SELECT) ds_set_default(DS_IN, i);
+            if (d->present) cap_chosen(d);
+            klog(KLOG_INFO, "dv-sound: input %s %s", d->key, s->what == SCTL_SELECT ? "is the default" : "used for now");
+            cap_kick();
+            changed(1);
+            return 0;
+        case SCTL_ORDER:
+            if (ds_move(dir, i, v)) return -EINVAL;
+            changed(1);
+            if (dir == DS_OUT) { pick_next = 0; out_look(0); } else cap_kick();
+            return 0;
+        case SCTL_NOAUTO:
+            d->noauto = v != 0;
+            changed(1);
+            if (dir == DS_OUT) { pick_next = 0; out_look(0); } else cap_kick();
+            return 0;
+        case SCTL_FORGET:
+            if (ds_forget(dir, i)) return -EBUSY;
+            if (dir == DS_OUT && cur == i) cur = -1;
+            changed(1);
+            return 0;
+        case SCTL_TEST:
+            return dir == DS_OUT ? out_test(i) : -EINVAL;
+        }
+        if (!d->known) {                                                      /* first values of its own: from the one in use */
+            d->known = 1;
+            if (dir == DS_OUT && cur >= 0) { d->volume = ds_dev[DS_OUT][cur].volume; d->muted = ds_dev[DS_OUT][cur].muted; }
+            d->balance = 0;
+        }
+        if (s->what == SCTL_VOLUME) d->volume = v;
+        else if (s->what == SCTL_MUTE) d->muted = v < 0 ? !d->muted : v;
+        else if (s->what == SCTL_BALANCE && dir == DS_OUT && v >= -100 && v <= 100) d->balance = v;
+        else if (s->what == SCTL_BOOST && dir == DS_IN && v >= 0 && v <= 100 && (!d->present || cap_has_boost(d))) d->boost = v;
         else return -EINVAL;
-        if (i == out_cur) dvs_master_set(outs[i].volume, outs[i].muted);
+        if (dir == DS_OUT && i == cur) dvs_master_set(d->volume, d->muted);
+        else if (dir == DS_OUT) mx_routes_changed();                           /* app-audio: it may play apart */
+        if (dir == DS_IN && d->present) { long r = cap_set(d, s->what); if (r < 0) return r; }
         changed(1);
         return 0;
     }
-    for (int i = 0; i < cap_ninputs(); i++) {
-        struct sctl_item t;
-        cap_item(i, &t);
-        if (t.id != s->id) continue;
-        long r = s->what == SCTL_SELECT ? cap_select(i) : cap_set(i, s->what, s->what == SCTL_MUTE && v < 0 ? !t.muted : v);
-        if (!r) changed(1);
-        return r;
-    }
-    struct prog *p = s->id == id_of(SCTL_EVENTS, "events") ? &evprog : 0;
-    for (int i = 0; i < NPROG && !p; i++) if (progs[i].used && progs[i].id == s->id) p = &progs[i];
+    struct prog *p = prog_by_id(s->id);
     if (!p) return -ENOENT;
+    if (s->what == SCTL_APP_OUT || s->what == SCTL_APP_IN) {
+        int dir = s->what == SCTL_APP_OUT ? DS_OUT : DS_IN;
+        struct sdev *d = v ? ds_by_id(dir, (uint32_t)v) : 0;
+        char *pin = dir == DS_OUT ? p->out : p->in;
+        if (p == &evprog || (v && !d)) return -EINVAL;
+        if (!strcmp(pin, d ? d->key : "")) return 0;
+        strlcpy(pin, d ? d->key : "", sizeof p->out);
+        p->use = ++use_no;
+        klog(KLOG_INFO, "dv-sound: %s %s %s", base(p->key), dir == DS_OUT ? "plays on" : "records from", d ? d->key : "the one in use");
+        if (dir == DS_IN) cap_kick(); else mx_routes_changed();
+        changed(1);
+        return 0;
+    }
     if (s->what == SCTL_VOLUME) prog_set(p, v, p->muted);
     else if (s->what == SCTL_MUTE) prog_set(p, p->volume, v < 0 ? !p->muted : v);
     else return -EINVAL;
+    return 0;
+}
+
+/* ---- SCTLIO_ROUTE (app-audio): a program's own output and input by the devices' keys.  A key longer than the 15 the struct
+ * holds goes as "#" and the id in hex both ways (sctl_dev_ref); app-audio's "usb2", "in103" name what had them then */
+static int route_key(int dir, const char *ref, char *key)
+{
+    struct sdev *d = 0;
+    if (!ref[0]) { key[0] = 0; return 0; }
+    if (ref[0] == '#') {
+        char *e;
+        uint32_t id = (uint32_t)kstrtoul(ref + 1, &e, 16);
+        if (*e || !(d = ds_by_id(dir, id))) return -EINVAL;
+    } else d = ds_find(dir, ref);
+    if (d) { strlcpy(key, d->key, DS_KEY); return 0; }
+    /* app-audio's keys of a device not there now: kept, and made the device's own when it comes (routes_alias) */
+    int alias = dir == DS_OUT ? !strcmp(ref, "usb") || !strcmp(ref, "usb2") || !strcmp(ref, "usb3") || !strcmp(ref, card_key[1]) || !strcmp(ref, card_key[2]) ||
+                                !strcmp(ref, card_key[3]) : !strncmp(ref, "in", 2) && ref[2];
+    for (const char *c = ref + 2; alias && dir == DS_IN && *c; c++) if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f'))) alias = 0;
+    if (!alias) return -EINVAL;
+    strlcpy(key, ref, DS_KEY);
+    return 0;
+}
+static void route_ref(int dir, const char *key, char ref[16])
+{
+    struct sdev *d = key[0] ? ds_find(dir, key) : 0;
+    if (strlen(key) < 16) strlcpy(ref, key, 16);
+    else if (d) ksnprintf(ref, 16, "#%08x", d->id);
+    else strlcpy(ref, "", 16);
+}
+
+static long route_io(struct dvs_req *r)
+{
+    struct sctl_route x;
+    char ok[DS_KEY], ik[DS_KEY];
+    memcpy(&x, r->in, sizeof x);
+    x.out[sizeof x.out - 1] = x.in[sizeof x.in - 1] = x.key[sizeof x.key - 1] = 0;
+    struct prog *p = 0;
+    for (int i = 0; i < NPROG && !p && x.id; i++) if (progs[i].used && progs[i].id == x.id) p = &progs[i];
+    if (!x.id && x.key[0] == '/') {
+        for (int i = 0; i < NPROG && !p; i++) if (progs[i].used && !strcmp(progs[i].key, x.key)) p = &progs[i];
+        if (!p && x.set && (x.out[0] || x.in[0])) p = prog_get(x.key);
+    }
+    if (!p) return -ENOENT;
+    if (x.set) {
+        if (route_key(DS_OUT, x.out, ok) < 0 || route_key(DS_IN, x.in, ik) < 0) return -EINVAL;
+        if (strcmp(p->out, ok) || strcmp(p->in, ik)) {
+            strlcpy(p->out, ok, sizeof p->out);
+            strlcpy(p->in, ik, sizeof p->in);
+            p->use = ++use_no;
+            klog(KLOG_INFO, "dv-sound: %s: output %s, input %s", base(p->key), p->out[0] ? p->out : "(the one in use)", p->in[0] ? p->in : "(the one in use)");
+            routes_alias();
+            mx_routes_changed();
+            cap_kick();
+            changed(1);
+        }
+    }
+    memset(&x, 0, sizeof x);
+    x.id = p->id;
+    route_ref(DS_OUT, p->out, x.out);
+    route_ref(DS_IN, p->in, x.in);
+    strlcpy(x.key, p->key, sizeof x.key);
+    struct sdev *o = p->out[0] ? ds_find(DS_OUT, p->out) : 0;
+    int k = route_slot(p);
+    if (o && o->present && ds_index(DS_OUT, o) == cur) x.flags |= SCTLR_OUT_MAIN;
+    else if (k >= 0 && mx_side_on(k)) x.flags |= SCTLR_OUT_APART;
+    x.flags |= (uint32_t)cap_route_state(p);
+    memcpy(r->out, &x, sizeof x);
+    r->outlen = sizeof x;
     return 0;
 }
 
@@ -568,6 +1004,7 @@ static void put_level(struct sctl_levels *o, uint32_t id, const int pk[2])
     if (o->n >= SCTL_LEVELS_N || (!pk[0] && !pk[1])) return;
     o->lv[o->n++] = (struct sctl_level){ id, (uint16_t)KMIN(pk[0], 32767), (uint16_t)KMIN(pk[1], 32767) };
 }
+static void put_level_cb(void *ctx, uint32_t id, const int pk[2]) { put_level(ctx, id, pk); }
 
 long ctl_ioctl(void *fp, struct dvs_req *r)
 {
@@ -577,14 +1014,14 @@ long ctl_ioctl(void *fp, struct dvs_req *r)
     switch (r->req) {
     case SCTLIO_STATE: {
         struct sctl_state s;
-        struct sctl_item t;
         memset(&s, 0, sizeof s);
         s.abi = SCTL_ABI;
         s.rev = rev;
         s.ready = dvs_ready();
-        s.nitems = items(-1, 0);
-        s.out = out_cur ? id_of(SCTL_OUTPUT, out_key[out_cur]) : 0;
-        for (int i = 0; i < cap_ninputs(); i++) { cap_item(i, &t); if (t.flags & SCTLF_IN_USE) s.in = t.id; }
+        s.nitems = items(-1, 0, 0);
+        s.out = cur >= 0 ? ds_dev[DS_OUT][cur].id : 0;
+        s.in = cap_in_use();
+        s.flags = ds_switchnew ? SCTLS_SWITCHNEW : 0;
         for (int i = 0; i < NPROG; i++) s.recording += progs[i].used && progs[i].recs > 0;
         f->seen = rev;
         f->seen_any = 1;
@@ -596,11 +1033,13 @@ long ctl_ioctl(void *fp, struct dvs_req *r)
         struct sctl_list *l = (void *)r->out;
         uint32_t start;
         memcpy(&start, r->in, 4);
+        int all = (start & SCTL_LIST_ALL) != 0;
+        start &= ~SCTL_LIST_ALL;
         memset(l, 0, sizeof *l);
         l->start = start;
         l->rev = rev;
-        l->total = (uint32_t)items(-1, 0);
-        while (l->n < SCTL_LIST_N && start + l->n < l->total) { items((int)(start + l->n), &l->item[l->n]); l->n++; }
+        l->total = (uint32_t)items(-1, 0, all);
+        while (l->n < SCTL_LIST_N && start + l->n < l->total) { items((int)(start + l->n), &l->item[l->n], all); l->n++; }
         r->outlen = sizeof *l;
         return 0; }
     case SCTLIO_SET: {
@@ -612,9 +1051,13 @@ long ctl_ioctl(void *fp, struct dvs_req *r)
         int pk[2];
         memset(&o, 0, sizeof o);
         mx_peak(0, pk);
-        if (out_cur) put_level(&o, id_of(SCTL_OUTPUT, out_key[out_cur]), pk);
-        uint32_t in = cap_peak(pk);
-        if (in) put_level(&o, in, pk);
+        if (cur >= 0) put_level(&o, ds_dev[DS_OUT][cur].id, pk);
+        for (int i = 0; i < DS_N; i++) {                                       /* app-audio: outputs that play apart */
+            struct sdev *d = &ds_dev[DS_OUT][i];
+            int k = i != cur && d->used ? out_slot_of(d) : -1;
+            if (k >= 0 && mx_side_on(k)) { mx_side_peak(k, pk); put_level(&o, d->id, pk); }
+        }
+        cap_peaks(put_level_cb, &o);
         for (int i = 0; i < NPROG; i++) if (progs[i].used && progs[i].opens) { mx_peak(&progs[i].g, pk); put_level(&o, progs[i].id, pk); }
         mx_peak(&evprog.g, pk);
         put_level(&o, id_of(SCTL_EVENTS, "events"), pk);
@@ -622,6 +1065,8 @@ long ctl_ioctl(void *fp, struct dvs_req *r)
         r->outlen = sizeof o;
         return 0; }
     case SCTLIO_MICTEST: return r->arg ? cap_test_start(f, r->pid) : (cap_test_stop(f), 0);
+    case SCTLIO_INLEVEL: return cap_level(f, r->pid, (uint32_t)r->arg);
+    case SCTLIO_ROUTE: return route_io(r);
     }
     return -ENOTTY;
 }
@@ -633,11 +1078,19 @@ void ctl_init(int output)
     conf_load();
     names_load();
     if (ndesk) scan_next = clock_ms() + 30000;                                 /* known: a fresh look can wait */
-    int n = output >= 1 && output <= 3 ? output : 0, same = n && !strcmp(last_out, out_key[n]);
-    if (n && (same || !outs[n].known)) {                                       /* sound.conf's volume is this output's (or the one before's) */
-        dvs_master(&outs[n].volume, &outs[n].muted);
-        if (!outs[n].known) outs[n].balance = 0;
-        outs[n].known = 1;
+    int n = output >= 1 && output <= 3 ? output : 0, same = n && !strcmp(last_out, card_key[n]);
+    struct sdev *d = n ? ds_find(DS_OUT, card_key[n]) : 0;
+    if (n && (same || !d || !d->known)) {                                       /* sound.conf's volume is this output's (or the one before's) */
+        if (!d) {
+            ds_scan_begin(DS_OUT);
+            d = ds_seen(DS_OUT, card_key[n], card_name[n], n, 1);
+            ds_scan_end(DS_OUT);
+        }
+        if (d) {
+            dvs_master(&d->volume, &d->muted);
+            if (!d->known) d->balance = 0;
+            d->known = 1;
+        }
     }
     out_look(n);
     save_at = 0;
@@ -646,6 +1099,7 @@ void ctl_init(int output)
 void ctl_tick(int output)
 {
     uint64_t now = clock_ms();
+    if (otest.at >= 0 && now >= otest_until) { otest.at = -1; pick_next = 0; out_next = 0; }    /* the test is over: the one before again */
     if (now >= out_next) { out_next = now + 50; out_look(output); }
     for (int i = 0; i <= NPROG; i++) {
         struct prog *p = i < NPROG ? &progs[i] : &evprog;

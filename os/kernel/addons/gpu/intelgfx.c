@@ -6,7 +6,9 @@
  *      monitor's EDID (GMBUS or DP AUX) read and compared with the mode on screen; the cursor
  *      plane when the firmware gave it display-buffer room;
  *   2. the compositor's rectangles copied into the flip buffer by the blitter (BCS ring,
- *      XY_SRC_COPY_BLT), through the hook's copy op, so the CPU no longer copies them.
+ *      XY_SRC_COPY_BLT), through the hook's copy op, so the CPU no longer copies them;
+ *   3. with no monitor (igfx_head.c: no pipe lit, the screen is devios.efi's stand-in in RAM) the
+ *      GT side alone: the blitter copies each frame into the stand-in, and the CPU does not wait for it.
  * Docs: docs/intel-driver.md (switches, what each step logs).
  *
  * Borrowed: register offsets, bit layouts and command encodings from Linux's i915 driver
@@ -28,6 +30,7 @@
 #include "igfx_core.c"
 #include "igfx_disp.c"
 #include "igfx_blt.c"
+#include "igfx_head.c"       /* no monitor, the screen is devios.efi's stand-in */
 #include "igfx_fake.c"
 
 /* ------------------------------------------------------------ self-test "intel"
@@ -68,19 +71,67 @@ static long ig_check(void)
 {
     int px, py;
     uint8_t bt;
-    uint32_t f0 = g.flips, b0 = g.blt_frames;
+    uint32_t f0 = g.flips, b0 = g.blt_frames, h0 = g.hl_frames;
+    int no_ptr = g.headless ? g.hl_cursor : g.cursor_on;    /* the pointer is not in the buffer: compare it all */
     task_sleep_ms(2000);
     /* the compositor may be between a scene and its present (the clock's second): the smallest of a few looks */
     long bad = -1;
     for (int i = 0; i < 5 && bad; i++) {
         if (i) task_sleep_ms(60);
         input_pointer(&px, &py, &bt);
-        long b = ig_screen_diff(vga_fb(), vga_fb_pitch(), g.cursor_on ? -1 : px, py);
+        long b = ig_screen_diff(vga_fb(), vga_fb_pitch(), no_ptr ? -1 : px, py);
         if (bad < 0 || b < bad) bad = b;
     }
-    ii("check: %u frames by page flip in 2 s (%u in all), %u by the blitter; flips landed at lines %u %u %u %u (of %u visible); the buffer on screen against the scene: %ld pixels differ",
-       g.flips - f0, g.flips, g.blt_frames - b0, g.land_line[0], g.land_line[1], g.land_line[2], g.land_line[3], g.vact, bad);
+    if (g.headless)
+        ii("check: headless: %u frames into the stand-in in 2 s (%u in all), %u by the blitter, %u waited for it (%llu us in all); the stand-in against the scene: %ld pixels differ",
+           g.hl_frames - h0, g.hl_frames, g.blt_frames - b0, g.hl_waits, (unsigned long long)g.hl_wait_us, bad);
+    else
+        ii("check: %u frames by page flip in 2 s (%u in all), %u by the blitter; flips landed at lines %u %u %u %u (of %u visible); the buffer on screen against the scene: %ld pixels differ",
+           g.flips - f0, g.flips, g.blt_frames - b0, g.land_line[0], g.land_line[1], g.land_line[2], g.land_line[3], g.vact, bad);
     return bad;
+}
+
+/* frames into the stand-in through the blitter during a window drag; the stand-in against the scene; the way back */
+static int t_headless(void)
+{
+    char sum[200];
+    int fail = 0, px, py;
+    uint8_t bt;
+    if (ig_flag("blt", 1) && !ig_fail_is("blt") && !ig_fail_is("headless") && !g.hl_on) { ii("test: headless mode is not on"); fail++; }
+    if ((ig_fail_is("blt") || ig_fail_is("headless")) && (g.hl_on || vga_driver())) { ii("test: a deliberate failure, but headless mode is on"); fail++; }
+    if (g.hl_on) {
+        settings_launch("appearance");
+        ig_drag();
+        task_sleep_ms(600);
+        uint32_t f0 = g.hl_frames, b0 = g.blt_frames, w0 = g.hl_waits;
+        ig_drag();
+        task_sleep_ms(800);
+        ii("test: headless: %u frames into the stand-in during a window drag (%u in all), %u by the blitter, %u of them waited for, %u rectangles, %u failures",
+           g.hl_frames - f0, g.hl_frames, g.blt_frames - b0, g.hl_waits - w0, g.blt_rects, g.blt_fails);
+        if (g.hl_frames == f0 || g.blt_frames == b0 || g.blt_fails) fail++;
+        input_pointer(&px, &py, &bt);
+        long bad = ig_screen_diff(vga_fb(), vga_fb_pitch(), g.hl_cursor ? -1 : px, py);
+        ii("test: headless: the stand-in against the composed scene: %ld pixels differ", bad);
+        if (bad) fail++;
+    }
+    if (ig_fake) {
+        fk_summary(sum, sizeof sum);
+        ii("test: fake: %s", sum);
+        if (fk_bad || (g.hl_on && !fk_blits)) fail++;
+    }
+    if (g.hl_on && ig_fail_here("present")) {
+        g.fail_present = 1;
+        ig_drag();
+        task_sleep_ms(600);
+        const struct vga_driver *d = vga_driver();
+        input_pointer(&px, &py, &bt);
+        long bad = ig_screen_diff(vga_fb(), vga_fb_pitch(), px, py);
+        ii("test: fallback: display driver now %s, headless %s, the stand-in against the scene: %ld pixels differ",
+           d ? d->name : "none (the core copies)", g.hl_on ? "still on" : "off", bad);
+        if (d || g.hl_on || bad) fail++;
+    }
+    ii("test: done, %d failure%s", fail, fail == 1 ? "" : "s");
+    return fail ? 1 : 0;
 }
 
 static int t_intel(void)
@@ -90,6 +141,7 @@ static int t_intel(void)
     uint8_t bt;
     if (!g.pd && !ig_fake) { ii("test: no Intel display driven, nothing to test"); return 0; }
     if (task_wait_until(ig_stages_over, 0, 60000)) { ii("test: the stages did not finish"); return 1; }
+    if (g.headless) return t_headless();
     if (ig_flag("flip", 1) && !g.flip_on) { ii("test: page flips are not on"); fail++; }
     if (ig_fake && !g.edid_ok) { ii("test: the stand-in's EDID was not read"); fail++; }
     if (ig_fake && ig_flag("blt", 1) && !ig_fail_is("blt") && !g.blt_on) { ii("test: the blitter is not on"); fail++; }
@@ -177,7 +229,7 @@ static void intelgfx_exit(struct module *self, int handover)
     info_len = 0;
 }
 
-MOD_INFO_BEGIN("intelgfx", "0.1", "Intel Gen9 graphics: page flips, cursor plane, blitter")
+MOD_INFO_BEGIN("intelgfx", "0.2", "Intel Gen9 graphics: flips, cursor plane, blitter; headless")
     .depends = "",
     .npci = 1, .pci = { { 0x8086, MOD_ANY_ID, 0x03, MOD_ANY_CLASS, 0 } },
     .init = intelgfx_init, .exit = intelgfx_exit, .probe = intelgfx_probe, .remove = intelgfx_remove,

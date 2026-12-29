@@ -283,14 +283,117 @@ static struct tty *vf_tty(vfs_file *vf)
     if (vfs_ioctl(vf, TTY_IOC_GET, &t) == 0) return t;
     return 0;
 }
+/* jellyfin: a program may have PROC_FD_LIMIT open files (.NET keeps every assembly it loaded open: Jellyfin has more
+ * than 350).  struct proc keeps its form (a live patch): fds below PROC_FD_MAX stay in p->fd and p->cloexec, the ones
+ * above are in pieces of FDX_PIECE that a process gets when it first needs them (struct fdx, found by its process).  A
+ * piece never moves and stays while the process lives, so a CPU that reads an fd without the lock (getf) sees no piece
+ * (no such fd) or the piece.  A node is never freed, only used again: a reader that walks the list may stand on it. */
+#define FDX_PIECE  256
+#define FDX_PIECES ((PROC_FD_LIMIT - PROC_FD_MAX) / FDX_PIECE)
+struct fdx_piece { struct pfile *fd[FDX_PIECE]; uint32_t cloexec[FDX_PIECE / 32]; };
+struct fdx { struct proc *p; struct fdx *next; struct fdx_piece *piece[FDX_PIECES]; };
+static struct fdx *fdx_list;
+
+static struct fdx *fdx_of(struct proc *p, int make)
+{
+    struct fdx *x, *spare = 0;
+    for (x = __atomic_load_n(&fdx_list, __ATOMIC_ACQUIRE); x; x = x->next) {
+        struct proc *o = __atomic_load_n(&x->p, __ATOMIC_ACQUIRE);
+        if (o == p) return x;
+        if (!o && !spare) spare = x;
+    }
+    if (!make) return 0;
+    if (!spare) {
+        if (!(spare = kzalloc(sizeof *spare))) return 0;
+        spare->next = fdx_list;
+        __atomic_store_n(&spare->p, p, __ATOMIC_RELEASE);
+        __atomic_store_n(&fdx_list, spare, __ATOMIC_RELEASE);
+    } else __atomic_store_n(&spare->p, p, __ATOMIC_RELEASE);
+    return spare;
+}
+/* the piece of fd (PROC_FD_MAX <= fd < PROC_FD_LIMIT), made when make; 0 when there is none */
+static struct fdx_piece *fdx_piece(struct proc *p, int fd, int make)
+{
+    struct fdx *x = fdx_of(p, make);
+    if (!x) return 0;
+    int k = (fd - PROC_FD_MAX) / FDX_PIECE;
+    struct fdx_piece *c = __atomic_load_n(&x->piece[k], __ATOMIC_ACQUIRE);
+    if (!c && make && (c = kzalloc(sizeof *c))) __atomic_store_n(&x->piece[k], c, __ATOMIC_RELEASE);
+    return c;
+}
+/* a process's pieces go when the process does (proc_free): its fds are closed by then */
+static void fdx_drop(struct proc *p)
+{
+    struct fdx *x = fdx_of(p, 0);
+    if (!x) return;
+    for (int k = 0; k < FDX_PIECES; k++) {
+        struct fdx_piece *c = x->piece[k];
+        x->piece[k] = 0;
+        kmfree(c);
+    }
+    __atomic_store_n(&x->p, (struct proc *)0, __ATOMIC_RELEASE);
+}
+/* one more than the highest fd that may be open in p: the loops over all of them stop there */
+static int fd_top(struct proc *p)
+{
+    struct fdx *x = fdx_of(p, 0);
+    int top = PROC_FD_MAX;
+    for (int k = 0; x && k < FDX_PIECES; k++) if (x->piece[k]) top = PROC_FD_MAX + (k + 1) * FDX_PIECE;
+    return top;
+}
 static struct pfile *getf(struct proc *p, int fd)
 {
-    if (!p || fd < 0 || fd >= PROC_FD_MAX) return 0;
-    return p->fd[fd];
+    if (!p || fd < 0 || fd >= PROC_FD_LIMIT) return 0;
+    if (fd < PROC_FD_MAX) return p->fd[fd];
+    struct fdx_piece *c = fdx_piece(p, fd, 0);
+    return c ? c->fd[(fd - PROC_FD_MAX) % FDX_PIECE] : 0;
+}
+/* puts f at fd (0 <= fd < PROC_FD_LIMIT; a number fd_alloc gave, or one dup2 names): 0, or -ENOMEM for a new piece */
+static int setf(struct proc *p, int fd, struct pfile *f)
+{
+    if (fd < PROC_FD_MAX) { p->fd[fd] = f; return 0; }
+    struct fdx_piece *c = fdx_piece(p, fd, f != 0);
+    if (!c) return f ? -ENOMEM : 0;
+    c->fd[(fd - PROC_FD_MAX) % FDX_PIECE] = f;
+    return 0;
+}
+static int cloex_get(struct proc *p, int fd)
+{
+    if (fd < PROC_FD_MAX) return CLOEX(p, fd);
+    struct fdx_piece *c = fdx_piece(p, fd, 0);
+    int i = (fd - PROC_FD_MAX) % FDX_PIECE;
+    return c ? (int)((c->cloexec[i >> 5] >> (i & 31)) & 1) : 0;
+}
+static void cloex_put(struct proc *p, int fd, int on)
+{
+    if (fd < PROC_FD_MAX) { if (on) CLOEX_SET(p, fd); else CLOEX_CLR(p, fd); return; }
+    struct fdx_piece *c = fdx_piece(p, fd, 0);
+    int i = (fd - PROC_FD_MAX) % FDX_PIECE;
+    if (!c) return;
+    if (on) c->cloexec[i >> 5] |= 1u << (i & 31);
+    else c->cloexec[i >> 5] &= ~(1u << (i & 31));
+}
+/* closes every fd of p (with keep: only the close-on-exec ones) */
+static void fd_close_all(struct proc *p, int cloexec_only)
+{
+    int top = fd_top(p);
+    for (int i = 0; i < top; i++) {
+        struct pfile *f = getf(p, i);
+        if (!f || (cloexec_only && !cloex_get(p, i))) continue;
+        setf(p, i, 0);
+        cloex_put(p, i, 0);
+        pf_put(f);
+    }
 }
 static int fd_alloc(struct proc *p, int from)
 {
+    if (from < 0) from = 0;
     for (int i = from; i < PROC_FD_MAX; i++) if (!p->fd[i]) return i;
+    for (int i = from > PROC_FD_MAX ? from : PROC_FD_MAX; i < PROC_FD_LIMIT; ) {
+        struct fdx_piece *c = fdx_piece(p, i, 1);
+        if (!c) return -ENOMEM;
+        for (int j = (i - PROC_FD_MAX) % FDX_PIECE; j < FDX_PIECE; j++, i++) if (!c->fd[j]) return i;
+    }
     return -EMFILE;
 }
 int p_abspath(const char *path, char *out, size_t cap)
@@ -349,7 +452,7 @@ int p_open(const char *path, int flags, uint32_t mode)
     f->path = kstrdup(abs);
     int fd = fd_alloc(p, 0);
     if (fd < 0) { pf_put(f); return fd; }
-    p->fd[fd] = f;
+    setf(p, fd, f);
     return fd;
 }
 int p_close(int fd)
@@ -357,8 +460,8 @@ int p_close(int fd)
     struct proc *p = cur();
     struct pfile *f = getf(p, fd);
     if (!f) return -EBADF;
-    p->fd[fd] = 0;
-    CLOEX_CLR(p, fd);
+    setf(p, fd, 0);
+    cloex_put(p, fd, 0);
     pf_put(f);
     return 0;
 }
@@ -366,8 +469,7 @@ int proc_fd_cloexec(int fd, int on)
 {
     struct proc *p = cur();
     if (!getf(p, fd)) return -EBADF;
-    if (on) CLOEX_SET(p, fd);
-    else CLOEX_CLR(p, fd);
+    cloex_put(p, fd, on);
     return 0;
 }
 int p_dup(int fd)
@@ -378,7 +480,7 @@ int p_dup(int fd)
     int n = fd_alloc(p, 0);
     if (n < 0) return n;
     f->refs++;
-    p->fd[n] = f;
+    setf(p, n, f);
     return n;
 }
 /* the fd store (session.h).  An open file held by the session
@@ -398,7 +500,7 @@ int proc_fd_install(void *ref)
     if (!p || !f) return -EBADF;
     int n = fd_alloc(p, 3);
     if (n < 0) return n;
-    p->fd[n] = f;
+    setf(p, n, f);
     return n;
 }
 void proc_fd_unref(void *ref) { pf_put(ref); }
@@ -406,12 +508,13 @@ int p_dup2(int fd, int fd2)
 {
     struct proc *p = cur();
     struct pfile *f = getf(p, fd);
-    if (!f || fd2 < 0 || fd2 >= PROC_FD_MAX) return -EBADF;
+    if (!f || fd2 < 0 || fd2 >= PROC_FD_LIMIT) return -EBADF;
     if (fd == fd2) return fd2;
+    struct pfile *old = getf(p, fd2);
+    if (setf(p, fd2, f)) return -ENOMEM;
     f->refs++;
-    pf_put(p->fd[fd2]);
-    p->fd[fd2] = f;
-    CLOEX_CLR(p, fd2);
+    pf_put(old);
+    cloex_put(p, fd2, 0);
     return fd2;
 }
 int proc_fd_dupfrom(int fd, int minfd)          /* F_DUPFD */
@@ -422,7 +525,7 @@ int proc_fd_dupfrom(int fd, int minfd)          /* F_DUPFD */
     int n = fd_alloc(p, minfd);
     if (n < 0) return n;
     f->refs++;
-    p->fd[n] = f;
+    setf(p, n, f);
     return n;
 }
 int p_pipe(int fds[2])
@@ -431,9 +534,9 @@ int p_pipe(int fds[2])
     if (!p) return -ENOSYS;
     int a = fd_alloc(p, 0);
     if (a < 0) return a;
-    p->fd[a] = (struct pfile *)1;
+    setf(p, a, (struct pfile *)1);
     int b = fd_alloc(p, 0);
-    p->fd[a] = 0;
+    setf(p, a, 0);
     if (b < 0) return b;
     struct pipe *pp = kzalloc(sizeof *pp);
     struct pfile *r = pf_new(PF_PIPE), *w = pf_new(PF_PIPE);
@@ -444,8 +547,8 @@ int p_pipe(int fds[2])
     r->pipe = w->pipe = pp;
     w->wend = 1;
     w->flags = O_WRONLY;
-    p->fd[a] = r;
-    p->fd[b] = w;
+    setf(p, a, r);
+    setf(p, b, w);
     fds[0] = a;
     fds[1] = b;
     return 0;
@@ -753,6 +856,7 @@ static void proc_free(struct proc *p)
     if (*pp) *pp = p->next;
     int tid = p->tid < 0 ? -p->tid : p->tid;
     if (tid > 0) task_join(tid, 0);
+    fdx_drop(p);
     kmfree(p);
 }
 /* frees orphans that ended (their parent is gone) */
@@ -768,7 +872,7 @@ static int proc_poll(void *arg)
 static void proc_finish(struct proc *p, int wstatus)
 {
     if (p->fatal && PROC_WIFEXITED(wstatus)) wstatus = p->fatal;
-    for (int i = 0; i < PROC_FD_MAX; i++) { pf_put(p->fd[i]); p->fd[i] = 0; }
+    fd_close_all(p, 0);
     free_strv(p->env);
     p->env = 0;
     free_strv(p->argv);
@@ -836,14 +940,14 @@ static void proc_set_cmdline(struct proc *p, char *const argv[])
 static int setup_fds(struct proc *p, struct proc *parent, const struct proc_spawn_opts *opt)
 {
     if (parent)
-        for (int i = 0; i < PROC_FD_MAX; i++) {
+        for (int i = 0, top = fd_top(parent); i < top; i++) {
             int src = i;
             if (opt && i == 0 && opt->fd_in >= 0) src = opt->fd_in;
             if (opt && i == 1 && opt->fd_out >= 0) src = opt->fd_out;
             if (opt && i == 2 && opt->fd_err >= 0) src = opt->fd_err;
-            if (src == i && CLOEX(parent, i)) continue;
+            if (src == i && cloex_get(parent, i)) continue;
             struct pfile *f = getf(parent, src);
-            if (f) { f->refs++; p->fd[i] = f; }
+            if (f && !setf(p, i, f)) f->refs++;
         }
     if (opt && opt->cwd) {
         char abs[VFS_PATH_MAX];
@@ -994,7 +1098,7 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
     p->exe = kstrdup(kind == 1 ? interp : full);
     setup_fds(p, parent, opt);
     for (int i = 0; io && i < 3; i++) {                /* proc_spawn_io */
-        if (!io[i] || p->fd[i]) continue;
+        if (!io[i] || getf(p, i)) continue;
         int oe;
         vfs_file *vf = vfs_open(io[i], i ? O_WRONLY : O_RDONLY, 0, &oe);
         struct pfile *f = vf ? pf_new(PF_VFS) : 0;
@@ -1002,10 +1106,10 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
         f->vf = vf;
         f->flags = i ? O_WRONLY : O_RDONLY;
         f->path = kstrdup(io[i]);
-        p->fd[i] = f;
+        setf(p, i, f);
     }
     if ((e = proc_start(p, 160 * 1024))) {
-        for (int i = 0; i < PROC_FD_MAX; i++) pf_put(p->fd[i]);
+        fd_close_all(p, 0);
         free_strv(p->argv); free_strv(p->env);
         proc_free(p);
         return e;
@@ -1285,9 +1389,9 @@ struct proc *proc_fork_new(struct proc *parent)
     p->env = copy_strv(parent->env, &p->nenv);
     p->capenv = p->nenv + 1;
     p->exe = parent->exe ? kstrdup(parent->exe) : 0;
-    for (int i = 0; i < PROC_FD_MAX; i++) {
-        struct pfile *f = parent->fd[i];
-        if (f) { f->refs++; p->fd[i] = f; }
+    for (int i = 0, top = fd_top(parent); i < top; i++) {
+        struct pfile *f = getf(parent, i);
+        if (f && !setf(p, i, f)) { f->refs++; if (i >= PROC_FD_MAX) cloex_put(p, i, cloex_get(parent, i)); }
     }
     memcpy(p->cloexec, parent->cloexec, sizeof p->cloexec);
     p->ux_fork = 1;
@@ -1297,7 +1401,7 @@ struct proc *proc_fork_new(struct proc *parent)
 
 void proc_discard(struct proc *p)
 {
-    for (int i = 0; i < PROC_FD_MAX; i++) { pf_put(p->fd[i]); p->fd[i] = 0; }
+    fd_close_all(p, 0);
     free_strv(p->argv);
     free_strv(p->env);
     kmfree(p->exe);
@@ -1340,8 +1444,7 @@ void proc_exec_reset(struct proc *p, const char *path, char *const argv[], char 
     proc_set_cmdline(p, argv);
     kmfree(p->exe);
     p->exe = kstrdup(path);
-    for (int i = 0; i < PROC_FD_MAX; i++)
-        if (CLOEX(p, i)) { pf_put(p->fd[i]); p->fd[i] = 0; }
+    fd_close_all(p, 1);
     memset(p->cloexec, 0, sizeof p->cloexec);
     p->sigcatch = 0;
 }
@@ -1371,8 +1474,8 @@ int proc_fd_new_obj(const struct kobj_ops *ops, void *obj, int oflags, int cloex
     f->ops = ops;
     f->obj = obj;
     f->flags = oflags;
-    p->fd[fd] = f;
-    if (cloexec) CLOEX_SET(p, fd);
+    setf(p, fd, f);
+    cloex_put(p, fd, cloexec);
     return fd;
 }
 const struct kobj_ops *proc_fd_ops(int fd, void **obj)
@@ -1399,9 +1502,8 @@ int proc_pfile_install(struct pfile *f, int cloexec)
     if (!p) return -ENOSYS;
     int fd = fd_alloc(p, 0);
     if (fd < 0) return fd;
-    p->fd[fd] = f;
-    if (cloexec) CLOEX_SET(p, fd);
-    else CLOEX_CLR(p, fd);
+    setf(p, fd, f);
+    cloex_put(p, fd, cloexec);
     return fd;
 }
 void proc_pfile_put(struct pfile *f) { pf_put(f); }
@@ -1479,7 +1581,7 @@ int proc_fd_getcloexec(int fd)
 {
     struct proc *p = cur();
     if (!getf(p, fd)) return -EBADF;
-    return CLOEX(p, fd);
+    return cloex_get(p, fd);
 }
 int proc_fd_path(int fd, char *buf, size_t cap)
 {

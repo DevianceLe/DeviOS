@@ -56,6 +56,9 @@
 #ifdef UPD_RING3
 #include "sw_ring3.h"          /* dv-software, the updater in ring 3 */
 #include "sw_eng.h"            /* going back, the journal (sw_back.c) */
+/* what runs on linux.ko, remembered before it is swapped and brought back if gone (user/software/sw_lxkeep.c; not in Recovery) */
+void sw_lx_before(void) __attribute__((weak));
+void sw_lx_after(int rc) __attribute__((weak));
 #endif
 
 #define PKG_VERSION "r5p-1"
@@ -1897,7 +1900,10 @@ static void mods_reload(void)
         const char *x = modq[i].path;
         char what[96];
         ksnprintf(what, sizeof what, "%s %s -> %s", modq[i].name, modq[i].from, modq[i].to);
+        int lx = !strcmp(strrchr(x, '/'), "/linux.ko") && sw_lx_before && sw_lx_after;
+        if (lx) sw_lx_before();
         int r = sw_live_module(x, what, mods_back);
+        if (lx) sw_lx_after(r);
         if (r) wait_add('m', strrchr(x, '/') + 1, modq[i].from, modq[i].to, modq[i].name, r == -EBUSY ? "in use" : "");
     }
     if (!mods_wait) nmodq = 0;
@@ -3063,6 +3069,21 @@ static void list_back(struct uctx *c)
     }
 }
 
+/* a package this run installs takes over a file of its own that was on the disk already, byte for byte, and that the list
+ * did not name (plan_build hashed it: not "to write").  The file goes on the list as if it had been written, so the package's next version
+ * or `pkg remove` can take it away (step 8 looks at the list only). */
+static void list_take(struct uctx *c)
+{
+    struct pkg_plan *p = c->plan;
+    struct vfs_stat sb;
+    for (int i = 0; i < c->m.n; i++) {
+        struct ufile *f = &c->m.f[i];
+        int j = f->pkg;
+        if (f->chg || j < 0 || j >= p->np || p->act[j] != A_INSTALL || p->touched[j] != 2 || p->fail[j] || upd_is_home(f->path)) continue;
+        if (!upd_ufind(c->old.f, c->old.n, f->path) && !vfs_stat(f->path, &sb) && S_ISREG(sb.mode)) f->chg = F_DONE;
+    }
+}
+
 /* going back is all or nothing: when a part does not go in, everything is put back as it was */
 static int back_failed(struct uctx *c)
 {
@@ -3184,12 +3205,52 @@ void pkg_own_after(const char *build)
     if (own_restart) { st->restart = 1; strlcpy(st->restart_build, build, sizeof st->restart_build); }
 }
 #endif
+/* tree packages (lib/pkg/trees.c; update_int.h): every installed list, after a run.  ops: the names `pkg install` was
+ * given (their lists are read again file by file) or `pkg remove` was given (their folders go: drop).  0, or why the folders
+ * are not complete yet (c->why) */
+static int trees_sync(struct uctx *c, char (*ops)[48], int nops, int drop)
+{
+    struct db d;
+    struct pkg_tree *t = 0;
+    int n = 0, rc = 0;
+    if (!pkg_trees_sync || db_load(&d)) return 0;
+    for (int i = 0; i < d.n && !rc; i++)
+        for (int k = 0; k < d.p[i]->nf; k++) {
+            const char *f = d.p[i]->f[k].path;
+            size_t l = strlen(f), b = sizeof PKG_TREES - 1;
+            if (l <= b + 5 || strncmp(f, PKG_TREES, b) || strcmp(f + l - 5, ".tree") || strchr(f + b, '/') || l >= sizeof t->list)
+                continue;
+            struct pkg_tree *nt = krealloc(t, sizeof *t * (size_t)(n + 1));
+            if (!nt) { rc = -ENOMEM; break; }
+            t = nt;
+            memset(&t[n], 0, sizeof t[n]);
+            strlcpy(t[n].pkg, d.p[i]->name, sizeof t[n].pkg);
+            strlcpy(t[n].list, f, sizeof t[n].list);
+            memcpy(t[n].sha, d.p[i]->f[k].sha, sizeof t[n].sha);
+            for (int o = 0; o < nops && !drop; o++) t[n].check |= !strcmp(ops[o], d.p[i]->name);
+            n++;
+        }
+    if (!rc) rc = pkg_trees_sync(c, t, n, ops, drop ? nops : 0);
+    kmfree(t);
+    db_free(&d);
+    return rc;
+}
+
 static int apply_all(struct uctx *c);
 int pkg_apply(struct uctx *c)
 {
     int r = apply_all(c);
 #ifdef UPD_RING3
     if (!r && !(c->plan && c->plan->first_only)) pkg_own_after(c->m.build);
+#endif
+    if (!r && c->plan && !c->plan->first_only) {
+        struct pkg_plan *p = c->plan;
+        int t = trees_sync(c, p->ops, p->mode == PM_RELEASE ? 0 : p->nops, p->mode == PM_REMOVE);
+        if (t && p->mode != PM_RELEASE) r = t;          /* an update is in whatever its folders do; `pkg install` says it */
+        else if (t) upd_say(c, "Some files of the packages' folders are not here yet; the next update or `pkg install` goes on.");
+    }
+#ifdef UPD_RING3
+    if (c->plan && !c->plan->first_only && pkg_efi_after) pkg_efi_after();      /* efi-update: devios.efi onto the EFI partition */
 #endif
     return r;
 }
@@ -3411,6 +3472,7 @@ static int apply_all(struct uctx *c)
     if (p->late) p->late->chg = F_DONE;      /* the lists are the older build's; its updater follows (late_put) */
     if (BACK(c)) list_back(c);
 #endif
+    list_take(c);
     int r2 = list_save(c);
     if (!r2) r2 = db_save(c);
     if (p->mode == PM_RELEASE && !r2) {
@@ -3841,6 +3903,7 @@ static int op_run(int mode, const char *const *names, int n, int out)
         ksnprintf(line, sizeof line, mode == PM_INSTALL ? "%s: already installed." : "%s: nothing to remove.", names[0]);
         upd_say(c, line);
         db_save(c);
+        if (mode == PM_INSTALL) rc = trees_sync(c, p->ops, p->nops, 0);  /* tree packages: their folders read again */
     } else if (!rc) {
         plan_lines(c);
 #ifdef UPD_RING3
@@ -4442,6 +4505,300 @@ static int cmd_info(const char *name)
     return 0;
 }
 
+/* pkg verify --strays [--all]: files on the disk that belong to a package of the release that is not installed, and
+ * to no installed one.  An install that copied a running system (dv-install --hand from an image that carried every
+ * program) left such files:  Only looks: under /usr/bin, /usr/lib, the boot jobs and the launchers (--all: every path).
+ * Exit 0: none, 1: some, 2: no release known yet.  With --remove NAME... (strays_remove): 0 all of them removed, 1 some kept. */
+static int stray_dir(const char *p)
+{
+    static const char *const dirs[] = { "/usr/bin/", "/usr/lib/", "/usr/share/devios/boot-jobs.d/", "/usr/share/applications/" };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) if (!strncmp(p, dirs[i], strlen(dirs[i]))) return 1;
+    return 0;
+}
+
+int apk_inst_owns(const char *const *paths, int n, uint8_t *hit);     /* apk.c (apk_want.c: none, in Recovery) */
+
+/* pkg verify --strays --remove NAME...: the files the list names for each NAME, a package of the release that is not
+ * installed here, go.  Never a file under /home or /root, never one an installed package (or Alpine's) has, never a
+ * folder, never one of the computer's own files (the installer's own-files list, when the drive has it).  A package
+ * one of whose listed files runs now (a program, or a path on a running command line: the script an interpreter runs) keeps all of its files: the
+ * command says which runs and goes on with the next NAME.  The removed paths leave the installed list too
+ * (/var/lib/devios/update-files.txt), so that no check counts them as damage.  Says each file it removes. */
+struct runp { int pid; char path[160]; };
+#ifdef UPD_RING3
+#ifndef NR_readlink
+#define NR_readlink 89
+#endif
+#endif
+/* the programs that run now: /proc/PID/exe, and for a script the file its interpreter runs: every path on the command lines of
+ * /proc/procs ("pid ppid pgid state ring3 start_ms cpu_ms rss_kb tty name<TAB>cmdline"; DeviOS has no /proc/PID/cmdline).
+ * -1: this build cannot tell */
+static int runs_now(struct runp *v, int max)
+{
+#ifdef UPD_RING3
+    char *nms = 0, p[64];
+    int cnt = upd_dir_names("/proc", &nms), k = 0;
+    const char *s = nms;
+    if (cnt <= 0 || !nms) { kmfree(nms); return -1; }        /* no /proc to look at: it cannot tell */
+    for (int i = 0; i < cnt && k < max; i++, s += strlen(s) + 1) {
+        if (s[0] < '0' || s[0] > '9') continue;
+        int pid = 0;
+        for (const char *q = s; *q >= '0' && *q <= '9'; q++) pid = pid * 10 + (*q - '0');
+        ksnprintf(p, sizeof p, "/proc/%s/exe", s);
+        long n = dv_syscall(NR_readlink, (long)p, (long)v[k].path, (long)sizeof v[k].path - 1, 0, 0, 0);
+        if (n > 0) { v[k].path[n] = 0; v[k++].pid = pid; }
+    }
+    kmfree(nms);
+    if (!k) return -1;                                       /* not even this process: it cannot tell */
+    void *d = 0;
+    size_t dn = 0;
+    if (!vfs_read_all("/proc/procs", &d, &dn, 1u << 20) && d) {
+        const char *t = d, *end = t + dn;
+        while (t < end && k < max) {
+            const char *e = t, *tab = 0;
+            while (e < end && *e != '\n') { if (*e == '\t' && !tab) tab = e; e++; }
+            int pid = 0;
+            for (const char *q = t; q < e && *q >= '0' && *q <= '9'; q++) pid = pid * 10 + (*q - '0');
+            /* every path on its command line: a script is not always the first argument ("/usr/bin/dvsh -A /bin/sh /usr/bin/myscript");
+             * a path that only stands there keeps a package's files too, which errs on the safe side */
+            for (const char *a = tab ? tab + 1 : e; pid && a < e && k < max; ) {
+                while (a < e && *a == ' ') a++;
+                size_t l = 0;
+                while (a + l < e && a[l] != ' ') l++;
+                if (l && *a == '/' && l < sizeof v[k].path) {
+                    memcpy(v[k].path, a, l);
+                    v[k].path[l] = 0;
+                    v[k++].pid = pid;
+                }
+                a += l;
+            }
+            t = e < end ? e + 1 : end;
+        }
+    }
+    kmfree(d);
+    return k;
+#else
+    (void)v; (void)max;
+    return -1;
+#endif
+}
+
+#define OWN_LIST "/usr/share/devios/installer/own-files"     /* dv_install.c: a computer's own files, one path a line */
+static int line_has(const char *text, const char *path)
+{
+    size_t l = strlen(path);
+    for (const char *p = text; p && *p; ) {
+        if (!strncmp(p, path, l) && (p[l] == '\n' || !p[l])) return 1;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+
+/* the installed list without the removed paths (its lines: "path size sha256") */
+static void list_drop(const char *const *gone, int ng)
+{
+    void *d = 0;
+    size_t n = 0;
+    if (!ng || vfs_read_all(P_LIST, &d, &n, MAN_MAX) || !d) return;
+    char *in = d, *b = kmalloc(n + 1);
+    size_t o = 0;
+    for (size_t i = 0; b && i < n; ) {
+        size_t e = i, sp = i;
+        while (e < n && in[e] != '\n') e++;
+        while (sp < e && in[sp] != ' ') sp++;
+        int drop = 0;
+        for (int g = 0; g < ng && !drop; g++) drop = strlen(gone[g]) == sp - i && !memcmp(gone[g], in + i, sp - i);
+        size_t ln = (e < n ? e + 1 : e) - i;
+        if (!drop) { memcpy(b + o, in + i, ln); o += ln; }
+        i += ln;
+    }
+    if (b && o != n && vfs_write_all(P_LIST, b, o)) p_dprintf(2, "pkg: the installed list could not be written\n");
+    kmfree(b);
+    kmfree(d);
+}
+
+static int is_home(const char *f)
+{
+    return !strncmp(f, "/home/", 6) || !strcmp(f, "/home") || !strncmp(f, "/root/", 6) || !strcmp(f, "/root");
+}
+
+static int strays_remove(struct uman *m, struct db *db, char **paths, const char **owner, const uint8_t *alp, int cand, int more,
+                         const char *const *rm, int nrm, int dry)
+{
+    int bad = 0, ok = 0;
+    uint8_t *go = kzalloc((size_t)nrm + 1);
+    if (!go) { p_dprintf(2, "pkg: out of memory\n"); return 2; }
+    for (int r = 0; r < nrm; r++) {
+        int j = -1, twice = 0;
+        for (int k = 0; k < r && !twice; k++) twice = !strcmp(rm[k], rm[r]);
+        if (twice) continue;
+        for (int k = 0; k < m->npk && j < 0; k++) if (!strcmp(m->pk[k].name, rm[r])) j = k;
+        if (j < 0) { p_dprintf(2, "pkg: there is no package %s in this release\n", rm[r]); bad = 1; continue; }
+        if (db_find(db, rm[r]) >= 0) {
+            p_dprintf(2, "pkg: %s is installed: its files are no strays (`pkg remove %s` removes the package)\n", rm[r], rm[r]);
+            bad = 1;
+            continue;
+        }
+        go[r] = 1;
+        ok++;
+    }
+    if (!ok) { kmfree(go); return 1; }
+    if (more) p_printf("(The list had more files than it holds: run this again afterwards for the rest.)\n");
+    if (!upd_installed()) { p_dprintf(2, "pkg: this copy of DeviOS runs from netboot media: nothing is removed\n"); kmfree(go); return 2; }
+    if (!dry && upd_enter()) { p_dprintf(2, "pkg: another update is running (see Software): nothing is removed\n"); kmfree(go); return 2; }
+#ifdef UPD_RING3
+    if (!dry && sw_jr_open()) {
+        p_dprintf(2, "pkg: an update that was interrupted is finished first; try again in a minute\n");
+        upd_leave();
+        kmfree(go);
+        return 2;
+    }
+#endif
+    struct runp *run = kcalloc(4096, sizeof *run);
+    int nrun = run ? runs_now(run, 4096) : -1;
+    void *ownd = 0;
+    size_t ownn = 0;
+    char *own = 0;
+    if (!vfs_read_all(OWN_LIST, &ownd, &ownn, 1u << 16) && ownd && (own = kzalloc(ownn + 1))) memcpy(own, ownd, ownn);
+    kmfree(ownd);
+    const char **gone = kcalloc((size_t)cand + 1, sizeof *gone);
+    int ng = 0;
+    if (nrun < 0) {
+        p_dprintf(2, "pkg: this pkg cannot see which programs run: nothing is removed\n");
+        bad = 1;
+    }
+    for (int r = 0; nrun >= 0 && gone && r < nrm; r++) {
+        if (!go[r]) continue;
+        int busy = 0, cnt = 0, kept = 0;
+        for (int i = 0; i < cand; i++) {
+            if (alp[i] || strcmp(owner[i], rm[r])) continue;
+            for (int k = 0; k < nrun; k++)
+                if (!strcmp(run[k].path, paths[i])) {
+                    p_printf("  %s runs now (process %d)\n", paths[i], run[k].pid);
+                    busy = 1;
+                    break;
+                }
+        }
+        if (busy) {
+            p_printf("%s: nothing removed, a program of it runs now.  Stop it and run this again, or keep it as a package: pkg install %s\n",
+                     rm[r], rm[r]);
+            bad = 1;
+            continue;
+        }
+        for (int i = 0; i < cand; i++) {
+            if (alp[i] || strcmp(owner[i], rm[r])) continue;
+            const char *f = paths[i];
+            struct vfs_stat sb;
+            if (is_home(f)) { p_printf("  kept %s: never under /home or /root\n", f); kept++; continue; }
+            if (own && line_has(own, f)) { p_printf("  kept %s: this computer's own file (%s)\n", f, OWN_LIST); kept++; continue; }
+            if (vfs_lstat(f, &sb)) continue;                  /* gone meanwhile */
+            if (S_ISDIR(sb.mode)) { p_printf("  kept %s: a folder\n", f); kept++; continue; }
+            if (dry) { p_printf("  would remove %s\n", f); cnt++; continue; }
+            int e = vfs_unlink(f);
+            if (e) { p_printf("  NOT removed %s: %s\n", f, kstrerror(e)); kept++; continue; }
+            p_printf("  removed %s\n", f);
+            gone[ng++] = f;
+            cnt++;
+            char dir[128];                                    /* its own folder, when that is empty now (/usr/lib/discord) */
+            strlcpy(dir, f, sizeof dir);
+            char *sl = strrchr(dir, '/');
+            if (sl) *sl = 0;
+            int top = !strcmp(dir, "/usr/bin") || !strcmp(dir, "/usr/lib") || !strcmp(dir, "/usr/share/devios/boot-jobs.d") ||
+                      !strcmp(dir, "/usr/share/applications") || strncmp(dir, "/usr/", 5) || strchr(dir + 5, '/') == 0;
+            if (!top) vfs_rmdir(dir);
+        }
+        if (kept) bad = 1;
+        p_printf("%s: %d file%s %s%s.\n", rm[r], cnt, cnt == 1 ? "" : "s", dry ? "would go (--dry-run: nothing removed)" : "removed",
+                 kept ? ", some kept (above)" : "");
+        if (!dry) klog(KLOG_NOTICE, "pkg: strays of %s removed: %d files, %d kept", rm[r], cnt, kept);
+    }
+    if (!gone) { p_dprintf(2, "pkg: out of memory\n"); bad = 1; }
+    if (!dry) {
+        list_drop(gone, ng);
+        upd_leave();
+    }
+    kmfree(gone);
+    kmfree(own);
+    kmfree(run);
+    kmfree(go);
+    return bad ? 1 : 0;
+}
+
+#define STRAY_MAX 512
+static int cmd_strays(int all, const char *const *rm, int nrm, int dry)
+{
+    struct uman m;
+    struct db db;
+    void *d;
+    size_t n;
+    char why[160], path[128];
+    memset(&m, 0, sizeof m);
+    db_load(&db);
+    int have = !vfs_read_all(D_FEED, &d, &n, MAN_MAX);
+    if (!have && !vfs_read_all(P_INST, &d, &n, MAN_MAX)) have = 1;
+    if (!have || upd_man_parse(&m, d, n, why, sizeof why)) {
+        if (have) kmfree(d);
+        upd_man_free(&m);
+        db_free(&db);
+        p_dprintf(2, "pkg: no release known yet: `pkg update` (or Software) reads it from the update feed\n");
+        return 2;
+    }
+    kmfree(d);
+    /* what is there of the packages that are not installed, and no installed package has */
+    char **paths = kcalloc(STRAY_MAX, sizeof *paths);
+    const char **owner = kcalloc(STRAY_MAX, sizeof *owner);
+    uint8_t *same = kzalloc(STRAY_MAX), *alp = kzalloc(STRAY_MAX);
+    struct pman **pms = kcalloc((size_t)m.npk + 1, sizeof *pms);
+    int cand = 0, more = 0, noman = 0;
+    for (int j = 0; paths && owner && same && alp && pms && j < m.npk; j++) {
+        if (db_find(&db, m.pk[j].name) >= 0) continue;
+        ksnprintf(path, sizeof path, D_MAN "/%s.json", m.pk[j].sha);
+        struct pman *pm = pms[j] = pman_read(path, why, sizeof why);
+        if (!pm) { noman++; continue; }
+        for (int i = 0; i < pm->nf; i++) {
+            const char *f = pm->f[i].path;
+            struct vfs_stat sb;
+            if ((!all && !stray_dir(f)) || vfs_lstat(f, &sb)) continue;
+            int owned = 0;
+            for (int k = 0; k < db.n && !owned; k++) owned = pman_file(db.p[k], f) != 0;
+            if (owned) continue;
+            if (cand == STRAY_MAX) { more++; continue; }
+            paths[cand] = pm->f[i].path;
+            owner[cand] = pm->name;
+            same[cand++] = sb.size == pm->f[i].size;
+        }
+    }
+    if (cand) apk_inst_owns((const char *const *)paths, cand, alp);     /* Alpine's own copy of such a path is no stray */
+    int found = 0, pkgs = 0;
+    const char *last = 0;
+    for (int i = 0; i < cand; i++) {
+        if (alp[i]) continue;
+        if (!found) p_printf("Files of packages that are not installed (no installed package has them):\n");
+        p_printf("  %-56s %-20s %s\n", paths[i], owner[i], same[i] ? "as the package has it" : "another size");
+        found++;
+        if (owner[i] != last) pkgs++, last = owner[i];
+    }
+    if (!paths || !owner || !same || !alp || !pms) p_dprintf(2, "pkg: out of memory\n");
+    else if (!found && !more) p_printf("No stray files: every file %sof the release's packages on this disk belongs to an installed package.\n",
+                                       all ? "" : "under /usr/bin, /usr/lib, the boot jobs and the launchers ");
+    else p_printf("%d%s file%s of %d package%s that %s not installed.  `pkg install NAME` makes one a package; otherwise they can go.\n",
+                  found + more, more ? " or more" : "", found + more == 1 ? "" : "s", pkgs, pkgs == 1 ? "" : "s", pkgs == 1 ? "is" : "are");
+    if (noman) p_printf("(%d package%s of the release had no list here to compare with.)\n", noman, noman == 1 ? "" : "s");
+    int oom = !paths || !owner || !same || !alp || !pms, rc = oom ? 2 : found + more ? 1 : 0;
+    if (rm && !nrm && !oom) p_printf("Nothing removed: name the packages whose files go (pkg verify --strays --remove NAME...).\n");
+    if (nrm && !oom) rc = strays_remove(&m, &db, paths, owner, alp, cand, more, rm, nrm, dry);
+    for (int j = 0; pms && j < m.npk; j++) pman_free(pms[j]);
+    kmfree(pms);
+    kmfree(paths);
+    kmfree(owner);
+    kmfree(same);
+    kmfree(alp);
+    upd_man_free(&m);
+    db_free(&db);
+    return rc;
+}
+
 static int pkg_main(int argc, char **argv)
 {
 #if !defined(UPD_MODULE) && !defined(UPD_RING3)
@@ -4450,7 +4807,7 @@ static int pkg_main(int argc, char **argv)
 #endif
     if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
         p_printf("%s", "Usage: pkg list [--installed|--available] | info NAME | install NAME... | remove NAME...\n"
-                 "           | update | rollback [NAME] | restart\n");
+                 "           | update | rollback [NAME] | restart | verify --strays [--all] [--dry-run] [--remove NAME...]\n");
         return argc < 2 ? 2 : 0;
     }
     const char *a = argv[1];
@@ -4459,6 +4816,17 @@ static int pkg_main(int argc, char **argv)
         return cmd_list(w);
     }
     if (!strcmp(a, "info") && argc == 3) return cmd_info(argv[2]);
+    if (!strcmp(a, "verify") && argc >= 3 && !strcmp(argv[2], "--strays")) {
+        int i = 3, all = 0, dry = 0, rmi = -1;
+        for (; i < argc && rmi < 0; i++) {
+            if (!strcmp(argv[i], "--all")) all = 1;
+            else if (!strcmp(argv[i], "--dry-run")) dry = 1;
+            else if (!strcmp(argv[i], "--remove")) rmi = i + 1;
+            else { p_dprintf(2, "pkg: verify --strays [--all] [--dry-run] [--remove NAME...]\n"); return 2; }
+        }
+        for (int k = rmi; rmi >= 0 && k < argc; k++) if (!name_ok(argv[k])) { p_dprintf(2, "pkg: %s is not a package name\n", argv[k]); return 2; }
+        return cmd_strays(all, rmi >= 0 ? (const char *const *)argv + rmi : 0, rmi >= 0 ? argc - rmi : 0, dry);
+    }
     if ((!strcmp(a, "install") || !strcmp(a, "remove")) && argc >= 3) {
         for (int i = 2; i < argc; i++) if (!name_ok(argv[i])) { p_dprintf(2, "pkg: %s is not a package name\n", argv[i]); return 2; }
         int rc = a[0] == 'i' ? pkg_install((const char *const *)argv + 2, argc - 2, 1)
@@ -4493,7 +4861,14 @@ static const struct proc_prog pkg_prog = {
     "       pkg remove NAME...     remove packages (base packages cannot be removed)\n"
     "       pkg update             install the newest release (devios-update --apply)\n"
     "       pkg rollback [NAME]    NAME back to its previous version, or the whole last update\n"
-    "       pkg restart            restart into a new core that waits for it\n",
+    "       pkg restart            restart into a new core that waits for it\n"
+    "       pkg verify --strays [--all]  files of packages that are not installed (in /usr/bin, /usr/lib,\n"
+    "                              the boot jobs and the launchers; --all: anywhere)\n"
+    "       pkg verify --strays [--all] [--dry-run] --remove NAME...\n"
+    "                              removes those files of each package NAME (not installed here) and says\n"
+    "                              each one; never under /home, never a file of an installed package; a\n"
+    "                              package whose program runs now keeps its files.  Without NAME: lists only;\n"
+    "                              --dry-run: says what would go and removes nothing\n",
 };
 
 /* ================================================================== init */

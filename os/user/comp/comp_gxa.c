@@ -104,6 +104,12 @@ static void gx_off(const char *why)
          (unsigned long long)gxa_frames, (unsigned long long)gxa_rects);
 }
 
+/* multimon: the canvas changed size; the engine draws into the kernel's scene, which is the canvas only with one screen */
+void gxa_relayout(void)
+{
+    if (gx_on && (gx_in.scene_w != vga_w || gx_in.scene_h != vga_h)) gx_off("the desktop is over several screens now");
+}
+
 /* the start-up check: a fill and a copy inside the pool read back right */
 static int gx_selfcheck(void)
 {

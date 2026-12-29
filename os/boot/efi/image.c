@@ -108,7 +108,8 @@ static const char *image_on(uint64_t size, struct efi_block_io *d)
     im_disk.read = im_read;
     im_disk.write = im_write;
     im_disk.flush = im_flush;
-    say("DeviOS's image file: %u GB in %u pieces, the map fits%s\n", (uint32_t)(m->sectors / 1953125), m->nruns, seen.dirty ? " (C: carries the dirty mark)" : "");
+    say("DeviOS's image file: %u GB in %u pieces, the map fits%s\n", (uint32_t)(m->sectors / 1953125), m->nruns,
+        !seen.dirty ? "" : m->fs == IMGMAP_FS_EXT4 ? " (its ext4 noted errors once)" : " (C: carries the dirty mark)");
     return 0;
 }
 

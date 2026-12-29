@@ -1,0 +1,15 @@
+# pkg/boot-efi.pkg -- efi-update: devios.efi, the program a UEFI computer starts DeviOS with (boot/efi/main.c;
+# "A new devios.efi from a release").  On the root as /boot/devios.efi like any data file; on a computer whose devios.efi starts DeviOS
+# from an NVMe drive (an image file on Windows' or a Linux's drive, or a drive of DeviOS's own) the updater then has nvme.ko put it on
+# the EFI partition that start came from (lib/pkg/efi.c, kernel/addons/disk/nvme_esp.c); everywhere else it only lies in /boot.
+# `pkg remove boot-efi` keeps a computer's devios.efi as it is.
+# optional: only the PC can build it (gcc, the Makefile's efi), so a rebuild inside DeviOS leaves the package out.
+name     = boot-efi
+kind     = data
+summary  = The program a UEFI computer starts DeviOS with (devios.efi), kept new on the EFI partition it starts from
+section  = System
+required = 0
+default  = 1
+optional = 1
+depends  = core
+files    = $(if $(wildcard boot/efi/devios.efi),/boot/devios.efi=boot/efi/devios.efi)

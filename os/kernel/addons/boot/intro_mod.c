@@ -9,12 +9,11 @@
  * It stays (MOD_F_STAYS): the shutdown and status screens draw its scene.  A new look is a new intro.ko: the
  * boot bundle changes, not the core; it shows at the next start (dv-software never restarts for it).
  *
- * THE LOOK OF WHAT COMES NEXT (rooted, once the root is mounted): the sign-in screen at the start is always
- * Purple's (dv-login); else the account that signs in by itself (login.auto=, or account 1): the accent of its own
- * ui.conf, else of the computer's /etc/devios/ui.conf, as the desktop will have it (kernel/ui_app.c): an accent the
- * account has not chosen is the computer's colour (machine-color, kernel/machcolor.h; teal on the test laptop).  Teal
- * stays teal.  The log names no account, only its number.  Then the build joins the title "DeviOS" (the release
- * file's number and point, as people see it: "DeviOS · Build 293.1").
+ * ITS COLOURS are the same on every machine and for every account ("Have a universal boot startup and
+ * shutdown not based on the appearance color"): universe.c's pal_universal.  The desktop's picture is the same scene
+ * in the machine's own colour (dv-compositor), so the hand-over's wave recolours the horizon into it as it passes;
+ * the sign-in screen stays Purple.  rooted() (once the root is mounted) adds /proc/intro and the build to the title
+ * "DeviOS" (the release file's number and point, as people see it: "DeviOS · Build 293.1").
  *
  * THE SHUTDOWN (machine-color, the owner: "also animate the shutdown as well"): power.ko finds intro_sd_frame with
  * mod_symbol and calls it for each frame of the safe shutdown instead of the core's still picture; universe.c plays
@@ -26,7 +25,6 @@
 #include "vfs.h"
 #include "bootmods.h"           /* MOD_F_STAYS */
 #include "introops.h"
-#include "machcolor.h"          /* machine-color: the computer's own colour */
 #include "vga.h"
 #include "smp.h"
 #include "names.h"              /* NOW_RELEASE */
@@ -68,68 +66,6 @@ static int file_value(const char *path, const char *key, char *out, size_t cap)
     return r;
 }
 
-static int on_word(const char *v) { return !strcmp(v, "1") || !strcmp(v, "yes") || !strcmp(v, "on") || !strcmp(v, "true"); }
-
-/* /etc/devios/accounts: name:uid:admin:home:...; the home of `name` (or of the first account when name is ""), and
- * its number from 1; 0: none */
-static int account_home(const char *name, char *home, size_t cap)
-{
-    void *d = 0;
-    size_t n = 0;
-    int k = 0, found = 0;
-    if (vfs_read_all("/etc/devios/accounts", &d, &n, 65536) || !d) return 0;
-    for (char *l = d, *e; l && *l && !found; l = e) {
-        e = strchr(l, '\n');
-        if (e) *e++ = 0;
-        if (!*l || *l == '#') continue;
-        k++;
-        char *f[5] = { l, 0, 0, 0, 0 };
-        for (int i = 1; i < 5 && f[i - 1]; i++) {
-            char *c = strchr(f[i - 1], ':');
-            if (c) { *c = 0; f[i] = c + 1; }
-        }
-        if (!f[3]) continue;
-        if (*name && strcmp(f[0], name)) continue;
-        char *c = strchr(f[3], ':');
-        if (c) *c = 0;
-        strlcpy(home, f[3], cap);
-        found = k;
-    }
-    kmfree(d);
-    return found;
-}
-
-static uint32_t hexval(const char *s)
-{
-    uint32_t v = 0;
-    if (*s == '#') s++;
-    for (int i = 0; i < 6 && *s; i++, s++) {
-        int c = *s, h = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-        if (h < 0) return MC_TEAL;
-        v = v << 4 | (uint32_t)h;
-    }
-    return v;
-}
-
-/* the accent a ui.conf gives, as ui_theme_init reads it: its own accent, or the computer's colour (no accent, the
- * mark accent.machine=1, a file older than style 2, or the teal default a style-2 file wrote out); -1: no file */
-static int conf_accent(const char *path, uint32_t machine, uint32_t *accent, int *own)
-{
-    void *d = 0;
-    size_t n = 0;
-    char v[64];
-    if (vfs_read_all(path, &d, &n, 16384) || !d) return -1;
-    const char *t = d;
-    int style = conf_value(t, "style", v, sizeof v) ? 1 : (int)hexval(v);
-    int mach = !conf_value(t, "accent.machine", v, sizeof v) && v[0] == '1';
-    int has = !conf_value(t, "accent", v, sizeof v);
-    uint32_t a = has ? hexval(v) : 0;
-    kmfree(d);
-    *own = has && !mach && style >= 2 && !(style < 3 && a == MC_TEAL);
-    *accent = *own ? a : machine;
-    return 0;
-}
-
 /* the build as people see it, from the release file: "* Build 293.1" ('*': the title's middle dot); 0: no number */
 static int build_words(char *out, size_t cap)
 {
@@ -169,49 +105,17 @@ static void intro_text(struct ptext *t)
 static struct ptext_file intro_file = { "/proc/intro", intro_text, 0, 0, 0 };
 static struct module *i_self;
 
-static void look_of_next(void);
 static void rooted(void)
 {
     char b[40];
     static int filed;
     if (!filed++) ptext_add(&intro_file, i_self);
+    if (recovery_safe()) klog(KLOG_INFO, "intro: look universal (a safe start)");
+    else klog(KLOG_INFO, "intro: look universal");
     if (build_words(b, sizeof b)) {
         uv_build_words(b);
         klog(KLOG_INFO, "intro: title \"DeviOS %s\"", b + 2);
     }
-    look_of_next();
-}
-
-static void look_of_next(void)
-{
-    char v[64], autoname[40] = "", home[160], path[200];
-    if (recovery_safe()) { klog(KLOG_INFO, "intro: look teal (a safe start)"); return; }
-    int at_start = 0;
-    if (!file_value("/etc/devios/login.conf", "login.at_start", v, sizeof v) || !file_value("/etc/devios/login.conf", "at_start", v, sizeof v))
-        at_start = on_word(v);
-    if (file_value("/etc/devios/login.conf", "login.auto", autoname, sizeof autoname))
-        file_value("/etc/devios/login.conf", "auto", autoname, sizeof autoname);
-    int acct = autoname[0] ? account_home(autoname, home, sizeof home) : 0;
-    if (at_start && !acct) {                                            /* the sign-in screen comes first: Purple's dusk */
-        uv_look(0xA855D9);
-        klog(KLOG_INFO, "intro: look Purple (the sign-in screen comes next)");
-        return;
-    }
-    if (!acct) acct = account_home("", home, sizeof home);             /* account 1 signs in by itself */
-    uint32_t machine = mc_machine(0), accent = machine;
-    int own = 0, got = -1;
-    if (acct) {                                                         /* its own file goes to /etc at its sign-in */
-        ksnprintf(path, sizeof path, "%s/.config/devios/ui.conf", home);
-        got = conf_accent(path, machine, &accent, &own);
-    }
-    if (got) got = conf_accent("/etc/devios/ui.conf", machine, &accent, &own);
-    if (got) { accent = machine; own = 0; }
-    accent &= 0xFFFFFF;
-    if (accent == MC_TEAL) { klog(KLOG_INFO, "intro: look teal%s", own ? "" : " (the computer's colour)"); return; }
-    uv_look(accent);
-    if (!own) klog(KLOG_INFO, "intro: look the computer's colour #%06X", (unsigned)accent);
-    else if (acct) klog(KLOG_INFO, "intro: look accent #%06X (account %d)", (unsigned)accent, acct);
-    else klog(KLOG_INFO, "intro: look accent #%06X", (unsigned)accent);
 }
 
 /* ------------------------------------------------------------------ the shutdown's frames (power.ko) */

@@ -1,0 +1,12 @@
+# pkg/mod-i2c-hid.pkg -- asus-input: the i2c-hid add-on (kernel/addons/i2c/i2c_hid_mod.c): touchpads on I2C (HID over I2C,
+# ACPI PNP0C50) behind AMD's I2C controllers:  The autoload loads it on every AMD computer (its PCI
+# table names AMD's SMBus controller); without such a touchpad it binds nothing and unloads.  docs/i2c-touchpad.md
+name     = mod-i2c-hid
+kind     = module
+summary  = Touchpads on I2C: pointing, taps, two-finger scrolling (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core mod-i2c-dw mod-gpio-amd
+module   = i2c-hid
+files    = /lib/modules/$(KABI_HASH)/i2c-hid.ko=kernel/mod/i2c-hid.ko

@@ -1,30 +1,109 @@
 # DeviOS's own source as a project
 
-`appkit devios WORD ...` (`apps/appkit/src*.c`; `src.h` has the files and the folder, `appkit devios help` the words). DeviBuilder's keeper runs it
-(`apps/keeper/kit_os.h`), never the window. The project is `/home/user/Projects/devios`, unpacked once from `/usr/src/devios.tar` (package src).
+`appkit devios` treats DeviOS's own source like an app's project: you can search it, change files, see which parts of the system a change
+reaches, build only those with DeviOS's own tools, try them, and take changes back or carry them to a newer DeviOS. DeviBuilder uses it when
+you ask it to change DeviOS itself ([devibuilder.md](devibuilder.md), [keeper.md](keeper.md)); you can also use it in a terminal. This
+document describes the commands and how they work.
 
-**Which part a file belongs to** comes from the build files alone: `build.dv` is read by dvmake's own code with nothing run, and every statement is
-written down (`dvm_set_watch`, `src_plan.c`). So a refactor that moves files changes nothing here; it was tried tree. A new source has to be in its program's
-list in the .mk file, as always.
+It needs the source on the drive, which the package `src` brings. The image you build from this repository does not have it.
 
-**What is built:** an object that something changed goes into is compiled twice, as it is now and as DeviOS has it (`.orig/`). Are both the same, nothing hangs on it any more. So
-"taskbar 20 pixels taller", a number in a header that 23 parts read, makes 8 other files and not 23. An ABI change makes the core and all add-ons one set; when the core and an add-on both change
-by a header that the ABI's hash does not see, the kit asks for another `KABI_EPOCH` instead of letting an add-on go live into a core with other structs.
+## Using it
 
-**The parts that protect** (own.h's lists): while the switch is off nothing of them is written, their two programs are not built, and a build in which the object of one is another one is refused. The fence is
-no object of its own but a part of linux.ko: there the kit compares function by function, as the maker of live patches does, so a macro or a type changed elsewhere shows; one that is left out shows too. Files that
-were edited by hand are seen (by their time, then by their text) and belong to the open change.
+    appkit devios WORD...
 
-## The bytes
-An unchanged source gives, byte for byte, what dvmake makes of it with DeviOS's own tools: all parts, the core too. `make` on a PC uses gcc, so a DeviOS
-built there has other bytes for the same source. An own part is therefore compared with the original as this compiler makes it, and a live patch made here
-does not fit a core built on a PC: `try core` says "restart".
+| Command | What it does |
+|---|---|
+| `open` | unpacks the source the first time; lists the changed files |
+| `find text\|name\|defined\|used WORD [FOLDER] [MOST]` | searches the source: text, file names, where a name is defined, where it is used |
+| `outline FILE`, `read FILE` | the definitions in a file; the file itself |
+| `change new NAME`, `change N` | starts a change with a name, or goes back to change N: what is written from now on belongs to it |
+| `write FILE FROM` | writes FILE; FROM is a file with the whole new text |
+| `changes`, `diff [N]` | the list of changes; what differs from DeviOS's original, or what change N did |
+| `back N [--marks]`, `again N` | takes a change out of the source, or puts it in again |
+| `bring` | brings in a newer DeviOS's source and carries the changes over |
+| `parts [FILE]` | which parts of DeviOS hang on what is changed (or on FILE) |
+| `build [PART]...` | builds those parts, and only those, with DeviOS's own tools |
+| `built` | the last good build, as the keeper puts it in |
+| `verify PART...` | builds a part from the unchanged source: is it byte for byte what is installed? |
+| `try PART` | checks an add-on or the core: its symbols, the ABI, whether a live patch can be made |
+| `look PART [--step STEP]...` | runs a program with a window off screen and shows it |
 
-## A look
-`look PART --step ..` links the program's own objects with the kit's window in place of the toolkit's (`kit/app_ui.c`) and plays the steps behind the fence, in an empty home. The taskbar, Start and the
-desktop (dv-shell) get the kernel's side from `kit/app_shell.c`; the clock's text comes from devshell.c's own lines. DeviBuilder's window has a small keeper of its own for this (`apps/builder/bld_self.c`). What needs a terminal
-or a device (dv-term) cannot be looked at.
+```bash
+appkit devios open
+appkit devios find defined UI_TB_H         # where the taskbar's height is set
+appkit devios change new "Taller taskbar"
+appkit devios write kernel/ui_priv.h /tmp/ui_priv.h   # the whole new text of the file
+appkit devios parts
+appkit devios build
+appkit devios look dv-shell
+```
 
-## Changes and a newer DeviOS
-Each change keeps every file as it was before it and as it left it. One three-way merge by lines (`src_diff.c`) does both: taking a change back and bringing it to a newer original; lines that only stand beside each other
-do not clash. `bring` works everything out beside the old source first; its last step is done again after a power cut.
+A change is only put into the running system by the keeper, which asks you first and can take it back ([keeper.md](keeper.md)). The kit itself
+only builds.
+
+## The folder
+
+The project lives in `/home/user/Projects/devios` (`APPKIT_PROJECTS` names another place for `Projects`). It holds everything from
+`/usr/src/devios.tar` except the ports' tarballs, what the builds make beside it, and the kit's own bookkeeping:
+
+| | |
+|---|---|
+| `.kit/` | the originals of all files, the list of files, what each file includes, which files were changed, the SHA-256 of the tarball they came from (written last, so a half-unpacked folder is unpacked again), the last build |
+| `.changes/N/` | change N: its name, its files, and each file as it was before the change and as the change left it |
+| `.changes/order`, `.changes/open` | the changes that are in, in the order they came; the one being written now |
+| `.orig/` | the original tree, as far as it was needed to compile the original of a changed object |
+
+Files edited by hand are noticed too (by their time, then by their text) and belong to the open change.
+
+## How it works
+
+The code is in `apps/appkit/`: [`src.h`](../apps/appkit/src.h) describes it all.
+
+| File | What it does |
+|---|---|
+| [`src_tree.c`](../apps/appkit/src_tree.c) | the files: unpacking, what is changed, the changes and their names, back, bringing them to a newer DeviOS |
+| [`src_diff.c`](../apps/appkit/src_diff.c) | comparing lines: what is different, and the three-way merge |
+| [`src_plan.c`](../apps/appkit/src_plan.c) | the build file read as a list: which part a file ends up in, what hangs on it |
+| [`src_build.c`](../apps/appkit/src_build.c) | building only that, side by side, with DeviOS's tools behind the fence; the core; trying; a look off screen |
+| [`src_find.c`](../apps/appkit/src_find.c) | search, who uses a name, an outline |
+
+**Which part a file belongs to** comes from the build files alone. `build.dv` is read by dvmake's own code ([selfbuild.md](selfbuild.md))
+with nothing run, and every statement it would carry out is written down. So when files move in the tree, nothing has to change here. A new
+source file has to be in its program's list in the `.mk` file, as always.
+
+**Only what really changed is built.** An object that a changed file goes into is compiled twice: as it is now, and in `.orig/` as DeviOS has
+it. If both come out the same, nothing hangs on it any more, and a program linked only from such objects is DeviOS's own file and is not
+made at all. So a number changed in a header that many programs read costs seconds, not a rebuild of all of them. The tools are
+`/usr/bin/cc`, `as`, `ld` and `ar`, each behind the fence ([fence.md](fence.md)) with nothing but the project's folder.
+
+**The core and its add-ons fit together.** A change of the core's ABI makes the core and all add-ons one set. When the core and an add-on both
+change through a header that the ABI hash does not see, the kit asks for a new `KABI_EPOCH` instead of letting an add-on go live into a core
+with other structs ([addons.md](addons.md)).
+
+**The bytes.** An unchanged source gives, byte for byte, what dvmake makes of it with DeviOS's own tools: all parts, the core too. `make` on a
+PC uses gcc, so a DeviOS built there has other bytes for the same source. An own part is therefore compared with the original as this
+compiler makes it, and a live patch made here does not fit a core built on a PC: `try core` then says "restart".
+
+**The protecting parts.** Some parts guard the system: the fence and the parts listed in [`apps/keeper/own.h`](../apps/keeper/own.h). While
+the switch for them is off in DeviBuilder, the kit writes none of their files, does not build their programs, and refuses a build in which
+one of their objects would come out different. The fence is part of an add-on, not an object of its own, so there the kit compares function
+by function, as the maker of live patches does: a macro or a type changed elsewhere shows.
+
+**A look.** `look PART --step ...` links the program's own objects with a stand-in for the toolkit's window
+([`kit/app_ui.c`](../apps/appkit/kit/app_ui.c)) and plays the steps behind the fence, in an empty home folder. The taskbar, Start and the
+desktop get the kernel's side from [`kit/app_shell.c`](../apps/appkit/kit/app_shell.c). DeviBuilder's own window has a small keeper of its
+own for this ([`apps/builder/bld_self.c`](../apps/builder/bld_self.c)).
+
+**Changes and a newer DeviOS.** Each change keeps every file as it was before it and as it left it. One three-way merge by lines does both
+jobs: taking a change back, and bringing it to a newer original. Lines that only stand next to each other do not clash. `bring` works
+everything out beside the old source first, and its last step is done again after a power cut.
+
+**For the keeper**, the kit prints lines and a last line `result ok ...` or `result failed WHY`. `built` lists the last good build in the form
+the keeper needs to put it in and to check for itself what it touches ([`apps/keeper/kit_os.h`](../apps/keeper/kit_os.h)).
+
+## Limits
+
+- Without the package `src` there is nothing to work on.
+- What needs a terminal or a device (the Terminal itself) cannot be looked at.
+- A core built here cannot be patched live into a core built on a PC; it needs a restart.
+- Put the project on a real drive. A system running from memory reads the compiler anew for every start and soon runs out of room.

@@ -3,6 +3,7 @@
 # `dvmake` run it inside the OS (a ring-3 program since stage 9, pkg-build).  The PC keeps the Makefile; this file says the
 # same build in the OS's terms, and takes its lists and flags from the Makefile
 # itself (`include Makefile` reads only its variables), so the two cannot drift.
+# docs/selfbuild.md has the details.
 #
 # Steps (each reported: "selfbuild: step NAME ok N ms"):
 #   tools    the OS's compiler (and assembler and linker, once their sources
@@ -34,8 +35,6 @@
 #            command line says shell=userspace
 #   software ring-3 updater and Software app on /dev/dvupdate (mk/software.mk): /usr/bin/dv-software
 #   recovery the Recovery screen (mk/recovery.mk): /usr/bin/dv-recovery
-#   browser  ring-3 web browser on libdvui, Linux sockets and its own TLS
-#            (mk/browser.mk): /usr/bin/dv-browser
 #   dvmixer the mixer app on libdvui (mk/sound.mk): /usr/bin/dv-mixer
 #   sound    ring-3 sound programs on /dev/snd/dvsnd (mk/sound.mk):
 #            /usr/bin/dv-sound (event sounds, sound.conf), play, mixer
@@ -53,8 +52,11 @@
 #            /usr/bin/dv-session and the app, dv-open and xdg-open commands
 #   power    ring-3 power daemon on /dev/dvpower (mk/power.mk):
 #            /usr/bin/dv-power (the plans, CPU speed, fan modes, idle dim), /usr/bin/powerplan
+#   bt       Bluetooth (mk/bt.mk): /usr/bin/dvbt, the daemon and its command line tool
 #   netd     ring-3 network daemons (mk/netd.mk): /usr/bin/dv-netd
 #            (DHCP, DNS, NTP, the clock's settings; /dev/netctl) and /usr/bin/dv-wifi
+#   windscribe the Windscribe app (mk/windscribe.mk): /usr/bin/dv-windscribe
+#   wsgui    Windscribe's own Linux app (mk/wsgui.mk): /usr/bin/dv-windscribe-gui; libnftables.so.1 comes from the PC's make
 #            (the Wi-Fi sign-in: saved networks, the WPA2 handshake; /dev/wifi)
 #   packages the package manifests: every
 #            pkg/<name>.pkg becomes selfbuild/pkg/<name>.json with its files'
@@ -84,12 +86,11 @@ APPRT_CFLAGS += -Icompiler/include
 APPNET_CFLAGS += -Icompiler/include
 # the shell step builds with its own SHELL_CFLAGS.
 SHELL_CFLAGS += -Icompiler/include
+NOTIFY_CFLAGS += -Icompiler/include
 # the software step builds with its own SW_CFLAGS.
 SW_CFLAGS += -Icompiler/include
 # the recovery step builds with its own REC_CFLAGS.
 REC_CFLAGS += -Icompiler/include
-# the browser step builds with its own BROWSER_CFLAGS.
-BROWSER_CFLAGS += -Icompiler/include
 LOGIN_CFLAGS += -Icompiler/include
 # the term step builds with its own DVSH_CFLAGS and TERM_CFLAGS.
 DVSH_CFLAGS += -Icompiler/include
@@ -100,10 +101,18 @@ SOUND_CFLAGS += -Icompiler/include
 INST_CFLAGS += -Icompiler/include
 # the hwtools step builds with its own HWT_CFLAGS.
 HWT_CFLAGS += -Icompiler/include
+# the devbuild step builds with its own DVBLD_CFLAGS.
+DVBLD_CFLAGS += -Icompiler/include
+# the bt step builds with its own BT_CFLAGS.
+BT_CFLAGS += -Icompiler/include
+# the jellyfin step builds with its own JELLYFIN_CFLAGS.
+JELLYFIN_CFLAGS += -Icompiler/include
 # the discord step builds with its own DISCORD_CFLAGS.
 DISCORD_CFLAGS += -Icompiler/include
 # the chrome step builds with its own CHROME_CFLAGS.
 CHROME_CFLAGS += -Icompiler/include
+# the wsgui step builds with its own WSGUI_CFLAGS.
+WSGUI_CFLAGS += -Icompiler/include
 # the build step (stage 9, pkg-build) builds with its own DVB_CFLAGS.
 DVB_CFLAGS += -Icompiler/include
 # the net step builds with its own NET_CFLAGS.
@@ -166,7 +175,7 @@ KC_FAST = vga.o
 KC_KOPT = kern.o mem.o smp.o
 KC_PLAIN = $(filter-out pm.o bootmods.o $(KC_FAST) $(KC_KOPT),$(KOBJS))
 
-# dvtar (ports/tools/), the
+# dvtar (ports/tools/, docs/ports-dvtar.md), the
 # OS's tar/gzip/xz extractor: an OS program built like as and ld in tools/tools2 and
 # installed as /usr/bin/dvtar.  ld writes it executable: no cp or chmod, so the
 # stand-in pass (which runs every chmod line of a step) has nothing of dvtar's to do.
@@ -188,7 +197,10 @@ for f in $(TOOL_SRCS)
     run $(CC) $(PCFLAGS) $(PROG_CFLAGS) -c compiler/$(f).c -o build/gen1/$(f).o
 end
 need $(LD)
+# (a toolchain whose objects did not change is not linked again: its new time would make generation 2 and everything
+#  that names compiler/cc64.bin build again, for the same bytes; the release engine's small builds)
 for p in cc $(if $(AS_SRCS),as) $(if $(LD_SRCS),ld) $(if $(AR_SRCS),ar)
+    uptodate build/gen1/$(p) $(addprefix build/gen1/,$(if $(filter cc,$(p)),$(CC64_OBJS),$(if $(filter as,$(p)),$(AS_OBJS),$(if $(filter ld,$(p)),$(LD_OBJS),$(AR_OBJS)))))
     run $(LD) $(PROG_LINK) $(addprefix build/gen1/,$(if $(filter cc,$(p)),$(CC64_OBJS),$(if $(filter as,$(p)),$(AS_OBJS),$(if $(filter ld,$(p)),$(LD_OBJS),$(AR_OBJS))))) -o build/gen1/$(p).elf
     cp build/gen1/$(p).elf build/gen1/$(p)
     ifeq ($(PROG_FLAT),1)
@@ -223,6 +235,7 @@ for f in $(TOOL_SRCS)
 end
 need $(LD1)
 for p in cc64 $(if $(AS_SRCS),as) $(if $(LD_SRCS),ld) $(if $(AR_SRCS),ar)
+    uptodate compiler/$(p).bin $(addprefix build/gen2/,$(if $(filter cc64,$(p)),$(CC64_OBJS),$(if $(filter as,$(p)),$(AS_OBJS),$(if $(filter ld,$(p)),$(LD_OBJS),$(AR_OBJS)))))
     run $(LD1) $(PROG_LINK) $(addprefix build/gen2/,$(if $(filter cc64,$(p)),$(CC64_OBJS),$(if $(filter as,$(p)),$(AS_OBJS),$(if $(filter ld,$(p)),$(LD_OBJS),$(AR_OBJS))))) -o compiler/$(p).elf
     cp compiler/$(p).elf compiler/$(p).bin
     ifeq ($(PROG_FLAT),1)
@@ -302,6 +315,11 @@ output anim-disk.bin -
 # the test laptop's MEMDISK stage 2 (tools/mkmemdiskimg.sh uses it as it is when it is newer than
 # anim.asm)
 output anim-memdisk.bin -
+# efi-update: devios.efi (package boot-efi; the updater puts it on the EFI partition a UEFI start came from) comes
+# from the PC's make only (gcc, the Makefile's efi: `make apps` makes it); a rebuild inside DeviOS has none and leaves the package out
+ifneq ($(wildcard boot/efi/devios.efi),)
+output boot/efi/devios.efi /boot/devios.efi
+endif
 
 # ======================================================================
 step kernel-gen
@@ -506,7 +524,7 @@ endif
 
 # ======================================================================
 step tasks
-# /usr/bin/dv-tasks, the Task Manager (package app-tasks), on the toolkit's objects of step apps
+# /usr/bin/dv-tasks, the Task Manager (package app-tasks, docs/task-manager.md), on the toolkit's objects of step apps
 # (mk/tasks.mk)
 ifeq ($(PROG_FORMAT),elf)
 need $(TCC) $(TLD)
@@ -674,6 +692,16 @@ for f in $(SHELL_ALL)
 end
 run $(TLD) $(PROG_LINK) $(SHELL_OBJS) -o build/apps/dv-shell
 output build/apps/dv-shell /usr/bin/dv-shell
+# the notifications from a command line (mk/notify.mk): dv-notify, and the same program as devios-restart
+mkdir build/notify
+for f in $(NOTIFY_ALL)
+    uptodate build/notify/$(notdir $(f)).o $(f).c $(NOTIFY_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(NOTIFY_CFLAGS) -c $(f).c -o build/notify/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(NOTIFY_OBJS) -o build/apps/dv-notify
+run $(TLD) $(PROG_LINK) $(NOTIFY_OBJS) -o build/apps/devios-restart
+output build/apps/dv-notify /usr/bin/dv-notify
+output build/apps/devios-restart /usr/bin/devios-restart
 endif
 
 # ======================================================================
@@ -712,24 +740,6 @@ run $(TLD) $(PROG_LINK) $(REC_OBJS) -o build/apps/dv-recovery
 output build/apps/dv-recovery /usr/bin/dv-recovery
 endif
 
-# ======================================================================
-step browser
-# /usr/bin/dv-browser, the Browser as a ring-3
-# program (user/browser/) on the toolkit (lib/ui -DUI_BACKEND_WAYLAND),
-# Linux sockets (user/libdvsys/dvsys_net.c) and its own TLS (lib/net and
-# the crypto, -DDV_RING3); `devios-rebuild --only browser` rebuilds it.  The
-# lists are mk/browser.mk's, so `make dv-browser` and this step build the same.
-ifeq ($(PROG_FORMAT),elf)
-need $(TCC) $(TLD)
-mkdir build/browser
-mkdir build/apps
-for f in $(BROWSER_ALL)
-    uptodate build/browser/$(notdir $(f)).o $(f).c $(BROWSER_HDRS)
-    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(BROWSER_CFLAGS) -c $(f).c -o build/browser/$(notdir $(f)).o
-end
-run $(TLD) $(PROG_LINK) $(BROWSER_OBJS) -o build/apps/dv-browser
-output build/apps/dv-browser /usr/bin/dv-browser
-endif
 step term
 # the Terminal, the shell and the commands, and Settings as ring-3
 # programs (mk/term.mk has the lists, so `make apps` and this step build the
@@ -817,8 +827,47 @@ output build/apps/mkfs.xfs /usr/bin/mkfs.xfs
 output build/apps/xfs_info /usr/bin/xfs_info
 output build/apps/drive-to-ext4 /usr/lib/devios/drive-to-ext4
 endif
+step bt
+# Bluetooth (docs/bluetooth.md), package pkg-bluetooth: /usr/bin/dvbt, the daemon (Intel's firmware, HCI, LE, L2CAP, GATT) and its tool;
+# bleak for Python beside it.  The list is mk/bt.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/bt
+mkdir build/apps
+for f in $(BT_ALL)
+    uptodate build/bt/$(notdir $(f)).o $(f).c $(BT_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(BT_CFLAGS) -c $(f).c -o build/bt/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(BT_OBJS) -o build/apps/dvbt
+output build/apps/dvbt /usr/bin/dvbt
+output user/bt/python/bleak/__init__.py /usr/lib/dvbt/python/bleak/__init__.py
+output user/bt/python/bleak/exc.py /usr/lib/dvbt/python/bleak/exc.py
+output user/bt/python/bleak/uuids.py /usr/lib/dvbt/python/bleak/uuids.py
+output user/bt/python/bleak/backends/__init__.py /usr/lib/dvbt/python/bleak/backends/__init__.py
+output user/bt/python/bleak/backends/device.py /usr/lib/dvbt/python/bleak/backends/device.py
+output user/bt/python/bleak/backends/characteristic.py /usr/lib/dvbt/python/bleak/backends/characteristic.py
+output user/bt/python/bleak/backends/descriptor.py /usr/lib/dvbt/python/bleak/backends/descriptor.py
+output user/bt/python/bleak/backends/service.py /usr/lib/dvbt/python/bleak/backends/service.py
+output user/bt/python/bleak/backends/scanner.py /usr/lib/dvbt/python/bleak/backends/scanner.py
+output user/bt/python/dvbt-py314.pth /usr/lib/python3.14/site-packages/dvbt.pth
+output user/bt/python/dvbt.pth /usr/lib/python3.15/site-packages/dvbt.pth
+endif
+step jellyfin
+# Jellyfin, the media server (docs/jellyfin.md), package app-jellyfin: /usr/bin/dv-jellyfin, the service that keeps Alpine's Jellyfin running.
+# The lists are mk/jellyfin.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/jellyfin
+mkdir build/apps
+for f in $(JELLYFIN_ALL)
+    uptodate build/jellyfin/$(notdir $(f)).o $(f).c $(JELLYFIN_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(JELLYFIN_CFLAGS) -c $(f).c -o build/jellyfin/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(JELLYFIN_OBJS) -o build/apps/dv-jellyfin
+output build/apps/dv-jellyfin /usr/bin/dv-jellyfin
+endif
 step discord
-# Discord's own Linux app, package app-discord: /usr/bin/dv-discord fetches its installer from Discord and starts Discord behind the fence; the
+# Discord's own Linux app (docs/discord.md), package app-discord: /usr/bin/dv-discord fetches its installer from Discord and starts Discord behind the fence; the
 # same program is /usr/lib/discord/xdg-open.  The lists are mk/discord.mk's.
 ifeq ($(PROG_FORMAT),elf)
 need $(TCC) $(TLD)
@@ -833,9 +882,19 @@ output build/apps/dv-discord /usr/bin/dv-discord
 # a copy, because an output has one place on the disk
 cp build/apps/dv-discord build/discord/xdg-open
 output build/discord/xdg-open /usr/lib/discord/xdg-open
+# screen-share: DeviOS's libpipewire-0.3.so.0 for Discord (user/discord/pw/pw.h; mk/discord.mk's lists), one flat file from address 0
+mkdir build/discord-pw
+for f in $(DCPW_ALL)
+    uptodate build/discord-pw/$(notdir $(f)).o $(f).c $(DCPW_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DCPW_CFLAGS) -c $(f).c -o build/discord-pw/$(notdir $(f)).o
+end
+need $(TAS)
+run $(TAS) -f elf64 user/discord/pw/pw_elf.asm -o build/discord-pw/pw_elf.o
+run $(TLD) -T user/discord/pw/pw.ld --oformat binary build/discord-pw/pw_elf.o $(DCPW_OBJS) -o build/discord/libpipewire-0.3.so.0
+output build/discord/libpipewire-0.3.so.0 /usr/lib/discord/lib/libpipewire-0.3.so.0
 endif
 step chrome
-# Google Chrome, package app-chrome: /usr/bin/dv-chrome brings Chrome from Google's own repository and starts it behind the fence.
+# Google Chrome (docs/chrome.md), package app-chrome: /usr/bin/dv-chrome brings Chrome from Google's own repository and starts it behind the fence.
 # The lists are mk/chrome.mk's.
 ifeq ($(PROG_FORMAT),elf)
 need $(TCC) $(TLD)
@@ -848,6 +907,54 @@ end
 run $(TLD) $(PROG_LINK) $(CHROME_OBJS) -o build/apps/dv-chrome
 output build/apps/dv-chrome /usr/bin/dv-chrome
 endif
+step windscribe
+# The Windscribe app (docs/vpn.md), package app-windscribe: /usr/bin/dv-windscribe connects with the WireGuard or OpenVPN files of a Windscribe
+# account.  The lists are mk/windscribe.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/windscribe
+mkdir build/apps
+for f in $(WINDSCRIBE_ALL)
+    uptodate build/windscribe/$(notdir $(f)).o $(f).c $(WINDSCRIBE_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(WINDSCRIBE_CFLAGS) -c $(f).c -o build/windscribe/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(WINDSCRIBE_OBJS) -o build/apps/dv-windscribe
+output build/apps/dv-windscribe /usr/bin/dv-windscribe
+output user/windscribe/windscribe.desktop /usr/share/applications/windscribe.desktop
+endif
+step wsgui
+# Windscribe's own Linux app (docs/vpn.md), package app-windscribe-gui: /usr/bin/dv-windscribe-gui fetches it from Windscribe's GitHub release and
+# keeps its helper running.  The lists are mk/wsgui.mk's.  /opt/windscribe/lib/libnftables.so.1 (user/wsgui/nftstub.c) is made by the PC's gcc
+# (the Makefile's user/wsgui/libnftables.so.1, `make apps` makes it) and comes with the source (selfbuild.json); a rebuild without it leaves it out.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/wsgui
+mkdir build/apps
+for f in $(WSGUI_ALL)
+    uptodate build/wsgui/$(notdir $(f)).o $(f).c $(WSGUI_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(WSGUI_CFLAGS) -c $(f).c -o build/wsgui/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(WSGUI_OBJS) -o build/apps/dv-windscribe-gui
+output build/apps/dv-windscribe-gui /usr/bin/dv-windscribe-gui
+output user/wsgui/windscribe-gui.desktop /usr/share/applications/windscribe-gui.desktop
+output user/wsgui/boot-job /usr/share/devios/boot-jobs.d/windscribe-gui
+ifneq ($(wildcard user/wsgui/libnftables.so.1),)
+output user/wsgui/libnftables.so.1 /opt/windscribe/lib/libnftables.so.1
+endif
+endif
+step gnutools
+# dev-gnu (pkg/dev-gnu.pkg, docs/devtools.md): its own files from tools/gnu/, one output each
+# (the release takes package files only from outputs, each source only once: pip is a copy of pip3).
+output tools/gnu/dv-gnu /usr/bin/dv-gnu
+output tools/gnu/meson /usr/bin/meson
+output tools/gnu/pip3 /usr/bin/pip3
+output tools/gnu/pip /usr/bin/pip
+output tools/gnu/gnu-env.sh /usr/share/devios/gnu-env.sh
+output tools/gnu/config.site /usr/share/devios/config.site
+output tools/gnu/libc.so /usr/x86_64-alpine-linux-musl/lib/libc.so
+for f in ar as c++ cc ld sed
+    output tools/gnu/bin/$(f) /usr/lib/devios-gnu/bin/$(f)
+end
 step hwtools
 # /usr/bin/hwinfo (the hardware report; it was the kernel's
 # hw_survey), /usr/bin/reboot and /usr/bin/netboot-once (they were netonce.c's
@@ -866,6 +973,20 @@ run $(TLD) $(PROG_LINK) build/hwtools/netboot_once.o $(HWT_LIB) -o build/apps/re
 output build/apps/hwinfo /usr/bin/hwinfo
 output build/apps/netboot-once /usr/bin/netboot-once
 output build/apps/reboot /usr/bin/reboot
+endif
+step devbuild
+# /usr/bin/dv-build (package devtools): builds one source file or a folder with the
+# tools that work on this computer and runs the result.  The lists are mk/devbuild.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/devbuild
+mkdir build/apps
+for f in $(DVBLD_ALL)
+    uptodate build/devbuild/$(notdir $(f)).o $(f).c $(DVBLD_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(DVBLD_CFLAGS) -c $(f).c -o build/devbuild/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(DVBLD_OBJS) -o build/apps/dv-build
+output build/apps/dv-build /usr/bin/dv-build
 endif
 step build
 # stage 9 (pkg-build): /usr/bin/dvmake and /usr/bin/devios-rebuild, DeviOS's
@@ -960,7 +1081,7 @@ end
 endif
 step login
 # /usr/bin/dv-login, the sign-in screen's painter, with DeviOS's own browser engine for the web page of login.idle_url
-# (package pkg-login).  The lists are mk/login.mk's, so `make dv-login` and this step build the same.
+# (package pkg-login; docs/accounts.md).  The lists are mk/login.mk's, so `make dv-login` and this step build the same.
 ifeq ($(PROG_FORMAT),elf)
 need $(TCC) $(TLD)
 mkdir build/login

@@ -18,12 +18,16 @@
  *   includes: each -I dir, then each -isystem dir, then /usr/include (the C library, musl; not
  *   with -nostdinc or -ffreestanding, so the kernel and the toolchain never see
  *   it), then the compiler's own /usr/lib/cc/include, then each -idirafter dir.
- *   -E writes the preprocessed text (to -o, else stdout). C++: SRC ends in .cpp .cc .cxx .C .c++, or
- *   -x c++, or this program is called by a name with "++" in it (/usr/bin/c++, g++): then every
- *   source is C++ and a link gets the C++ library, /usr/lib/cc/libcxx.a, in front of -lc (so does a
- *   link with a C++ source among its files, or with -lstdc++).  <...> then looks into
- *   /usr/lib/cc/include/c++ before /usr/include. -std=c++11/14/17/20 (gnu++NN), default 20;
- *   -fno-exceptions, -fno-rtti. Built with runtime.c and rt.h (the system calls) and linked by
+ *   -E writes the preprocessed text (to -o, else stdout). C++: SRC ends in .cpp .cc .cxx .C .c++, or -x c++, or this
+ *   program is called by a name with "++" in it (/usr/bin/c++, g++): then every source is C++ and a link gets
+ *   the C++ library, /usr/lib/cc/libcxx.a, in front of -lc (so does a link with a C++ source among
+ *   its files, or with -lstdc++).  <...> then looks into /usr/lib/cc/include/c++ before /usr/include.
+ *   -std=c++11/14/17/20 (gnu++NN), default 20; -fno-exceptions, -fno-rtti.
+ *   (cc-hosted) ordinary C with no flags: a compile against the C library (neither -nostdinc nor -ffreestanding) has
+ *   long double as 8 bytes, as DeviOS's musl (-mlong-double-80 turns it off), and __STDC_HOSTED__ 1; -M, -MM, -MD,
+ *   -MMD, -MF, -MT, -MQ, -MP write make's dependencies; -dumpmachine, -dumpversion, -print-prog-name=, -print-file-name=
+ *   answer build scripts; -pie and ld's strip options are taken and change nothing.  docs/devtools.md, "Compiling".
+ *   Built with runtime.c and rt.h (the system calls) and linked by
  *   compiler/linker.ld into a flat program at 0x01000000. */
 #include "cc.h"
 #include "rt.h"
@@ -64,6 +68,7 @@ static int usage(void)
                "          -c SRC -o OUT.o          (or -E SRC [-o OUT]: the preprocessed text)\n"
                "       cc [options] FILE... [-l LIB]... [-L DIR]... [-Wl,OPT,...] [-o OUT]\n"
                "          compile each .c/.cpp/.cc/.cxx/.s/.S and link with musl (/usr/lib/crt1.o ... -lc) by ld\n"
+               "       cc -M|-MM SRC...  or  -MD|-MMD [-MF FILE] [-MT TARGET] [-MP]: make's dependencies\n"
                "       c++ ...: the same, .c files are C++, too\n");
     return 1;
 }
@@ -132,10 +137,16 @@ static int is_source(const char *s)
 static int value_opt(const char *a)      /* options whose value is the next argument */
 {
     static const char *const v[] = { "-o", "-I", "-isystem", "-idirafter", "-D", "-U", "-include", "-x",
-                                     "-L", "-l", "-z", "-e", "-Xlinker", "-MF", "-MT", "-MQ", 0 };
+                                     "-L", "-l", "-z", "-e", "-Xlinker", "-MF", "-MT", "-MQ", "-iquote", "--param", 0 };
     int i;
     for (i = 0; v[i]; i++) if (!rt_strcmp(a, v[i])) return 1;
     return 0;
+}
+
+/* (cc-hosted) ld's "strip" options, which ld does not know: the program keeps its symbols */
+static int strip_opt(const char *a)
+{
+    return !rt_strcmp(a, "-s") || !rt_strcmp(a, "-S") || !rt_strcmp(a, "--strip-all") || !rt_strcmp(a, "--strip-debug");
 }
 
 static char *cat3(const char *a, const char *b, const char *c)
@@ -170,16 +181,33 @@ static const char *base_o(const char *src)   /* dir/x.c -> x.o */
     return b ? cat3(b, ".o", "") : 0;
 }
 
+/* (cc-hosted) the program to run for each source: argv[0] when it has a '/', else this very program (/proc/self/exe: a
+ * shell found it on PATH, perhaps not in /usr/bin), else /usr/bin/cc or c++ */
+static const char *self_path(const char *a0)
+{
+    static char exe[1024];
+    int n;
+    for (n = 0; a0[n]; n++) if (a0[n] == '/') return a0;
+    long l = rt_readlink("/proc/self/exe", exe, sizeof exe);
+    if (l > 0 && l < (long)sizeof exe) {
+        exe[l] = 0;
+        if (exe[0] == '/' && (!as_cxx || cxx_name(exe))) return exe;
+    }
+    return as_cxx ? "/usr/bin/c++" : "/usr/bin/cc";
+}
+
 static int driver(int *pargc, char ***pargv)
 {
     int argc = *pargc, i, n;
     char **argv = *pargv;
-    int compile = 0, ponly = 0, nsrc = 0, nother = 0, nostart = 0, nolibs = 0, xlang = 0;
+    int compile = 0, ponly = 0, nsrc = 0, nother = 0, nostart = 0, nolibs = 0, xlang = 0, md = 0, has_mf = 0;
     const char *out = 0, *src1 = 0;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!rt_strcmp(a, "-c")) compile = 1;
-        else if (!rt_strcmp(a, "-E")) ponly = 1;
+        else if (!rt_strcmp(a, "-E") || !rt_strcmp(a, "-M") || !rt_strcmp(a, "-MM")) ponly = 1;
+        else if (!rt_strcmp(a, "-MF")) { has_mf = 1; i++; }
+        else if (!rt_strcmp(a, "-MD") || !rt_strcmp(a, "-MMD")) md = 1;
         else if (!rt_strcmp(a, "-o") && i + 1 < argc) out = argv[++i];
         else if (!rt_strcmp(a, "-x") && i + 1 < argc) { xlang = rt_strcmp(argv[i + 1], "none") != 0; i++; }
         else if (p_prefix(a, "-x") && a[2]) xlang = rt_strcmp(a + 2, "none") != 0;
@@ -189,6 +217,26 @@ static int driver(int *pargc, char ***pargv)
         else nother++;
     }
     if (nsrc + nother == 0) return -1;
+    if (ponly && nsrc > 1) {                        /* (cc-hosted) cc -MM a.c b.c > .depend: each in turn, to stdout */
+        char **pv = (char **)rt_alloc((unsigned long)(argc + 2) * sizeof(char *));
+        const char *me = self_path(argv[0]);
+        int np, k, r = 0;
+        if (!pv) { say("out of memory", 0, 0); return 1; }
+        if (out) { say("error: -o with -E, -M or -MM and more than one source", 0, 0); return 1; }
+        for (k = 1; k < argc && !r; k++) {
+            if (value_opt(argv[k])) { k++; continue; }
+            if (argv[k][0] == '-' || !is_source(argv[k])) continue;
+            np = 0;
+            pv[np++] = (char *)me;
+            for (i = 1; i < argc; i++) {
+                if (value_opt(argv[i]) && i + 1 < argc) { pv[np++] = argv[i]; pv[np++] = argv[++i]; continue; }
+                if (argv[i][0] == '-' || i == k || !is_source(argv[i])) pv[np++] = argv[i];
+            }
+            pv[np] = 0;
+            r = rt_run(pv) != 0;
+        }
+        return r;
+    }
     if (ponly) return -1;                           /* -E: one file, main's path */
     if (compile && nother) { say("error: -c with a file that is not a source: nothing to do for it", 0, 0); return 1; }
     if (compile && nsrc == 1) {
@@ -206,17 +254,14 @@ static int driver(int *pargc, char ***pargv)
     if (compile && out) { say("error: -o with -c and more than one source", 0, 0); return 1; }
 
     /* more than one compile, or a link: run cc -c per source, then ld */
-    const char *self = argv[0];
-    int has_slash = 0;
-    for (n = 0; self[n]; n++) if (self[n] == '/') has_slash = 1;
-    if (!has_slash) self = as_cxx ? "/usr/bin/c++" : "/usr/bin/cc";
+    const char *self = self_path(argv[0]);
     const char *ld = "/usr/bin/ld";
     if (has_suffix(self, "/cc")) ld = cat3(dup_n(self, rt_strlen(self) - 2), "ld", "");
     else if (has_suffix(self, "/c++") || has_suffix(self, "/g++")) ld = cat3(dup_n(self, rt_strlen(self) - 3), "ld", "");
     int cxxlink = as_cxx;
     int cap = 2 * argc + 32;                         /* ld's arguments: -Wl,a,b,c gives one per piece */
     for (i = 1; i < argc; i++) if (p_prefix(argv[i], "-Wl,")) for (n = 0; argv[i][n]; n++) cap += argv[i][n] == ',';
-    char **fwd = (char **)rt_alloc((unsigned long)(argc + 8) * sizeof(char *));
+    char **fwd = (char **)rt_alloc((unsigned long)(argc + 12) * sizeof(char *));
     char **lda = (char **)rt_alloc((unsigned long)cap * sizeof(char *));
     char **tmps = (char **)rt_alloc((unsigned long)(argc + 1) * sizeof(char *));
     if (!fwd || !lda || !tmps || !ld) { say("out of memory", 0, 0); return 1; }
@@ -225,6 +270,7 @@ static int driver(int *pargc, char ***pargv)
     for (i = 1; i < argc; i++) {                     /* the options every compile gets */
         const char *a = argv[i];
         if (!rt_strcmp(a, "-c") || !rt_strcmp(a, "-static") || !rt_strcmp(a, "-s") || !rt_strcmp(a, "-pthread") ||
+            !rt_strcmp(a, "-pie") || !rt_strcmp(a, "-static-pie") ||     /* (cc-hosted) a static program all the same */
             !rt_strcmp(a, "-nostartfiles") || !rt_strcmp(a, "-nodefaultlibs") || !rt_strcmp(a, "-rdynamic") ||
             p_prefix(a, "-Wl,") || p_prefix(a, "-l") || p_prefix(a, "-L") || (p_prefix(a, "-z") && a[2]) ||
             (p_prefix(a, "-e") && a[2])) continue;
@@ -270,7 +316,7 @@ static int driver(int *pargc, char ***pargv)
         }
         if (!rt_strcmp(a, "-l") || !rt_strcmp(a, "-L")) { if (i + 1 < argc) { lda[nl++] = argv[i]; lda[nl++] = argv[++i]; } continue; }
         if (!rt_strcmp(a, "-z") || !rt_strcmp(a, "-e")) { if (i + 1 < argc) { lda[nl++] = argv[i]; lda[nl++] = argv[++i]; } continue; }
-        if (!rt_strcmp(a, "-Xlinker")) { if (i + 1 < argc) lda[nl++] = argv[++i]; continue; }
+        if (!rt_strcmp(a, "-Xlinker")) { if (i + 1 < argc && !strip_opt(argv[i + 1])) lda[nl++] = argv[i + 1]; i++; continue; }
         if (p_prefix(a, "-l") || p_prefix(a, "-L") || (p_prefix(a, "-z") && a[2]) || (p_prefix(a, "-e") && a[2])) { lda[nl++] = argv[i]; continue; }
         if (p_prefix(a, "-Wl,")) {                     /* -Wl,a,b: each comma-separated piece */
             char *w = dup_n(a + 4, rt_strlen(a + 4));
@@ -281,7 +327,7 @@ static int driver(int *pargc, char ***pargv)
                 while (*q && *q != ',') q++;
                 int last = !*q;
                 *q = 0;
-                if (*p) lda[nl++] = p;
+                if (*p && !strip_opt(p)) lda[nl++] = p;
                 if (last || nl >= cap - 8) break;
                 p = q + 1;
             }
@@ -300,6 +346,11 @@ static int driver(int *pargc, char ***pargv)
         fwd[nf++] = (char *)a;
         fwd[nf++] = "-o";
         fwd[nf++] = (char *)obj;
+        if (md && !has_mf && !compile) {             /* (cc-hosted) cc -MMD -o prog a.c: a.d, for a.o */
+            const char *o = base_o(a);
+            fwd[nf++] = "-MF"; fwd[nf++] = o ? cat3(dup_n(o, rt_strlen(o) - 2), ".d", "") : "a.d";
+            fwd[nf++] = "-MT"; fwd[nf++] = (char *)(o ? o : "a.o");
+        }
         fwd[nf] = 0;
         int r = rt_run(fwd);
         if (r != 0) { if (r < 0) say("error: cannot run ", self, 0); rc = 1; }
@@ -331,10 +382,103 @@ static int fail(void)
     return 1;
 }
 
+/* (fleetbuild) -fdv-trace=FILE: one line for each file the compile reads ("+ PATH") or looks for and does not find
+ * ("- PATH"), as the paths were opened;
+ * An older cc takes the option as one more -f and writes nothing, which the helper takes as "not checked". */
+extern void (*pp_trace)(const char *path, int found);     /* pp.c (lex.h) */
+static int trace_fd = -1;
+
+/* (cc-hosted) make's dependencies, as gcc writes them: -M / -MM (instead of the preprocessed text), -MD / -MMD (beside
+ * the object: -MF FILE, else OUT with .d for .o), -MT / -MQ (the target, else OUT, else SRC's name in .o), -MP (an
+ * empty rule for each header).  -MM and -MMD leave out the headers found in a system folder (-isystem, -idirafter,
+ * /usr/include, the compiler's own).  The list is every file the preprocessor read, in the order it read them. */
+#define DEP_MAX 4096
+static const char *dep_files[DEP_MAX];
+static int dep_n, dep_on, dep_user_only;
+static const char *dep_sys[64];
+static int dep_nsys;
+static void dep_sys_add(const char *d) { if (dep_nsys < 64) dep_sys[dep_nsys++] = d; }
+static int dep_is_sys(const char *p)
+{
+    int i;
+    for (i = 0; i < dep_nsys; i++) {
+        unsigned long n = rt_strlen(dep_sys[i]);
+        while (n > 1 && dep_sys[i][n - 1] == '/') n--;
+        if (!rt_memcmp(p, dep_sys[i], n) && p[n] == '/') return 1;
+    }
+    return 0;
+}
+static void dep_add(const char *path)
+{
+    int i;
+    if (path[0] == '.' && path[1] == '/' && path[2]) path += 2;
+    if (dep_user_only && dep_n > 0 && dep_is_sys(path)) return;
+    for (i = 0; i < dep_n; i++) if (!rt_strcmp(dep_files[i], path)) return;
+    if (dep_n < DEP_MAX) dep_files[dep_n++] = dup_n(path, rt_strlen(path));
+}
+static void trace_line(const char *path, int found)
+{
+    if (dep_on && found) dep_add(path);
+    if (trace_fd < 0) return;
+    rt_puts(trace_fd, found ? "+ " : "- ");
+    rt_puts(trace_fd, path);
+    rt_puts(trace_fd, "\n");
+}
+typedef struct { char *d; unsigned long n, cap; } DepBuf;
+static void db_put(DepBuf *b, const char *s, unsigned long n)
+{
+    if (b->n + n + 1 > b->cap) {
+        unsigned long c = b->cap ? b->cap * 2 : 4096;
+        while (c < b->n + n + 1) c *= 2;
+        char *d = (char *)rt_alloc(c);
+        if (!d) return;
+        if (b->n) rt_memcpy(d, b->d, b->n);
+        b->d = d; b->cap = c;
+    }
+    rt_memcpy(b->d + b->n, s, n);
+    b->n += n;
+}
+static void db_s(DepBuf *b, const char *s) { db_put(b, s, rt_strlen(s)); }
+static void db_name(DepBuf *b, const char *s, int quote_dollar)     /* make's escapes for a file name */
+{
+    for (; *s; s++) {
+        if (*s == ' ' || *s == '\t' || *s == '#') db_put(b, "\\", 1);
+        if (*s == '$' && quote_dollar) db_put(b, "$", 1);
+        db_put(b, s, 1);
+    }
+}
+/* targets: "T1 T2" from -MT (as given) and -MQ (with $ doubled), in order; 0 = none given */
+static int dep_write(const char *file, const char *const *tg, const int *tq, int ntg, const char *deftg, int phony)
+{
+    DepBuf b; b.d = 0; b.n = 0; b.cap = 0;
+    int i;
+    unsigned long col;
+    if (ntg) for (i = 0; i < ntg; i++) { if (i) db_s(&b, " "); if (tq[i]) db_name(&b, tg[i], 1); else db_s(&b, tg[i]); }
+    else db_name(&b, deftg, 1);
+    db_s(&b, ":");
+    col = b.n;
+    for (i = 0; i < dep_n; i++) {
+        unsigned long l = rt_strlen(dep_files[i]);
+        if (col + l + 1 > 76 && i) { db_s(&b, " \\\n "); col = 1; }
+        db_s(&b, " ");
+        db_name(&b, dep_files[i], 1);
+        col += l + 1;
+    }
+    db_s(&b, "\n");
+    if (phony) for (i = 1; i < dep_n; i++) { db_s(&b, "\n"); db_name(&b, dep_files[i], 1); db_s(&b, ":\n"); }
+    if (!b.d) return -1;
+    return write_out(file, b.d, b.n);
+}
+
 int main(int argc, char **argv)
 {
     const char *src = 0, *out = 0;
     int compile = 0, ponly = 0, nostdinc = 0, freestanding = 0, i;
+    int ldbl80 = 0;         /* (cc-hosted) -mlong-double-80/-128: no 8-byte long double by default */
+    int deps = 0, depuser = 0, depphony = 0, ntg = 0;      /* (cc-hosted) -M/-MD (1 only, 2 beside), -MM/-MMD, -MP */
+    const char *depfile = 0;
+    const char *tg[16];
+    int tq[16];
     int lang = -1;          /* -x: 0 C, 1 assembler, 2 assembler-with-cpp, 3 C++; else from SRC's suffix */
     int cxxstd = 0;
     as_cxx = argc > 0 && cxx_name(argv[0]);
@@ -347,6 +491,37 @@ int main(int argc, char **argv)
         if (!rt_strcmp(a, "-c")) compile = 1;
         else if (!rt_strcmp(a, "-E")) ponly = 1;
         else if (!rt_strcmp(a, "-o")) { if (++i >= argc) return usage(); out = argv[i]; }
+        /* (cc-hosted) dependencies for make */
+        else if (!rt_strcmp(a, "-M") || !rt_strcmp(a, "-MM")) { ponly = 1; deps = 1; depuser = a[2] == 'M'; }
+        else if (!rt_strcmp(a, "-MD") || !rt_strcmp(a, "-MMD")) { if (deps != 1) deps = 2; depuser = a[2] == 'M'; }
+        else if (p_prefix(a, "-Wp,-MD,") || p_prefix(a, "-Wp,-MMD,")) {
+            if (deps != 1) deps = 2;
+            depuser = a[5] == 'M';
+            depfile = a + (depuser ? 9 : 8);
+        }
+        else if (!rt_strcmp(a, "-MF")) { if (++i >= argc) return usage(); depfile = argv[i]; }
+        else if (!rt_strcmp(a, "-MT") || !rt_strcmp(a, "-MQ")) {
+            if (++i >= argc) return usage();
+            if (ntg < 16) { tq[ntg] = a[2] == 'Q'; tg[ntg++] = argv[i]; }
+        }
+        else if (!rt_strcmp(a, "-MP")) depphony = 1;
+        else if (!rt_strcmp(a, "-MG")) { }
+        /* (cc-hosted) what build scripts ask a compiler */
+        else if (!rt_strcmp(a, "-dumpmachine")) { rt_puts(1, "x86_64-linux-musl\n"); return 0; }
+        else if (!rt_strcmp(a, "-dumpversion") || !rt_strcmp(a, "-dumpfullversion")) { rt_puts(1, "1.0\n"); return 0; }
+        else if (p_prefix(a, "-print-prog-name=")) {
+            const char *p = cat3("/usr/bin/", a + 17, "");
+            rt_puts(1, p && there(p) ? p : a + 17);
+            rt_puts(1, "\n");
+            return 0;
+        }
+        else if (p_prefix(a, "-print-file-name=")) {
+            const char *p = cat3("/usr/lib/", a + 17, "");
+            rt_puts(1, p && there(p) ? p : a + 17);
+            rt_puts(1, "\n");
+            return 0;
+        }
+        else if (!rt_strcmp(a, "-iquote")) { if (++i >= argc) return usage(); cc_pp_option('I', argv[i]); }
         else if (p_prefix(a, "-O")) {
 #ifdef CC_HAVE_OPT
             cc_opt_level = (a[2] == '0') ? 0 : (a[2] == '2' || a[2] == '3') ? 2 : 1;
@@ -361,6 +536,7 @@ int main(int argc, char **argv)
             if (++i >= argc) return usage();
             cc_pp_option(a[1] == 'I' ? 'I' : a[2] == 's' ? 'S' : a[2] == 'd' ? 'A' : a[2] == 'n' ? 'i' : a[1],
                          argv[i]);
+            if (a[1] == 'i' && (a[2] == 's' || a[2] == 'd')) dep_sys_add(argv[i]);
         }
         else if (p_prefix(a, "-I")) cc_pp_option('I', a + 2);
         else if (p_prefix(a, "-D")) cc_pp_option('D', a + 2);
@@ -376,17 +552,23 @@ int main(int argc, char **argv)
             else if (!rt_strcmp(l, "none")) lang = -1;
             else { say("unsupported language '", l, "'"); return usage(); }
         }
-        else if (!rt_strcmp(a, "-v") || !rt_strcmp(a, "--version")) {
+        else if (!rt_strcmp(a, "--version")) {
             rt_puts(1, "DeviOS cc (x86-64, ELF64 objects)\n");
             return 0;
         }
+        else if (!rt_strcmp(a, "-v")) rt_puts(2, "DeviOS cc (x86-64, ELF64 objects)\n");   /* goes on, as gcc -v */
         /* floating point: long double as double; no SSE (the kernel's flags) */
-        else if (!rt_strcmp(a, "-mlong-double-64")) cc_ldbl64 = 1;
+        else if (!rt_strcmp(a, "-mlong-double-64")) { cc_ldbl64 = 1; ldbl80 = 0; }
+        else if (!rt_strcmp(a, "-mlong-double-80") || !rt_strcmp(a, "-mlong-double-128")) { cc_ldbl64 = 0; ldbl80 = 1; }
         else if (!rt_strcmp(a, "-mgeneral-regs-only") || !rt_strcmp(a, "-mno-sse") || !rt_strcmp(a, "-mno-sse2")) cc_no_sse = 1;
         else if (!rt_strcmp(a, "-ffunction-sections")) cc_func_sections = 1;   /* cc.h section 7 */
         else if (!rt_strcmp(a, "-fno-function-sections")) cc_func_sections = 0;
         else if (!rt_strcmp(a, "-fdata-sections")) cc_data_sections = 1;
         else if (!rt_strcmp(a, "-fno-data-sections")) cc_data_sections = 0;
+        else if (p_prefix(a, "-fdv-trace=")) {
+            trace_fd = rt_open(a + 11, RT_O_WRITE);
+            if (trace_fd >= 0) pp_trace = trace_line;
+        }
         else if (!rt_strcmp(a, "-fdvlayout")) cc_dvlayout = 1;
         else if (!rt_strcmp(a, "-fno-dvlayout")) cc_dvlayout = -1;
         else if (!rt_strcmp(a, "-fno-exceptions")) cc_cxx_noexc = 1;
@@ -397,8 +579,10 @@ int main(int argc, char **argv)
             cxxstd = cxx_std(a + 5);
             if (cxxstd < 0) { say("unknown language standard '", a + 5, "'"); return usage(); }
         }
-        else if (!rt_strcmp(a, "-MF") || !rt_strcmp(a, "-MT") || !rt_strcmp(a, "-MQ")) i++;   /* no .d files are written */
-        else if (!rt_strcmp(a, "-MD") || !rt_strcmp(a, "-MMD") || !rt_strcmp(a, "-MP") || !rt_strcmp(a, "-ansi") ||
+        else if (!rt_strcmp(a, "--param")) { if (++i >= argc) return usage(); }
+        else if (!rt_strcmp(a, "-ansi") || !rt_strcmp(a, "-P") || !rt_strcmp(a, "-C") || p_prefix(a, "--param=") ||
+                 !rt_strcmp(a, "-trigraphs") || p_prefix(a, "-save-temps") || !rt_strcmp(a, "-shared-libgcc") ||
+                 !rt_strcmp(a, "-pie") || !rt_strcmp(a, "-static-pie") ||
                  !rt_strcmp(a, "-pedantic-errors") || p_prefix(a, "-static-lib")) { }
         else if (p_prefix(a, "-m") || p_prefix(a, "-f") || p_prefix(a, "-W") || p_prefix(a, "-std=") ||
                  p_prefix(a, "-g") || !rt_strcmp(a, "-w") || !rt_strcmp(a, "-nostdlib") ||
@@ -409,7 +593,11 @@ int main(int argc, char **argv)
         else if (!src) src = a;
         else { say("more than one source file", 0, 0); return usage(); }
     }
-    if (!src || (!ponly && (!compile || !out))) return usage();
+    if (!src) {                                      /* (cc-hosted) cc -v alone: the version, as gcc */
+        for (i = 1; i < argc; i++) if (!rt_strcmp(argv[i], "-v")) return 0;
+        return usage();
+    }
+    if (!ponly && (!compile || !out)) return usage();
     /* x.s is assembly, x.S assembly to preprocess first */
     unsigned long srclen = rt_strlen(src);
     if (lang < 0) lang = (srclen > 2 && src[srclen - 2] == '.' && src[srclen - 1] == 's') ? 1 :
@@ -417,6 +605,15 @@ int main(int argc, char **argv)
                          (cxx_ending(src) || (as_cxx && !has_suffix(src, ".i") && !has_suffix(src, ".h"))) ? 3 : 0;
     if (lang == 3) cc_pp_option('S', CC_DEFAULT_INC "/c++");             /* after the -isystem dirs */
     if (!nostdinc && !freestanding) cc_pp_option('S', "/usr/include");
+    /* (cc-hosted) a program against the C library (not -nostdinc, not -ffreestanding: the OS's own programs and the
+     * ports have one of them): long double is 8 bytes, as DeviOS's musl has it (ports/musl), and __STDC_HOSTED__ is 1,
+     * so <math.h> and the rest compile with no flags.  -mlong-double-80 turns the first off. */
+    if (!nostdinc && !freestanding) {
+        cc_hosted = 1;
+        if (!ldbl80) cc_ldbl64 = 1;
+    }
+    dep_sys_add("/usr/include");
+    dep_sys_add(CC_DEFAULT_INC);
     if (lang == 3) {                                 /* a C++ source: 8-byte long double, as musl on DeviOS has it */
         cc_cxx = cxxstd ? cxxstd : 20;
         cc_ldbl64 = 1;
@@ -424,9 +621,20 @@ int main(int argc, char **argv)
     }
     if (lang == 2) cc_pp_option('D', "__ASSEMBLER__=1");
 
+    if (deps) { dep_on = 1; dep_user_only = depuser; pp_trace = trace_line; }
+    const char *depout = 0, *deftg = 0;             /* (cc-hosted) where the dependencies go, and their target */
+    if (deps == 1) { depout = depfile ? depfile : out; deftg = base_o(src); }
+    else if (deps == 2) {
+        unsigned long ol = rt_strlen(out ? out : "");
+        depout = depfile ? depfile : !out ? "a.d" : has_suffix(out, ".o") ? cat3(dup_n(out, ol - 2), ".d", "") : cat3(out, ".d", "");
+        deftg = out ? out : base_o(src);
+    }
+
     char *text = 0;
     unsigned long len = 0;
-    if (rt_read_all(src, &text, &len)) { say("error: cannot open '", src, "'"); return 1; }
+    if (rt_read_all(src, &text, &len)) { if (pp_trace) pp_trace(src, 0); say("error: cannot open '", src, "'"); return 1; }
+    if (pp_trace) pp_trace(src, 1);
+    else if (deps) dep_add(src);
 
     /* "..." includes: SRC's directory */
     unsigned long sl = rt_strlen(src), cut = sl;
@@ -449,6 +657,7 @@ int main(int argc, char **argv)
             text = cc_preprocess(text, &n);
             if (cc_nerrors) return fail();
         }
+        if (deps == 1) return dep_write(depout, tg, tq, ntg, deftg, depphony) ? (say("error: cannot write '", depout ? depout : "-", "'"), 1) : 0;
         if (ponly) return write_out(out, text, n) ? (say("error: cannot write output", 0, 0), 1) : 0;
         obj_reset(src);
         gas_begin(0);
@@ -460,6 +669,7 @@ int main(int argc, char **argv)
             return fail();
         }
         if (write_out(out, img, size)) { say("error: cannot write '", out, "'"); return 1; }
+        if (deps == 2 && dep_write(depout, tg, tq, ntg, deftg, depphony)) { say("error: cannot write '", depout, "'"); return 1; }
         return 0;
     }
 
@@ -467,6 +677,7 @@ int main(int argc, char **argv)
         uint32_t n = 0;
         char *txt = cc_preprocess(text, &n);
         if (cc_nerrors) return fail();
+        if (deps == 1) return dep_write(depout, tg, tq, ntg, deftg, depphony) ? (say("error: cannot write '", depout ? depout : "-", "'"), 1) : 0;
         if (write_out(out, txt, n)) { say("error: cannot write output", 0, 0); return 1; }
         return 0;
     }
@@ -489,5 +700,6 @@ int main(int argc, char **argv)
         return fail();
     }
     if (write_out(out, img, size)) { say("error: cannot write '", out, "'"); return 1; }
+    if (deps == 2 && dep_write(depout, tg, tq, ntg, deftg, depphony)) { say("error: cannot write '", depout, "'"); return 1; }
     return 0;
 }

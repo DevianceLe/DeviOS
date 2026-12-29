@@ -1,17 +1,21 @@
-/* dc_main.c -- dv-discord: starts Discord's own Linux app.
+/* dc_main.c -- dv-discord: starts Discord's own Linux app (docs/discord.md, package app-discord).
  *
  *   dv-discord [discord://...]     starts it, or shows it when it runs already; the first time its installer is fetched from Discord before that
  *   dv-discord --installer FILE    the same with an installer that is here already; its hash has to be right all the same
  *   xdg-open ADDRESS               as /usr/lib/discord/xdg-open, behind the fence: a link in Discord (dc_link.c)
  *
  * DISCORD RUNS BEHIND THE FENCE OR NOT AT ALL.  Everything in DeviOS is root, and Chromium's own sandbox does not run here: so DeviOS's fence stands around all
- * of Discord (user/include/fence.h, DVFP_BIG; what is open to it: docs/fence.md).  When the fence cannot be put up, this says so and starts nothing; there is
- * no switch, variable or file that starts Discord without it.  This program is the only one that linux.ko lets use DVFP_BIG.
+ * of Discord (user/include/fence.h, DVFP_BIG; what is open to it: docs/fence.md).  When the fence cannot be put up, this says so and starts nothing; there is no
+ * switch, variable or file that starts Discord without it.  This program is the only one that linux.ko lets use DVFP_BIG.
  *
  * What Discord prints goes nowhere: names and messages could be in it, and they do not belong in the log. */
 #include "discord.h"
+#include "debdata.h"
+#include "lxlook.h"
 
 #define NR_dup2     33
+#define NR_fcntl    72
+#define F_DUPFD_CLOEXEC 1030
 #define NR_fork     57
 #define NR_execve   59
 #define NR_wait4    61
@@ -78,6 +82,17 @@ static void stay(long pid)
     dv_exit_group(over(st));
 }
 
+/* discord-perf: may a process have few open files only? Then --disable-http-cache, and Discord fetches its page (8 MB) at
+ * each start.  The hard limit says it (prlimit64, RLIMIT_NOFILE): 8192 since that release, and Discord keeps its cache again */
+#define NR_prlimit64 302
+#define FILES_FOR_CACHE 4096
+static int few_files(void)
+{
+    uint64_t lim[2] = { 0, 0 };
+    long r = dv_syscall(NR_prlimit64, 0, 7, 0, (long)lim, 0, 0);
+    return r < 0 || lim[1] < FILES_FOR_CACHE;
+}
+
 /* in the child: walks in and starts Discord's installer, which starts Discord or brings it first.  Comes back only with an error; tell: the pipe for that */
 static int walk_in(const char *link, int tell)
 {
@@ -85,13 +100,30 @@ static int walk_in(const char *link, int tell)
     static char tz[80] = "TZ=";
     char *env[] = { "PATH=" DC_LIB ":/usr/bin:/bin", "HOME=/home/user", "USER=user", "LOGNAME=user", "LANG=C.UTF-8", "XDG_RUNTIME_DIR=/run/user/0",
                     "WAYLAND_DISPLAY=wayland-0", "XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=DeviOS", "TMPDIR=" DC_TMP, "XDG_CACHE_HOME=" DC_TMP,
-                    "ALSA_CONFIG_PATH=" DC_LIB "/alsa.conf", "PULSE_SERVER=unix:" DC_SOUND, 0, 0 };
-    /* --disable-http-cache: a program has 256 open files at most (PROC_FD_MAX in the core), and Chromium's network process keeps one open for each file of its
-     * cache: with some 200 it stands still at "Starting...".  --disable-gpu: the fence has no way to the graphics card yet */
-    char *av[] = { DC_START "/discord", "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu", "--disable-http-cache", 0, 0, 0, 0 };
+                    "ALSA_CONFIG_PATH=" DC_LIB "/alsa.conf", "PULSE_SERVER=unix:" DC_SOUND,
+                    /* screen-share: the stayer's bus with the ScreenCast portal (dc_bus.c), and DeviOS's libpipewire (pw/) where Discord's voice
+                     * module looks for it.  NO_AT_BRIDGE: GTK would ask the bus for an accessibility bus, which there is not */
+                    "DBUS_SESSION_BUS_ADDRESS=unix:path=" DC_BUS, "LD_LIBRARY_PATH=" DC_LIB "/lib", "NO_AT_BRIDGE=1", 0, 0, 0, 0, 0, 0, 0 };
+    /* --disable-http-cache: while a program may have few open files (few_files).  --disable-gpu: the fence has no way to the graphics card yet.
+     * discord-perf, --disable-features: no media keys and media session (they ask D-Bus, which the fence refuses each time), and no spare renderer kept
+     * ready for a site that Discord never opens (a process of its own, 100-200 MB) */
+    char *av[12] = { DC_START "/discord", "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu",
+                     "--disable-features=HardwareMediaKeyHandling,MediaSessionService,SpareRendererForSitePerProcess" };
+    int na = 5;
+    if (few_files()) av[na++] = "--disable-http-cache";
     const char *z = dv_getenv("TZ");
-    if (z && strlen(z) < 70) { strlcat(tz, z, sizeof tz); env[13] = tz; }
-    if (link) { av[5] = "--url"; av[6] = "--"; av[7] = (char *)link; }
+    /* lib-debian's keyboard data, fonts and GTK's settings schemas, as Chrome has them (debdata.h): a DeviOS without alpine-base has none of them, and
+     * then GTK ends Discord at its start (no keymap, as it did Chrome: docs/chrome.md), Discord draws no text, and GTK's dialogs and file chooser crash.
+     * A lib-debian of before them: the fonts and schemas of alpine-base, as until now */
+    int ne = 16;
+    const char *fc = deb_fonts_env(0), *gs = deb_schemas_env(0);
+    env[ne++] = (char *)deb_xkb_env(0);
+    if (fc) env[ne++] = (char *)fc;
+    if (gs) { env[ne++] = (char *)gs; env[ne++] = "GSETTINGS_BACKEND=memory"; }
+    if (z && strlen(z) < 70) { strlcat(tz, z, sizeof tz); env[ne++] = tz; }
+    if (lx_look_dark()) { env[ne++] = LX_GTK_DARK; av[na++] = LX_CHROMIUM_DARK; }      /* the desktop's dark (lxlook.h): Discord's "Sync with computer" */
+    if (link) { av[na++] = "--url"; av[na++] = "--"; av[na++] = (char *)link; }
+    av[na] = 0;
     memset(&p, 0, sizeof p);
     p.size = sizeof p;
     p.flags = DVFP_BIG | DVFP_NET | DVFP_WAYLAND | DVFP_SOUND;
@@ -104,14 +136,24 @@ static int walk_in(const char *link, int tell)
     p.disk_mb = 4096;
     p.report_fd = -1;
     dv_syscall(NR_setsid, 0, 0, 0, 0, 0, 0);
+    /* screenshare-fix: the log (the app's stderr, /dev/applog) stays the stayer's: klog writes to fd 2, and with /dev/null there the bus's and the
+     * portal's few lines (docs/screen-sharing.md) were never seen.  Discord itself still says nothing there: it gets /dev/null, and this copy is
+     * closed at its execve */
+    int logfd = (int)dv_syscall(NR_fcntl, 2, F_DUPFD_CLOEXEC, 3, 0, 0, 0);
     quiet(0);
     long e = dv_fence(DVF_ENTER, &p);
     if (e) return e > 0 ? -EIO : (int)e;
     if ((e = dv_syscall(NR_chdir, (long)DC_START, 0, 0, 0, 0, 0)) < 0) return (int)e;
     snd_open(DC_SOUND);                                 /* there before Discord looks for it; without it Discord runs, and its calls are silent */
+    long eb = bus_open(DC_BUS);
     long pid = dv_syscall(NR_fork, 0, 0, 0, 0, 0, 0);
     if (pid < 0) return (int)pid;
-    if (pid) { dv_close(tell); stay(pid); }
+    if (pid) {
+        dv_close(tell);
+        if (logfd >= 0) { dv_syscall(NR_dup2, logfd, 2, 0, 0, 0, 0); dv_close(logfd); }
+        if (eb < 0) klog(KLOG_WARN, "discord: no bus for screen sharing: %s", kstrerror((int)eb));     /* then Discord runs without */
+        stay(pid);
+    }
     return (int)dv_syscall(NR_execve, (long)av[0], (long)av, (long)env, 0, 0, 0);
 }
 

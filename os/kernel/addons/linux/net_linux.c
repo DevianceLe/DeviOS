@@ -14,6 +14,8 @@
 #include "vfs.h"
 #include "net.h"
 #include "dvnet.h"
+#include "netvpn.h"
+#include "module.h"
 
 /* ------------------------------------------------------------ ifreq */
 #define IFR_SIZE 40
@@ -21,6 +23,17 @@
 #define IFF_BROADCAST 0x2
 #define IFF_RUNNING   0x40
 #define IFF_MULTICAST 0x1000
+#define IFF_POINTOPOINT 0x10
+#define IFF_NOARP     0x80
+
+/* windscribe: net.ko's VPN table (netvpn.h), 0 with an older net.ko */
+static const struct netvpn_ops *vpn_ops(void)
+{
+    const struct netvpn_ops *v = mod_symbol(NETVPN_SYMBOL);
+    return v && v->version == NETVPN_VERSION && v->size >= NETVPN_SIZE_1 ? v : 0;     /* arp_get: NETVPN_HAS_ARP */
+}
+static int vpn_tun_if(int i) { const struct netvpn_ops *v = vpn_ops(); return v && v->is_tun(i + 1); }
+static int mask_bits(uint32_t m) { int b = 0; while (m & 0x80000000u) { b++; m <<= 1; } return b; }
 
 static int if_by_name(const uint8_t *r)
 {
@@ -90,7 +103,7 @@ long net_linux_ifreq(uint32_t req, uint8_t *r, struct dvnet_ifinfo *info)
     case 0x8933:                                        /* SIOCGIFINDEX */
         memset(r + 16, 0, 24); put_le32(r + 16, (uint32_t)(i + 1)); return 1;
     case 0x8913: {                                      /* SIOCGIFFLAGS */
-        uint32_t fl = IFF_BROADCAST | IFF_MULTICAST;
+        uint32_t fl = vpn_tun_if(i) ? IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST : IFF_BROADCAST | IFF_MULTICAST;
         if (net_if_admin(i)) fl |= IFF_UP | (f.link_up ? IFF_RUNNING : 0);
         memset(r + 16, 0, 24); r[16] = (uint8_t)fl; r[17] = (uint8_t)(fl >> 8); return 1; }
     case 0x8914:                                        /* SIOCSIFFLAGS: IFF_UP only */
@@ -105,20 +118,31 @@ long net_linux_ifreq(uint32_t req, uint8_t *r, struct dvnet_ifinfo *info)
         if (!f.configured) return -EADDRNOTAVAIL;
         put_sin(r + 16, f.addr | ~f.netmask); return 1;
     case 0x8916:                                        /* SIOCSIFADDR */
+        if (vpn_tun_if(i))                              /* windscribe: a VPN's interface has no gateway of a card's kind */
+            return vpn_ops()->set_addr(i + 1, get_sin(r + 16), f.configured ? mask_bits(f.netmask) : 32, 0);
         return set_static(i, get_sin(r + 16), f.configured ? f.netmask : 0, 0, 0) ? -EINVAL : 0;
     case 0x891c:                                        /* SIOCSIFNETMASK */
         if (!f.configured) return -EADDRNOTAVAIL;
+        if (vpn_tun_if(i)) return vpn_ops()->set_addr(i + 1, f.addr, mask_bits(get_sin(r + 16)), 0);
         return set_static(i, f.addr, get_sin(r + 16), 0, 0) ? -EINVAL : 0;
-    case 0x8921:                                        /* SIOCGIFMTU */
-        memset(r + 16, 0, 24); put_le32(r + 16, 1500); return 1;
+    case 0x8921: {                                      /* SIOCGIFMTU */
+        const struct netvpn_ops *v = vpn_ops();
+        memset(r + 16, 0, 24); put_le32(r + 16, v ? (uint32_t)v->mtu(i + 1) : 1500); return 1; }
+    case 0x8922: {                                      /* SIOCSIFMTU (wireguard-go, openvpn) */
+        const struct netvpn_ops *v = vpn_ops();
+        int m = (int)get_le32(r + 16);
+        return v ? v->set_mtu(i + 1, m) : m == 1500 ? 0 : -EOPNOTSUPP; }
     case 0x8927:                                        /* SIOCGIFHWADDR */
-        memset(r + 16, 0, 24); r[16] = 1;               /* ARPHRD_ETHER */
+        memset(r + 16, 0, 24);
+        if (vpn_tun_if(i)) { r[16] = 0xFE; r[17] = 0xFF; return 1; }   /* ARPHRD_NONE */
+        r[16] = 1;                                      /* ARPHRD_ETHER */
         memcpy(r + 18, f.mac, 6); return 1;
     case DVNET_SIOC_INFO:
         net_linux_info(i, info); return 0;
     case DVNET_SIOC_DHCP:
         return net_if_dhcp(i) ? -EIO : 0;
     case DVNET_SIOC_STATIC:
+        if (vpn_tun_if(i)) return -EOPNOTSUPP;
         return set_static(i, get_le32(r + 16), get_le32(r + 20), get_le32(r + 24), get_le32(r + 28)) ? -EINVAL : 0;
     }
     return -ENOTTY;
@@ -172,6 +196,20 @@ static int procnet_text(int which, char *b, int cap)
             o += ksnprintf(b + o, (size_t)(cap - o), "%s\t%08X\t00000000\t0001\t0\t0\t%d\t%08X\t0\t0\t0\n",
                            f.name, le_ip(f.addr & f.netmask), 100 + i, le_ip(f.netmask));
         }
+    } else if (which == 4) {                            /* arp, Linux's columns, from net.ko's neighbour table */
+        const struct netvpn_ops *v = vpn_ops();
+        o += ksnprintf(b + o, (size_t)(cap - o), "IP address       HW type     Flags       HW address            Mask     Device\n");
+        uint32_t ip;
+        uint8_t m[6];
+        int ix, done;
+        for (int i = 0; v && NETVPN_HAS_ARP(v) && !v->arp_get(i, &ip, m, &ix, &done) && o < cap - 200; i++) {
+            char a[16], mac[18];
+            net_format_ip(ip, a, sizeof a);
+            ksnprintf(mac, sizeof mac, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+            if (ix < 1 || net_if_info(ix - 1, &f)) continue;
+            o += ksnprintf(b + o, (size_t)(cap - o), "%-16s 0x%-10x0x%-10x%-17s     %-8s %s\n", a, 1, done ? 2 : 0,
+                           done ? mac : "00:00:00:00:00:00", "*", f.name);
+        }
     } else {                                            /* tcp, udp */
         static const uint8_t lst[11] = { 7, 0x0A, 2, 3, 1, 4, 5, 8, 0x0B, 9, 6 };   /* RFC 793 order -> Linux */
         static net_sock list[160];
@@ -211,4 +249,5 @@ static void net_linux_init(void)
     static const char *const names[] = { "/proc/net/dev", "/proc/net/route", "/proc/net/tcp", "/proc/net/udp" };
     for (unsigned i = 0; i < KARRAY_SIZE(names); i++)
         vfs_synth_node(names[i], S_IFREG | 0444, 0, &procnet_ops, (void *)(uintptr_t)i);
+    vfs_synth_node("/proc/net/arp", S_IFREG | 0444, 0, &procnet_ops, (void *)(uintptr_t)4);   /* hub */
 }

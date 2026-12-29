@@ -1,4 +1,4 @@
-/* cr_repo.c -- Google Chrome from Google's own repository for Debian, the way apt brings it:
+/* cr_repo.c -- Google Chrome from Google's own repository for Debian, the way apt brings it (docs/chrome.md):
  *
  *   1. https://dl.google.com/linux/chrome/deb/dists/stable/Release and Release.gpg: Google's signature is checked (cr_pgp.c) with the keys of
  *      Google's Linux package signing key that this program carries;

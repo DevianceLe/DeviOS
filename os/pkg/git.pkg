@@ -2,7 +2,7 @@
 # A static program (no libraries needed at run time).  Empty when the self-build
 # skipped git (no tarball in ports/dl).  devtools: /etc/gitconfig makes the Editor app
 # git's editor (it waits for the window) and more its pager (DeviOS has no vi or less);
-# built without curl and OpenSSL, so no https:// or ssh remotes.
+# built without curl and OpenSSL, so no https:// or ssh remotes (docs/devtools.md).
 name     = git
 kind     = program
 summary  = git 2.56 (compiled by DeviOS): version control of your own folders; no https or ssh remotes yet

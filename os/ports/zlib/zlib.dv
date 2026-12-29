@@ -1,7 +1,7 @@
 # ports/zlib/zlib.dv -- DeviOS: zlib, built by the OS against its musl
 # (included by ports/ports.dv, after musl).  Result: /usr/include/zlib.h and zconf.h,
 # /usr/lib/libz.a, and zlib's own test programs as /usr/bin/zlib-example,
-# zlib-minigzip and zlib-infcover (zlib's `make test`.
+# zlib-minigzip and zlib-infcover (zlib's `make test`: docs/ports.md).
 ZLIB_V = 1.4
 ZLIB_SHA = 4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
 ZLIB_TXZ = $(PORTS_DL)/zlib-$(ZLIB_V).tar.xz

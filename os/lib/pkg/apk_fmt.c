@@ -1,6 +1,6 @@
-/* apk_fmt.c -- Alpine's package formats (apk_fmt.h;  Everything here reads data that came over
- * the network: every length is checked, and a hostile file ends in -EINVAL
- * with a reason, never in a read outside the buffer. */
+/* apk_fmt.c -- Alpine's package formats (apk_fmt.h; docs/packages-alpine.md).  Everything here
+ * reads data that came over the network: every length is checked, and a hostile file ends in
+ * -EINVAL with a reason, never in a read outside the buffer. */
 #include "apk_fmt.h"
 #include "crypto.h"
 #include "image.h"

@@ -287,6 +287,16 @@ static void read_mounts(void)
                     strlcpy(D[i].v[j].mnt, f[1], sizeof D[i].v[j].mnt);
                     D[i].v[j].rw = !strncmp(f[3], "rw", 2);
                 }
+        /* the same file system under another device's name:  Mounted a second time it would be read
+         * through a cache that never sees the root's writes: it counts as mounted where the other one is. */
+        char ty[16] = "", id[40] = "", lb[40];
+        if (vol_probe(f[0], ty, id, lb) < 0 || !id[0]) continue;
+        for (int i = 0; i < nd; i++)
+            for (int j = 0; j < D[i].nv; j++)
+                if (!D[i].v[j].mnt[0] && !strcmp(D[i].v[j].uuid, id) && !strcmp(D[i].v[j].fs, ty)) {
+                    strlcpy(D[i].v[j].mnt, f[1], sizeof D[i].v[j].mnt);
+                    D[i].v[j].rw = !strncmp(f[3], "rw", 2);
+                }
     }
     kmfree(t);
 }

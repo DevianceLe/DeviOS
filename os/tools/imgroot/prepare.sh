@@ -1,13 +1,16 @@
 #!/bin/bash
-# prepare.sh -- image-root: on a Linux that runs on the same computer as Windows and can write to Windows' C: (ntfs3), as root.
-# DeviOS's image file on C:, written whole; its map; devios.efi, the map and the start from memory in EFI/DeviOS/ of Windows' EFI
-# partition (only new files, only there); the firmware entry "DeviOS" (efibootmgr --create-only: BootOrder stays as it is).
+# prepare.sh -- image-root: on the computer's own Linux, as root.  DeviOS's image file, written whole,
+# on Windows' C: (NTFS) or in that Linux's own ext4 (DeviOS on top of it, which stays as it is); its map; devios.efi, the map
+# and the start from memory in EFI/DeviOS/ of the EFI partition (only new files, only there); the firmware entry "DeviOS"
+# (efibootmgr --create-only: BootOrder stays as it is).
 #
 #   prepare.sh --file /mnt/c/devios/devios.img --size 160G --esp /boot/efi --efi devios.efi --ram devios.img [--imgmap ./imgmap] [--dry-run]
-#   prepare.sh --file /mnt/c/devios/devios.img --esp /boot/efi --map-only       a new map for the file there (after Windows moved it)
+#   prepare.sh --file /devios/devios.img --size 200G --esp /boot --efi devios.efi --ram devios.img        in the Linux's own ext4
+#   prepare.sh --file ... --esp ... --map-only       a new map for the file there (after Windows moved it)
 #
-# Nothing of Windows is written: C: gets one new file through its own file system (ntfs3), the EFI partition three new files in a
-# folder of DeviOS's own.  Every step is said before it is done; --dry-run says them and does nothing.
+# Nothing of the other system is written but one new file through its own file system (ntfs3 or ext4), and three new files in a folder
+# of DeviOS's own on the EFI partition.  In ext4 the file is made immutable (chattr +i): nothing in that Linux removes or moves it by
+# mistake (chattr -i takes that back).  Every step is said before it is done; --dry-run says them and does nothing.
 set -euo pipefail
 FILE= SIZE= ESP= EFI= RAM= MAPONLY=0 DRY=0 IMGMAP="$(dirname "$0")/imgmap"
 while [ $# -gt 0 ]; do
@@ -31,9 +34,9 @@ for t in findmnt lsblk efibootmgr fallocate dd sha256sum; do command -v $t >/dev
 DIR=$(dirname "$FILE")
 [ -d "$DIR" ] || die "$DIR is not there"
 read -r FST SRC < <(findmnt -n -o FSTYPE,SOURCE --target "$DIR")
-[ "$FST" = ntfs3 ] || die "$DIR is on $FST, not on NTFS through ntfs3 (Windows' C:)"
+case "$FST" in ntfs3|ext4) ;; *) die "$DIR is on $FST: the file has to be on NTFS (ntfs3: Windows' C:) or on ext4 (the Linux's own)" ;; esac
 DISK=/dev/$(lsblk -no PKNAME "$SRC")
-case "$DISK" in /dev/nvme*) ;; *) die "C: ($SRC) is on $DISK: DeviOS starts from an image file on an NVMe drive only" ;; esac
+case "$DISK" in /dev/nvme*) ;; *) die "$SRC is on $DISK: DeviOS starts from an image file on an NVMe drive only" ;; esac
 read -r EFST ESRC < <(findmnt -n -o FSTYPE,SOURCE --target "$ESP")
 [ "$EFST" = vfat ] || die "$ESP is $EFST, not an EFI partition (vfat)"
 EDISK=/dev/$(lsblk -no PKNAME "$ESRC")
@@ -42,7 +45,7 @@ EPART=$(lsblk -no PARTN "$ESRC")
 [ -d "$ESP/EFI/Microsoft/Boot" ] || echo "prepare: note: no EFI/Microsoft/Boot on $ESP: 'restart-to windows' will have no Windows Boot Manager to start"
 SB=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
 [ -e "$SB" ] && [ "$(od -An -tu1 -j4 -N1 "$SB" | tr -d ' ')" = 1 ] && die "Secure Boot is on: devios.efi is not signed (switch it off in the firmware's setup)"
-echo "C: is $SRC on $DISK; the EFI partition is $ESRC (partition $EPART); the file: $FILE"
+echo "the file's file system ($FST) is $SRC on $DISK; the EFI partition is $ESRC (partition $EPART); the file: $FILE"
 
 # ---- the file, written whole
 if [ $MAPONLY = 0 ]; then
@@ -50,10 +53,10 @@ if [ $MAPONLY = 0 ]; then
     BYTES=$(numfmt --from=iec "$SIZE")
     [ $((BYTES % 1048576)) = 0 ] && [ "$BYTES" -ge $((16 << 30)) ] || die "--size: whole MiB, at least 16G"
     AVAIL=$(df -B1 --output=avail "$DIR" | tail -1)
-    [ "$AVAIL" -ge $((BYTES + (32 << 30))) ] || die "C: has $((AVAIL >> 30)) GiB free: $SIZE and 32 GiB for Windows do not fit"
-    step "allocating $SIZE (fallocate: in as few pieces as NTFS has room for)"
+    [ "$AVAIL" -ge $((BYTES + (32 << 30))) ] || die "$DIR has $((AVAIL >> 30)) GiB free: $SIZE and 32 GiB for the other system do not fit"
+    step "allocating $SIZE (fallocate: in as few pieces as $FST has room for)"
     do_ fallocate -l "$BYTES" "$FILE" || echo "prepare: fallocate did not work here: dd allocates as it writes"
-    step "writing it whole with zeros, so that NTFS takes all of it as written (minutes)"
+    step "writing it whole with zeros, so that $FST takes all of it as written (minutes)"
     do_ dd if=/dev/zero of="$FILE" bs=16M count=$((BYTES / 16777216)) conv=notrunc,fsync iflag=fullblock status=progress
     do_ sync -f "$FILE"
 fi
@@ -63,6 +66,10 @@ step "the map: $ESP/EFI/DeviOS/devios.map"
 do_ mkdir -p "$ESP/EFI/DeviOS"
 do_ "$IMGMAP" make "$FILE" "$ESP/EFI/DeviOS/devios.map"
 do_ "$IMGMAP" check "$ESP/EFI/DeviOS/devios.map"
+if [ "$FST" = ext4 ] && [ $MAPONLY = 0 ]; then
+    step "the file immutable in the Linux (chattr +i): not removed or moved by mistake"
+    do_ chattr +i "$FILE"
+fi
 put() {                                                     # a file of ours into EFI/DeviOS/, compared afterwards
     [ -n "$1" ] || return 0
     step "copying $1 to $ESP/EFI/DeviOS/$2"

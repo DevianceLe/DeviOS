@@ -46,9 +46,10 @@ static void why_text(struct ptext *t)
 
 static struct ptext_file why_file;
 /* net_mod.c, at every start: the functions are this version's */
+NL_PT_TEXT(why_text, why_text_nl)                       /* smp-net: with the network's lock (net_lock.c) */
 static void why_start(struct module *self)
 {
     why_file.path = "/proc/netwhy";
-    why_file.text = why_text;
+    why_file.text = why_text_nl;
     ptext_add(&why_file, self);
 }

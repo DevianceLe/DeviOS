@@ -286,7 +286,7 @@ static void guard_done(const char *why)
     if (g.try_cleared) return;
     g.try_cleared = 1;
     vfs_unlink(IG_TRY);
-    if (g.flip_on && file_there(IG_FAIL)) vfs_unlink(IG_FAIL);    /* this start lasted: the count starts again */
+    if ((g.flip_on || g.hl_on) && file_there(IG_FAIL)) vfs_unlink(IG_FAIL);    /* this start lasted: the count starts again */
     ii("guard: %s removed (%s)", IG_TRY, why);
 }
 
@@ -295,7 +295,8 @@ static int guard_spawned;
 static void guard_task(void *arg)
 {
     (void)arg;
-    guard_done(g.flip_on ? "the display ran 30 s under the driver" : "30 s without the driver's display; nothing to guard");
+    guard_done(g.flip_on ? "the display ran 30 s under the driver" : g.hl_on ? "the desktop ran 30 s headless under the driver" :
+               "30 s without the driver's display; nothing to guard");
 }
 
 static int ig_poll(void *arg)
@@ -333,6 +334,7 @@ static void pch_probe(void)
 static void ig_stages(void *arg);
 static void ig_register(void);
 static int ig_registered;
+static const char *hl_standin_why(const struct pci_dev *d, uint64_t lfb);
 
 /* the probe: real hardware, or the stand-in's device (ig_fake) */
 static int ig_probe(const struct pci_dev *d)
@@ -344,10 +346,15 @@ static int ig_probe(const struct pci_dev *d)
     if (g.pd) return -EBUSY;
     if (d->class_code != 3 || d->vendor != 0x8086) return -ENODEV;
     uint64_t lfb = (uint64_t)(uintptr_t)vga_fb();
+    int headless = 0;
     if (!lfb || lfb < d->bar[2] || lfb >= d->bar[2] + d->bar_size[2]) {
-        ii("%02x:%02x.%d %04x:%04x: the screen's framebuffer is not in its aperture; not this machine's screen, not driving it",
-           d->bus, d->dev, d->fn, d->vendor, d->device);
-        return -ENODEV;
+        const char *why = hl_standin_why(d, lfb);        /* devios.efi's stand-in, no monitor */
+        if (why) {
+            ii("%02x:%02x.%d %04x:%04x: the screen's framebuffer is not in its aperture; not this machine's screen, not driving it (not headless: %s)",
+               d->bus, d->dev, d->fn, d->vendor, d->device, why);
+            return -ENODEV;
+        }
+        headless = 1;
     }
     if (!gen9_id(d->device)) {
         ii("%04x:%04x is not Gen9 graphics (Skylake .. Comet Lake); not driving it", d->vendor, d->device);
@@ -360,10 +367,12 @@ static int ig_probe(const struct pci_dev *d)
     g.pd = d;
     g.pipe = g.trans = g.port = -1;
     g.lfb = lfb;
+    g.headless = headless;
     g.ap_base = d->bar[2];
     g.ap_size = d->bar_size[2];
-    ii("found %02x:%02x.%d %04x:%04x rev %02x, subsystem %04x:%04x%s", d->bus, d->dev, d->fn, d->vendor, d->device,
-       d->revision, d->subsys_vendor, d->subsys_id, ig_fake ? " (the stand-in device)" : "");
+    ii("found %02x:%02x.%d %04x:%04x rev %02x, subsystem %04x:%04x%s%s", d->bus, d->dev, d->fn, d->vendor, d->device,
+       d->revision, d->subsys_vendor, d->subsys_id, ig_fake ? " (the stand-in device)" : "",
+       headless ? "; no monitor: the screen is devios.efi's stand-in, the driver runs headless" : "");
     if (!ig_fake) {
         pci_enable(d, PCI_EN_MEM | PCI_EN_MASTER);
         if (ig_fail_here("mmio") || d->bar_size[0] < 0x200000 || !(g.mmio = (volatile uint32_t *)pci_map_bar(d, 0))) {
@@ -396,6 +405,11 @@ static int flip_start(void);
 static void flip_stop(void);
 static int blt_start(void);
 static void blt_stop(void);
+static int hl_start(void);
+static void hl_attach(void);
+static void hl_detach(void);
+static void hl_stop(void);
+static void hpd_read(int log);
 
 static void ig_stages(void *arg)
 {
@@ -405,25 +419,39 @@ static void ig_stages(void *arg)
     stolen_probe();
     uint32_t plo = rd(PRIVATE_PAT_LO), phi = rd(PRIVATE_PAT_HI);
     ii("pch %04x (%s pin numbers), PPAT %08x %08x", g.pch_id, g.pch_cnp ? "Cannon Point" : "Sunrise Point", phi, plo);
-    if (disp_readout() == 0) {
+    if (g.headless) {                            /* no pipe to drive; the GT and the stand-in */
+        hpd_read(1);
+        if (!ig_flag("blt", 1)) ii("headless: off (intel.blt=0): without the blitter there is nothing to do; the core copies the frames");
+        else if (hl_start() == 0) {
+            if (blt_start() == 0) hl_attach();
+            if (!g.hl_on) { hl_stop(); ii("headless: off: the core copies the frames into the stand-in as before"); }
+        }
+    } else if (disp_readout() == 0) {
         disp_edid();
         if (ig_flag("flip", 1)) {
             if (flip_start() == 0 && ig_flag("blt", 1)) blt_start();
         } else ii("flip: off (intel.flip=0); the firmware's framebuffer stays");
     }
     g.stages_done = 1;
-    ii("ready: display %s, cursor plane %s, blitter %s", g.flip_on ? "page flips" : "firmware framebuffer",
-       g.cursor_on ? "on" : "off", g.blt_on ? (g.blt_flush ? "on (the CPU flushes the scene's lines first)" : "on") : "off");
+    if (g.headless)
+        ii("ready: headless (no monitor), frames into the stand-in %s, blitter %s%s", g.hl_on ? "by the blitter" : "by the CPU",
+           g.blt_on ? (g.blt_flush ? "on (the CPU flushes the scene's lines first)" : "on") : "off",
+           g.blt_on && g.blt_llc ? ", its memory through the LLC" : "");
+    else
+        ii("ready: display %s, cursor plane %s, blitter %s", g.flip_on ? "page flips" : "firmware framebuffer",
+           g.cursor_on ? "on" : "off", g.blt_on ? (g.blt_flush ? "on (the CPU flushes the scene's lines first)" : "on") : "off");
 }
 
 /* the add-on goes: the firmware's framebuffer back on screen, everything registered dropped */
 static void ig_remove(void)
 {
     if (!g.pd) return;
+    if (g.headless) hl_detach();                 /* the core copies into the stand-in again before the blitter stops */
     blt_stop();
     flip_stop();
+    if (g.headless) hl_stop();
     if (!g.try_cleared && g.start_ms) guard_done("the add-on was stopped cleanly");
-    ii("removed: the firmware's framebuffer is on screen");
+    ii(g.headless ? "removed: the core copies the frames into the stand-in" : "removed: the firmware's framebuffer is on screen");
     g.pd = 0;
 }
 
@@ -437,26 +465,33 @@ static void ig_text(struct ptext *t)
     if (g.pipe >= 0)
         ptext_printf(t, "pipe %c surf %08x live %08x line %u frames %u\n", 'A' + g.pipe, rd(PLANE_SURF(g.pipe)),
                      rd(PLANE_SURFLIVE(g.pipe)), rd(PIPEDSL(g.pipe)) & 0x1FFF, rd(PIPE_FRMCOUNT(g.pipe)));
-    ptext_printf(t, "flips %u on %d cursor %d\n", g.flips, g.flip_on, g.cursor_on);
+    if (g.headless)
+        ptext_printf(t, "headless %d frames %u, the CPU's part of a present %u us, %u waited for the blitter (%llu us in all), pointer %s; hotplug %08x\n",
+                     g.hl_on, g.hl_frames, g.hl_frames ? (unsigned)(g.hl_queue_us / g.hl_frames) : 0, g.hl_waits,
+                     (unsigned long long)g.hl_wait_us, g.hl_cursor ? "not drawn" : "drawn by the CPU", g.hpd_isr);
+    else
+        ptext_printf(t, "flips %u on %d cursor %d\n", g.flips, g.flip_on, g.cursor_on);
     if (g.flips) {
         ptext_printf(t, "landed at lines");
         for (uint32_t i = 0; i < 8 && i < g.land_n; i++) ptext_printf(t, " %u", g.land_line[i]);
         ptext_printf(t, "\n");
     }
-    ptext_printf(t, "blitter %d flush %d frames %u rects %u us/frame %u fails %u\n", g.blt_on, g.blt_flush, g.blt_frames,
-                 g.blt_rects, g.blt_frames ? (unsigned)(g.blt_us / g.blt_frames) : 0, g.blt_fails);
+    ptext_printf(t, "blitter %d flush %d frames %u rects %u us/frame %u fails %u llc %d\n", g.blt_on, g.blt_flush, g.blt_frames,
+                 g.blt_rects, g.blt_frames ? (unsigned)(g.blt_us / g.blt_frames) : 0, g.blt_fails, g.blt_llc);
     if (g.blt_on || g.blt_fails)
         ptext_printf(t, "bcs head %08x tail %08x acthd %08x ipehr %08x eir %08x\n", rd(RING_HEAD(BCS)), rd(RING_TAIL(BCS)),
                      rd(RING_ACTHD(BCS)), rd(RING_IPEHR(BCS)), rd(RING_EIR(BCS)));
 }
 static int t_intel(void);
 static long ig_check(void);
+static int hl_monitors(void);
 
 /* the command intelinfo (dvsys, user/sys/addon.c; it runs here, in the caller's process, prints to its output):
  *   intelinfo           what /proc/intelgfx shows
  *   intelinfo check     2 s of evidence without touching the desktop: frames by flip, the screen against the scene
  *   intelinfo fallback  the next frame fails on purpose: the firmware's framebuffer must come back, the desktop go on
- *   intelinfo test      the self-test "intel" (it drags the Settings window: not while someone works on the machine) */
+ *   intelinfo test      the self-test "intel" (it drags the Settings window: not while someone works on the machine)
+ *   intelinfo monitors the hotplug lines, and each HDMI/DVI port's DDC asked for an EDID (igfx_head.c) */
 static int intelinfo_main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -465,24 +500,30 @@ static int intelinfo_main(int argc, char **argv)
             p_printf("now: pipe %c surface %08x live %08x line %u frame %u; flips %u, blitter frames %u rectangles %u failures %u\n",
                      'A' + g.pipe, rd(PLANE_SURF(g.pipe)), rd(PLANE_SURFLIVE(g.pipe)), rd(PIPEDSL(g.pipe)) & 0x1FFF,
                      rd(PIPE_FRMCOUNT(g.pipe)), g.flips, g.blt_frames, g.blt_rects, g.blt_fails);
+        if (g.pd && g.headless)
+            p_printf("now: headless %s; frames %u, by the blitter %u (rectangles %u), %u waited for it (%llu us in all), failures %u\n",
+                     g.hl_on ? "on" : "off", g.hl_frames, g.blt_frames, g.blt_rects, g.hl_waits, (unsigned long long)g.hl_wait_us, g.blt_fails);
         return 0;
     }
     if (!strcmp(argv[1], "check")) {
-        if (!g.flip_on) { p_printf("page flips are off\n"); return 1; }
-        uint32_t f0 = g.flips, b0 = g.blt_frames;
+        if (!g.flip_on && !g.hl_on) { p_printf(g.headless ? "headless mode is off\n" : "page flips are off\n"); return 1; }
+        uint32_t f0 = g.headless ? g.hl_frames : g.flips, b0 = g.blt_frames;
         long bad = ig_check();
-        p_printf("%u frames by page flip in 2 s, %u by the blitter; the screen against the scene: %ld pixels differ\n",
-                 g.flips - f0, g.blt_frames - b0, bad);
+        p_printf("%u frames %s in 2 s, %u by the blitter; the %s against the scene: %ld pixels differ\n",
+                 (g.headless ? g.hl_frames : g.flips) - f0, g.headless ? "into the stand-in" : "by page flip", g.blt_frames - b0,
+                 g.headless ? "stand-in" : "screen", bad);
         return bad ? 1 : 0;
     }
+    if (!strcmp(argv[1], "monitors")) return hl_monitors();
     if (!strcmp(argv[1], "fallback")) {
-        if (!g.flip_on) { p_printf("no page flips to fail\n"); return 1; }
+        if (!g.flip_on && !g.hl_on) { p_printf("no page flips to fail\n"); return 1; }
         g.fail_present = 1;
-        p_printf("the next frame fails on purpose: the firmware's framebuffer comes back\n");
+        p_printf(g.headless ? "the next frame fails on purpose: the core copies the frames again\n"
+                            : "the next frame fails on purpose: the firmware's framebuffer comes back\n");
         return 0;
     }
     if (!strcmp(argv[1], "test")) { int r = t_intel(); p_printf("self-test intel: %s (the log has its lines)\n", r ? "FAILED" : "passed"); return r; }
-    p_printf("Usage: intelinfo [check|fallback|test]\n");
+    p_printf("Usage: intelinfo [check|fallback|test|monitors]\n");
     return 2;
 }
 MODCMD(intelinfo, intelinfo_main)

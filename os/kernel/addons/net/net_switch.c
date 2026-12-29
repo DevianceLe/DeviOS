@@ -104,46 +104,48 @@ static void sw_end(struct sock *s, int err)
 static int sw_moved(uint32_t addr, uint64_t now)
 {
     int c = 0;
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
         if (!sw_live(s) || s->laddr != addr) continue;
         c++;
         if (s->rto_at) { s->rto_at = now; if (s->rto > 1000) s->rto = 1000; }
         if (s->state < ESTAB) continue;
         for (int j = 0; j < 4; j++) tcp_seg(s, s->snd_nxt, F_ACK, 0, 0);   /* the peer sends what got lost at once: three
                                                                              * repeats, the first can carry a new window */
-        ssw[i].check_end = now + SW_CHECK; ssw[i].check_next = now; ssw[i].checks = 0;
+        struct sock_sw *w = SW(s);
+        w->check_end = now + SW_CHECK; w->check_next = now; w->checks = 0;
     }
     return c;
 }
 static void sw_check(struct sock *s, uint64_t now)
 {
-    int i = (int)(s - socks);
+    struct sock_sw *w = SW(s);
     struct netp_if *h = netp_holder(s->laddr);
-    if (!h || !sw_good(h)) { ssw[i].check_end = now + SW_CHECK; ssw[i].check_next = now; return; }
-    if (now >= ssw[i].check_end) {
-        ssw[i].check_end = 0;
+    if (!h || !sw_good(h)) { w->check_end = now + SW_CHECK; w->check_next = now; return; }
+    if (now >= w->check_end) {
+        w->check_end = 0;
         klog(KLOG_INFO, "net: a connection got no answer through %s: ended", h->i.name);
         sw_end(s, -ECONNRESET);
-    } else if (now >= ssw[i].check_next) {
+    } else if (now >= w->check_next) {
         tcp_seg(s, s->snd_una - 1, F_ACK, 0, 0);                /* an old byte: the peer must answer */
-        ssw[i].check_next = now + (250u << (ssw[i].checks < 3 ? ssw[i].checks : 3));
-        if (ssw[i].checks < 3) ssw[i].checks++;
+        w->check_next = now + (250u << (w->checks < 3 ? w->checks : 3));
+        if (w->checks < 3) w->checks++;
     }
 }
 
 /* a socket whose address has no working interface */
 static int sw_stranded(struct sock *s, uint64_t now)
 {
-    int i = (int)(s - socks), other = 0;
+    struct sock_sw *w = SW(s);
+    int other = 0;
     struct netp_if *h = s->laddr ? netp_holder(s->laddr) : 0;
-    if (!s->laddr || (h && sw_good(h))) { ssw[i].gone = 0; ssw[i].told = 0; return 0; }
-    if (!h && !ssw[i].gone) ssw[i].gone = now ? now : 1;
-    if (h) ssw[i].gone = 0;
+    if (!s->laddr || (h && sw_good(h))) { w->gone = 0; w->told = 0; return 0; }
+    if (!h && !w->gone) w->gone = now ? now : 1;
+    if (h) w->gone = 0;
     for (int k = 0; k < netp_nifs; k++) other |= &netp_ifs[k] != h && sw_good(&netp_ifs[k]);
     if (!other) return 0;
-    int over = (int64_t)(now - (h ? sw_ok[h - netp_ifs] : ssw[i].gone)) >= SW_GRACE;   /* its gateway may have answered after `now` */
-    if (s->type == NET_TCP && s->state == SYN_SENT && ssw[i].autosrc) {
+    int over = (int64_t)(now - (h ? sw_ok[h - netp_ifs] : w->gone)) >= SW_GRACE;   /* its gateway may have answered after `now` */
+    if (s->type == NET_TCP && s->state == SYN_SENT && w->autosrc) {
         struct netp_if *n;
         uint32_t hop, src;
         if (netp_route(s->raddr, &n, &hop, &src) || src == s->laddr || !sw_good(n)) return 0;
@@ -153,8 +155,8 @@ static int sw_stranded(struct sock *s, uint64_t now)
     }
     if (!over) return 0;
     if (s->type == NET_TCP) { sw_end(s, s->state == SYN_SENT ? -EHOSTUNREACH : -ECONNRESET); return 1; }
-    if (ssw[i].autosrc) { s->laddr = 0; ssw[i].autosrc = 0; }
-    else if (!ssw[i].told) { ssw[i].told = 1; s->err = -ENETUNREACH; }
+    if (w->autosrc) { s->laddr = 0; w->autosrc = 0; }
+    else if (!w->told) { w->told = 1; s->err = -ENETUNREACH; }
     return 0;
 }
 
@@ -163,7 +165,8 @@ static void sw_dns_again(const struct netp_if *k, uint64_t now)
 {
     static uint8_t f[NETP_FRAME];
     for (unsigned i = 0; i < KARRAY_SIZE(dnsq); i++) {
-        struct sock *s = &socks[dnsq[i].sock];
+        if (dnsq[i].sock < 0 || dnsq[i].sock >= NSOCKS) continue;      /* a socket of a version before (socks-grow) */
+        struct sock *s = SK(dnsq[i].sock);
         if (!dnsq[i].len || dnsq[i].via != k || (int64_t)(now - dnsq[i].t) > 1000 || !s->used || s->type != NET_UDP ||
             s->lport != dnsq[i].lport) continue;
         memcpy(f + NETP_UDPH, dnsq[i].d, (size_t)dnsq[i].len);
@@ -175,8 +178,10 @@ static void sw_dns_again(const struct netp_if *k, uint64_t now)
 /* -------------------------------------------------------------- the tick */
 static int sw_used(uint32_t addr)                        /* something is open on addr: worth taking along */
 {
-    for (int i = 0; i < NSOCK; i++)
-        if (socks[i].used && socks[i].laddr == addr && (socks[i].type != NET_TCP || sw_live(&socks[i]))) return 1;
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
+        if (s->used && s->laddr == addr && (s->type != NET_TCP || sw_live(s))) return 1;
+    }
     return 0;
 }
 static struct netp_if *sw_want(int k)                    /* who should hold k's address (0: k itself) */
@@ -235,11 +240,11 @@ void netp_sw_tick(uint64_t now)
         sw[k].was_up = (uint8_t)up;
     }
     int ended = 0;
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
-        if (!s->used || (s->type == NET_TCP && !sw_live(s))) { ssw[i].check_end = 0; continue; }
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
+        if (!s->used || (s->type == NET_TCP && !sw_live(s))) { SW(s)->check_end = 0; continue; }
         ended += sw_stranded(s, now);
-        if (ssw[i].check_end && sw_live(s) && s->state >= ESTAB) sw_check(s, now);
+        if (SW(s)->check_end && sw_live(s) && s->state >= ESTAB) sw_check(s, now);
     }
     if (ended) klog(KLOG_INFO, "net: %d connections ended: their network is gone", ended);
 }

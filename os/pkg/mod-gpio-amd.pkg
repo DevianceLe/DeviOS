@@ -1,0 +1,11 @@
+# pkg/mod-gpio-amd.pkg -- asus-input: the gpio-amd add-on (kernel/addons/i2c/gpio_amd.c): AMD's FCH GPIO pins (ACPI AMDI0030),
+# read only.  A library: the module loader loads it for i2c-hid, which polls a touchpad's interrupt pin with it.
+name     = mod-gpio-amd
+kind     = module
+summary  = GPIO pins of AMD computers, read only (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = gpio-amd
+files    = /lib/modules/$(KABI_HASH)/gpio-amd.ko=kernel/mod/gpio-amd.ko

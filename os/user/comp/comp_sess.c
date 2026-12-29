@@ -1,4 +1,4 @@
-/* comp_sess.c -- the sessions of the accounts signed in at once (comp_sess.h).  A window's session is
+/* comp_sess.c -- the sessions of the accounts signed in at once (comp_sess.h, docs/accounts.md).  A window's session is
  * kept beside it here, by its slot and handle: ui_window (ui_priv.h) is the toolkit's and keeps its form. */
 #include "ui_priv.h"
 #include "comp.h"

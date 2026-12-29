@@ -1,4 +1,4 @@
-/* tasks.h -- dv-tasks, the Task Manager (package app-tasks).
+/* tasks.h -- dv-tasks, the Task Manager (package app-tasks, docs/task-manager.md).
  *
  *   tasks.c      the window, its pages, ending programs, main
  *   t_sample.c   a thread that reads /proc once a second into a struct snap
@@ -8,7 +8,7 @@
  *   t_start.c    the pages "Starts by itself" and "Services"
  *
  * All tables are static: with no memory left the program still lists and ends programs.  Nothing here changes the
- * kernel. */
+ * kernel: the numbers come from what /proc already has (docs/task-manager.md says which file gives which). */
 #ifndef TASKS_H
 #define TASKS_H
 #include "ui.h"

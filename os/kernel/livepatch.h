@@ -18,7 +18,10 @@
  *   livepatch: deferred <to> (busy: <function>)
  *   livepatch: FAILED <to>: <reason>
  *   livepatch: reverted <to> -> <from> funcs <n> pause <us> us
- *   core: running r<N> (base r<B> patches <k>)       after every boot and patch */
+ *   core: running r<N> (base r<B> patches <k>)       after every boot and patch
+ *
+ * docs/core-swap.md says how to write code that can be patched, and what to do for a changed initial
+ * value (DV_NEWVAL, DV_ATPATCH below). */
 #ifndef LIVEPATCH_H
 #define LIVEPATCH_H
 #include <stdint.h>

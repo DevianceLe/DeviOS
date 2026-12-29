@@ -109,7 +109,9 @@ int  sw_open_apps(struct sw_openapp *v, int max);
 int  sw_unsaved(char *who, size_t cap);                 /* 1: a window has something that is not saved; its program */
 int  sw_app_launch(const char *id);
 int  sw_app_quit(const char *id);
-int  sw_app_unsaved(const char *id);           /* auto-update: 1: that program has work that is not saved (its toolkit, or a title) */
+int  sw_app_unsaved(const char *id);           /* auto-update: 1: that program has work that is not saved (its toolkit, or a title;
+                                                * Terminal: a command runs in one of its windows) */
+int  sw_term_cmd_runs(void);                   /* term-hold: 1: a command, not the shell, is in the foreground of a Terminal window */
 int  sw_app_running(const char *id);           /* auto-update: 1: a process of it runs */
 /* auto-update (sw_hold.c): an updated program restarts at once, unless it has unsaved work: then right after that is saved */
 int  sw_apps_now(void);                        /* 1: "Restart apps right away after an update" (update.conf apps=now, the default) */

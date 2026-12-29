@@ -670,18 +670,89 @@ static void fmt_time(char *out, int64_t t)
     clock_strftime(z, sizeof z, "%z", &tm);
     ksnprintf(out, 64, "%04d-%02d-%02d %02d:%02d:%02d.000000000 %s", tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec, z);
 }
+static const char *stat_type(uint32_t m, uint64_t size)
+{
+    return S_ISREG(m) ? (size ? "regular file" : "regular empty file") : S_ISDIR(m) ? "directory" : S_ISLNK(m) ? "symbolic link" :
+           S_ISCHR(m) ? "character special file" : S_ISBLK(m) ? "block special file" : S_ISFIFO(m) ? "fifo" : "socket";
+}
+/* wg-laptop: GNU's -c FORMAT and --printf=FORMAT (scripts ask `stat -c %a FILE`; wg-quick `stat -c '0%#a'`) */
+static void stat_fmt(const char *f, const char *name, const struct vfs_stat *st, int esc)
+{
+    char o[1024], t[64];
+    size_t n = 0;
+    for (; *f && n < sizeof o - 80; f++) {
+        if (esc && *f == '\\' && f[1]) {
+            f++;
+            o[n++] = *f == 'n' ? '\n' : *f == 't' ? '\t' : *f == 'r' ? '\r' : *f == '0' ? 0 : *f;
+            continue;
+        }
+        if (*f != '%' || !f[1]) { o[n++] = *f; continue; }
+        int alt = 0;
+        while (f[1] == '#') { alt = 1; f++; }
+        f++;
+        const char *s = 0;
+        switch (*f) {
+        case '%': s = "%"; break;
+        case 'a': ksnprintf(t, sizeof t, alt ? "%#o" : "%o", st->mode & 07777); s = t; break;
+        case 'A': mode_str(st->mode, t); s = t; break;
+        case 'b': ksnprintf(t, sizeof t, "%llu", (unsigned long long)st->blocks); s = t; break;
+        case 'B': s = "512"; break;
+        case 'd': ksnprintf(t, sizeof t, "%u", (unsigned)st->dev); s = t; break;
+        case 'D': ksnprintf(t, sizeof t, "%x", (unsigned)st->dev); s = t; break;
+        case 'f': ksnprintf(t, sizeof t, "%x", st->mode); s = t; break;
+        case 'F': s = stat_type(st->mode, st->size); break;
+        case 'g': ksnprintf(t, sizeof t, "%u", st->gid); s = t; break;
+        case 'G': s = uname_of(st->gid); break;
+        case 'h': ksnprintf(t, sizeof t, "%u", st->nlink ? st->nlink : 1); s = t; break;
+        case 'i': ksnprintf(t, sizeof t, "%llu", (unsigned long long)st->ino); s = t; break;
+        case 'n': s = name; break;
+        case 'N': ksnprintf(t, sizeof t, "'%s'", name); s = t; break;
+        case 'o': ksnprintf(t, sizeof t, "%u", st->blksize ? st->blksize : 4096); s = t; break;
+        case 's': ksnprintf(t, sizeof t, "%llu", (unsigned long long)st->size); s = t; break;
+        case 't': ksnprintf(t, sizeof t, "%x", (unsigned)(st->rdev >> 8)); s = t; break;
+        case 'T': ksnprintf(t, sizeof t, "%x", (unsigned)(st->rdev & 255)); s = t; break;
+        case 'u': ksnprintf(t, sizeof t, "%u", st->uid); s = t; break;
+        case 'U': s = uname_of(st->uid); break;
+        case 'w': s = "-"; break;
+        case 'W': s = "0"; break;
+        case 'x': fmt_time(t, st->atime); s = t; break;
+        case 'y': fmt_time(t, st->mtime); s = t; break;
+        case 'z': fmt_time(t, st->ctime); s = t; break;
+        case 'X': ksnprintf(t, sizeof t, "%lld", (long long)st->atime); s = t; break;
+        case 'Y': ksnprintf(t, sizeof t, "%lld", (long long)st->mtime); s = t; break;
+        case 'Z': ksnprintf(t, sizeof t, "%lld", (long long)st->ctime); s = t; break;
+        default: t[0] = '?'; t[1] = 0; s = t; break;
+        }
+        while (*s && n < sizeof o - 80) o[n++] = *s++;
+    }
+    if (!esc) o[n++] = '\n';
+    o[n] = 0;
+    p_printf("%s", o);
+}
 static int stat_main(int argc, char **argv)
 {
-    int rc = 0;
-    if (argc < 2) { p_dprintf(2, "stat: missing operand\n"); return 1; }
+    int rc = 0, follow = 0, esc = 0, files = 0;
+    const char *fmt = 0;
     for (int k = 1; k < argc; k++) {
+        const char *a = argv[k];
+        if (!strcmp(a, "-L") || !strcmp(a, "--dereference")) { follow = 1; argv[k] = 0; }
+        else if ((!strcmp(a, "-c") || !strcmp(a, "--format")) && k + 1 < argc) { fmt = argv[k + 1]; esc = 0; argv[k] = argv[k + 1] = 0; k++; }
+        else if (!strncmp(a, "--format=", 9)) { fmt = a + 9; esc = 0; argv[k] = 0; }
+        else if (!strncmp(a, "--printf=", 9)) { fmt = a + 9; esc = 1; argv[k] = 0; }
+        else if (!strcmp(a, "--printf") && k + 1 < argc) { fmt = argv[k + 1]; esc = 1; argv[k] = argv[k + 1] = 0; k++; }
+        else if (!strncmp(a, "-c", 2) && a[2]) { fmt = a + 2; esc = 0; argv[k] = 0; }
+        else files++;
+    }
+    if (!files) { p_dprintf(2, "stat: missing operand\n"); return 1; }
+    for (int k = 1; k < argc; k++) {
+        if (!argv[k]) continue;
         struct vfs_stat st;
-        int e = p_lstat(argv[k], &st);
+        int e = follow ? p_stat(argv[k], &st) : p_lstat(argv[k], &st);
         if (e) { p_dprintf(2, "stat: cannot statx '%s': %s\n", argv[k], kstrerror(e)); rc = 1; continue; }
+        if (fmt) { stat_fmt(fmt, argv[k], &st, esc); continue; }
         char m[12], a[64], mo[64], ch[64];
         mode_str(st.mode, m);
-        const char *type = S_ISREG(st.mode) ? (st.size ? "regular file" : "regular empty file") : S_ISDIR(st.mode) ? "directory" : S_ISLNK(st.mode) ? "symbolic link" :
-                           S_ISCHR(st.mode) ? "character special file" : S_ISBLK(st.mode) ? "block special file" : S_ISFIFO(st.mode) ? "fifo" : "socket";
+        const char *type = stat_type(st.mode, st.size);
         fmt_time(a, st.atime); fmt_time(mo, st.mtime); fmt_time(ch, st.ctime);
         p_printf("  File: %s\n  Size: %-15llu Blocks: %-10llu IO Block: %-6u %s\nDevice: %u,%u\tInode: %-11llu Links: %u\n"
                  "Access: (%04o/%s)  Uid: (%5u/%8s)   Gid: (%5u/%8s)\nAccess: %s\nModify: %s\nChange: %s\n Birth: -\n",

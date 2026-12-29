@@ -87,7 +87,9 @@ static int uxm_poller(const char *name, int (*fn)(void *), void *arg)
 #include "ux_memfd.c"
 #include "net_linux.c"
 #include "ux_sock.c"
+#include "ux_netlink.c"              /* windscribe: AF_NETLINK (ip, openvpn, wireguard-go, Windscribe's helper) */
 #include "ux_lane.c"                 /* sockets and eventfds without the kernel's lock */
+#include "ux_lane_poll.c"            /* smp-linux: poll, ppoll and epoll waits without it, pipes in them */
 #include "net_tun.c"                 /* /dev/net/tun, a virtual machine's network cable */
 #include "dvseat.c"                  /* /dev/dvseat */
 /* what every ring-3 program may need, with the desktop or without it: /proc/devctl, kmsg, procs and
@@ -102,6 +104,7 @@ static int uxm_poller(const char *name, int (*fn)(void *), void *arg)
 MOD_EXPORT(ux_park_halt) MOD_EXPORT(ux_unpark_halt) MOD_EXPORT(ux_set_efd_hook)
 MOD_EXPORT(ux_set_kvm_fork)
 MOD_EXPORT(ux_set_kvm)                /* kvm.ko's way in (linux.c) */
+MOD_EXPORT(ux_set_netfast)            /* smp-net: net.ko's TCP calls without the kernel's lock (netfast.h, ux_lane.c) */
 
 #if defined(LINUXKO_CRASHTEST) && LINUXKO_CRASHTEST == 1
 static void uxm_trap(struct uthread *t, int v)
@@ -151,7 +154,9 @@ static int uxm_mod_init(struct module *self)
         fw_lock.locked = 0;
         ln_lock.locked = 0;
         lnw_head = 0;               /* its entries stood on the stacks of calls that are over */
+        ln_ep_busy = 0;             /* smp-linux: a scan of the old way that crashed is over */
         vv_lock.locked = 0;
+        ln_nf_in = 0;               /* smp-net: a call into net.ko's fast way that crashed (ux_lane.c) */
     }
     fence_back(self);               /* before anything here can give up the CPU */
     dvseat_init();
@@ -165,6 +170,7 @@ static int uxm_mod_init(struct module *self)
 static void uxm_mod_exit(struct module *self, int handover)
 {
     if (handover) { fence_hold(); return; }      /* a reload: the next version takes over */
+    ln_nf_end();                    /* smp-net: net.ko's kick back (ux_lane.c) */
     net_icmp_tap = 0;               /* ux_sock.c's ICMP sockets */
     vm_vfile_fill = 0;
     vm_vfile_trim = 0;

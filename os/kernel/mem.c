@@ -480,6 +480,75 @@ void *kalloc(uint32_t size)
 /* kalloc_big runs on any CPU (the heap grows from APs too, and
  * vm.c's frame pool from wherever a program faults): big_lock */
 
+/* sweep3: RAM that came back.  Both arenas only ever shrink, and vm.c's frame pool took them down to its reserve
+ * (vm.reserve_mb) once programs had used most of the RAM: from then on the heap had that reserve and nothing else,
+ * while the pool held gigabytes of free frames (the test PC: fork and the heap out of memory with 26 GB free).  Now
+ * the pool hands whole free chunks back (vm.c, pm_give_back) and they are kept here, in address order, neighbours
+ * merged; kalloc_big takes from them before the arenas.  big_lock covers them. */
+#define BACK_MAX 64
+static struct { uint64_t base, end; } back[BACK_MAX];
+static int nback;
+static uint64_t back_bytes;
+
+/* big_lock held: [base, base + sz) from a range that came back, aligned; 0 when none fits */
+static uint64_t back_take(uint64_t sz, uint64_t align)
+{
+    int best = -1;
+    for (int i = 0; i < nback; i++) {                       /* the smallest that fits: the big ones stay whole */
+        uint64_t a = (back[i].base + align - 1) & ~(align - 1);
+        if (a < back[i].base || a + sz > back[i].end || a + sz < a) continue;
+        if (a != back[i].base && nback == BACK_MAX) continue;  /* no room for the piece in front */
+        if (best < 0 || back[i].end - back[i].base < back[best].end - back[best].base) best = i;
+    }
+    if (best < 0) return 0;
+    uint64_t a = (back[best].base + align - 1) & ~(align - 1);
+    if (a != back[best].base) {                             /* the piece in front stays a range of its own */
+        for (int j = nback; j > best; j--) back[j] = back[j - 1];
+        nback++;
+        back[best].end = a;
+        best++;
+        back[best].base = a;
+    }
+    back[best].base = a + sz;
+    if (back[best].base == back[best].end) {
+        for (int j = best; j + 1 < nback; j++) back[j] = back[j + 1];
+        nback--;
+    }
+    back_bytes -= sz;
+    return a;
+}
+
+/* RAM the frame pool no longer holds: [base, base + len), page aligned, kernel memory from now on.  0: kept here;
+ * -1: the table is full and it touches no range (the caller keeps it) */
+int mem_give_back(uint64_t base, uint64_t len)
+{
+    if (!len || (base | len) & 0xFFF || base + len < base) return -1;
+    int r = 0;
+    while (__atomic_exchange_n(&big_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile ("pause");
+    int i = 0;
+    while (i < nback && back[i].base < base) i++;
+    int prev = i > 0 && back[i - 1].end == base, next = i < nback && back[i].base == base + len;
+    if (prev && next) {
+        back[i - 1].end = back[i].end;
+        for (int j = i; j + 1 < nback; j++) back[j] = back[j + 1];
+        nback--;
+    } else if (prev) {
+        back[i - 1].end = base + len;
+    } else if (next) {
+        back[i].base = base;
+    } else if (nback < BACK_MAX) {
+        for (int j = nback; j > i; j--) back[j] = back[j - 1];
+        back[i].base = base;
+        back[i].end = base + len;
+        nback++;
+    } else {
+        r = -1;
+    }
+    if (!r) back_bytes += len;
+    __atomic_store_n(&big_lock, 0, __ATOMIC_RELEASE);
+    return r;
+}
+
 void *kalloc_big_aligned(uint64_t size, uint64_t align)
 {
     uint64_t sz = (size + 0xFFF) & ~(uint64_t)0xFFF;
@@ -489,7 +558,10 @@ void *kalloc_big_aligned(uint64_t size, uint64_t align)
     void *p = (void *)0;
     while (__atomic_exchange_n(&big_lock, 1, __ATOMIC_ACQUIRE)) __asm__ volatile ("pause");
     uint64_t a = (high_cur + align - 1) & ~(align - 1);
-    if (a >= high_cur && a + sz <= high_end && a + sz >= a) {
+    uint64_t g = back_bytes >= sz ? back_take(sz, align) : 0;    /* sweep3: what came back first */
+    if (g) {
+        p = (void *)(uintptr_t)g;
+    } else if (a >= high_cur && a + sz <= high_end && a + sz >= a) {
         p = (void *)(uintptr_t)a;
         high_cur = a + sz;
     } else if (low_end >= low_cur + sz) {
@@ -512,7 +584,7 @@ void *kalloc_big(uint64_t size)
 
 uint64_t mem_arena_free(void)
 {
-    return (high_end - high_cur) + (low_end > low_cur ? low_end - low_cur : 0);
+    return (high_end - high_cur) + (low_end > low_cur ? low_end - low_cur : 0) + back_bytes;
 }
 
 uint64_t mem_top(void)

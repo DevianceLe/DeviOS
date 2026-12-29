@@ -1,4 +1,4 @@
-/* pg_accounts.c -- Settings > Accounts: the accounts of this computer (user/login/accounts.h), your own
+/* pg_accounts.c -- Settings > Accounts: the accounts of this computer (user/login/accounts.h, docs/accounts.md), your own
  * password and display size, and the sign-in screen's settings (/etc/devios/login.conf, login_auth.h).
  *
  * Who is an administrator may change every account and the sign-in screen; anybody else sees their own password and

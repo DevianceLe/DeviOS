@@ -2,6 +2,7 @@
  * the Linux V4L2 interface (linux/videodev2.h numbers and layouts, x86-64):
  * DeviOS's own Camera (dv-camera on libdvui) and Linux programs (Chromium and
  * what is built on it, Firefox) use the cameras usb_uvc.c drives.
+ * docs/toolkit.md section 8.
  *
  * TWO WAYS TO GET FRAMES.
  *  read()  each call returns the next whole frame (MJPEG as the camera sent
@@ -246,7 +247,7 @@ static int v_nonblock(struct vfh *h)
 {
     char want[24], p[24];
     ksnprintf(want, sizeof want, "/dev/video%d", h->v->k);
-    for (int i = -1; i < PROC_FD_MAX; i++) {
+    for (int i = -1; i < PROC_FD_LIMIT; i++) {
         int fd = i < 0 ? h->fd : i;
         vfs_file *vf = fd >= 0 ? p_file(fd) : 0;
         struct vfh *x = 0;

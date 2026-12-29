@@ -15,8 +15,8 @@
 #define KEEP_H 62
 enum { C_QUERY = 1, C_KEEP, C_UNDO, T_SEC = 1 };
 
-static const struct page *const own[] = { &pg_look, &pg_display, &pg_sound, &pg_net, &pg_power, &pg_input, &pg_time,
-                                          &pg_accounts,                 /* the accounts and the sign-in screen */
+static const struct page *const own[] = { &pg_look, &pg_display, &pg_displays, &pg_sound, &pg_net, &pg_power, &pg_input, &pg_time,
+                                          &pg_accounts,                 /* the accounts and the sign-in screen (docs/accounts.md) */
                                           &pg_programs,
                                           &pg_updates, &pg_storage, &pg_devices, &pg_recovery, &pg_dev, &pg_about };
 #define NOWN ((int)(sizeof own / sizeof own[0]))
@@ -37,7 +37,7 @@ static struct { int on, left, theirs; uint64_t end; char what[160]; void (*undo)
 int accounts_admin(void);
 static int sys_page(const struct page *p)
 {
-    return p == &pg_updates || p == &pg_storage || p == &pg_devices || p == &pg_recovery || p == &pg_dev;
+    return p == &pg_displays || p == &pg_updates || p == &pg_storage || p == &pg_devices || p == &pg_recovery || p == &pg_dev;
 }
 static int admin_now(void)                                      /* looked at again every 2 s: Accounts may change it */
 {
@@ -47,7 +47,7 @@ static int admin_now(void)                                      /* looked at aga
     if (!t || now - t > 2000) { t = now; v = accounts_admin(); }
     return v;
 }
-/* the Simple desktop: a short list of pages (text size and wallpaper, volume, brightness, network, their
+/* the Simple desktop (docs/accounts.md): a short list of pages (text size and wallpaper, volume, brightness, network, their
  * password); an administrator has "All settings" at its end, which shows every page in this window */
 static void pg_all_build(void);
 static void pg_all_event(int id, int arg, int v);
@@ -384,13 +384,27 @@ static int text_size(const char *v)
 /* dv-settings --icon-add HOME "LABEL|web|https://..." | "LABEL|app|ID", --icon-remove HOME LABEL: an icon on that account's usual desktop (its
  * desktop.conf icon= lines; dv-shell sees the change within a second).  The Help chat's put_on_desktop and take_off_desktop run it (apps/actions);
  * HOME must be an account's home.  The first icon of an account takes the six usual ones along, so that they stay.  Logs no name and no address. */
+static int icon_there(const char *id, char *out, size_t cap)
+{
+    char f[120];
+    struct vfs_stat st;
+    ksnprintf(f, sizeof f, "/usr/share/applications/%s.desktop", id);
+    if (vfs_stat(f, &st)) return 0;
+    strlcpy(out, id, cap);
+    return 1;
+}
 static void first_icons(struct sd_conf *c)
 {
-    static const char *const ids[] = { "files", "terminal", "browser", "editor", "settings", "update" };
+    /* the third is the web browser, as dv-shell shows it: the account's browser= list, then Chrome, Firefox (DeviOS's own Browser
+     * only in the web edition; sd_browser) */
+    char web[48] = "";
+    if (!sd_browser(c, icon_there, web, sizeof web)) web[0] = 0;
+    const char *const ids[] = { "files", "terminal", web, "editor", "settings", "update" };
     for (int i = 0; i < 6 && c->nicons < SD_ICONS; i++) {
         char f[120], *d = 0;
         const char *n;
         size_t len = 0;
+        if (!ids[i][0]) continue;
         ksnprintf(f, sizeof f, "/usr/share/applications/%s.desktop", ids[i]);
         if (vfs_read_all(f, (void **)&d, &len, 16384) || !d) continue;
         struct sd_tile *t = &c->ic[c->nicons];

@@ -5,7 +5,7 @@
 #   dvmake -C /usr/src/bash-5.3 -f deviance/bash.dv            (in the OS: cc, ld, ar, musl)
 # The PC's TEST build (gcc + static glibc; the generated
 # sources (syntax.c, signames.h, builtins/*.c) then come from a run of the generators in the OS,
-# because nothing from the download runs on the PC.
+# because nothing from the download runs on the PC (docs/bash.md).
 #
 # What bash's configure + make would do, in dvmake's terms:
 #   config.h / buildconf.h   deviance/config.h, deviance/buildconf.h: made on the PC by

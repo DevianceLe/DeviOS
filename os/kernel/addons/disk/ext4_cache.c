@@ -1317,7 +1317,8 @@ int ec_journal(struct e4_fs *fs)
     xc->tagsz = xc->jinc & JI_CSUM3 ? 16 : (xc->jinc & JI_64BIT ? 12 : 8) + (xc->jinc & JI_CSUM2 ? 2 : 0);
     uint32_t next = seq + 1;
     if (start) {
-        if (!rec) klog(KLOG_WARN, "ext4: %s: the journal holds data although the file system says it is clean; replayed", fs->dev->name);
+        if (!rec && e4_hidden(fs)) klog(KLOG_INFO, "ext4: %s: the journal holds what the last start left (it holds DeviOS's image file: never marked); replayed", fs->dev->name);
+        else if (!rec) klog(KLOG_WARN, "ext4: %s: the journal holds data although the file system says it is clean; replayed", fs->dev->name);
         struct jent *v; uint32_t nv, nt, end;
         if ((xc->jinc & JI_FC) && !j_scan(fs, start, seq, &v, &nv, &end, &nt)) {
             kmfree(v);
@@ -1365,7 +1366,8 @@ static int sb_recover(struct e4_fs *fs, int on)
     if (rc) return rc;
     uint8_t *s = p->d + (fs->bs > 1024 ? 1024 : 0);
     uint32_t inc = get_le32(s + SB_INCOMPAT);
-    put_le32(s + SB_INCOMPAT, on ? inc | EI_RECOVER : inc & ~EI_RECOVER);
+    int mark = on && !e4_hidden(fs);                              /* never on the ext4 that holds the image file */
+    put_le32(s + SB_INCOMPAT, mark ? inc | EI_RECOVER : inc & ~EI_RECOVER);
     if (on) {
         put_le32(s + 0x2C, (uint32_t)clock_time());
         put_le16(s + 0x34, (uint16_t)(get_le16(s + 0x34) + 1));

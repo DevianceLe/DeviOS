@@ -46,6 +46,10 @@ static void layout(void)
     if (sh_sd.nicons) return;
     for (int k = 0; k < DI_MAX; k++) {
         int app = -1;
+        if (!strcmp(di_ids[k], "browser")) {           /* the web browser: Chrome, else Firefox (sh_browser_app) */
+            if ((app = sh_browser_app()) >= 0) place(app, -1, &x, &y);
+            continue;
+        }
         for (int i = 0; i < sh_napps; i++)
             if (!strcmp(sh_apps[i].id, di_ids[k]) && sh_app_listed(&sh_apps[i])) { app = i; break; }
         if (app >= 0) place(app, -1, &x, &y);

@@ -1,0 +1,14 @@
+# pkg/mod-radeonhd.pkg -- the Radeon HD 6000 "Caicos" module (the test PC's Radeon HD 6450): a survey of the card
+# (memory, display controllers, hotplug lines), then its DMA engine copies the desktop's frames from the scene into the
+# firmware's picture, and dv-compositor's copies (gfxaccel), through a GART it sets up.  Each stage checks the card's
+# answers first; any failure leaves the core copying with the CPU as before.  No mode is set.  Off with
+# /etc/devios/radeonhd.off (docs/radeonhd.md).
+name     = mod-radeonhd
+kind     = module
+summary  = Radeon HD 6000 (Caicos) DMA copies for the desktop (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = radeonhd
+files    = /lib/modules/$(KABI_HASH)/radeonhd.ko=kernel/mod/radeonhd.ko

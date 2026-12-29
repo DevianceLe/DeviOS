@@ -458,11 +458,39 @@ struct pjob {
     char rsp[96], at[100];
     char **av;
 };
+/* a farm: `dvmake --farm PROG` starts PROG with a pipe each way and hands it every job of the parallel loops; it runs
+ * each here or on another DeviOS machine and answers when it ended.  Over the pipes:
+ *   PROG -> dvmake   "slots N\n" once (the jobs it takes at once), then "D TAG STATUS\n" for each job that ended,
+ *                    "L TEXT\n" a line for the log (what went where), "B TAG\n" a job it gives back (it cannot place
+ *                    it: not a plain compile, no helper free, a helper failed it): it runs here
+ * dvmake runs a job here while it has a free slot of its own (-j) and gives the farm only the jobs beyond them.
+ *   dvmake -> PROG   "J TAG NCMD\n" "C LEN\n" CWD "\n", per command "A ARGC\n", per word "S LEN\n" WORD "\n";
+ *                    "R TAG\n": a slot here is free and nothing else waits (a loop's end): give that job back unless
+ *                    it has ended (PROG answers "B TAG" or "D TAG ..."), so a loop never waits long for a helper
+ * PROG's stderr is the build log.  When PROG ends or breaks, the jobs it had run here one after another and the
+ * rest of the build runs as without it: a farm can make a build faster, never fail it. */
+#define FARM_SLOTS 256
+struct fjob {
+    int used, ncmd, back;               /* back: the farm gave it back, it waits for a slot here */
+    int recalled;                       /* asked back ("R TAG"): a slot here was free with nothing else to start */
+    long tag;
+    char cwd[VFS_PATH_MAX];
+    char **cmd[PJ_CMDS];
+    int argc[PJ_CMDS];
+};
 struct par {
     struct dvm_par p;
     struct sbctx *c;
     int njobs;
     struct pjob *jobs;
+    /* the farm: fin its stdin, fout its stdout; nf the jobs table's size; the done queue after it broke */
+    int farm, fin, fout, fpid, nf;
+    struct fjob *fj;
+    char rbuf[256];
+    int rn;
+    long dq_tag[FARM_SLOTS];
+    int dq_st[FARM_SLOTS];
+    int ndq;
 };
 
 static char **copy_argv(int argc, char **argv)
@@ -509,11 +537,231 @@ static int pj_launch(struct par *P, struct pjob *j)
     return 0;
 }
 
+/* ---- the farm (see struct fjob) */
+/* SIGPIPE ignored only while dvmake writes to the farm (a farm that ended must not end dvmake); the programs it starts
+ * keep the default, as without a farm */
+static void farm_sigpipe(int ignore)
+{
+    struct { long handler, flags, restorer; unsigned long mask; } sa;
+    memset(&sa, 0, sizeof sa);
+    sa.handler = ignore ? 1 /* SIG_IGN */ : 0 /* SIG_DFL */;
+    dv_syscall(NR_rt_sigaction, 13 /* SIGPIPE */, (long)&sa, 0, 8, 0, 0);
+}
+
+static int farm_put(struct par *P, const char *b, size_t n)
+{
+    int rc = 0;
+    farm_sigpipe(1);
+    while (n > 0) {
+        long w = dv_write(P->fin, b, n);
+        if (w == -EINTR) continue;
+        if (w <= 0) { rc = -1; break; }
+        b += w;
+        n -= (size_t)w;
+    }
+    farm_sigpipe(0);
+    return rc;
+}
+
+/* a line from the farm without its newline: its length, or < 0 at the end */
+static int farm_line(struct par *P, char *o, int cap)
+{
+    for (;;) {
+        for (int i = 0; i < P->rn; i++) {
+            if (P->rbuf[i] != '\n') continue;
+            int n = i < cap - 1 ? i : cap - 1;
+            memcpy(o, P->rbuf, (size_t)n);
+            o[n] = 0;
+            memmove(P->rbuf, P->rbuf + i + 1, (size_t)(P->rn - i - 1));
+            P->rn -= i + 1;
+            return n;
+        }
+        if (P->rn == (int)sizeof P->rbuf) P->rn = 0;            /* a line too long: not ours, dropped */
+        long r = dv_read(P->fout, P->rbuf + P->rn, sizeof P->rbuf - (size_t)P->rn);
+        if (r == -EINTR) continue;
+        if (r <= 0) return -1;
+        P->rn += (int)r;
+    }
+}
+
+static void fj_free(struct fjob *j)
+{
+    for (int i = 0; i < j->ncmd; i++) kmfree(j->cmd[i]);
+    memset(j, 0, sizeof *j);
+}
+
+/* the farm ended or broke: its jobs run here, one after another; their ends wait in the done queue */
+static void farm_lost(struct par *P, const char *why)
+{
+    if (!P->farm) return;
+    P->farm = 0;
+    if (P->c->logfd >= 0) out(P->c->logfd, "dvmake: the farm %s; its jobs and the rest of the build run here\n", why);
+    dv_close(P->fin);
+    dv_close(P->fout);
+    for (int i = 0; i < P->nf; i++) {
+        struct fjob *j = &P->fj[i];
+        if (!j->used) continue;
+        int st = 0;
+        for (int k = 0; k < j->ncmd && !st; k++) st = h_run(P->c, j->cwd, j->argc[k], j->cmd[k]);
+        if (P->ndq < FARM_SLOTS) { P->dq_tag[P->ndq] = j->tag; P->dq_st[P->ndq++] = st; }
+        fj_free(j);
+    }
+}
+
+static int farm_start(struct par *P, long tag, const char *cwd, int ncmd, const int *argc, char **const *argv)
+{
+    struct fjob *j = 0;
+    for (int i = 0; i < P->nf && !j; i++) if (!P->fj[i].used) j = &P->fj[i];
+    if (!j) return -EBUSY;
+    size_t total = 64 + strlen(cwd);
+    for (int k = 0; k < ncmd; k++) for (int a = 0; a < argc[k]; a++) total += strlen(argv[k][a]) + 24;
+    total += (size_t)ncmd * 24;
+    char *b = kmalloc(total);
+    if (!b) return -ENOMEM;
+    size_t n = (size_t)ksnprintf(b, total, "J %ld %d\nC %d\n", tag, ncmd, (int)strlen(cwd));
+    memcpy(b + n, cwd, strlen(cwd));
+    n += strlen(cwd);
+    b[n++] = '\n';
+    for (int k = 0; k < ncmd; k++) {
+        n += (size_t)ksnprintf(b + n, total - n, "A %d\n", argc[k]);
+        for (int a = 0; a < argc[k]; a++) {
+            size_t l = strlen(argv[k][a]);
+            n += (size_t)ksnprintf(b + n, total - n, "S %d\n", (int)l);
+            memcpy(b + n, argv[k][a], l);
+            n += l;
+            b[n++] = '\n';
+        }
+    }
+    memset(j, 0, sizeof *j);
+    j->used = 1;
+    j->tag = tag;
+    strlcpy(j->cwd, cwd, sizeof j->cwd);
+    for (int k = 0; k < ncmd; k++) {
+        j->cmd[k] = copy_argv(argc[k], argv[k]);
+        j->argc[k] = argc[k];
+        j->ncmd = k + 1;
+        if (!j->cmd[k]) { kmfree(b); fj_free(j); return -ENOMEM; }
+    }
+    int rc = farm_put(P, b, n);
+    kmfree(b);
+    if (rc) { fj_free(j); farm_lost(P, "does not take jobs"); return -EPIPE; }
+    return 0;
+}
+
+static void h_log(void *ctx, const char *line);
+
+static int farm_busy(struct par *P)
+{
+    int n = 0;
+    for (int i = 0; i < P->nf; i++) if (P->fj[i].used && !P->fj[i].back) n++;
+    return n;
+}
+
+/* one line from the farm: 1 a job ended (*tag, *status), 0 anything else, < 0 the farm is gone */
+static int farm_event(struct par *P, long *tag, int *status)
+{
+    char ln[256];
+    if (farm_line(P, ln, sizeof ln) < 0) { farm_lost(P, "ended"); return -1; }
+    if (ln[0] == 'L' && ln[1] == ' ') { h_log(P->c, ln + 2); return 0; }   /* a line for the log */
+    if ((ln[0] != 'D' && ln[0] != 'B') || ln[1] != ' ') return 0;
+    char *e = 0;
+    long t = kstrtol(ln + 2, &e, 10);
+    for (int i = 0; i < P->nf; i++) {
+        struct fjob *j = &P->fj[i];
+        if (!j->used || j->back || j->tag != t) continue;
+        if (ln[0] == 'B') { j->back = 1; return 0; }        /* it runs here when a slot is free */
+        *tag = t;
+        *status = e && *e == ' ' ? (int)kstrtol(e + 1, 0, 10) : 1;
+        fj_free(j);
+        return 1;
+    }
+    return 0;
+}
+
+/* a job the farm gave back into a free slot here: 1 started, 0 none waits or no slot */
+static int farm_take_back(struct par *P)
+{
+    struct fjob *f = 0;
+    struct pjob *j = 0;
+    for (int i = 0; i < P->nf && !f; i++) if (P->fj[i].used && P->fj[i].back) f = &P->fj[i];
+    for (int i = 0; i < P->njobs && !j && f; i++) if (!P->jobs[i].used) j = &P->jobs[i];
+    if (!f || !j) return 0;
+    memset(j, 0, sizeof *j);
+    j->used = 1;
+    j->tag = f->tag;
+    strlcpy(j->cwd, f->cwd, sizeof j->cwd);
+    for (int k = 0; k < f->ncmd; k++) { j->cmd[k] = f->cmd[k]; j->argc[k] = f->argc[k]; }
+    j->ncmd = f->ncmd;
+    memset(f, 0, sizeof *f);                    /* its words belong to the local job now */
+    if (pj_launch(P, j) < 0) {
+        if (P->ndq < FARM_SLOTS) { P->dq_tag[P->ndq] = j->tag; P->dq_st[P->ndq++] = 127; }
+        pj_free(j);
+    }
+    return 1;
+}
+
+#define NR_poll 7
+struct pfd { int fd; short events, revents; };
+
+/* start the farm: 0 and the slots it takes, or < 0 (the build runs without it) */
+static int farm_open(struct par *P, const char *prog)
+{
+    char cmd[512], *av[10];
+    int na = 0, in[2], outp[2];
+    strlcpy(cmd, prog, sizeof cmd);
+    for (char *q = cmd; *q && na < 9;) {
+        while (*q == ' ') *q++ = 0;
+        if (!*q) break;
+        av[na++] = q;
+        while (*q && *q != ' ') q++;
+    }
+    av[na] = 0;
+    if (!na) return -EINVAL;
+    char path[VFS_PATH_MAX];
+    if (strchr(av[0], '/')) strlcpy(path, av[0], sizeof path);
+    else if (find_prog(av[0], path, sizeof path)) return -ENOENT;
+    if (dv_pipe2(in, 02000000) < 0) return -EPIPE;
+    if (dv_pipe2(outp, 02000000) < 0) { dv_close(in[0]); dv_close(in[1]); return -EPIPE; }
+    long pid = sc(NR_fork, 0, 0, 0);
+    if (pid == 0) {
+        sc(NR_dup2, in[0], 0, 0);
+        sc(NR_dup2, outp[1], 1, 0);
+        if (P->c->logfd >= 0) sc(NR_dup2, P->c->logfd, 2, 0);
+        sc(NR_execve, (long)path, (long)av, (long)dv_environ);
+        dv_exit_group(127);
+    }
+    dv_close(in[0]);
+    dv_close(outp[1]);
+    if (pid < 0) { dv_close(in[1]); dv_close(outp[0]); return (int)pid; }
+    P->fin = in[1];
+    P->fout = outp[0];
+    P->fpid = (int)pid;
+    P->farm = 1;
+    char ln[128];
+    int n = 0;
+    if (farm_line(P, ln, sizeof ln) < 0 || strncmp(ln, "slots ", 6) || (n = (int)kstrtol(ln + 6, 0, 10)) < 1) {
+        P->farm = 0;
+        dv_close(P->fin);
+        dv_close(P->fout);
+        return -EPROTO;
+    }
+    return n > FARM_SLOTS ? FARM_SLOTS : n;
+}
+
 static int par_start(void *ctx, long tag, const char *cwd, int ncmd, const int *argc, char **const *argv)
 {
     struct par *P = ctx;
     struct pjob *j = 0;
     if (ncmd < 1 || ncmd > PJ_CMDS) return -EINVAL;
+    if (P->farm) {                              /* a free slot here first; the farm gets the jobs beyond them */
+        while (farm_take_back(P)) { }           /* (jobs it gave back go before new ones) */
+        int free_here = 0;
+        for (int i = 0; i < P->njobs; i++) if (!P->jobs[i].used) free_here++;
+        if (!free_here) {
+            int rc = farm_start(P, tag, cwd, ncmd, argc, argv);
+            if (rc != -EPIPE) return rc;        /* a farm that broke: this job starts here */
+        }
+    }
     for (int i = 0; i < P->njobs && !j; i++) if (!P->jobs[i].used) j = &P->jobs[i];
     if (!j) return -EBUSY;
     memset(j, 0, sizeof *j);
@@ -534,11 +782,65 @@ static int par_wait(void *ctx, long *tag, int *status)
 {
     struct par *P = ctx;
     for (;;) {
-        int running = 0;
+        while (P->farm && farm_take_back(P)) { }
+        if (P->ndq) {                                           /* ended here after the farm broke */
+            *tag = P->dq_tag[0];
+            *status = P->dq_st[0];
+            P->ndq--;
+            memmove(P->dq_tag, P->dq_tag + 1, sizeof(long) * (size_t)P->ndq);
+            memmove(P->dq_st, P->dq_st + 1, sizeof(int) * (size_t)P->ndq);
+            return 0;
+        }
+        int running = 0, fbusy = P->farm ? farm_busy(P) : 0;
         for (int i = 0; i < P->njobs; i++) if (P->jobs[i].used) running++;
-        if (!running) return -ECHILD;
-        int code = 0, pid = wait_pid(-1, &code);
-        if (pid < 0) return pid;
+        if (fbusy && P->farm) {                                 /* free slots here at a loop's end: the farm's jobs back */
+            int idle = P->njobs - running;
+            for (int i = 0; i < P->nf; i++) if (P->fj[i].used && P->fj[i].back) idle--;
+            for (int i = 0; i < P->nf && idle > 0 && P->farm; i++) {
+                struct fjob *f = &P->fj[i];
+                if (!f->used || f->back || f->recalled) continue;
+                char ln[40];
+                int n = ksnprintf(ln, sizeof ln, "R %ld\n", f->tag);
+                if (farm_put(P, ln, (size_t)n)) { farm_lost(P, "does not take jobs"); break; }
+                f->recalled = 1;
+                idle--;
+            }
+            if (!P->farm) continue;
+        }
+        if (!running && !fbusy) {
+            if (P->farm) {                                      /* jobs given back with every slot free cannot be */
+                for (int i = 0; i < P->nf; i++) if (P->fj[i].used) return -EAGAIN;
+            }
+            return -ECHILD;
+        }
+        if (fbusy) {                                            /* the farm's answer, or (with jobs here) 2 ms */
+            struct pfd pf;
+            pf.fd = P->fout;
+            pf.events = 1;
+            pf.revents = 0;
+            long r = running ? (P->rn ? 1 : sc(NR_poll, (long)&pf, 1, 2)) : 1;
+            if (r > 0 || r == -EINTR || (r < 0 && running == 0)) {
+                if (r == -EINTR) continue;
+                int got = farm_event(P, tag, status);
+                if (got == 1) return 0;
+                if (got < 0 || !running) continue;
+            } else if (r < 0) {
+                /* no poll: wait for a local job below, the farm's lines wait in the pipe */
+            }
+        }
+        if (!running) continue;
+        int code = 0, st = 0;
+        long pid;
+        if (fbusy && P->farm) {
+            do pid = dv_syscall(NR_wait4, -1, (long)&st, 1 /* WNOHANG */, 0, 0, 0); while (pid == -EINTR);
+            if (pid == 0) continue;
+            if (pid > 0) code = (st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f);
+        } else {
+            int c2 = 0;
+            pid = wait_pid(-1, &c2);
+            code = c2;
+        }
+        if (pid < 0) return (int)pid;
         struct pjob *j = 0;
         for (int i = 0; i < P->njobs && !j; i++) if (P->jobs[i].used && P->jobs[i].pid == pid) j = &P->jobs[i];
         if (!j) continue;                                       /* not ours */
@@ -554,17 +856,28 @@ static int par_wait(void *ctx, long *tag, int *status)
     }
 }
 
-/* jobs > 1: parallel loops for the next dvm_build */
-static void par_init(struct par *P, struct sbctx *c, int jobs)
+/* jobs > 1: parallel loops for the next dvm_build; farm: the program that spreads them over other machines, or 0 */
+static void par_init(struct par *P, struct sbctx *c, int jobs, const char *farm)
 {
     memset(P, 0, sizeof *P);
-    if (jobs < 2) return;
+    P->c = c;
+    int fs = farm && *farm ? farm_open(P, farm) : -1;
+    if (farm && *farm && c->logfd >= 0) {
+        if (fs > 0) out(c->logfd, "dvmake: farm %s takes %d jobs at once\n", farm, fs);
+        else out(c->logfd, "dvmake: the farm %s did not start (%s): the jobs run here\n", farm, kstrerror(fs));
+    }
+    if (fs > 0) {
+        P->fj = kzalloc(sizeof(struct fjob) * (size_t)fs);
+        if (!P->fj) { P->farm = 0; dv_close(P->fin); dv_close(P->fout); fs = -1; }
+        else P->nf = fs;
+    }
+    if (jobs < 2 && fs <= 0) return;
+    if (jobs < 1) jobs = 1;
     if (jobs > 64) jobs = 64;
     P->p.ctx = P;
-    P->p.slots = jobs;
+    P->p.slots = fs > 0 ? (jobs + fs > FARM_SLOTS ? FARM_SLOTS : jobs + fs) : jobs;
     P->p.start = par_start;
     P->p.wait = par_wait;
-    P->c = c;
     P->njobs = jobs;
     P->jobs = kzalloc(sizeof(struct pjob) * (size_t)jobs);
     if (P->jobs) dvm_set_par(&P->p);
@@ -573,6 +886,19 @@ static void par_init(struct par *P, struct sbctx *c, int jobs)
 static void par_end(struct par *P)
 {
     dvm_set_par(0);
+    if (P->farm) {                      /* its stdin ends: it closes its sessions, says what went where, and ends */
+        char ln[256];
+        dv_close(P->fin);
+        while (farm_line(P, ln, sizeof ln) >= 0) if (ln[0] == 'L' && ln[1] == ' ') h_log(P->c, ln + 2);
+        dv_close(P->fout);
+        P->farm = 0;
+    }
+    if (P->fpid > 0) {
+        int code = 0;
+        wait_pid(P->fpid, &code);
+    }
+    kmfree(P->fj);
+    P->fj = 0;
     kmfree(P->jobs);
     P->jobs = 0;
 }
@@ -1082,7 +1408,7 @@ static int selfbuild_main(int jobs, int standin)
     o.vars[o.nvars++] = "SELFBUILD=1";
     o.vars[o.nvars++] = prev_var;
     struct par P;
-    par_init(&P, &scx, jobs);
+    par_init(&P, &scx, jobs, 0);
     rc = dvm_build(&h, &o, res);
     par_end(&P);
     if (rc) {
@@ -1267,6 +1593,7 @@ static const char dvmake_usage[] =
     "  --standin   steps without their tools take prebuilt stand-ins (/usr/lib/selfbuild/standin)\n"
     "  -n          print the commands, run nothing\n"
     "  -j N        up to N programs at once (the compile loops)\n"
+    "  --farm PROG the compile loops' jobs go to PROG, which spreads them over other machines\n"
     "  --only STEP run that step alone\n";
 
 static const char rebuild_usage[] =
@@ -1282,6 +1609,7 @@ static int build_main(int argc, char **argv, int rebuild)
     char root[VFS_PATH_MAX], logp[VFS_PATH_MAX];
     const char *dir = rebuild ? "/usr/src" : ".", *file = "build.dv";
     int install = 0, rst = 0, serial = 0, boot_test = 0, jobs = 1;
+    const char *farm = 0;
     struct dvm_opts o;
     memset(&o, 0, sizeof o);
     for (int i = 1; i < argc; i++) {
@@ -1296,6 +1624,7 @@ static int build_main(int argc, char **argv, int rebuild)
         else if (!strcmp(a, "-f") && i + 1 < argc && !rebuild) file = argv[++i];
         else if (!strcmp(a, "--only") && i + 1 < argc) o.only = argv[++i];
         else if (!strcmp(a, "-j") && i + 1 < argc) jobs = (int)kstrtol(argv[++i], 0, 10);
+        else if (!strcmp(a, "--farm") && i + 1 < argc) farm = argv[++i];
         else if (strchr(a, '=') && a[0] != '-' && o.nvars < DVM_MAX_VARS) o.vars[o.nvars++] = a;
         else { out(2, "%s", rebuild ? rebuild_usage : dvmake_usage); return 2; }
     }
@@ -1343,7 +1672,7 @@ static int build_main(int argc, char **argv, int rebuild)
     const char *me = rebuild ? "devios-rebuild" : "dvmake";
     out(1, "%s: building %s (log: %s)%s\n", me, root, logp, o.standin ? ", stand-ins on" : "");
     struct par P;
-    par_init(&P, &scx, jobs);
+    par_init(&P, &scx, jobs, farm);
     int rc = dvm_build(&h, &o, res);
     par_end(&P);
     if (scx.logfd >= 0) dv_close(scx.logfd);

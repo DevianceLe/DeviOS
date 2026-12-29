@@ -31,6 +31,7 @@ struct apk_inst {
 /* the file lines of a record: fn(kind 'F' folder, 'R' file, 'X' left out: DeviOS's, path, "Q1..." or "") */
 typedef int (*apk_file_fn)(void *arg, int kind, const char *path, const char *sum);
 int  apk_inst_files(const struct apk_inst *x, apk_file_fn fn, void *arg);
+int  apk_inst_owns(const char *const *paths, int n, uint8_t *hit);    /* pkg verify --strays: which an installed Alpine package has */
 
 /* one package of a change */
 struct apk_chg {

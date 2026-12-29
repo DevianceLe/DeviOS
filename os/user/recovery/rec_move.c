@@ -1,5 +1,5 @@
-/* rec_move.c -- a computer that runs from an XFS drive goes over to ext4, on the same drive, with nobody watching.  The work on the drive is
- * drive-to-ext4's (user/install/to_ext4.c); this file puts the steps around it.
+/* rec_move.c -- a computer that runs from an XFS drive goes over to ext4, on the same drive, with nobody watching
+ * (docs/ext4-root.md, section 5).  The work on the drive is drive-to-ext4's (user/install/to_ext4.c); this file puts the steps around it.
  *
  *   `dv-recovery next ext4`, on the desktop: looks whether it can be done, puts the kernel into both slots, leaves the request ASK
  *   the next start is Recovery, and it goes straight here (rec_ui.c).  In this order:

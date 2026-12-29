@@ -800,7 +800,7 @@ int e4_mount(struct vfs_mnt *m, blk_dev *dev)
         fs->rdonly = 1;
     }
     if (!(rc = ec_open(fs))) rc = groups_load(fs);
-    if (rc == -EUCLEAN && (fs->incompat & EI_RECOVER)) rc = 0;       /* the journal may have the right ones */
+    if (rc == -EUCLEAN && ((fs->incompat & EI_RECOVER) || e4_hidden(fs))) rc = 0;       /* the journal may have the right ones */
     /* asked to read only (the root of a damaged drive: vfs_init), it goes on without what is broken: Recovery and its e2fsck are on that drive */
     int ro = (m->flags & VFS_MNT_RDONLY) != 0;
     if (rc == -EUCLEAN && ro) rc = 0;

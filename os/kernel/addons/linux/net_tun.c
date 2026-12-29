@@ -10,8 +10,14 @@
  *
  * Open: programs of the owner (root).  A program behind the fence cannot (ux_fence.c allows devices by name).
  *
- * WHAT IT IS: IFF_TAP | IFF_NO_PI, with or without IFF_VNET_HDR, one queue.  No IFF_TUN, no packet information in front,
- * no several queues, nothing that stays when the program has gone: EINVAL, and TUNGETFEATURES does not name them.
+ * WHAT IT IS: IFF_TAP | IFF_NO_PI, with or without IFF_VNET_HDR, one queue.  No packet information in front of a tap's
+ * frames, no several queues, nothing that stays when the program has gone: EINVAL, and TUNGETFEATURES does not name them.
+ *
+ * IFF_TUN (windscribe): a VPN's interface, IPv4 packets without Ethernet, with the 4 bytes of packet information in front
+ * or without them (IFF_NO_PI).  The interface is net.ko's (netvpn.h, addons/net/net_vpn.c): tun0 with an address of its
+ * own, routes and rules (netlink: ux_netlink.c).  IFF_VNET_HDR is taken and left out: TUNGETIFF does not have it, so a
+ * program that looks (wireguard-go) reads and writes whole packets.  A write of nothing answers EINVAL while the
+ * interface is up and EIO while it is down (wireguard-go asks so).  Reads end with EIO when `ip link del` took it.
  *
  * IFF_VNET_HDR: a struct virtio_net_hdr (10 bytes, or 12 and more by TUNSETVNETHDRSZ) is in front of each frame.
  *  - From the guest it may ask for the two things that a network card does for a Linux guest: complete the checksum
@@ -24,14 +30,16 @@
  * Reading gives one frame or piece per call, writing takes one; a frame that is refused is EINVAL and does nothing.  poll, select
  * and epoll wake at once: it is a kernel object (kobj.h), not a file. */
 #include "netbr.h"
+#include "netvpn.h"
 #include "module.h"
 
 #define TUN_DEV      "/dev/net/tun"
+#define TF_TUN       0x0001u
 #define TF_TAP       0x0002u
 #define TF_NO_PI     0x1000u
 #define TF_ONE_QUEUE 0x2000u              /* old, means nothing */
 #define TF_VNET_HDR  0x4000u
-#define TF_ALL       (TF_TAP | TF_NO_PI | TF_ONE_QUEUE | TF_VNET_HDR)
+#define TF_ALL       (TF_TUN | TF_TAP | TF_NO_PI | TF_ONE_QUEUE | TF_VNET_HDR)
 #define TF_KINDS     16                    /* flags from this bit on: the pieces the guest takes (netbr.h, recv_big's kinds) */
 #define TUN_HDR_MAX  64
 #define TUN_EBADFD   77                                  /* EBADFD: no TUNSETIFF yet */
@@ -49,7 +57,11 @@ struct tun {
     int busy;                             /* buf is in use: a copy from the program can wait for the disk */
     uint8_t *buf;                         /* TUN_MAX: what a write brings */
     uint8_t seg[NETBR_FRAME];
+    const struct netvpn_ops *vpn;         /* windscribe: IFF_TUN, a VPN's interface (netvpn.h); 0: a tap */
+    struct netvpn_tun *vt;
+    uint32_t pi;                          /* 4: packet information in front of each packet (no IFF_NO_PI) */
 };
+static int tun_set(const struct tun *t) { return t->tap || t->vt; }
 /* tun_n (linux_fs.c): the open ones; ux_sys_file looks only then */
 
 /* ---------------------------------------------------------- checksums */
@@ -125,6 +137,14 @@ static ssize_t tun_write(void *o, const void *b, size_t n, int ff)
 {
     struct tun *t = o;
     uint8_t *h = (uint8_t *)(uintptr_t)b, *f = h + t->hdr;
+    if (t->vt) {                                          /* windscribe: an IPv4 packet for DeviOS */
+        int st = t->vpn->state(t->vt);
+        if (st < 0) return -EIO;
+        if (n <= t->pi) return st ? -EINVAL : -EIO;
+        if (n > t->pi + NETVPN_MTU_MAX) return -EINVAL;
+        int rc = t->vpn->send(t->vt, h + t->pi, (int)(n - t->pi));
+        return rc ? rc : (ssize_t)n;
+    }
     if (!t->tap) return -TUN_EBADFD;
     if (n < t->hdr + 14u || n > TUN_MAX) return -EINVAL;
     int len = (int)(n - t->hdr), gso = 0, rc, k = 1;
@@ -153,6 +173,21 @@ static ssize_t tun_write(void *o, const void *b, size_t n, int ff)
 static ssize_t tun_read(void *o, void *b, size_t n, int ff)
 {
     struct tun *t = o;
+    if (t->vt) {                                          /* windscribe: DeviOS's next IPv4 packet */
+        uint8_t *p = b;
+        if (n <= t->pi) return -EINVAL;
+        for (;;) {
+            int len = t->vpn->recv(t->vt, p + t->pi, n - t->pi > NETVPN_MTU_MAX ? NETVPN_MTU_MAX : (int)(n - t->pi));
+            if (len < 0) return len;
+            if (len) {
+                if (t->pi) { p[0] = p[1] = 0; p[2] = 0x08; p[3] = 0; }      /* flags 0, ETH_P_IP */
+                return (ssize_t)(t->pi + (uint32_t)len);
+            }
+            if (ff & O_NONBLOCK) return -EAGAIN;
+            int r = ux_wait(&t->q, 0);
+            if (r == -EINTR || r == -EAGAIN) return r;
+        }
+    }
     if (!t->tap) return -TUN_EBADFD;
     if (n < t->hdr + 14u) return -EINVAL;
     for (;;) {
@@ -182,6 +217,7 @@ static ssize_t tun_read(void *o, void *b, size_t n, int ff)
 static int tun_poll(void *o)
 {
     struct tun *t = o;
+    if (t->vt) return t->vpn->state(t->vt) < 0 ? KP_ERR | KP_IN | KP_RDNORM : KP_OUT | KP_WRNORM | (t->vpn->waiting(t->vt) ? KP_IN | KP_RDNORM : 0);
     if (!t->tap) return KP_ERR;
     return (t->br->room(t->tap, t->need) ? KP_OUT | KP_WRNORM : 0) | (t->br->waiting(t->tap) ? KP_IN | KP_RDNORM : 0);
 }
@@ -196,6 +232,7 @@ static void tun_release(void *o)
 {
     struct tun *t = o;
     if (t->tap) t->br->close(t->tap);
+    if (t->vt) t->vpn->close(t->vt);
     tun_n--;
     kmfree(t->buf);
     kmfree(t);
@@ -225,10 +262,24 @@ static long tun_set_if(struct tun *t, uint8_t *r)
     uint32_t fl = get_le16(r + 16);
     char want[17];
     int e = 0;
-    if (t->tap) return -EINVAL;
-    if ((fl & (TF_TAP | TF_NO_PI)) != (TF_TAP | TF_NO_PI) || (fl & ~TF_ALL)) return -EINVAL;
+    if (tun_set(t)) return -EINVAL;
     memcpy(want, r, 16);
     want[16] = 0;
+    if ((fl & (TF_TUN | TF_TAP)) == TF_TUN && !(fl & ~TF_ALL)) {         /* windscribe: a VPN's interface */
+        const struct netvpn_ops *vp = mod_symbol(NETVPN_SYMBOL);
+        if (!vp || vp->version != NETVPN_VERSION || vp->size < sizeof *vp) return -EOPNOTSUPP;
+        t->vt = vp->open(want, t->name, tun_kick, t, &e);
+        if (!t->vt) return e ? e : -ENOMEM;
+        t->vpn = vp;
+        t->flags = fl & (TF_TUN | TF_NO_PI);              /* IFF_VNET_HDR left out: whole packets (TUNGETIFF says so) */
+        t->hdr = 0;
+        t->pi = fl & TF_NO_PI ? 0 : 4;
+        memset(r, 0, 16);
+        strlcpy((char *)r, t->name, 16);
+        kpoll_kick_obj(t);
+        return 0;
+    }
+    if ((fl & (TF_TAP | TF_NO_PI)) != (TF_TAP | TF_NO_PI) || (fl & ~TF_ALL) || (fl & TF_TUN)) return -EINVAL;
     const struct netbr_ops *br = mod_symbol(NETBR_SYMBOL);      /* netbr.h: what is in it never moves */
     if (!br || br->version != NETBR_VERSION || br->size < offsetof(struct netbr_ops, recv_big)) return -EOPNOTSUPP;
     t->tap = br->open(want, t->name, tun_kick, t, &e);
@@ -258,7 +309,7 @@ long tun_ioctl(struct uthread *ut, int fd, uint32_t req, uint64_t arg)
         if (ucopy_in(mm, r, arg, sizeof r, 1)) return -EFAULT;
         if (proc_fd_ops(fd, &o) != &tun_ops || o != t) return -EBADF;       /* closed while the copy waited */
         if (req == 0x400454CA) e = tun_set_if(t, r);
-        else if (!t->tap) e = -TUN_EBADFD;
+        else if (!tun_set(t)) e = -TUN_EBADFD;
         else {
             memset(r, 0, sizeof r);
             strlcpy((char *)r, t->name, 16);
@@ -270,18 +321,20 @@ long tun_ioctl(struct uthread *ut, int fd, uint32_t req, uint64_t arg)
     case 0x800454D3: v = t->sndbuf; goto out;             /* TUNGETSNDBUF */
     case 0x800454DD: v = 1; goto out;                     /* TUNGETVNETLE */
     case 0x400454D0:                                      /* TUNSETOFFLOAD: checksums, TCPv4, TCPv6, ECN */
-        if (!t->tap) return -TUN_EBADFD;
+        if (!tun_set(t)) return -TUN_EBADFD;
         if (arg & ~0xFull) return -EINVAL;
+        if (t->vt) return 0;                              /* a VPN's packets come whole: nothing to do */
         v = (arg & 1) && t->br->size >= sizeof *t->br ? (int)(arg >> 1 & 3) : 0;
         t->flags = (t->flags & 0xFFFF) | (uint32_t)v << TF_KINDS;
         return 0;
     case 0x400454C8: return 0;                            /* TUNSETNOCSUM: nothing on Linux too */
     case 0x400454CB: return arg ? -EINVAL : 0;            /* TUNSETPERSIST: a tap goes with its program */
+    case 0x400454CC: case 0x400454CE: return 0;           /* TUNSETOWNER, TUNSETGROUP (openvpn --user): the owner's anyway */
     case 0x400454D8: case 0x400454D4: case 0x400454DC:
         if (ucopy_in(mm, &v, arg, 4, 1)) return -EFAULT;
         if (proc_fd_ops(fd, &o) != &tun_ops || o != t) return -EBADF;
         if (req == 0x400454D8) {                          /* TUNSETVNETHDRSZ */
-            if (!t->tap) return -TUN_EBADFD;
+            if (!tun_set(t)) return -TUN_EBADFD;
             if (!(t->flags & TF_VNET_HDR) || v < 10 || v > TUN_HDR_MAX) return -EINVAL;
             t->hdr = (uint32_t)v;
         } else if (req == 0x400454D4) {                   /* TUNSETSNDBUF: a frame is out when write returns, nothing piles up */
@@ -318,7 +371,8 @@ long tun_rw(struct uthread *ut, int nr, int fd, uint64_t a1, uint64_t a2)
     struct pfile *pin = proc_fd_get(fd);                  /* t stays while we wait */
     for (long i = 0; i < cnt; i++) { if (iov[2 * i + 1] > (1u << 30)) { res = -EINVAL; break; } total += iov[2 * i + 1]; }
     int own = !t->busy;                                   /* another thread is in the middle of its write: a buffer of our own */
-    int big = !wr && t->flags >> TF_KINDS && t->tap && t->br->waiting(t->tap);              /* it will not wait: t->buf will do */
+    int big = !wr && !t->vt && t->flags >> TF_KINDS && t->tap && t->br->waiting(t->tap);    /* it will not wait: t->buf will do */
+    if (wr && !total && !res && t->vt) res = t->vpn->state(t->vt) > 0 ? -EINVAL : -EIO;     /* windscribe: wireguard-go's question */
     size_t most = big && own ? TUN_MAX : TUN_HDR_MAX + NETBR_FRAME, need = wr || total < most ? (size_t)total : most;
     uint8_t *b = 0;
     if (!pin) res = -EBADF;

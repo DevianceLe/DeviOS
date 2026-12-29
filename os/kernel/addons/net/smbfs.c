@@ -1,4 +1,4 @@
-/* smbfs.c -- smbfs.ko (package mod-smbfs): another computer's SMB share as a folder, read only.  The command netmount
+/* smbfs.c -- smbfs.ko (package mod-smbfs): another computer's SMB share as a folder, read only (docs/netmount.md).  The command netmount
  * (user/netmount) reads /etc/devios/netmounts and tells this add-on through /proc/smbfs:
  *   write "mount IPV4 SHARE TARGET"   a mount at TARGET (a folder); it is there at once, the server need not be: it is asked at the first use
  *                                     (and again after it went away: a restart of the server, the network), so a boot never waits for it

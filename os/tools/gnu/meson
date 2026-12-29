@@ -1,0 +1,4 @@
+#!/bin/sh
+# /usr/bin/meson -- package dev-gnu (docs/devtools.md): Alpine's meson is a Python 3.14 program, but /usr/bin/python3 is
+# DeviOS's own 3.15, so Alpine's script (moved to /usr/alpine/bin/meson) would not find its modules.
+exec /usr/bin/python3.14 -m mesonbuild.mesonmain "$@"

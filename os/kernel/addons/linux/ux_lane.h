@@ -27,7 +27,7 @@
 #define LN_FDS     8
 #define LN_LOOK_NS 100000000ull
 #define LN_MARK    0x4C414E45u                          /* pk_uaddr >> 32: parked by ln_park (no user address, no frame) */
-struct lane { struct uproc *up; void *o; int fd; uint8_t kind, nonblock; };                         /* kind: 1 socket, 2 eventfd */
+struct lane { struct uproc *up; void *o; int fd; uint8_t kind, nonblock; };                         /* kind: 1 socket, 2 eventfd, 3 pipe, 4 epoll, 5 TCP */
 struct ln_slot { struct uthread *t; int n; const void *o[LN_FDS]; };
 struct lnw { struct lnw *next; const void *o; };
 static kspinlock ln_lock = KSPINLOCK_INIT;
@@ -44,6 +44,13 @@ static void ln_put(void)                                /* the low half alone: n
 static struct lane lanes[LN_N];
 static struct ln_slot ln_slots[LN_SLOTS];               /* fw_lock */
 static volatile int ln_parked;                          /* fw_lock */
+/* smp-linux: a wait for more than LN_FDS objects (poll of many fds, an epoll of many items) parks here; its mark's slot number is
+ * LN_SLOTS + the place.  A version without this table takes such a thread for nobody's: it wakes at its LN_LOOK_NS and asks again */
+#define LN_BIG_O   72
+#define LN_BIGS    32
+struct ln_big { struct uthread *t; int n; const void *o[LN_BIG_O]; };
+static struct ln_big ln_bigs[LN_BIGS];                  /* fw_lock */
+static volatile int ln_bparked;                         /* fw_lock */
 static struct lnw *lnw_head;
 static volatile int ln_on, ln_kvm, ln_kq;               /* ln_on: /proc/lanes, linux.lanes=1; ln_kq: the main loop wakes those that wait for any change */
 static int ln_asked;                                    /* the command line was read */
@@ -56,6 +63,34 @@ static void ksnap_take(struct ksnap *sn);
 static int ksnap_sleep(struct uthread *t, const struct ksnap *sn, uint64_t deadline, int slow, const struct kpset *ks);
 static unsigned ln_hash(const void *o) { return (unsigned)(((uint64_t)(uintptr_t)o >> 4) * 0x9E3779B97F4A7C15ull >> 56); }
 static long ln_fast(struct uthread *t, long nr);
+static int ln_timed(long nr);                          /* smp-linux: below */
+
+/* smp-net (docs/smp-net.md): kind 5 (LN_TCP; smp-linux's 3 and 4 are pipes and epolls), a TCP connection to another computer, through net.ko's calls without
+ * the kernel's lock (netfast.h).  The thread's CPU sends on the wire and takes what came from the socket itself; one that has to
+ * wait parks for LN_NSKEY(its net.ko socket), and net.ko's kick (ln_nf_kick) lets it run when something comes.
+ * ln_tcp[i] stands beside lanes[i] (struct lane keeps its form for a live linux.ko): the net.ko socket and the connection's
+ * id, written with ln_lock when the lane is.  Nothing here calls net.ko with ln_lock or fw_lock held (netfast.h's order). */
+#include "netfast.h"
+#define LN_TCP   5                                      /* the lane kind; ln_lane_poll and ln_epoll turn it away (-1: the old way) */
+#define LN_TBUF  32768u                                 /* the most one call of kind 5 copies, in its CPU's own buffer */
+#define LN_NSKEY(ns) ((const void *)(uintptr_t)(0x7FF0000000000000ull + (uint64_t)(uint32_t)(ns)))
+static const struct netp_fast *volatile ln_nf;          /* net.ko's table, 0: none (ux_set_netfast) */
+static volatile int ln_nf_in;                           /* calls into it now */
+static struct { int ns; uint64_t id; } ln_tcp[LN_N];
+static uint8_t ln_tbuf[SMP_MAX_CPUS][LN_TBUF];
+static volatile uint32_t ln_tcp_eats;                   /* ln_lock: a lane cleared a socket's ns_last bit (net_watch looks) */
+static uint64_t ln_tdid[6];                             /* /proc/lanes: TCP sent, received, empty, parked, kicks, to the old way */
+/* when a thread last went to park for net.ko socket ns (by ns & 1023): a parked thread looks again within LN_LOOK_NS and
+ * parks anew, so a kick for a socket nobody parked for lately needs no ln_lock (a stream kicks for every segment) */
+static volatile uint64_t ln_tpark[1024];
+static const struct netp_fast *ln_nf_get(void);
+static void ln_nf_put(void);
+void ux_set_netfast(const struct netp_fast *f);
+static void ln_nf_gone(struct module *m, int handover);
+static void ln_nf_end(void);
+struct usock;
+static struct usock *ln_tcp_lane(struct uthread *t, int fd, int mode, int *ns, uint64_t *id, int *nonblock);
+static int ln_tbits(const struct usock *s, int n);
 
 static struct lane *ln_at(struct uproc *up, int fd)
 {
@@ -97,16 +132,22 @@ static int ln_mine(const struct uthread *t) { return (uint32_t)(t->pk_uaddr >> 3
 static void ln_unslot(struct uthread *t)
 {
     if (!ln_mine(t)) return;
-    struct ln_slot *s = &ln_slots[(t->pk_uaddr >> 16) & (LN_SLOTS - 1)];
+    unsigned i = (unsigned)(t->pk_uaddr >> 16) & 0xFFFF;
+    if (i >= LN_SLOTS) {                                /* smp-linux */
+        struct ln_big *b = &ln_bigs[(i - LN_SLOTS) & (LN_BIGS - 1)];
+        if (b->t == t) { b->t = 0; ln_bparked--; }
+        return;
+    }
+    struct ln_slot *s = &ln_slots[i & (LN_SLOTS - 1)];
     if (s->t == t) { s->t = 0; ln_parked--; }
 }
 /* ln_lock is held: the threads parked for o (0: all) off the list; the caller lets them run with ln_run, without ln_lock */
 static struct uthread *ln_collect(const void *o)
 {
     struct uthread *l = 0;
-    if (!ln_parked) return 0;
+    if (!ln_parked && !ln_bparked) return 0;
     kspin_lock(&fw_lock);
-    for (int i = 0; i < LN_SLOTS; i++) {
+    for (int i = 0; i < LN_SLOTS && ln_parked; i++) {
         struct ln_slot *s = &ln_slots[i];
         struct uthread *t = s->t;
         if (!t) continue;
@@ -115,6 +156,20 @@ static struct uthread *ln_collect(const void *o)
         if (!m) continue;
         s->t = 0;
         ln_parked--;
+        pk_unlink_locked(t);
+        t->pk_sleep = 0;
+        t->pk_next = l;
+        l = t;
+    }
+    for (int i = 0; i < LN_BIGS && ln_bparked; i++) {     /* smp-linux */
+        struct ln_big *b = &ln_bigs[i];
+        struct uthread *t = b->t;
+        if (!t) continue;
+        int m = !o;
+        for (int k = 0; k < b->n && !m; k++) m = b->o[k] == o;
+        if (!m) continue;
+        b->t = 0;
+        ln_bparked--;
         pk_unlink_locked(t);
         t->pk_sleep = 0;
         t->pk_next = l;
@@ -149,13 +204,25 @@ static int ln_park(struct uthread *t, const void *const *o, int n, uint64_t dead
     uint64_t look = clock_ns() + LN_LOOK_NS;
     kspin_lock(&fw_lock);
     int i = 0;
-    while (i < LN_SLOTS && ln_slots[i].t) i++;
-    if (i == LN_SLOTS) { kspin_unlock(&fw_lock); return 0; }
-    struct ln_slot *s = &ln_slots[i];
-    for (int k = 0; k < n; k++) s->o[k] = o[k];
-    s->n = n;
-    s->t = t;
-    ln_parked++;
+    if (n > LN_FDS) {                                   /* smp-linux: a big one */
+        while (i < LN_BIGS && ln_bigs[i].t) i++;
+        if (i == LN_BIGS || n > LN_BIG_O) { kspin_unlock(&fw_lock); return 0; }
+        struct ln_big *b = &ln_bigs[i];
+        for (int k = 0; k < n; k++) b->o[k] = o[k];
+        b->n = n;
+        b->t = t;
+        ln_bparked++;
+        i += LN_SLOTS;
+    } else {
+        while (i < LN_SLOTS && ln_slots[i].t) i++;
+        if (i == LN_SLOTS) { kspin_unlock(&fw_lock); return 0; }
+        struct ln_slot *s = &ln_slots[i];
+        for (int k = 0; k < n; k++) s->o[k] = o[k];
+        s->n = n;
+        s->t = t;
+        ln_parked++;
+    }
+    int pend = pk_hold(t);                              /* bots-lost (linux.c) */
     t->pk_mm = 0;
     t->pk_uaddr = (uint64_t)LN_MARK << 32 | (uint64_t)i << 16 | (uint64_t)(nr & 0xFFFF);
     t->pk_bits = 0;
@@ -174,7 +241,8 @@ static int ln_park(struct uthread *t, const void *const *o, int n, uint64_t dead
         ln_unslot(t);
         t->pk_sleep = 0;
         t->regs.rip += 2;                       /* poll keeps the mark: its deadline, for the old way */
-        if (nr != 7) t->pk_uaddr = 0;
+        if (!ln_timed(nr)) t->pk_uaddr = 0;
+        t->pending = pend;
         kspin_unlock(&fw_lock);
         return 0;
     }
@@ -190,6 +258,15 @@ static int ln_again(struct uthread *t, long nr, uint64_t *deadline)
     t->pk_uaddr = 0;
     return 1;
 }
+/* smp-linux: the call began without the kernel's lock and parked there (ln_park keeps its deadline): what is left of it */
+static int64_t ln_left(struct uthread *t, long nr, int64_t timeout_ns)
+{
+    uint64_t dl;
+    if (!ln_again(t, nr, &dl) || !dl) return timeout_ns;
+    uint64_t now = clock_ns();
+    return dl > now ? (int64_t)(dl - now) : 0;
+}
+
 /* a signal came while t stood at the call it was to run again (off the park list): the call ends with EINTR */
 static int call_restarts(long nr);
 static void ln_intr(struct uthread *t)
@@ -202,3 +279,26 @@ static void ln_intr(struct uthread *t)
     t->regs.rax = (uint64_t)-EINTR;
     t->restart_nr = call_restarts(nr) ? nr : -1;            /* whoever sends the signal runs this; a socket with a limit never parks */
 }
+
+/* smp-linux: poll and epoll without the kernel's lock (ux_lane_poll.c).  Two more kinds of lanes: 3 the read or write
+ * end of a pipe (o is its open file; the core's pipe, so only its state is looked at, never read or written here: ln_lane_poll),
+ * 4 an epoll (o is the struct epoll).  epoll_wait and epoll_pwait walk the epoll's items with ln_lock held; whoever changes the
+ * list or an item's fields (ux_event.c: epoll_ctl, item_unlink, ep_release) does it with ln_lock held, and a scan of the old way,
+ * which moves items and writes their edge state, runs with ln_ep_busy raised (taken and let go with ln_lock): an epoll_wait that
+ * sees it goes the old way.  poll, ppoll, epoll_wait and epoll_pwait keep the mark of ln_park (its deadline) until the call is
+ * over, the old way's too (ln_timed). */
+#define LN_EPEV 64                                      /* an epoll_wait without the lock reports at most so many */
+#define LN_EPITEMS 64                                   /* and looks at epolls of at most so many items */
+#define LN_POLLMAX 64                                   /* a poll without the lock: at most so many fds (LN_BIG_O: one place more for an epoll) */
+static volatile int ln_ep_busy;                         /* ln_lock: the old way scans an epoll */
+static volatile int ln_big;                             /* /proc/lanes 2: the large fenced programs too (ux_fence.c, fence_lane) */
+static uint64_t ln_did2[8];                             /* /proc/cpustat: epoll waits answered, parked; ppoll; epoll the old way: busy,
+                                                         * not a lane kind, more than LN_FDS to wait for, more ready than fit or
+                                                         * edge or one-shot ready */
+static int ln_timed(long nr) { return nr == 7 || nr == 271 || nr == 232 || nr == 281; }
+static long ln_epoll(struct uthread *t, long nr, int epfd, uint64_t uev, int max, int timeout_ms);
+static long ln_ppoll(struct uthread *t);
+static int ln_lane_poll(const struct lane *l, const void **ko);
+static int ln_poll_text(char *b, size_t cap);
+static uint64_t ln_kk[3][6];                            /* /proc/cpustat: read, write, ioctl the old way, by what the fd is (ln_kk_kind) */
+static int ln_kk_kind(int fd);

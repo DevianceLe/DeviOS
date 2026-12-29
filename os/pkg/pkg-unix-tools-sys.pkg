@@ -1,0 +1,12 @@
+# pkg/pkg-unix-tools-sys.pkg -- a package of DeviOS (docs/unix-tools.md): part of pkg-unix-tools, Alpine's tools for files,
+# processes, hardware and programs (GNU coreutils: timeout, nohup ...; setsid, pgrep, killall, lspci -vv, dmidecode, iasl,
+# strings, objdump).  No files of its own; it comes with pkg-unix-tools (see there).
+name     = pkg-unix-tools-sys
+kind     = meta
+summary  = Unix tools for files, processes and hardware: coreutils, findutils, procps, setsid, pciutils, dmidecode, iasl, binutils
+section  = System
+required = 0
+default  = 0
+depends  = sys-linux \
+           apk:coreutils apk:findutils apk:procps-ng apk:util-linux-misc apk:psmisc apk:flock apk:tree \
+           apk:pciutils apk:dmidecode apk:iasl apk:lscpu apk:binutils

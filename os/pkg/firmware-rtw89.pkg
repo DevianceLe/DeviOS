@@ -1,0 +1,9 @@
+# pkg/firmware-rtw89.pkg -- the Realtek RTL8851B Wi-Fi firmware (rtw89/rtw8851b_fw-1.bin, firmware 0.29.41.5 with the BB/RF
+# tables as elements, from linux-firmware), read by mod-rtw89 at each start of the card.  Redistributable in binary form
+# under Realtek's licence (LICENCE.rtlwifi_firmware.txt), which lies beside it and goes with it.
+name     = firmware-rtw89
+kind     = data
+summary  = Firmware for Realtek RTL8851BE Wi-Fi cards (Copyright Realtek Semiconductor Corporation)
+section  = Drivers
+default  = 0
+files    = /firmware/rtw89/=data/firmware/rtw89/

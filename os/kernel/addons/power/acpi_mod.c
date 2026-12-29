@@ -1,8 +1,10 @@
 /* acpi_mod.c -- THE MODULE acpi (acpi.ko, package mod-acpi): what
  * the machine's power needs beyond the reset, out of the core.  One
  * translation unit:
+ *   aml.c     the AML interpreter (aml.h), for what Linux runs before S5
  *   power.c   ACPI S5, the safe shutdown with its screen and sound, the
- *             record of the last shutdown, the power button
+ *             record of the last shutdown, the power button; it includes
+ *   s5prep.c  _TTS, _PTS and the network cards' _PRW before S5, the boot check
  *   powerd.c  /dev/dvpower and /proc/powerplan for the ring-3 daemon dv-power,
  *             its supervision
  * The core's side is devhook.c: power_request, power_reboot, and the plain
@@ -21,6 +23,7 @@
 #include "module.h"
 #include "modlive.h"
 static struct module *ac_self;
+#include "aml.c"
 #include "power.c"
 #include "powerd.c"
 
@@ -44,6 +47,7 @@ static int ac_init(struct module *self)
     }
     vfs_synth_node_mod(POWERD_DEV, S_IFCHR | 0600, (10u << 8) | 212, &pd_ops, 0, self);
     vfs_synth_node_mod("/proc/powerplan", S_IFREG | 0644, 0, &pp_ops, 0, self);
+    mod_task_spawn(self, "power-aml", s5_probe, 0, 0);     /* s5prep.c: what the power-off's AML will do, read-only */
     if (how) return 0;
     last_in = clock_ms();
     power_last_shutdown();

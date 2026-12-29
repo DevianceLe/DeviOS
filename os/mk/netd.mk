@@ -6,7 +6,7 @@
 #            WPA2 4-way and group handshakes, staying on (user/wifi; the driver
 #            side is kernel/addons/wifi/wlan_sta.c, protocol kernel/wifictl.h)
 # `make dv-netd dv-wifi` on the PC; build.dv's step `netd` in the OS.  No dvsys_kapi (netd_sys.c has klog etc.).
-NETD_ALL = user/netd/dv_netd user/netd/net_dhcp user/netd/net_dns kernel/klib kernel/clock \
+NETD_ALL = user/netd/dv_netd user/netd/net_dhcp user/netd/net_dns user/netd/net_direct kernel/klib kernel/clock \
            user/libdvsys/dvsys_linux user/libdvsys/dvsys_heap user/netd/netd_sys
 WIFI_ALL = user/wifi/dv_wifi kernel/klib lib/net/crypto_sha1 kernel/crypto_hash kernel/crypto_sha256 lib/net/crypto_sha512 \
            user/libdvsys/dvsys_linux user/libdvsys/dvsys_heap user/netd/netd_sys

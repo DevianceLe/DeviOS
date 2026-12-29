@@ -685,9 +685,11 @@ int sw_unsaved(char *who, size_t cap)
 }
 
 /* auto-update: does this program have work that is not saved?  Its toolkit says so (/run/dv-unsaved/<pid>, ui_app_set_unsaved;
- * a file whose process is gone goes), or one of its windows' titles does, as sw_unsaved reads them */
+ * a file whose process is gone goes), or one of its windows' titles does, as sw_unsaved reads them.  term-hold: Terminal has
+ * while a command runs in one of its windows: quitting it would end that command (sw_term_cmd_runs) */
 int sw_app_unsaved(const char *id)
 {
+    if (!strcmp(id, "terminal") && sw_term_cmd_runs()) return 1;
     char *names = 0, p[64], pp[32];
     int r = 0, n = upd_dir_names("/run/dv-unsaved", &names);
     const char *x = names;

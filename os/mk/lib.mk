@@ -2,13 +2,13 @@
 # before the other fragments; build.dv takes the lists from here too.  Lists are source paths without ".c", in
 # link order.
 #
-#   lib/ui   the toolkit (drawing, widgets, menus, dialogs), pictures, inflate, the font pack
+#   lib/ui   the toolkit (drawing, widgets, menus, dialogs), pictures, inflate, the font pack, the font engine and its fallback chain
 #   lib/net  the fetcher (url, http), TLS, X.509, the ciphers, curl and wget
 #   lib/pkg  packages: pkg.c and Alpine's apk
 #   user/libdvui, libdvwl, libdvsys: the toolkit's windows, the Wayland client, the kernel's API over Linux calls
 # What the core or an add-on needs as well stays in kernel/ (klib, clock, ui_app, font_data, crypto_sha256 ...).
 TOOLKIT_SRCS = lib/ui/ui_gfx lib/ui/ui_widgets lib/ui/ui_menu lib/ui/ui_dialog kernel/ui_app kernel/font_data lib/ui/font_pack \
-               lib/ui/image lib/ui/img_png lib/ui/img_bmp lib/ui/img_jpeg lib/ui/img_gif lib/ui/inflate kernel/klib kernel/clock
+               lib/ui/font_tt lib/ui/font_fb lib/ui/image lib/ui/img_png lib/ui/img_bmp lib/ui/img_jpeg lib/ui/img_gif lib/ui/inflate kernel/klib kernel/clock
 FETCH_SRCS = lib/net/browser_util lib/net/url lib/net/http lib/net/tls lib/net/crypto_sha1 kernel/crypto_sha256 lib/net/crypto_sha512 \
              kernel/crypto_hash lib/net/crypto_aes lib/net/crypto_gcm kernel/crypto_chacha lib/net/crypto_x25519 kernel/crypto_bn \
              lib/net/crypto_rsa kernel/crypto_ec kernel/asn1 lib/net/x509 kernel/rng

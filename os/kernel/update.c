@@ -2090,6 +2090,15 @@ static int fetch_one(struct uctx *c, struct ufile *f, const char *cp)
     ksnprintf(rel, sizeof rel, "files/%s", f->sha);
     return fetch_blob(c, f->path, rel, f->size, f->sha, part, cp);
 }
+#ifdef UPD_RING3
+/* tree packages (lib/pkg/trees.c): a file of a list, from the feed straight into its folder */
+int upd_fetch_to(struct uctx *c, const char *name, const char *sha, uint64_t size, const char *part, const char *dst)
+{
+    char rel[80];
+    ksnprintf(rel, sizeof rel, "files/%s", sha);
+    return fetch_blob(c, name, rel, size, sha, part, dst);
+}
+#endif
 
 /* ============================================== smaller downloads
  * A feed may also have files/<sha>.gz (the file gzipped) and
@@ -3305,11 +3314,15 @@ static void offer_restart(int again)
     klog(KLOG_NOTICE, "update: restart offered%s for %s", again ? " again" : "", st.restart_build);
     upr(UPR_DONE, 0, 1, st.restart_build);  /* the update toast, not a new one each time */
 #ifdef UPD_RING3
-    /* auto-update: no Software window after an update.  The restart by itself waits for its quiet time as before (sw_hold.c);
-     * a restart that only asks (Settings: "Restart by itself" off) still opens it, as that is the asking */
-    if (sw_apps_now() && sw_restart_auto()) { klog(KLOG_INFO, "update: the restart into %s waits quietly", st.restart_build); return; }
-#endif
+    /* auto-update, restart-hold: Software never opens by itself, not now and not for a reminder.  The restart by itself waits for
+     * its quiet time (sw_hold.c); one that only asks (restart=offer, an image-root computer) says so with one quiet notice a build,
+     * whose click opens Software, and the taskbar's update button */
+    if (sw_restart_auto()) klog(KLOG_INFO, "update: the restart into %s waits quietly", st.restart_build);
+    else sw_restart_notice(st.restart_build);
+    (void)offer_open;
+#else
     ktimer_start(1, offer_open, 0);
+#endif
 }
 
 /* ============================================================ operations */
@@ -3831,12 +3844,13 @@ void update_net_back(void)
  * waited for them restarts live once none is left (up to a minute), and the
  * update is finished without a restart when nothing else waits */
 int session_app_restart(const char *app_id, const char *from, const char *to);   /* sw_kapi.c: /dev/dvupdate */
-static void finish_waiting(int tries)                          /* tries, a second apart */
+static int quiet_wait;                                         /* sweep3: finish_waiting says nothing of what still waits */
+static int finish_waiting(int tries)                           /* tries, a second apart; sweep3: 1 something still waits */
 {
     struct sw_wait *w = kcalloc(16, sizeof *w);
     char build[40];
-    if (!w) return;
-    if (upd_enter()) { kmfree(w); klog(KLOG_NOTICE, "update: finish: another update runs; later"); return; }
+    if (!w) return 0;
+    if (upd_enter()) { kmfree(w); klog(KLOG_NOTICE, "update: finish: another update runs; later"); return 0; }
     int n = sw_wait_load(build, sizeof build, w, 16), k = 0, done = 0, core = 0, left = 0;
     for (int i = 0; i < n; i++) {
         int rs = !strcmp(w[i].id, "dvcomp") && sw_core_version() < 186;       /* as in pkg.c, kind_program */
@@ -3846,8 +3860,9 @@ static void finish_waiting(int tries)                          /* tries, a secon
             if (t) task_sleep_ms(1000);
             r = session_app_restart(w[i].id, w[i].from, w[i].to);
         }
-        klog(r ? KLOG_WARN : KLOG_NOTICE, "update: finish: %s %s -> %s %s", w[i].id, w[i].from, w[i].to,
-             r ? "still waits (programs are open)" : "restarted live");
+        if (!r || !quiet_wait)                             /* sweep3: desktop_turn's retries say it once */
+            klog(r ? KLOG_WARN : KLOG_NOTICE, "update: finish: %s %s -> %s %s", w[i].id, w[i].from, w[i].to,
+                 r ? "still waits (programs are open)" : "restarted live");
         if (r) { w[k++] = w[i]; left = 1; }
         else done++;
     }
@@ -3863,13 +3878,15 @@ static void finish_waiting(int tries)                          /* tries, a secon
     }
     upd_leave();
     kmfree(w);
+    return left;
 }
 
 /* only the desktop program waits (restart 2): nobody has to do anything about it.  When no window is open
  * and nobody has touched the computer for a moment (the screen goes blank while the new one starts), it takes over */
 static void desktop_turn(void)
 {
-    static uint64_t next;
+    static uint64_t next, back_ms;                  /* sweep3: back_ms, the wait after a refusal */
+    static int refused;
     uint64_t now = clock_ms();
     struct sw_openapp o[16];
     if (st.restart != 2 || st.core_pending || busy || restarting || now < next ||
@@ -3892,9 +3909,25 @@ static void desktop_turn(void)
         return;
     }
     if (no > 0) return;
-    next = now + 60000;
-    klog(KLOG_NOTICE, "update: no window is open and nobody is at the computer: the new desktop program takes over");
-    finish_waiting(1);
+    /* sweep3: no app of the session has a window, but a program outside it can still hold a Wayland connection (a virtual
+     * machine's window, QEMU on the test PC): the kernel refuses the restart then.  This said "no window is open", tried
+     * every minute and logged three lines each time for hours (the second test PC, the test PC).  Now the line comes once,
+     * and after a refusal the next try waits twice as long, up to half an hour */
+    if (!refused) klog(KLOG_NOTICE, "update: no app window is open and nobody is at the computer: the new desktop program takes over");
+    quiet_wait = refused;
+    int left = finish_waiting(1);
+    quiet_wait = 0;
+    if (left) {
+        if (!refused) klog(KLOG_NOTICE, "update: the new desktop program waits: a program outside the session's apps is connected to the "
+                           "desktop; it is tried again now and then");
+        refused = 1;
+        back_ms = back_ms ? (back_ms * 2 < 1800000 ? back_ms * 2 : 1800000) : 120000;
+        next = now + back_ms;
+    } else {
+        refused = 0;
+        back_ms = 0;
+        next = now + 60000;
+    }
 }
 
 /* the daemon's share of each second: the status another process

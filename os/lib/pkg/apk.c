@@ -1,4 +1,4 @@
-/* apk.c -- Alpine's packages as DeviOS's catalog of programs (formats in apk_fmt.c).
+/* apk.c -- Alpine's packages as DeviOS's catalog of programs (docs/packages-alpine.md; formats in apk_fmt.c).
  *
  *   keys         /etc/apk/keys/*.rsa.pub (package data-apk-keys: Alpine's x86_64 keys)
  *   repositories /etc/apk/repositories: one URL per line, ".../<repo>"; default: the update feed's host,
@@ -46,11 +46,11 @@
 #define NR_readlink 89
 
 /* DeviOS's own packages provide these (lead, bash and git too; python3 is not here: Alpine's 3.14 installs
- * beside DeviOS's) */
+ * beside DeviOS's; libc-dev: musl-dev for cc, dev-gnu's copy in gcc's own folder for gcc) */
 static const char *const builtin_prov[] = {
     "busybox", "busybox-binsh", "busybox-openrc", "busybox-mdev-openrc", "busybox-suid", "/bin/sh", "cmd:sh",
     "alpine-baselayout", "alpine-baselayout-data", "alpine-release", "alpine-keys", "apk-tools",
-    "ca-certificates", "ca-certificates-bundle", "openrc", "ifupdown-ng", "musl-dev",
+    "ca-certificates", "ca-certificates-bundle", "openrc", "ifupdown-ng", "musl-dev", "libc-dev",
     "bash", "cmd:bash", "/bin/bash", "git", "cmd:git",
 };
 
@@ -705,6 +705,28 @@ int apk_inst_files(const struct apk_inst *x, apk_file_fn fn, void *arg)
     kmfree(dir);
     kmfree(path);
     return rc;
+}
+
+/* pkg verify --strays (pkg.c): which of these files an installed Alpine package has (hit[i] = 1): Alpine's own copy is no stray
+ * of a DeviOS package that names the same path */
+struct owns_q { const char *const *paths; int n; uint8_t *hit; };
+static int owns_cb(void *arg, int kind, const char *path, const char *sum)
+{
+    struct owns_q *q = arg;
+    (void)sum;
+    if (kind == 'R') for (int i = 0; i < q->n; i++) if (!q->hit[i] && !strcmp(path, q->paths[i])) q->hit[i] = 1;
+    return 0;
+}
+
+int apk_inst_owns(const char *const *paths, int n, uint8_t *hit)
+{
+    struct apk_inst *iv = 0;
+    struct owns_q q = { paths, n, hit };
+    int in = inst_load(&iv);
+    if (in < 0) return in;
+    for (int i = 0; i < in; i++) apk_inst_files(&iv[i], owns_cb, &q);
+    inst_free(iv, in);
+    return 0;
 }
 
 /* a file that DeviOS had and this package therefore left out, and that DeviOS has no more: the package must come again */

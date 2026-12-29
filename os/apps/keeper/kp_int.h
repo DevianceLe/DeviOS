@@ -184,6 +184,8 @@ int  os_flags(void);                                         /* KH_BEHIND, KH_PR
 int  os_file(const char *name, const char **why);            /* 1: a name in DeviOS's source, below the project, nothing that leads elsewhere */
 int  os_protects(void);                                      /* the switch is on, or Full mode */
 int  os_full(void);                                          /* Full mode is on: nothing asks (never for the Help chat) */
+void talks_in(void);                                         /* kp_talks.c: the account's talks into KP_TALKS, before the window starts */
+void talks_out(int now);                                     /* ... and back to the account's copy: now, or every two minutes */
 extern int kp_chat;                                          /* dv-builder --chat: the Help chat of an account with assistant=chat (docs/keeper.md) */
 extern int kp_account;                                       /* its number in the accounts file, for the log ("chat: account N") */
 void os_full_switch(void);                                   /* the keeper's window for it: the only way to turn it on */

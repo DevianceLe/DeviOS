@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Screenshot
+Comment=Pictures of the whole desktop, one screen, a window or an area
+Exec=/usr/bin/dv-screenshot
+Icon=image
+Categories=Accessories;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=relaunch

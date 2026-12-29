@@ -10,9 +10,9 @@
 # the log) go through /dev/dvupdate (kernel/addons/update/devupd.c, protocol kernel/devupd.h), in
 # user/software/sw_kapi.c.
 # own, own_rec: an update goes in over the owner's own builds (apps/keeper/own.h).  sw_check has pkg.c in it (through user/recovery/rec_pkg.c, Recovery's check and repair)
-SW_ALL = $(addprefix user/software/,sw_main sw_kapi sw_hist sw_hold sw_back sw_check sw_live sw_window sw_ui sw_pg_updates \
+SW_ALL = $(addprefix user/software/,sw_main sw_kapi sw_hist sw_hold sw_lxkeep sw_back sw_check sw_live sw_window sw_ui sw_pg_updates \
            sw_pg_history sw_progs sw_names sw_pg_programs) \
-         kernel/update kernel/update_notes lib/pkg/apk lib/pkg/apk_put lib/pkg/apk_after lib/pkg/apk_want lib/pkg/apk_fmt \
+         kernel/update kernel/update_notes lib/pkg/apk lib/pkg/apk_put lib/pkg/apk_after lib/pkg/apk_want lib/pkg/apk_fmt lib/pkg/trees lib/pkg/efi \
          apps/keeper/own apps/keeper/own_rec lib/net/browser_cmd $(TOOLKIT_SRCS) $(FETCH_SRCS) $(WINDOW_SRCS) $(DVSYS_SRCS) user/libdvsys/dvsys_net
 SW_CFLAGS = -DUI_BACKEND_WAYLAND -DUI_CLIP_SHARED -DDV_RING3 -DUPD_RING3 -Ikernel -Iuser/include -Iuser/software -Iapps/keeper
 SW_HDRS = apps/keeper/own.h $(wildcard kernel/*.h user/include/*.h lib/*/*.h user/software/*.h) lib/pkg/pkg.c user/recovery/rec_pkg.c user/recovery/rec_older.c user/recovery/rec.h

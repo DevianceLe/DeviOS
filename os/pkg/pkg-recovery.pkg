@@ -4,7 +4,7 @@
 # needs no compositor, shell or library.  The kernel (kernel/recovery.c) starts it on F8 at the start,
 # when it was asked for, and after 3 starts that never reached the desktop.  The boot job keeps the last
 # good add-ons and a copy of this program where no update writes (docs/recovery.md).  drive-to-ext4: the
-# work on the drive for `dv-recovery next ext4`; it is not a command of the shell.
+# work on the drive for `dv-recovery next ext4` (docs/ext4-root.md section 5); it is not a command of the shell.
 name     = pkg-recovery
 kind     = program
 summary  = Recovery: go back to the version before, repair, safe start, reset, when DeviOS does not start

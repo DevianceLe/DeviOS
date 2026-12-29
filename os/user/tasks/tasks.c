@@ -1,4 +1,4 @@
-/* tasks.c -- dv-tasks: the Task Manager's window, its pages and how programs are ended (tasks.h).
+/* tasks.c -- dv-tasks: the Task Manager's window, its pages and how programs are ended (tasks.h, docs/task-manager.md).
  *
  * Ending ("End task"): a program with windows is asked to close them, as its close button does; one without gets
  * SIGTERM, all its processes.  Processes it leaves behind get SIGTERM too.  When any is still there after five seconds

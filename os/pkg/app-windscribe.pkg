@@ -1,0 +1,16 @@
+# pkg/app-windscribe.pkg -- a package of DeviOS (docs/packages.md): the Windscribe app (docs/vpn.md).  It connects with the WireGuard or OpenVPN files that
+# Windscribe's site makes for an account; wireguard-go, wg and wg-quick, openvpn and iproute2 come from Alpine's catalog with it (wg-laptop: apk
+# depends; the app's "Get the programs" button stays for a machine where they did not come).  Never a default:
+# it comes only when somebody installs it from Software.  Its entry and pictures lie in user/windscribe/, not in data/, so that no disk image
+# carries them either.
+name     = app-windscribe
+kind     = app
+summary  = Windscribe: VPN with the WireGuard or OpenVPN files of your Windscribe account, with a kill switch
+section  = Apps
+required = 0
+default  = 0
+depends  = core mod-net sys-linux net-tools \
+           apk:wireguard-go apk:wireguard-tools apk:iproute2-minimal apk:openvpn
+app      = windscribe
+files    = /usr/share/applications/windscribe.desktop=user/windscribe/windscribe.desktop \
+           /usr/bin/dv-windscribe=build/apps/dv-windscribe

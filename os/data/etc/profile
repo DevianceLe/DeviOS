@@ -7,6 +7,8 @@ umask 022
 PS1='\u@\h:\w\$ '
 alias ll='ls -l' la='ls -A' l='ls -CF'
 if [ -t 1 ] && [ -r /etc/motd ]; then cat /etc/motd; fi
+# package dev-gnu: build systems take Alpine's gcc and g++ (CC, CXX, CONFIG_SITE; docs/devtools.md)
+if [ -r /usr/share/devios/gnu-env.sh ]; then . /usr/share/devios/gnu-env.sh; fi
 # an interactive bash: the system's bash settings, then your own ~/.bashrc
 # (bash itself reads them only when it is not a login shell)
 if [ -n "$BASH_VERSION" ]; then

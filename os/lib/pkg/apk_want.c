@@ -49,3 +49,5 @@ int apk_wanted(void)
 
 /* without apk.c there is no command and nothing to look after */
 __attribute__((weak)) void apk_init(void) {}
+/* nor any Alpine package to own a file (pkg verify --strays) */
+__attribute__((weak)) int apk_inst_owns(const char *const *paths, int n, uint8_t *hit) { (void)paths; (void)n; (void)hit; return 0; }

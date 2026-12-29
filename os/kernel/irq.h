@@ -70,5 +70,7 @@ int  irq_request(const struct pci_dev *d, irq_ack_fn ack, void *arg, const char 
 /* Stop: MSI/MSI-X disabled in the device, the 8259 line masked when its last
  * handler goes.  The driver masks its card's causes first. */
 void irq_free(int h);
+/* a number that changes whenever a device interrupt came (telefix: module.c's pollers) */
+uint32_t irq_activity(void);
 
 #endif /* IRQ_H */

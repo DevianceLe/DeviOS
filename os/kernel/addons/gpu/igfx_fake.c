@@ -12,6 +12,12 @@
  * The firmware framebuffer of the model is a RAM copy of QEMU's (GGTT 0), as on the test PC it is
  * stolen memory behind GGTT 0.
  *
+ * intel.fakehead=1 makes it a machine without a monitor: no pipe lit, nothing in the GGTT, its aperture
+ * apart from the core's screen (so the probe sees devios.efi's stand-in); intel.fakemon=1 puts an HDMI monitor on port B's
+ * DDC all the same (intelinfo monitors).  For the PC test: fk_defer leaves the ring's commands until
+ * someone looks at RING_HEAD or calls fk_run (a GPU working beside the CPU), fk_exec_ns counts the time the model spends
+ * carrying them out, and fk_hang makes the engine never finish.
+ *
  * Every rule the driver breaks is counted and logged ("intel: fake: BAD ..."): a surface not
  * 256 KiB-aligned or not fully mapped, a cursor base not mapped, a GMBUS read on the wrong pin,
  * AUX timing fields not SKL's, a BCS register written without forcewake, an unknown or malformed
@@ -30,8 +36,16 @@ static uint64_t fk_t0;
 static volatile int fk_show;
 static int fk_gm_left, fk_gm_off, fk_gm_active, fk_aux_off;
 static uint32_t fk_gm_status;
-static uint32_t fk_head;
+static uint32_t fk_head, fk_tail;
 static uint32_t fk_cmds, fk_blits, fk_fills, fk_fences, fk_tlb;
+static int fk_head_mode, fk_mon, fk_defer, fk_hang;
+/* intel.fakenocoh=1 plays the test PC/4 without a monitor: what the engine writes into RAM outside the stand-in
+ * (the write check's page, the scene, the pool) is not seen by the CPU while PPAT entry 0 is uncached (its writes stay
+ * unwritten here, as the CPU's cached lines would hide them); =2: not even with entry 0 write-back in the LLC */
+static int fk_nocoh;
+static uint64_t fk_exec_ns;
+static uint32_t fk_nrd, fk_nwr;                        /* register reads and writes (the PC test's estimate of MMIO time) */
+static void *fk_ap_raw;
 static uint8_t fk_edid[128];
 static struct pci_dev fk_pd;
 
@@ -92,7 +106,22 @@ static void fk_time(void)
 }
 
 /* ------------------------------------------------------------ the blitter */
+static void fk_exec_cmds(uint32_t tail);
 static void fk_exec(uint32_t tail)
+{
+    if (fk_hang) return;                                     /* an engine that never finishes */
+    uint64_t t0 = clock_ns();
+    fk_exec_cmds(tail);
+    fk_exec_ns += clock_ns() - t0;
+}
+
+/* the GPU beside the CPU (fk_defer): what was kicked and not carried out yet */
+static void fk_run(void)
+{
+    if (fk_reg && fk_tail != fk_head) fk_exec(fk_tail);
+}
+
+static void fk_exec_cmds(uint32_t tail)
 {
     uint32_t ctl = fk_reg[RING_CTL(BCS) >> 2], size = (ctl & RING_NR_PAGES) + 4096;
     uint8_t *ring = fk_span(fk_reg[RING_START(BCS) >> 2], size);
@@ -102,7 +131,7 @@ static void fk_exec(uint32_t tail)
     if (!ring) { fk_badf("the ring at GGTT %08x is not mapped", fk_reg[RING_START(BCS) >> 2]); return; }
     if (tail & 7) fk_badf("RING_TAIL %x not qword-aligned", tail);
     int guard = 0;
-    while (fk_head != tail && guard++ < 4096) {
+    while (fk_head != tail && guard++ < (int)(size / 4) + 16) {      /* a lap of MI_NOOPs is size / 4 commands */
         uint32_t *c = (uint32_t *)(ring + fk_head), d0 = c[0], n = 1;
         fk_cmds++;
         if (d0 == MI_NOOP) n = 1;
@@ -134,6 +163,8 @@ static void fk_exec(uint32_t tail)
                 const uint32_t *sr = 0;
                 if (copy) sr = (const uint32_t *)fk_span((uint64_t)c[8] + (uint64_t)(sy + j) * sp + (uint64_t)sx * 4, (uint64_t)w * 4);
                 if (!dr || (copy && !sr)) { fk_badf("blit row %d outside mapped memory (dst %llx)", j, (unsigned long long)da); break; }
+                if (fk_nocoh && ((uintptr_t)dr < g.lfb || (uintptr_t)dr >= g.lfb + IG_HL_SPAN) &&
+                    (fk_nocoh == 2 || (fk_reg[PRIVATE_PAT_LO >> 2] & 0xFF) != PPAT_WB_LLC)) continue;
                 for (int i = 0; i < w; i++) dr[i] = copy ? sr[i] : c[6];
             }
             if (copy) fk_blits++; else fk_fills++;
@@ -149,6 +180,7 @@ static void fk_gmbus1(uint32_t v)
     if (!(v & GMBUS_SW_RDY)) return;
     if (v & GMBUS_CYCLE_STOP) { fk_gm_status = 0; fk_gm_active = 0; return; }
     int pin = (int)(fk_reg[GMBUS0 >> 2] & 7), want = 5;     /* port B on a pre-CNP PCH (QEMU's is neither) */
+    if (fk_head_mode && (pin != want || !fk_mon)) { fk_gm_status = GMBUS_SATOER; return; }   /* headless: nothing answers */
     if (pin != want) { fk_badf("GMBUS read on pin %d, port B is pin %d", pin, want); fk_gm_status = GMBUS_SATOER; return; }
     if (((v >> 1) & 0x7F) != 0x50 || !(v & 1)) { fk_gm_status = GMBUS_SATOER; return; }
     fk_gm_off = (v & GMBUS_CYCLE_INDEX) ? (int)((v >> 8) & 0xFF) : fk_gm_off;
@@ -196,6 +228,7 @@ static void fk_aux(uint32_t ch, uint32_t v)
 /* ------------------------------------------------------------ the register file */
 static uint32_t fk_rd(uint32_t off)
 {
+    fk_nrd++;
     if (off >= FK_REGS || (off & 3)) { fk_badf("read of register %x", off); return 0; }
     if (off == PIPE_FRMCOUNT(0)) { fk_time(); return fk_frames_n; }
     if (off == PIPEDSL(0)) return (uint32_t)((1080 + ((clock_us() - fk_t0) % FK_PERIOD) * 1125 / FK_PERIOD) % 1125);
@@ -204,13 +237,14 @@ static uint32_t fk_rd(uint32_t off)
     if (off == GMBUS2) return fk_gm_status;
     if (off == GMBUS3) return fk_gmbus3();
     if (off == FORCEWAKE_ACK_GT) return (uint32_t)fk_fw;
-    if (off == RING_HEAD(BCS)) return fk_head;
+    if (off == RING_HEAD(BCS)) { if (fk_defer) fk_run(); return fk_head; }
     if (off == RING_MI_MODE(BCS)) return fk_reg[off >> 2] | MODE_IDLE;
     return fk_reg[off >> 2];
 }
 
 static void fk_wr(uint32_t off, uint32_t v)
 {
+    fk_nwr++;
     if (off >= FK_REGS || (off & 3)) { fk_badf("write of %08x to register %x", v, off); return; }
     if (off >= BCS && off < BCS + 0x300 && !fk_fw) fk_badf("BCS register %x written without forcewake", off);
     if (off == PLANE_SURF(0)) {
@@ -227,8 +261,8 @@ static void fk_wr(uint32_t off, uint32_t v)
         fk_cur_frame = fk_frame_now();
     } else if (off == GMBUS1) { fk_gmbus1(v); }
     else if (off == FORCEWAKE_GT) { if (v & 0x10000) fk_fw = (int)(v & 1); }
-    else if (off == RING_TAIL(BCS)) { fk_reg[off >> 2] = v; fk_exec(v & 0x1FFFF8); return; }
-    else if (off == RING_HEAD(BCS)) { fk_head = v & HEAD_ADDR; }
+    else if (off == RING_TAIL(BCS)) { fk_reg[off >> 2] = v; fk_tail = v & 0x1FFFF8; if (!fk_defer) fk_exec(fk_tail); return; }
+    else if (off == RING_HEAD(BCS)) { fk_head = v & HEAD_ADDR; fk_tail = fk_head; }
     else if (off == RING_MI_MODE(BCS)) {
         uint32_t m = v >> 16;
         fk_reg[off >> 2] = (fk_reg[off >> 2] & ~m) | (v & m & 0xFFFF);
@@ -296,12 +330,50 @@ static void fk_make_edid(void)
 
 /* the model, set up as the firmware would leave the test PC: pipe A, plane 1 on, linear XRGB8888,
  * GGTT 0 = the framebuffer (a RAM copy of QEMU's), transcoder A on port B (HDMI or DP) */
+/* a machine without a monitor: registers as at power-on (no pipe, no plane), the GGTT empty, the aperture
+ * somewhere else than the core's screen (which plays devios.efi's stand-in) */
+static int fk_setup_headless(void)
+{
+    fk_reg = kzalloc(FK_REGS);
+    fk_gtt_n = (2u << 20) / 8;
+    fk_gtt = kzalloc(fk_gtt_n * 8);
+    fk_stolen_raw = kmalloc((33u << 20));
+    fk_ap_raw = kmalloc(1u << 20);
+    if (!fk_reg || !fk_gtt || !fk_stolen_raw || !fk_ap_raw) { ii("fake: no memory for the stand-in"); return -1; }
+    fk_stolen = ((uint64_t)(uintptr_t)fk_stolen_raw + 0xFFFFF) & ~0xFFFFFull;
+    fk_screen = vga_fb();
+    fk_make_edid();
+    fk_reg[PRIVATE_PAT_LO >> 2] = 0x0A090807u;
+    fk_reg[0x45404u >> 2] = 1u << 28;                          /* power well 1 on, the rest off */
+    fk_t0 = clock_us();
+    memset(&fk_pd, 0, sizeof fk_pd);
+    fk_pd.dev = 2;
+    fk_pd.vendor = 0x8086;
+    fk_pd.device = 0x3E92;
+    fk_pd.class_code = 3;
+    fk_pd.subsys_vendor = 0x1028;
+    fk_pd.subsys_id = 0x085A;
+    fk_pd.bar[0] = (uint64_t)(uintptr_t)fk_reg;
+    fk_pd.bar_size[0] = 0x1000000;
+    fk_pd.bar[2] = (uint64_t)(uintptr_t)fk_ap_raw;             /* not the core's screen */
+    fk_pd.bar_size[2] = 1u << 20;
+    ig_fake = 1;
+    mod_poller_add(ig_self, fk_poll, 0);
+    ii("fake: the stand-in Gen9 device without a monitor (no pipe lit, %s on port B's DDC) instead of real hardware",
+       fk_mon ? "an HDMI monitor" : "nothing");
+    return 0;
+}
+
 static int fk_setup(void)
 {
     char v[8];
     int pitch = vga_fb_pitch(), w = vga_w, h = vga_h;
     size_t fb = (size_t)pitch * 4 * (size_t)h;
     fk_dp = ig_opt("intel.fakeport", v, sizeof v) && !strcmp(v, "dp");
+    fk_head_mode = ig_flag("fakehead", 0);
+    fk_mon = ig_flag("fakemon", 0);
+    fk_nocoh = ig_flag("fakenocoh", 0);
+    if (fk_head_mode) return fk_setup_headless();
     fk_reg = kzalloc(FK_REGS);
     fk_gtt_n = (2u << 20) / 8;
     fk_gtt = kzalloc(fk_gtt_n * 8);
@@ -353,8 +425,8 @@ static void fk_sync_fb0(void)
 static void fk_free(void)
 {
     if (!ig_fake) return;
-    kmfree(fk_reg); kmfree(fk_gtt); kmfree(fk_stolen_raw); kmfree(fk_fb0_raw);
-    fk_reg = 0; fk_gtt = 0; fk_stolen_raw = fk_fb0_raw = 0;
+    kmfree(fk_reg); kmfree(fk_gtt); kmfree(fk_stolen_raw); kmfree(fk_fb0_raw); kmfree(fk_ap_raw);
+    fk_reg = 0; fk_gtt = 0; fk_stolen_raw = fk_fb0_raw = fk_ap_raw = 0;
 }
 
 static void fk_summary(char *out, int cap)

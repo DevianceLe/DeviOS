@@ -1,0 +1,12 @@
+# pkg/mod-btusb.pkg -- the btusb add-on (kernel/addons/usb/btusb.c): Bluetooth controllers on USB (class E0/01/01: Intel AX200/AX210/AX211,
+# MediaTek MT7921/MT7922, Realtek, Qualcomm) as /dev/hci0..3 for the Bluetooth daemon dvbt (pkg-bluetooth).  The transport only:
+# the host (firmware, HCI, LE, GATT) is ring 3.  The USB autoload loads it when such a controller is on the bus.  docs/bluetooth.md
+name     = mod-btusb
+kind     = module
+summary  = Bluetooth adapters on USB: the HCI transport for dvbt (module)
+section  = Drivers
+required = 0
+default  = 0
+depends  = core mod-usbcore
+module   = btusb
+files    = /lib/modules/$(KABI_HASH)/btusb.ko=kernel/mod/btusb.ko

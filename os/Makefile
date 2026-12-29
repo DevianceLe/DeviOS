@@ -59,8 +59,8 @@ R3_POSTLINK := true
 include kernel/mk/lead-modules.mk mk/kernel.mk mk/lib.mk
 # by name, not mk/*.mk: an installed system unpacks a new source over the old one in /usr/src, and a fragment
 # that is gone from the tree still lies there
-MK_PROGRAMS = appkit apps bootcheck browser buildtool chat chrome compositor discord gltest hwtools install keeper login net netd power recovery session shell \
-              software solitaire sound sys tasks term
+MK_PROGRAMS = appkit apps bootcheck browser buildtool chat chrome compositor devbuild discord gltest hwtools install keeper login net netd power recovery session shell \
+              software solitaire sound sys tasks term bt windscribe wsgui jellyfin notify
 include $(addprefix mk/,$(addsuffix .mk,$(MK_PROGRAMS)))
 # (a fragment's rules must not become the goal of a bare `make`)
 .DEFAULT_GOAL := all
@@ -79,7 +79,7 @@ anim-disk.bin: anim.asm
 	$(ASM) -f bin -DDISKBOOT anim.asm -o anim-disk.bin
 
 # devios.efi: starts an installed DeviOS on a UEFI computer, from a boot menu on another drive's EFI partition
-# (boot/efi/main.c; boot/efi/README.md has the menu entry).  Made with this PC's tools, not part of the self-build.
+# (boot/efi/main.c; boot/efi/README.md has the menu entry).  Made with this PC's tools; the self-build only carries it (step boot).
 # No byte of it may hold an address (the firmware puts it anywhere): a main.o with an absolute relocation is refused.
 EFI_CFLAGS = -std=gnu11 -Os -Wall -Wextra -ffreestanding -fpie -fno-plt -mno-red-zone -mgeneral-regs-only -fno-stack-protector \
              -fcf-protection=none -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns
@@ -91,6 +91,9 @@ boot/efi/devios.efi: boot/efi/main.c boot/efi/ram.c boot/efi/image.c boot/efi/on
 	ld -m elf_x86_64 -static -T boot/efi/efi.ld boot/efi/start.o boot/efi/main.o -o boot/efi/devios.elf
 	objcopy -O binary boot/efi/devios.elf boot/efi/devios.efi
 .PHONY: efi
+# efi-update: the release carries it (package boot-efi, build.dv's step boot), so the release tool's `make ... apps` makes
+# it too
+apps: boot/efi/devios.efi
 
 # stage 2 of the test laptop's MEMDISK network boot (tools/mkmemdiskimg.sh lays the
 # image out to match: the files at max(2048, roundup(17 + kernel sectors, 2048)))
@@ -244,7 +247,7 @@ selfbuild-bootstrap: compiler/cc64.bin $(SB_ASLD) $(SB_STANDINS) selfbuild/kobj.
 .PHONY: selfbuild-bootstrap
 
 # dvtar, the OS's own tar/gzip/xz extractor
-# (ports/tools/).  An OS program like as and ld: built
+# (ports/tools/, docs/ports-dvtar.md).  An OS program like as and ld: built
 # in build.dv's tools/tools2 steps and installed as /usr/bin/dvtar.  The recipe of
 # selfbuild-bootstrap reads SB_ASLD when it runs, so this block may come after it.
 # `make ports/tools/dvtar-host` is the PC build over the C library.  The list is sorted (make's

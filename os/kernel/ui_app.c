@@ -712,8 +712,10 @@ int ui_app_scan_manifests(void)
         struct ui_app_rec *a = &apps[j];
         int was = a->manifest && !a->nodisplay && a->exec && !strcmp(a->exec, m->exec) && !strcmp(a->app.name, m->name);
         mf_apply(a, id, m);
-        if (!was) changed = 1;
-        ui_mk("app: manifest %s \"%s\" exec %s%s", id, a->app.name, a->exec, a->builtin.launch ? " (replaces the built-in)" : "");
+        if (!was) {                             /* sweep3: a new or changed one; every rescan logged all of them (46 times a night) */
+            changed = 1;
+            ui_mk("app: manifest %s \"%s\" exec %s%s", id, a->app.name, a->exec, a->builtin.launch ? " (replaces the built-in)" : "");
+        }
         n++;
         kmfree(m);
     }
@@ -794,24 +796,91 @@ static int app_usable(int i) { return !apps[i].hidden && (apps[i].app.launch || 
 #endif
 
 #ifdef UI_BACKEND_WAYLAND
+/* the web browser of the account on the screen (docs/accounts.md browser=; user/login/simple.c's sd_browser, which the toolkit does
+ * not link): its desktop.conf browser= list (Settings > Programs > Default browser), then Chrome ("chrome": any app whose id has
+ * chrome in it), Firefox, DeviOS's own Browser; the first whose desktop entry is installed.  /run/devios/account is "UID NAME HOME
+ * ..."; without it the implicit account's home.  0: none is installed */
+static int web_there(const char *one, char *id, size_t cap)
+{
+    struct vfs_stat st;
+    char f[128];
+    ksnprintf(f, sizeof f, "/usr/share/applications/%s.desktop", one);
+    if (!vfs_stat(f, &st)) { strlcpy(id, one, cap); return 1; }
+    if (strcmp(one, "chrome")) return 0;
+    struct ui_dent *v;
+    int k = ui_dir_read("/usr/share/applications", &v), got = 0;
+    for (int i = 0; i < k && !got; i++) {
+        size_t l = strlen(v[i].name);
+        if (v[i].dir || l <= 8 || l - 8 >= cap || strcmp(v[i].name + l - 8, ".desktop") || !strstr(v[i].name, "chrome")) continue;
+        memcpy(id, v[i].name, l - 8);
+        id[l - 8] = 0;
+        got = 1;
+    }
+    if (k > 0) kmfree(v);
+    return got;
+}
+static int web_browser(char *id, size_t cap)
+{
+    char home[128] = "/home/user", f[192], list[160] = "";
+    void *d = 0;
+    size_t n = 0;
+    if (!vfs_read_all("/run/devios/account", &d, &n, 512) && d) {
+        const char *s = d;
+        size_t k = 0;
+        for (int i = 0; i < 2 && *s; i++) { while (*s && *s != ' ') s++; while (*s == ' ') s++; }
+        while (*s && *s != ' ' && *s != '\n' && k < sizeof home - 1) f[k++] = *s++;
+        f[k] = 0;
+        if (f[0] == '/') strlcpy(home, f, sizeof home);
+        kmfree(d);
+        d = 0;
+    }
+    ksnprintf(f, sizeof f, "%s/.config/devios/desktop.conf", home);
+    if (!vfs_read_all(f, &d, &n, 16384) && d) {
+        for (const char *l = d; *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : l + strlen(l)) {
+            size_t k = 0;
+            while (*l == ' ' || *l == '\t') l++;
+            if (strncmp(l, "browser=", 8)) continue;
+            for (const char *v = l + 8; *v && *v != '\n' && *v != '\r' && *v != '#' && k < 100; v++) list[k++] = *v;
+            list[k] = 0;
+        }
+        kmfree(d);
+    }
+    strlcat(list, list[0] ? ",chrome,firefox,browser" : "chrome,firefox,browser", sizeof list);
+    for (char *s = list, *e; *s; s = *e ? e + 1 : e) {
+        char one[48];
+        for (e = s; *e && *e != ','; e++) { }
+        size_t l = (size_t)(e - s);
+        while (l && (s[l - 1] == ' ' || s[l - 1] == '\t')) l--;
+        while (l && (*s == ' ' || *s == '\t')) s++, l--;
+        if (!l || l >= sizeof one) continue;
+        memcpy(one, s, l);
+        one[l] = 0;
+        if (!strchr(one, '/') && web_there(one, id, cap)) return 1;
+    }
+    return 0;
+}
+
 /* /etc/devios/openwith.conf, ".txt=editor" lines (Settings > Programs): the app the user chose for this
- * kind of file; 0 when there is none or it is not installed */
+ * kind of file; 0 when there is none or it is not installed. */
 static int open_with(const char *path, char *id, size_t cap)
 {
     const char *b = strrchr(path, '/'), *dot = strrchr(b ? b : path, '.');
     void *d = 0;
     size_t n = 0;
     int got = 0;
-    if (!dot || vfs_read_all("/etc/devios/openwith.conf", &d, &n, 16384)) return 0;
-    size_t dl = strlen(dot);
-    for (const char *l = d; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
-        size_t k = 0;
-        if (strncasecmp(l, dot, dl) || l[dl] != '=') continue;
-        for (const char *s = l + dl + 1; *s && *s != '\n' && *s != '\r' && k < cap - 1; s++) id[k++] = *s;
-        id[k] = 0;
-        got = k > 0 && !strchr(id, '/');
+    if (!dot) return 0;
+    if (!vfs_read_all("/etc/devios/openwith.conf", &d, &n, 16384) && d) {
+        size_t dl = strlen(dot);
+        for (const char *l = d; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+            size_t k = 0;
+            if (strncasecmp(l, dot, dl) || l[dl] != '=') continue;
+            for (const char *s = l + dl + 1; *s && *s != '\n' && *s != '\r' && k < cap - 1; s++) id[k++] = *s;
+            id[k] = 0;
+            got = k > 0 && !strchr(id, '/');
+        }
+        kmfree(d);
     }
-    kmfree(d);
+    if (got ? !strcmp(id, "web-browser") : (!strcasecmp(dot, ".html") || !strcasecmp(dot, ".htm"))) return web_browser(id, cap);
     if (got) {
         struct vfs_stat st;
         char f[128];
@@ -850,6 +919,12 @@ int ui_open_url(const char *url)
     if (!url) return -EINVAL;
     const char *c = strchr(url, ':');
     if (!c) return -EINVAL;
+#ifdef UI_BACKEND_WAYLAND
+    if (!strncasecmp(url, "https://", 8) || !strncasecmp(url, "http://", 7)) {     /* web pages: the account's browser (web_browser) */
+        char id[48];
+        if (web_browser(id, sizeof id)) return ui_backend_launch(id, url);
+    }
+#endif
     size_t l = (size_t)(c - url);
     for (int i = 0; i < napps; i++) {
         const char *s = apps[i].app.schemes;

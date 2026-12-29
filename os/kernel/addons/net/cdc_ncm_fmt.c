@@ -14,7 +14,17 @@
 #define CN_NDP16_NOCRC 0x304D434Eu       /* "NCM0": datagrams without a CRC (the only kind asked for) */
 #define CN_NTH16_LEN   12
 #define CN_ETH_MIN     14                /* an Ethernet header */
+#define CN_ETH_HLEN    14
 #define CN_TX_MAXN     32                /* datagrams in one NTB we send, at most */
+
+/* class requests (bmRequestType 0x21 out, 0xA1 in, to the control interface) */
+#define CN_SET_PACKET_FILTER   0x43
+#define CN_GET_NTB_PARAMETERS  0x80
+#define CN_SET_NTB_FORMAT      0x84
+#define CN_SET_NTB_INPUT_SIZE  0x86
+#define CN_SET_CRC_MODE        0x8A
+#define CN_GET_MAX_DATAGRAM    0x87
+#define CN_SET_MAX_DATAGRAM    0x88
 
 static uint16_t cn_le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t cn_le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -191,17 +201,24 @@ static int cn_parse_ntb(const uint8_t *b, uint32_t len, struct cn_ntb *p)
 }
 
 /* how we build the blocks we send, from the adapter's parameters and our buffer's size; nonsense gets the
- * specification's minimum (alignment 4) */
+ * specification's minimum (alignment 4).
+ * wNdpOutPayloadRemainder is where a datagram's PAYLOAD must start (offset mod wNdpOutDivisor), the payload being what
+ * follows the 14-byte Ethernet header (NCM 1.0, 3.3.4 and table 6-3; Linux's cdc_ncm_fix_modulus "adjust TX-remainder
+ * according to NCM specification" does the same).  So the frame itself starts at (remainder - 14) mod divisor:  rem
+ * below is the frame's.  (Build 292.5-295 placed the frame itself at the remainder: the RTL8157 took those blocks and
+ * sent nothing.) */
 struct cn_txp {
     uint32_t cap;                        /* bytes in a block, at most */
-    uint16_t div, rem, ndp_al, maxn;
+    uint16_t div, rem, ndp_al, maxn;     /* rem: where a FRAME starts, mod div */
+    uint16_t payload_rem;                /* the adapter's wNdpOutPayloadRemainder, as it said it (or 0) */
 };
 static void cn_tx_params(const struct cn_ntb *p, uint32_t bufsize, struct cn_txp *t)
 {
     t->cap = p->out_max && p->out_max < bufsize ? p->out_max : bufsize;
     if (t->cap > 65535) t->cap = 65535;                      /* wBlockLength has 16 bits */
     t->div = cn_pow2(p->out_div) && p->out_div >= 4 && p->out_div <= 256 ? p->out_div : 4;
-    t->rem = p->out_rem < t->div ? p->out_rem : 0;
+    t->payload_rem = p->out_rem < t->div ? p->out_rem : 0;
+    t->rem = (uint16_t)((t->payload_rem - CN_ETH_HLEN) & (t->div - 1u));
     t->ndp_al = cn_pow2(p->out_align) && p->out_align >= 4 && p->out_align <= 64 ? p->out_align : 4;
     t->maxn = p->out_maxd && p->out_maxd < CN_TX_MAXN ? p->out_maxd : CN_TX_MAXN;
     /* the table, one full frame and its alignment must fit */

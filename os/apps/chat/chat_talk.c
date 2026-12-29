@@ -8,9 +8,12 @@
  * What is said here never goes into the system log: only counts do. */
 #include "chat.h"
 
-#define STATE_MAX  240000                       /* dv-chat reads at most 256 KiB */
+#define STATE_MAX  (900 << 10)                 /* the talk is kept whole ("DeviBuilder isn't remembering our convos"): its newest part in
+                                                   <talk>.state, at most this (DeviBuilders built before read 1 MiB at most), the older part appended to
+                                                   <talk>.older, never thrown away */
 #define OUT_KEEP   3000                         /* of a step's output, its end, in the state */
-#define SEND_MAX   600000                       /* the oldest messages stay behind when there is more */
+#define RES_KEEP   32768                        /* of what a call gave the model, in the state: its start and its end (res=) */
+#define SEND_MAX   600000                       /* the oldest messages stay behind when there is more, or more than the model's context takes */
 #define SEND_PICS  4                            /* ... and all but the newest pictures */
 
 struct msg msgs[MAXMSG];
@@ -104,6 +107,26 @@ static void msg_drop(int from, int n)
     else if (ans >= from) ans = -1;
 }
 
+static void msg_lines(struct sb *b, int i);
+/* Memory is full (MAXMSG): the oldest messages are written to <talk>.older (the same lines as the state, appended) before they leave memory, so
+ * that nothing said is ever lost; the request leaves them out by its rule anyway (request_body) */
+static void msg_archive(int n)
+{
+    struct sb b = { 0 };
+    char path[160];
+    for (int i = 0; i < n && i < nmsg; i++) msg_lines(&b, i);
+    ksnprintf(path, sizeof path, "%s/%s.older", P.dir, talk_file);
+    int fd = b.n && !b.bad ? dv_open(path, DV_O_WRONLY | DV_O_CREAT | DV_O_APPEND | DV_O_CLOEXEC, 0600) : -1;
+    if (fd >= 0) {
+        for (int o = 0; o < b.n; ) { long w = dv_write(fd, b.p + o, (size_t)(b.n - o)); if (w == -EINTR) continue; if (w <= 0) break; o += (int)w; }
+        dv_close(fd);
+    }
+    klog(KLOG_INFO, "%s: %d oldest messages moved to the older part of the talk (%d bytes)", P.tag, n, b.n);
+    sb_free(&b);
+    msg_drop(0, n);
+    talk_sent = KMAX(talk_sent - n, 0);
+}
+
 int talk_take(int from, struct msg *out, int max)
 {
     int n = KMIN(nmsg - from, max);
@@ -117,7 +140,7 @@ int talk_take(int from, struct msg *out, int max)
 }
 void talk_give(struct msg *m, int n)
 {
-    while (nmsg + n > MAXMSG) msg_drop(0, 1);
+    if (nmsg + n > MAXMSG) msg_archive(nmsg + n - MAXMSG);
     memcpy(msgs + nmsg, m, sizeof msgs[0] * (size_t)n);
     for (int i = nmsg; i < nmsg + n; i++) msgs[i].lay_n = -1;      /* laid out anew */
     nmsg += n;
@@ -128,7 +151,7 @@ void talk_free(struct msg *m, int n) { for (int i = 0; i < n; i++) msg_free(&m[i
 
 struct msg *msg_add(int who, const char *text, int n)
 {
-    if (nmsg == MAXMSG) msg_drop(0, 1);
+    if (nmsg == MAXMSG) msg_archive(1);                      /* in the middle of an answer: one, as few moves as can be (talk_send makes room before) */
     struct msg *m = &msgs[nmsg++];
     memset(m, 0, sizeof *m);
     m->who = who;
@@ -270,7 +293,7 @@ static int msg_size(const struct msg *m)
 {
     int n = m->who == W_NOTE || m->who == W_LOOK ? 0 : m->t.n;
     for (int i = 0; i < m->natt; i++) if (m->att[i].kind == A_TEXT) n += m->att[i].data.n;
-    return ROUND(m) ? n + m->lk->args.n + m->lk->res.n : n;
+    return (ROUND(m) ? n + m->lk->args.n + m->lk->res.n : n) + 48;       /* and what JSON puts round it */
 }
 
 /* An answer makes so many calls that bring something (P.most), and far fewer that bring nothing.  Then it gets no more
@@ -279,12 +302,24 @@ static int msg_size(const struct msg *m)
 #define EMPTY_MOST 40
 static int spent(void) { return looks >= P.most() || row >= ROW_MOST || empty >= EMPTY_MOST; }
 
+/* What of the talk goes with each request: all of it, every time, newest last; nothing relies on the model server keeping anything between requests
+ * (its prompt cache is only a speed-up, and it starts empty after each restart).  THE RULE when the talk is longer than the model can take: the
+ * oldest messages stay out, as many as needed, from an owner's message on; the system message says how many, and what /compact summed up stands
+ * there too.  The budget: about 3 bytes a token of the model's context (the server says it: talk_ctx_max), less room for the system message, the
+ * tools and the answer; SEND_MAX when the server does not say. */
+static int send_max(void)
+{
+    if (talk_ctx_max <= 0) return SEND_MAX;
+    long b = (long)talk_ctx_max * 3 - 90000;
+    return (int)KCLAMP(b, 32000L, 8L << 20);
+}
+
 static void request_body(struct sb *b)
 {
-    int first = nmsg, total = 0, q = nmsg - 1, pics[MAXMSG], np = 0;
+    int first = nmsg, total = 0, q = nmsg - 1, pics[MAXMSG], np = 0, most = send_max();
     struct clock_tm tm;
     while (q > 0 && msgs[q].who != W_YOU) q--;           /* the question itself always goes */
-    while (first > 0 && (first > q || total + msg_size(&msgs[first - 1]) <= SEND_MAX)) total += msg_size(&msgs[--first]);
+    while (first > 0 && (first > q || total + msg_size(&msgs[first - 1]) <= most)) total += msg_size(&msgs[--first]);
     while (first < q && msgs[first].who != W_YOU) first++;
     for (int i = nmsg - 1; i >= first; i--) {                /* pictures: from the newest question back */
         pics[i] = talk_eyes ? SEND_PICS - np : 0;
@@ -302,6 +337,10 @@ static void request_body(struct sb *b)
         sb_put(b, "\\n\\nThe talk with the owner so far, summed up by you before:\\n", -1);
         sb_json(b, talk_summary.p, talk_summary.n);
     }
+    int out = 0;
+    for (int i = 0; i < first; i++) out += msgs[i].who == W_YOU || msgs[i].who == W_CHAT || ROUND(&msgs[i]);
+    if (out) sb_fmt(b, "\\n\\nThis talk is longer than you can take at once: its first %d messages are not here (they are kept, and the owner sees them). "
+                   "If something from them is needed, ask the owner.", out);
     sb_fmt(b, "\\nToday is %04d-%02d-%02d.\"}", tm.year, tm.mon, tm.mday);
     for (int i = first; i < nmsg; i++) {
         struct msg *m = &msgs[i];
@@ -340,7 +379,7 @@ static void request_body(struct sb *b)
     if (P.tools && !spent() && !compacting) { sb_put(b, ",\"tools\":", -1); sb_put(b, P.tools(), -1); }
     sb_put(b, "}", 1);
     talk_ctx = b->n / 4;                                     /* a guess, until the server counts it (usage) */
-    klog(KLOG_INFO, "%s: asks with %d messages, %d bytes", P.tag, nmsg - first, b->n);
+    klog(KLOG_INFO, "%s: asks with %d messages, %d bytes%s", P.tag, nmsg - first, b->n, out ? ", the oldest left out (too long for the model)" : "");
 }
 
 static void fail(int err, int http)
@@ -668,6 +707,16 @@ static void on_models(const char *p, int n)
     sb_free(&s);
 }
 
+/* No model named anywhere (no /etc/devios/chat.conf, none picked in the talk; a new install): the model the server runs, asked for when the
+ * window comes, so that its name stands there before the first question.  A question asked meanwhile simply takes the line over (net_start). */
+static void found_done(int err, int http) { (void)err; (void)http; if (found[0]) klog(KLOG_INFO, "%s: the server's model is used (none named)", P.tag); view_dirty = 1; }
+void talk_find_model(void)
+{
+    if (talk_busy || model[0] || found[0] || talk_model[0]) return;
+    net_start(host, port, "/v1/models", 0, on_models, found_done);
+}
+const char *talk_found(void) { return found; }
+
 static void on_models_done(int err, int http)
 {
     if (err && err != NE_HTTP) { fail(err, http); return; }
@@ -757,6 +806,7 @@ void talk_send(const char *text, int n)
         n = (int)strlen(text);
     }
     if (talk_busy && !going && ans >= 0) { msgs[ans].busy = 0; ans = -1; }
+    if (!talk_busy && nmsg > MAXMSG - MAXMSG / 10) msg_archive(MAXMSG / 10);       /* room before an answer begins: nothing moves while it runs */
     struct msg *m = msg_add(W_YOU, text, n);
     if (npend && (m->att = kmalloc(sizeof pend[0] * (size_t)npend))) {
         memcpy(m->att, pend, sizeof pend[0] * (size_t)npend);
@@ -878,11 +928,58 @@ static void unesc(struct sb *s, const char *t, int n)
     }
 }
 
+/* one message as state lines: msg=, then what a step ran (cmd= ran= out=), what a call of the model's was and gave (call= args= res=, so that after a
+ * restart the model still knows what its tools did), the names of what went along (att=) */
+static void msg_lines(struct sb *b, int i)
+{
+    const struct msg *m = &msgs[i];
+    sb_fmt(b, "msg=%d:", m->who);
+    esc(b, m->t.p, m->t.n);
+    sb_put(b, "\n", 1);
+    if (m->cmd.n) {                                          /* what a step ran, how it went and the end of what it wrote: shown again after a restart */
+        const struct sb *o = m->lk ? &m->lk->show : 0;
+        sb_put(b, m->did ? "did=" : "cmd=", 4);
+        esc(b, m->cmd.p, KMIN(m->cmd.n, 16384));
+        sb_fmt(b, "\nran=%d %d\n", m->code, m->ms);
+        if (o && o->n) {
+            int from = KMAX(o->n - OUT_KEEP, 0);
+            while (from < o->n && ((uint8_t)o->p[from] & 0xC0) == 0x80) from++;
+            sb_put(b, "out=", 4);
+            esc(b, o->p + from, o->n - from);
+            sb_put(b, "\n", 1);
+        }
+    }
+    if (m->lk && m->lk->round && m->lk->name[0]) {           /* older versions skip these lines */
+        const struct look *k = m->lk;
+        sb_fmt(b, "call=%d ", k->round);
+        esc(b, k->name, (int)strlen(k->name));
+        sb_put(b, "\nargs=", -1);
+        esc(b, k->args.p, KMIN(k->args.n, 65536));
+        sb_put(b, "\nres=", -1);
+        if (k->res.n <= RES_KEEP) esc(b, k->res.p, k->res.n);
+        else {                                               /* a long one: its start and its end, and how much is left out between */
+            int h = RES_KEEP * 3 / 4, t = k->res.n - (RES_KEEP - h);
+            while (h > 0 && ((uint8_t)k->res.p[h] & 0xC0) == 0x80) h--;
+            while (t < k->res.n && ((uint8_t)k->res.p[t] & 0xC0) == 0x80) t++;
+            char mid[80];
+            int ml = ksnprintf(mid, sizeof mid, "\n[... %d bytes left out here when the talk was saved ...]\n", t - h);
+            esc(b, k->res.p, h);
+            esc(b, mid, ml);
+            esc(b, k->res.p + t, k->res.n - t);
+        }
+        sb_put(b, "\n", 1);
+    }
+    for (int k = 0; k < m->natt; k++) {                      /* the name only, never what was in it */
+        sb_put(b, "att=", 4);
+        esc(b, m->att[k].name, (int)strlen(m->att[k].name));
+        sb_put(b, "\n", 1);
+    }
+}
+
 void talk_save(int shown)
 {
     struct sb b = { 0 };
-    int first = nmsg, total = 0;
-    while (first > 0 && (total += msgs[first - 1].t.n + msgs[first - 1].t.n / 16 + (msgs[first - 1].cmd.n ? msgs[first - 1].cmd.n + OUT_KEEP : 0) + 16) < STATE_MAX / 2) first--;
+    int first = 0;
     sb_put(&b, "input=", 6);
     esc(&b, in.p, in.n < 32768 ? in.n : 0);
     sb_fmt(&b, "\nsize=%d %d\n", want_w, want_h);
@@ -893,30 +990,17 @@ void talk_save(int shown)
     if (talk_model[0]) sb_fmt(&b, "model=%s\n", talk_model);
     if (talk_summary.n) { sb_put(&b, "summary=", -1); esc(&b, talk_summary.p, talk_summary.n); sb_put(&b, "\n", 1); }
     if (P.save) P.save(&b);
-    for (int i = first; i < nmsg; i++) {
-        sb_fmt(&b, "msg=%d:", msgs[i].who);
-        esc(&b, msgs[i].t.p, msgs[i].t.n);
-        sb_put(&b, "\n", 1);
-        if (msgs[i].cmd.n) {                                 /* what a step ran, how it went and the end of what it wrote: shown again after a restart */
-            const struct sb *o = msgs[i].lk ? &msgs[i].lk->show : 0;
-            sb_put(&b, msgs[i].did ? "did=" : "cmd=", 4);
-            esc(&b, msgs[i].cmd.p, KMIN(msgs[i].cmd.n, 16384));
-            sb_fmt(&b, "\nran=%d %d\n", msgs[i].code, msgs[i].ms);
-            if (o && o->n) {
-                int from = KMAX(o->n - OUT_KEEP, 0);
-                while (from < o->n && ((uint8_t)o->p[from] & 0xC0) == 0x80) from++;
-                sb_put(&b, "out=", 4);
-                esc(&b, o->p + from, o->n - from);
-                sb_put(&b, "\n", 1);
-            }
-        }
-        for (int k = 0; k < msgs[i].natt; k++) {             /* the name only, never what was in it */
-            sb_put(&b, "att=", 4);
-            esc(&b, msgs[i].att[k].name, (int)strlen(msgs[i].att[k].name));
-            sb_put(&b, "\n", 1);
-        }
+    int head = b.n;
+    for (int i = first; i < nmsg; i++) msg_lines(&b, i);
+    if (b.n > STATE_MAX && !b.bad && !talk_busy) {          /* too long: the oldest go to <talk>.older (down to two thirds), then it is written again */
+        int n = 0;
+        for (int i = 0, o = b.n - head; i < nmsg - 1 && o > STATE_MAX * 2 / 3; i++, n++) { struct sb t = { 0 }; msg_lines(&t, i); o -= t.n; sb_free(&t); }
+        sb_free(&b);
+        msg_archive(KMAX(n, 1));
+        talk_save(shown);
+        return;
     }
-    char path[128], tmp[128];
+    char path[160], tmp[168];
     ksnprintf(path, sizeof path, "%s/%s.state", P.dir, talk_file);
     ksnprintf(tmp, sizeof tmp, "%s.new", path);
     struct vfs_stat st;
@@ -940,7 +1024,8 @@ int talk_load(void)
     char path[128];
     ksnprintf(path, sizeof path, "%s/%s.state", P.dir, talk_file);
     if (P.load) P.load(0, 0);                                /* a state begins: what the program keeps of the one before goes */
-    if (vfs_read_all(path, (void **)&d, &len, 1 << 20) || !d) return 0;
+    if (vfs_read_all(path, (void **)&d, &len, STATE_MAX + (1 << 20)) || !d) return 0;
+    int top = 0;
     for (char *l = d, *e; l && l < d + len; l = e ? e + 1 : 0) {
         e = memchr(l, '\n', (size_t)(d + len - l));
         int n = (int)((e ? e : d + len) - l);
@@ -985,6 +1070,23 @@ int talk_load(void)
             strlcpy(m->lk->title, "Output", sizeof m->lk->title);
             sb_free(&m->lk->show);
             unesc(&m->lk->show, l + 4, n - 4);
+        } else if (n > 5 && !memcmp(l, "call=", 5) && nmsg) {      /* a call of the model's: the request has it again after a restart */
+            struct msg *m = &msgs[nmsg - 1];
+            char *q;
+            int r = (int)kstrtol(l + 5, &q, 10);
+            if (r <= 0 || !q || *q != ' ' || (!m->lk && !(m->lk = kzalloc(sizeof *m->lk)))) continue;
+            struct sb nm = { 0 };
+            unesc(&nm, q + 1, (int)(l + n - q - 1));
+            strlcpy(m->lk->name, nm.p ? nm.p : "", sizeof m->lk->name);
+            sb_free(&nm);
+            m->lk->round = r;
+            top = KMAX(top, r);
+        } else if (n >= 5 && !memcmp(l, "args=", 5) && nmsg && msgs[nmsg - 1].lk) {
+            sb_free(&msgs[nmsg - 1].lk->args);
+            unesc(&msgs[nmsg - 1].lk->args, l + 5, n - 5);
+        } else if (n >= 4 && !memcmp(l, "res=", 4) && nmsg && msgs[nmsg - 1].lk) {
+            sb_free(&msgs[nmsg - 1].lk->res);
+            unesc(&msgs[nmsg - 1].lk->res, l + 4, n - 4);
         } else if (n > 4 && !memcmp(l, "att=", 4) && nmsg) {
             struct msg *m = &msgs[nmsg - 1];
             struct att *a = m->natt < MAXATT ? krealloc(m->att, sizeof *a * (size_t)(m->natt + 1)) : 0;
@@ -999,6 +1101,11 @@ int talk_load(void)
         }
     }
     kmfree(d);
-    klog(KLOG_INFO, "%s: restored %d messages", P.tag, nmsg);
+    if (top > rounds) rounds = top;                          /* the next round of calls gets a number of its own */
+    for (int i = 0; i < nmsg; i++)                           /* a call whose line said it waited for a click: its result says so too */
+        if (msgs[i].lk && msgs[i].lk->round && !msgs[i].lk->res.n) sb_put(&msgs[i].lk->res, "Not done: DeviBuilder ended before this was answered.", -1);
+    int calls = 0;
+    for (int i = 0; i < nmsg; i++) calls += msgs[i].lk && msgs[i].lk->round;
+    klog(KLOG_INFO, "%s: restored %d messages (%d calls), %d bytes", P.tag, nmsg, calls, (int)len);
     return shown;
 }

@@ -1,6 +1,6 @@
 /* pg_ext.c -- pages that packages bring, and what the search knows beside the pages' names.
  *
- * A package installs /usr/share/settings/<id>.page; with the package gone the page is gone.  The file:
+ * A package installs /usr/share/settings/<id>.page; with the package gone the page is gone.  The file (docs/settings-list.md):
  *     Name=Chat                        the page's name; Words=... more words for the search; Note=... a sentence on top
  *     [row]                            then, for each row, one of these types:
  *     Type=switch    Label= Note=  File=/etc/x.conf  Key=k  On=1  Off=0  Default=1
@@ -179,7 +179,7 @@ const struct sfind set_index[] = {
     { "input", 3, "Key repeat", "delay rate speed hold typing" }, { "input", 6, "Keyboard light", "backlight keys" }, { "input", 5, "Keyboard layout", "language us" },
     { "time", 5, "Time zone", "city country region summer" }, { "time", 6, "24-hour clock", "12 am pm format" }, { "time", 2, "Set the clock from the network", "ntp automatic internet" },
     { "programs", 1, "Remove a program", "uninstall delete size" }, { "programs", 2, "Start by itself", "autostart startup login open" },
-    { "programs", 3, "Open files with", "default program association type" },
+    { "programs", 3, "Open files with", "default program association type" }, { "programs", 5, "Default browser", "web internet links chrome firefox" },
     { "updates", 2, "Automatic updates", "install upgrade" }, { "updates", 3, "Restart for an update", "when reboot night" }, { "updates", 4, "Look for an update", "check new version" },
     { "updates", 5, "Pause updates", "wait later day week stop" }, { "updates", 6, "Check DeviOS's files", "repair broken damaged verify mend" }, { "updates", 8, "Go back to an earlier build", "rollback undo history previous" },
     { "storage", 3, "Clean up", "delete temporary cache downloads space free" }, { "storage", 2, "What takes the room", "space size big full" },

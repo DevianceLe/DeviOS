@@ -694,7 +694,7 @@ static int rx_one(uint8_t *buf, int cap)
     }
     if (big) {
         n_big++;
-        if (!(said & SAID_BIG)) klog(KLOG_WARN, "rtl8127: a frame of %d bytes is too large for us (%d): dropped, as all like it", total, cap);
+        if (!(said & SAID_BIG)) klog(KLOG_INFO, "rtl8127: a frame of %d bytes is too large for us (%d): dropped, as all like it", total, cap);
         said |= SAID_BIG;
         return -1;
     }

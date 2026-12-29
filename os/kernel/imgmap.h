@@ -1,4 +1,10 @@
-/* imgmap.h -- DeviOS's root in an image file on another system's NTFS drive (image-root).
+/* imgmap.h -- DeviOS's root in an image file on another system's NTFS or ext4 drive (image-root).
+ *
+ * EXT4 (DeviOS "on top of" a Linux, whose ext4 root and /home stay as they are): the same, with
+ * the file in that Linux's own ext4 (/devios/devios.img) and a map of version 2 (fs IMGMAP_FS_EXT4).  The check reads the GPT (a Linux
+ * partition type), the ext4 superblock (its UUID, block size, no journal that needs recovery: the Linux shut down cleanly), the
+ * file's inode (in use, its generation, regular, extents, its size) and every extent of its tree against the map's pieces, written
+ * ones only (an unwritten extent from fallocate is refused: prepare.sh writes the file whole).
  *
  * The computer belongs to Windows: one NVMe drive with its EFI partition, C: (NTFS) and its recovery.  DeviOS lives in ONE
  * FILE on C:, for example C:\devios\devios.img, fully written (no holes, no compression), and THE MAP says which sectors of the drive
@@ -26,7 +32,10 @@
 #include <stddef.h>
 
 #define IMGMAP_MAGIC     "DVIMGMAP"
-#define IMGMAP_VERSION   1u
+#define IMGMAP_VERSION   1u                     /* NTFS */
+#define IMGMAP_VERSION_FS 2u                    /* the head says which file system: fs, fs_uuid, generation */
+#define IMGMAP_FS_NTFS   0u
+#define IMGMAP_FS_EXT4   1u
 #define IMGMAP_MAX_RUNS  8192u                  /* 128 KiB of runs */
 #define IMGMAP_MAX_BYTES (512u + 16u * IMGMAP_MAX_RUNS)
 #ifndef IMGMAP_MIN_SECTORS
@@ -48,10 +57,12 @@ struct imgmap_head {
     uint64_t ntfs_serial;                       /* +96 the volume's serial number (boot sector +0x48) */
     uint64_t mft_record;                        /* +104 the file's MFT record */
     uint16_t mft_seq, name_len;                 /* +112 its sequence number; its name's length in UTF-16 units */
-    uint32_t zero0;                             /* +116 */
+    uint32_t fs;                                /* +116 IMGMAP_FS_* (version 2; 0 in version 1) */
     uint16_t name[64];                          /* +120 the name as in its $FILE_NAME: "devios.img" */
     uint64_t made;                              /* +248 when the map was made, UNIX seconds (only said) */
-    uint8_t  zero[256];                         /* +256 */
+    uint8_t  fs_uuid[16];                       /* +256 ext4: the superblock's UUID */
+    uint32_t generation;                        /* +272 ext4: the inode's generation (mft_record is its number) */
+    uint8_t  zero[236];                         /* +276 */
 } __attribute__((packed));
 struct imgmap_run { uint64_t lba, sectors; };   /* behind the head, in the file's order: drive sectors */
 _Static_assert(sizeof(struct imgmap_head) == 512, "the map's head is one sector");
@@ -68,6 +79,43 @@ struct img_info {
     uint64_t map_addr;                          /* physical */
     uint32_t map_len, flags;                    /* IMG_F_* */
 };
+
+/* THE LOG IN THE FILE (a computer that runs from memory, blind, and Windows is what comes up after it): the kernel's log goes into
+ * the file's own first MiB, the gap between the GPT that the installer puts there and its first partition at sector 2048 (before
+ * an install the file is empty there; the install empties it once).  nvme.ko writes it ("nvmeinfo imglog NOTE")
+ * whenever the map fits, also in a start from memory; Windows reads it from the image file on C:,
+ * Linux with `imgmap log FILE`.  File offset IMGLOG_LBA * 512 = 20480: the head, then len bytes of text (the log's end). */
+#define IMGLOG_LBA      40u
+#define IMGLOG_END      2048u
+#define IMGLOG_MAGIC    "DVIMGLOG"
+#define IMGLOG_TEXT     ((IMGLOG_END - IMGLOG_LBA - 1) * 512u)
+struct imglog_head {
+    char     magic[8];                          /* +0 IMGLOG_MAGIC */
+    uint32_t version, len;                      /* +8 1; bytes of text behind this sector */
+    uint32_t seq, zero;                         /* +16 +1 at every write of this start */
+    uint64_t up_ms;                             /* +24 how long that start had run */
+    char     note[96];                          /* +32 why it was written (NUL-terminated) */
+    uint8_t  zero2[384];                        /* +128 */
+};
+_Static_assert(sizeof(struct imglog_head) == 512, "one sector");
+
+/* sector 39 of the file: a record of another DeviOS feature that this source does not have; the installer leaves it empty */
+#define HOSTRT_LBA      39u
+#define HOSTRT_MAGIC    "DVHOSTRT"
+#define HOSTRT_TRIES    2u
+#define HR_WRITE        1u
+#define HR_ROOT         2u
+struct hostrt_rec {
+    char     magic[8];                          /* +0 HOSTRT_MAGIC */
+    uint32_t version, flags;                    /* +8 1; HR_* */
+    uint32_t tries, kept;                       /* +16 see above; starts that were kept, counted */
+    uint8_t  fs_uuid[16];                       /* +24 the map's: the ext4 it is about */
+    uint8_t  part_guid[16];                     /* +40 the map's: its partition */
+    int64_t  changed;                           /* +56 when the owner last changed it (seconds since 1970) */
+    uint8_t  zero[444];                         /* +64 */
+    uint32_t crc;                               /* +508 imgmap_crc of the 508 bytes before it */
+};
+_Static_assert(sizeof(struct hostrt_rec) == 512, "one sector");
 
 /* ------------------------------------------------------------------ small things */
 static inline uint16_t im_u16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -106,7 +154,8 @@ static inline const char *imgmap_bad(const void *map, uint64_t len)
     const struct imgmap_run *r = imgmap_runs(map);
     uint64_t sum = 0, spc;
     if (len < 512 + 16 || !im_same(m->magic, IMGMAP_MAGIC, 8)) return "it is not a map of DeviOS's";
-    if (m->version != IMGMAP_VERSION) return "it is a map of another version";
+    if (!(m->version == IMGMAP_VERSION && m->fs == IMGMAP_FS_NTFS) && !(m->version == IMGMAP_VERSION_FS && m->fs == IMGMAP_FS_EXT4))
+        return "it is a map of another version";
     if (!m->nruns || m->nruns > IMGMAP_MAX_RUNS || len != 512 + 16ull * m->nruns) return "its length does not fit its pieces";
     if (imgmap_sum(map, len) != m->crc) return "it is damaged (its checksum)";
     if (m->cluster_bytes < 512 || m->cluster_bytes > 65536 || (m->cluster_bytes & (m->cluster_bytes - 1))) return "its cluster size cannot be right";
@@ -461,9 +510,12 @@ static inline const char *im_volume(struct im_job *j, const struct imgmap_head *
 /* the GPT: the disk GUID into disk_guid (or compared with want), the NTFS partition found by its own GUID (want) or by its first
  * sector (part_lba, making a map): 0 or why not */
 static inline const char *im_gpt(struct im_job *j, uint8_t *buf, const uint8_t *want_disk, const uint8_t *want_part, uint64_t *part_lba,
-                                 uint64_t *part_sectors, uint8_t *disk_guid, uint8_t *part_guid)
+                                 uint64_t *part_sectors, uint8_t *disk_guid, uint8_t *part_guid, uint32_t fs)
 {
     static const uint8_t basic[16] = { 0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7 };
+    static const uint8_t lfs[16] = { 0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4 };     /* Linux file system */
+    static const uint8_t lroot[16] = { 0xE3, 0xBC, 0x68, 0x4F, 0xCD, 0xE8, 0xB1, 0x4D, 0x96, 0xE7, 0xFB, 0xCA, 0xF9, 0x84, 0xB7, 0x09 };   /* Linux root (x86-64) */
+    static const uint8_t lhome[16] = { 0xE1, 0xC7, 0x3A, 0x93, 0xB4, 0x2E, 0x13, 0x4F, 0xB8, 0x44, 0x0E, 0x14, 0xE2, 0xAE, 0xF9, 0x15 };   /* Linux /home */
     static const uint8_t none[16] = { 0 };
     if (j->rd(j->ctx, 1, 1, buf)) return "the drive cannot be read";
     if (!im_same(buf, "EFI PART", 8)) return "the drive has no GPT";
@@ -481,16 +533,17 @@ static inline const char *im_gpt(struct im_job *j, uint8_t *buf, const uint8_t *
         if (im_same(e, none, 16)) continue;
         if (want_part ? im_same(e + 16, want_part, 16) : im_u64(e + 32) == *part_lba) { found++; it = i; }
     }
-    if (found != 1) return found ? "two partitions of the drive have the NTFS partition's GUID" : "the NTFS partition is not on the drive any more";
+    if (found != 1) return found ? "two partitions of the drive have the file's partition's GUID" : "the file's partition is not on the drive any more";
     const uint8_t *e = buf + 128 * it;
     uint64_t first = im_u64(e + 32), last = im_u64(e + 40);
-    if (!im_same(e, basic, 16)) return "the partition is not of Windows' type (basic data)";
+    if (fs == IMGMAP_FS_NTFS && !im_same(e, basic, 16)) return "the partition is not of Windows' type (basic data)";
+    if (fs == IMGMAP_FS_EXT4 && !im_same(e, lfs, 16) && !im_same(e, lroot, 16) && !im_same(e, lhome, 16)) return "the partition is not of a Linux type";
     if (last < first) return "the drive's GPT is damaged";
-    if (want_part && (first != *part_lba || last - first + 1 != *part_sectors)) return "the NTFS partition moved or changed its size";
+    if (want_part && (first != *part_lba || last - first + 1 != *part_sectors)) return "the file's partition moved or changed its size";
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *f = buf + 128 * i;
         if (i == it || im_same(f, none, 16)) continue;
-        if (im_u64(f + 32) <= last && first <= im_u64(f + 40)) return "another partition overlaps the NTFS partition";
+        if (im_u64(f + 32) <= last && first <= im_u64(f + 40)) return "another partition overlaps the file's partition";
     }
     *part_lba = first;
     *part_sectors = last - first + 1;
@@ -509,6 +562,147 @@ static inline struct im_job *im_job_in(uint8_t *buf, imgmap_rd rd, void *ctx)
     return j;
 }
 
+/* ------------------------------------------------------------------ ext4
+ * The superblock (1024 bytes at the partition's byte 1024), the group descriptor of the file's inode, the inode, and its extent tree:
+ * the root in the inode, index blocks below it (at most three levels, one block buffer each: buf + 4096 * level).  Block size 1024 to
+ * 4096; no meta_bg; every extent of the file written, none missing.  For each extent im_take: compared with the map, or added to it */
+#define IM_E4_ROOT  0x28u                       /* i_block: the extent tree's root, in the inode */
+static inline const char *im_e4_tree(struct im_job *j, const uint8_t *node, uint32_t room, int level)
+{
+    uint32_t n = im_u16(node + 2), depth = im_u16(node + 6);
+    const char *w;
+    if (im_u16(node) != 0xF30A || 12 + 12 * n > room || im_u16(node + 4) < n) return "the file's extent tree is damaged";
+    if (depth + (uint32_t)level > 3) return "the file's extent tree is deeper than this reads";
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *e = node + 12 + 12 * i;
+        if (depth) {                                                        /* an index: the block below */
+            uint64_t leaf = im_u32(e + 4) | (uint64_t)im_u16(e + 8) << 32;
+            uint8_t *b = j->rec_a + 4096u * (uint32_t)(level + 1);
+            if (level >= 3 || leaf >= j->total / j->spc) return "the file's extent tree is damaged (an index)";
+            if (j->rd(j->ctx, j->part + leaf * j->spc, (uint32_t)j->spc, b)) return "the drive cannot be read";
+            if (im_u16(b + 6) != depth - 1) return "the file's extent tree is damaged (its depth)";
+            if ((w = im_e4_tree(j, b, (uint32_t)j->cluster, level + 1))) return w;
+            continue;
+        }
+        uint32_t lblk = im_u32(e), len = im_u16(e + 4);
+        uint64_t pblk = im_u32(e + 8) | (uint64_t)im_u16(e + 6) << 32;
+        if ((uint64_t)lblk * j->spc >= j->want) break;                      /* past the file's end (fallocate's KEEP_SIZE) */
+        if (len > 32768) return "the file was not written to its end (an unwritten extent: prepare.sh writes it whole)";
+        if (lblk != j->vcn) return "the file has holes";
+        if ((w = im_take(j, pblk, len))) return w;
+        j->vcn = (uint64_t)lblk + len;
+    }
+    return 0;
+}
+
+/* the superblock and the inode: geometry into j, the inode into j->rec_a (its first bytes).  0 or why not */
+static inline const char *im_e4_inode(struct im_job *j, uint64_t part, uint64_t part_sectors, uint64_t ino, uint8_t *uuid, uint32_t *gen,
+                                      int start, struct imgmap_seen *seen)
+{
+    uint8_t *p = j->rec_a;
+    if (j->rd(j->ctx, part + 2, 2, p)) return "the drive cannot be read";
+    if (im_u16(p + 0x38) != 0xEF53) return "its partition holds no ext4 any more (or it is encrypted)";
+    uint32_t lbs = im_u32(p + 0x18), incompat = im_u32(p + 0x60), ipg = im_u32(p + 0x28), isz = im_u16(p + 0x58);
+    if (lbs > 2) return "its ext4 has blocks of a size this does not read";
+    j->cluster = 1024u << lbs;
+    j->spc = j->cluster / 512;
+    j->part = part;
+    j->total = (im_u32(p + 0x04) | ((incompat & 0x80) ? (uint64_t)im_u32(p + 0x150) << 32 : 0)) * j->spc;
+    if (!j->total || j->total > part_sectors) return "its ext4 is bigger than its partition";
+    if (incompat & 0x10) return "its ext4 has meta_bg, which this does not read";
+    if (!(incompat & 0x40)) return "its ext4 has no extents";
+    if (!ipg || isz < 128 || isz > 512 || (isz & (isz - 1)) || !ino || ino > im_u32(p)) return "its ext4 is damaged (its superblock)";
+    for (int i = 0; i < 16; i++) uuid[i] = p[0x68 + i];
+    seen->dirty = (im_u16(p + 0x3A) & 2) != 0;                                  /* errors were found once: only said */
+    seen->log = (incompat & 0x4) != 0;                                          /* its journal needs recovery */
+    if (start && seen->log) return "the Linux did not shut down cleanly (its journal needs recovery): start it and shut it down";
+    uint32_t dsz = (incompat & 0x80) ? im_u16(p + 0xFE) : 32, first = im_u32(p + 0x14);
+    if (dsz < 32 || dsz > 1024 || (dsz & (dsz - 1))) return "its ext4 is damaged (its descriptor size)";
+    uint64_t g = (ino - 1) / ipg, idx = (ino - 1) % ipg, at = ((uint64_t)first + 1) * j->cluster + g * dsz;     /* the group descriptor */
+    if (j->rd(j->ctx, part + at / 512, 1, p)) return "the drive cannot be read";
+    const uint8_t *d = p + at % 512;
+    uint64_t table = im_u32(d + 8) | (dsz >= 64 ? (uint64_t)im_u32(d + 0x28) << 32 : 0);
+    if (!table || table >= j->total / j->spc) return "its ext4 is damaged (a group descriptor)";
+    at = table * j->cluster + idx * isz;                                        /* the inode, inside one sector */
+    if (j->rd(j->ctx, part + at / 512, 1, p)) return "the drive cannot be read";
+    if (at % 512) for (uint32_t i = 0; i < isz; i++) p[i] = p[at % 512 + i];
+    uint32_t mode = im_u16(p), flags = im_u32(p + 0x20);
+    if (!im_u16(p + 0x1A) || im_u32(p + 0x14)) return "the file's inode is not in use any more (the file was deleted?)";
+    if ((mode & 0xF000) != 0x8000) return "the file's inode is not a file's";
+    if (flags & 0x10000000) return "the file's data lies in its inode (it is tiny)";
+    if (flags & 0x800) return "the file is encrypted";
+    if (!(flags & 0x80000)) return "the file has no extents";
+    *gen = im_u32(p + 0x64);
+    return 0;
+}
+
+/* the ext4 map's check: superblock, inode, every extent (imgmap_check, after the GPT) */
+static inline const char *im_e4_check(struct im_job *j, const struct imgmap_head *m, int start, struct imgmap_seen *seen)
+{
+    uint8_t uuid[16];
+    uint32_t gen = 0;
+    const char *w = im_e4_inode(j, m->part_lba, m->part_sectors, m->mft_record, uuid, &gen, start, seen);
+    if (w) return w;
+    if (!im_same(uuid, m->fs_uuid, 16)) return "its ext4 is another one (another UUID)";
+    if (j->cluster != m->cluster_bytes) return "its ext4 has another block size";
+    if (gen != m->generation) return "the file's inode belongs to another file now";
+    const uint8_t *p = j->rec_a;
+    uint64_t size = im_u32(p + 4) | (uint64_t)im_u32(p + 0x6C) << 32;
+    if (size != m->sectors * 512) return "the file has another size than its map";
+    uint8_t root[60];
+    for (int i = 0; i < 60; i++) root[i] = p[IM_E4_ROOT + i];
+    j->out = (struct imgmap_run *)(uintptr_t)imgmap_runs(m);
+    j->n = m->nruns;
+    j->want = m->sectors;
+    j->vcn = 0;
+    if ((w = im_e4_tree(j, root, 60, 0))) return w;
+    seen->pieces = j->pieces;
+    if (j->done != j->want || j->i != j->n) return "the file is shorter than its map";
+    return 0;
+}
+
+/* MAKING AN EXT4 MAP from the drive's own records (imgmap.c): the file with inode ino on the ext4 partition that begins at part_lba;
+ * name: its name, plain characters (ext4 keeps it in the folder, not in the inode: only said).  The head's uuid and made filled in by
+ * the caller.  0 and *len, or why not */
+static inline const char *imgmap_make_ext4(void *map, uint64_t *len, uint64_t part_lba, uint64_t ino, const char *name, imgmap_rd rd, void *ctx,
+                                           uint8_t *buf)
+{
+    struct imgmap_head *m = (struct imgmap_head *)map;
+    struct im_job *j = im_job_in(buf, rd, ctx);
+    struct imgmap_seen seen;
+    uint64_t n = 0;
+    uint32_t gen = 0;
+    const char *w;
+    seen.pieces = seen.dirty = seen.list = 0;
+    if ((w = im_gpt(j, buf, 0, 0, &part_lba, &n, m->disk_guid, m->part_guid, IMGMAP_FS_EXT4))) return w;
+    if ((w = im_e4_inode(j, part_lba, n, ino, m->fs_uuid, &gen, 0, &seen))) return w;
+    const uint8_t *p = j->rec_a;
+    uint64_t size = im_u32(p + 4) | (uint64_t)im_u32(p + 0x6C) << 32;
+    uint8_t root[60];
+    if (size % j->cluster) return "the file's size is not a whole number of blocks";
+    for (int i = 0; i < 60; i++) root[i] = p[IM_E4_ROOT + i];
+    m->part_lba = part_lba;
+    m->part_sectors = n;
+    m->cluster_bytes = (uint32_t)j->cluster;
+    m->mft_record = ino;
+    m->generation = gen;
+    m->fs = IMGMAP_FS_EXT4;
+    for (m->name_len = 0; name[m->name_len] && m->name_len < 64; m->name_len++) m->name[m->name_len] = (uint8_t)name[m->name_len];
+    j->make = 1;
+    j->want = size / 512;
+    j->out = (struct imgmap_run *)((uint8_t *)map + 512);
+    j->cap = IMGMAP_MAX_RUNS;
+    if ((w = im_e4_tree(j, root, 60, 0))) return w;
+    if (j->done != j->want) return "the file's extents are fewer than its size";
+    for (int i = 0; i < 8; i++) m->magic[i] = IMGMAP_MAGIC[i];
+    m->version = IMGMAP_VERSION_FS;
+    m->nruns = j->n;
+    m->sectors = j->want;
+    *len = 512 + 16ull * j->n;
+    m->crc = imgmap_sum(map, *len);
+    return imgmap_bad(map, *len);
+}
+
 /* IS THE MAP STILL TRUE?  map: one that imgmap_bad found whole.  start: this is a start from it (Windows' log has to be clean).
  * 0: every one of its pieces is the file's, in order, and the file is all of them; else why not.  Reads only. */
 static inline const char *imgmap_check(const void *map, imgmap_rd rd, void *ctx, uint8_t *buf, int start, struct imgmap_seen *seen)
@@ -521,7 +715,8 @@ static inline const char *imgmap_check(const void *map, imgmap_rd rd, void *ctx,
     const char *w;
     seen->pieces = seen->dirty = seen->list = 0;
     seen->log = 2;
-    if ((w = im_gpt(j, buf, m->disk_guid, m->part_guid, &lba, &n, g1, g2))) return w;
+    if ((w = im_gpt(j, buf, m->disk_guid, m->part_guid, &lba, &n, g1, g2, m->fs))) return w;
+    if (m->fs == IMGMAP_FS_EXT4) return im_e4_check(j, m, start, seen);
     if ((w = im_volume(j, m, lba, n, &serial, m->mft_record, &seq, 0, 0, start, seen))) return w;
     j->out = (struct imgmap_run *)(uintptr_t)imgmap_runs(map);
     j->n = m->nruns;
@@ -541,7 +736,7 @@ static inline const char *imgmap_make(void *map, uint64_t *len, uint64_t part_lb
     struct imgmap_seen seen;
     uint64_t n = 0;
     const char *w;
-    if ((w = im_gpt(j, buf, 0, 0, &part_lba, &n, m->disk_guid, m->part_guid))) return w;
+    if ((w = im_gpt(j, buf, 0, 0, &part_lba, &n, m->disk_guid, m->part_guid, IMGMAP_FS_NTFS))) return w;
     m->part_lba = part_lba;
     m->part_sectors = n;
     seen.pieces = seen.dirty = seen.list = 0;

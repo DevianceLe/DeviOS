@@ -58,8 +58,11 @@ static int usb_rescan_nics(void *arg)
             if (xhci_portsc(hc, p) & 1) { empty++; usb_mark_root_pending(hc, p); }
         }
     }
-    klog(KLOG_INFO, "net: usb rescan %d: %d root port%s checked, %d connected without a device",
-         nic_rescan_passes, checked, checked == 1 ? "" : "s", empty);
+    static int was_checked = -1;                 /* sweep3: every minute for ever, the same line: now only what changed */
+    if (nic_rescan_passes <= 2 || empty || checked != was_checked)
+        klog(KLOG_INFO, "net: usb rescan %d: %d root port%s checked, %d connected without a device",
+             nic_rescan_passes, checked, checked == 1 ? "" : "s", empty);
+    was_checked = checked;
     if (!nic_absent_said) {
         int seen = 0;
         for (struct usb_dev *d = usb_devs; d; d = d->next)
@@ -79,8 +82,9 @@ static int usb_none(void *arg)
 {
     (void)arg;
     if (!init_logged && !xhci_nctl && !enum_running && !usb_kick) {
+        usb_first_ms = (uint32_t)(clock_ms() - init_t0);
         init_logged = 1;
-        klog(KLOG_INFO, "usb: init done, no xHCI controller, %u ms", (unsigned)(clock_ms() - init_t0));
+        klog(KLOG_INFO, "usb: init done, no xHCI controller, %u ms", (unsigned)usb_first_ms);
     }
     return 0;
 }
@@ -91,6 +95,7 @@ static int uc_init(struct module *self)
     usb_self = self;
     init_t0 = clock_ms();
     ptext_add(&lsusb_file, self);
+    ptext_add(&usbstate_file, self);    /* bootsettle: /proc/usbcore */
     mod_poller_add(self, usb_poller, 0);
     mod_poller_add(self, usb_rescan_nics, 0);
     mod_poller_add(self, usb_none, 0);
@@ -101,8 +106,16 @@ static int uc_init(struct module *self)
 static int uc_probe(struct module *self, const struct pci_dev *p)
 {
     (void)self;
-    if (p->prog_if != 0x30) return -ENODEV;             /* UHCI, OHCI, EHCI: not driven */
-    if (xhci_nctl >= XHCI_MAX) return -ENOSPC;
+    if (p->prog_if != 0x30) {                           /* UHCI, OHCI, EHCI, a USB4 router: not driven */
+        klog(KLOG_INFO, "usb: %02x:%02x.%u %04x:%04x is USB of another kind (prog-if %02x): not driven", p->bus, p->dev,
+             p->fn, p->vendor, p->device, p->prog_if);
+        return -ENODEV;
+    }
+    if (xhci_nctl >= XHCI_MAX) {
+        klog(KLOG_WARN, "usb: %02x:%02x.%u %04x:%04x LEFT OUT: usbcore drives %d xHCI controllers at most; nothing on its "
+             "ports works", p->bus, p->dev, p->fn, p->vendor, p->device, XHCI_MAX);
+        return -ENOSPC;
+    }
     int n0 = xhci_nctl, rc = xhci_start(p, xhci_nctl + 1);
     if (rc || xhci_nctl == n0) return rc ? rc : -ENODEV;
     struct xhci *hc = xhci_ctl[xhci_nctl - 1];
@@ -166,6 +179,7 @@ MOD_EXPORT(usb_iso_free)
 MOD_EXPORT(usb_iso_get_stats)
 MOD_EXPORT(usb_iso_start)
 MOD_EXPORT(usb_iso_stop)
+MOD_EXPORT(usb_iso_set_len)              /* usbfix: isochronous OUT (snd-usb-audio) */
 MOD_EXPORT(xhci_configure)
 MOD_EXPORT(xhci_configure_ep)
 MOD_EXPORT(xhci_abort_xfer)

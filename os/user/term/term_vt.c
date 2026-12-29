@@ -3,10 +3,12 @@
  *
  * Supported: C0 BEL BS HT LF VT FF CR (SO/SI ignored); ESC 7 8 c D E M H = >
  * ( 0 / ( B; CSI A B C D E F G H f d ` a e J K L M @ P X S T r s u m h l n c
- * b g t(ignored) with ?1 ?6 ?7 ?12 ?25 ?47 ?1047 ?1048 ?1049 ?1000 ?1002
- * ?1006 ?2004 and 4 (IRM); SGR 0-9 21-29 30-37 38;5;n 38;2;r;g;b 39 40-47
- * 48;... 49 90-97 100-107; DSR 5/6; DA (primary and secondary); OSC 0/2
- * (title), other OSC/DCS/APC/PM/SOS strings are skipped; UTF-8 with
+ * b g t(18 answered, the rest ignored) with ?1 ?6 ?7 ?12 ?25 ?47 ?1047 ?1048
+ * ?1049 ?1000 ?1002 ?1006 ?2004 and 4 (IRM); SGR 0-9 21-29 30-37 38;5;n
+ * 38;2;r;g;b 39 40-47 48;... 49 90-97 100-107; DSR 5/6; DA (primary and
+ * secondary); XTVERSION (CSI > q); DECRQM (CSI ? n $ p, CSI n $ p); OSC 0/2
+ * (title), OSC 10/11/12 ? (the colours); other OSC/DCS/APC/PM/SOS strings
+ * are skipped; UTF-8 with
  * double-width characters; a scrollback ring for the main screen; xterm's
  * pending-wrap rule; background colour erase. */
 #ifdef VT_HOST
@@ -151,6 +153,8 @@ struct vt *vt_new(int rows, int cols, int scrollback)
     if (scrollback > 0) v->sb = kzalloc(sizeof(struct vt_line *) * (size_t)scrollback);
     if (!v->scr[0] || !v->scr[1] || !v->tabs || !v->dirty || (scrollback > 0 && !v->sb)) { vt_free(v); return 0; }
     v->sb_cap = scrollback > 0 ? scrollback : 0;
+    v->col_fg = v->col_cursor = 0xE5E5E5;
+    v->col_bg = 0x000000;
     vt_reset(v);
     return v;
 }
@@ -404,11 +408,31 @@ static void modes(struct vt *v, int on)
         if (p == 25) v->dirty[v->cy] = 1;
     }
 }
+/* DECRQM's answer for mode m (private when v->priv): 1 set, 2 reset, 0 not known.  Synchronized output
+ * (?2026) is not done here. */
+static int mode_state(struct vt *v, int m)
+{
+    uint32_t b = 0;
+    if (!v->priv) return m == 4 ? ((v->modes & VT_M_INSERT) ? 1 : 2) : 0;
+    switch (m) {
+    case 1: b = VT_M_APPCURSOR; break;
+    case 6: b = VT_M_ORIGIN; break;
+    case 7: b = VT_M_AUTOWRAP; break;
+    case 12: b = VT_M_CURBLINK; break;
+    case 25: b = VT_M_CURSOR; break;
+    case 1000: case 1002: b = VT_M_MOUSE; break;
+    case 1006: b = VT_M_MOUSE_SGR; break;
+    case 2004: b = VT_M_BPASTE; break;
+    case 47: case 1047: case 1049: return v->alt ? 1 : 2;
+    default: return 0;
+    }
+    return (v->modes & b) ? 1 : 2;
+}
 static void csi(struct vt *v, int f)
 {
     struct vt_cell *r;
     int n;
-    if (f != 'm' && f != 'n' && f != 'c') v->wrapnext = 0;   /* (most moves cancel a pending wrap) */
+    if (!strchr("mncpqt", f)) v->wrapnext = 0;   /* (most moves cancel a pending wrap; not the answers or modes) */
     switch (f) {
     case 'A': v->cy -= P(v, 0, 1); if (v->cy < v->top && v->cy + P(v, 0, 1) >= v->top) v->cy = v->top; clamp_cursor(v); break;
     case 'B': case 'e': v->cy += P(v, 0, 1); if (v->cy > v->bot && v->cy - P(v, 0, 1) <= v->bot) v->cy = v->bot; clamp_cursor(v); break;
@@ -528,8 +552,37 @@ static void csi(struct vt *v, int f)
         if (v->priv == '>') reply(v, "\033[>0;276;0c");
         else if (!v->priv && P(v, 0, 0) == 0) reply(v, "\033[?62;22c");
         break;
+    case 'q':                      /* XTVERSION (CSI SP q, the cursor's shape, stays ignored) */
+        if (v->priv == '>' && !v->inter && P(v, 0, 0) == 0) reply(v, "\033P>|DeviOS Terminal\033\\");
+        break;
+    case 'p':                      /* DECRQM, is mode n set (1), reset (2), not known (0) */
+        if (v->inter == '$' && (!v->priv || v->priv == '?')) {
+            char b[32], *p = b;
+            int m = P(v, 0, 0);
+            *p++ = 27; *p++ = '[';
+            if (v->priv) *p++ = '?';
+            p = utoa_(p, (unsigned)m);
+            *p++ = ';';
+            *p++ = (char)('0' + mode_state(v, m));
+            *p++ = '$'; *p++ = 'y';
+            *p = 0;
+            reply(v, b);
+        }
+        break;
+    case 't':                      /* 18 = the text area in characters; other window ops ignored */
+        if (!v->priv && !v->inter && P(v, 0, 0) == 18) {
+            char b[32], *p = b;
+            *p++ = 27; *p++ = '['; *p++ = '8'; *p++ = ';';
+            p = utoa_(p, (unsigned)v->rows);
+            *p++ = ';';
+            p = utoa_(p, (unsigned)v->cols);
+            *p++ = 't';
+            *p = 0;
+            reply(v, b);
+        }
+        break;
     default:
-        break;                     /* t (window ops), q, p ...: ignored */
+        break;                     /* other window ops, p ...: ignored */
     }
     if (v->cy >= 0 && v->cy < v->rows) v->dirty[v->cy] = 1;
 }
@@ -561,6 +614,23 @@ static void osc_done(struct vt *v)
         while (v->osc[i] && n < (int)sizeof v->title - 1) v->title[n++] = v->osc[i++];
         v->title[n] = 0;
         v->title_changed = 1;
+    } else if (ps >= 10 && ps <= 12 && v->osc[i] == '?' && !v->osc[i + 1]) {
+        /* the default colours, as xterm says them (rgb:RRRR/GGGG/BBBB, the query's own ending) */
+        static const char hx[] = "0123456789abcdef";
+        uint32_t c = ps == 10 ? v->col_fg : ps == 11 ? v->col_bg : v->col_cursor;
+        char b[40], *p = b;
+        *p++ = 27; *p++ = ']'; *p++ = '1'; *p++ = (char)('0' + ps - 10); *p++ = ';';
+        *p++ = 'r'; *p++ = 'g'; *p++ = 'b'; *p++ = ':';
+        for (int k = 16; k >= 0; k -= 8) {
+            unsigned x = (c >> k) & 0xFF;
+            *p++ = hx[x >> 4]; *p++ = hx[x & 15]; *p++ = hx[x >> 4]; *p++ = hx[x & 15];
+            *p++ = k ? '/' : 0;
+        }
+        p--;
+        if (v->osc_bel) *p++ = 7;
+        else { *p++ = 27; *p++ = '\\'; }
+        *p = 0;
+        reply(v, b);
     }
 }
 static void esc_final(struct vt *v, uint8_t c)
@@ -627,13 +697,13 @@ static void byte_in(struct vt *v, uint8_t c)
         if (c >= 0x40 && c <= 0x7E) csi(v, c);
         return;
     case S_OSC:
-        if (c == 7) { osc_done(v); v->state = S_GROUND; return; }
+        if (c == 7) { v->osc_bel = 1; osc_done(v); v->state = S_GROUND; return; }
         if (c == 27) { v->state = S_OSCESC; return; }
         if (v->oscn < (int)sizeof v->osc - 1) v->osc[v->oscn++] = (char)c;
         return;
     case S_OSCESC:
         v->state = S_GROUND;
-        if (c == '\\') osc_done(v);
+        if (c == '\\') { v->osc_bel = 0; osc_done(v); }
         else byte_in(v, c);                   /* not ST: treat as a new ESC sequence */
         return;
     case S_STR:

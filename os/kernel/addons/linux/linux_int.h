@@ -25,4 +25,5 @@ void ux_tee(int fd, const char *buf, size_t n);      /* proc.tee=1: program outp
 void ux_thread_task(void *arg);
 
 int ux_wait(struct waitq *q, uint32_t ms);              /* linux.c: proc_block, and a signal for this one thread ends it too */
+int ux_sock_named(const char *abs);                     /* ux_sock.c (wg-laptop): a socket is bound to this path (stat: S_IFSOCK) */
 #endif /* LINUX_INT_H */

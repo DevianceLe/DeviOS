@@ -22,6 +22,7 @@
 #define SND_LAT      480                     /* a new voice starts 10 ms past the playing frame */
 #define SND_GUARD    4800                    /* never write within 100 ms of a lap */
 #define SND_CONF     "/etc/devios/sound.conf"
+#define SND_CONF_VERSION 2                   /* 2: the startup sound turned on once (sndlib.c) */
 #define SND_SOUNDS   "/usr/share/sounds/devios/"
 
 struct snd_voice {
@@ -83,7 +84,8 @@ int16_t *snd_wav_pcm16(const struct snd_wav *w);
 /* the volume curve: (pct/100)^3 in Q16 */
 uint32_t snd_cubic_q16(int pct);
 
-/* sound.conf: fills what it has (volume, mute, events, startup); 0 or -errno */
+/* sound.conf: fills what it has (volume, mute, events, startup); 0, -errno, or 1: an older file, startup turned on
+ * (save it now, so that happens once) */
 int  snd_conf_load(int *vol, int *mute, int *events, int *startup);
 int  snd_conf_save(int vol, int mute, int events, int startup);
 

@@ -48,7 +48,8 @@ DV_NOPATCH_FILE;           /* runs while the core is being replaced */
 #define CS_SESS    (256u << 10)
 #define CS_TERMS   (1024u << 10)
 
-/* in: RDI record, RSI staged image, RDX its bytes, RCX the CR3
+/* The trampoline (nasm source in docs/core-swap.md), position
+ * independent; in: RDI record, RSI staged image, RDX its bytes, RCX the CR3
  * to switch to.  cli; load CR3; a stack in its own page; its own GDT (0x08
  * 64-bit code, 0x10 data, as stage 2's) and an empty IDT; copy the image to
  * 0x100000; enter it with RDI = the record, RSI = "DVHO". */

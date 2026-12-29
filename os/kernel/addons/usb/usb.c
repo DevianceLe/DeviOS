@@ -10,6 +10,11 @@
  * detach, endpoint recovery -- runs in the "usb" task, which the poller
  * starts when there is such work and which ends when there is none.
  *
+ * bootsettle: the first pass is quick.  The ports something is plugged into are debounced together (100 ms for all of
+ * them, from when each was seen), then reset and addressed one at a time; a hub's power-on wait no longer holds the
+ * task up (its ports are looked at once it is over, while other ports go on).  "The ports waiting for their turn"
+ * below.  /proc/usbcore says whether the first pass is over (bootsettle.h: dv-session waits for it before the desktop).
+ *
  * Log markers: "usb: <bus>-<port> <vid:pid> \"<product>\" <speed> class <c>",
  * "usb: <bus>-<port> disconnected", "usb: init done ...". */
 #include "usb.h"
@@ -21,11 +26,13 @@
 #include "modcmd.h"
 #include "module.h"
 #include "drvmod.h"         /* HID, sticks and webcams are modules */
+#include "bootsettle.h"     /* BS_USB */
 
 struct usb_dev *usb_devs;
 static int enum_running, usb_kick, init_logged;
 static uint64_t init_t0;
 static int usb_ndev;            /* devices enumerated (alive) */
+static uint32_t usb_first_ms;   /* bootsettle: how long the first pass took (with init_logged) */
 
 #define FOUR_G 0x100000000ull
 
@@ -164,6 +171,7 @@ struct usb_ep *usb_find_ep(struct usb_dev *d, struct usb_intf *in, int type, int
         ep->dci = (uint8_t)dci;
         ep->mps = w & 0x7FF;
         ep->burst = 0;
+        ep->esit = 0;
         int bi = p[6];
         if (d->speed >= USB_SPEED_SS) {
             const uint8_t *c = p + p[0];
@@ -175,13 +183,9 @@ struct usb_ep *usb_find_ep(struct usb_dev *d, struct usb_intf *in, int type, int
             ep->burst = (w >> 11) & 3;
         }
         if (type == 1 || type == 3) {
-            if (d->speed >= USB_SPEED_HS) ep->interval = (uint8_t)(bi ? (bi > 16 ? 15 : bi - 1) : 0);
-            else if (type == 3) {
-                int fr = bi ? bi : 1, iv = 3;
-                while (iv < 10 && (1 << (iv + 1)) <= fr * 8) iv++;
-                ep->interval = (uint8_t)iv;
-            } else ep->interval = (uint8_t)(bi + 2);
-            if (!ep->esit || d->speed < USB_SPEED_SS) ep->esit = (uint16_t)(ep->mps * (ep->burst + 1));
+            ep->interval = usb_ep_interval(d->speed, type, bi);         /* xhci_ctx.h */
+            if (d->speed < USB_SPEED_SS) ep->esit = usb_ep_esit(d->speed, w);
+            else if (!ep->esit) ep->esit = (uint16_t)(ep->mps * (ep->burst + 1));
         } else {
             ep->interval = 0;
             ep->esit = 0;
@@ -244,26 +248,9 @@ static struct usb_dev *dev_new(struct xhci *hc, struct usb_dev *parent, int port
     if (!d) return 0;
     d->hc = hc;
     d->parent = parent;
-    d->port = (uint8_t)port;
-    d->speed = (uint8_t)speed;
-    if (!parent) {
-        d->root_port = (uint8_t)port;
-        ksnprintf(d->name, sizeof d->name, "%d-%d", hc->bus, port);
-    } else {
-        d->root_port = parent->root_port;
-        d->depth = (uint8_t)(parent->depth + 1);
-        d->route = parent->route | (uint32_t)(port > 15 ? 15 : port) << (4 * parent->depth);
-        ksnprintf(d->name, sizeof d->name, "%s.%d", parent->name, port);
-        if (parent->speed == USB_SPEED_HS && (speed == USB_SPEED_FS || speed == USB_SPEED_LS)) {
-            d->tt_slot = parent->slot;
-            d->tt_port = (uint8_t)port;
-            d->mtt = parent->mtt;
-        } else {
-            d->tt_slot = parent->tt_slot;
-            d->tt_port = parent->tt_port;
-            d->mtt = parent->mtt && speed < USB_SPEED_HS;
-        }
-    }
+    usb_dev_place(d, parent, port, speed);          /* route, root port, TT (xhci_ctx.h) */
+    if (!parent) ksnprintf(d->name, sizeof d->name, "%d-%d", hc->bus, port);
+    else ksnprintf(d->name, sizeof d->name, "%s.%d", parent->name, port);
     for (int i = 0; i < 32; i++) d->ep[i].dev = d;
     d->next = usb_devs;
     usb_devs = d;
@@ -445,8 +432,12 @@ static int usb_attach(struct xhci *hc, struct usb_dev *parent, int port, int spe
     parse_interfaces(d);
     d->devnum = (uint8_t)(++hc->ndevnum + 1);
     usb_ndev++;
-    klog(KLOG_INFO, "usb: %s %04x:%04x \"%s\" %s class %u", d->name, get_le16(d->dd + 8), get_le16(d->dd + 10),
-         d->product[0] ? d->product : "", usb_speed_name(speed), d->dd[4] ? d->dd[4] : d->nintf ? d->intf[0].cls : 0);
+    char tt[40] = "";
+    if (d->tt_slot) ksnprintf(tt, sizeof tt, ", slot %u, TT of slot %u port %u%s", d->slot, d->tt_slot, d->tt_port,
+                              d->mtt ? " (MTT)" : "");
+    klog(KLOG_INFO, "usb: %s %04x:%04x \"%s\" %s class %u, configuration %u of %u%s", d->name, get_le16(d->dd + 8),
+         get_le16(d->dd + 10), d->product[0] ? d->product : "", usb_speed_name(speed),
+         d->dd[4] ? d->dd[4] : d->nintf ? d->intf[0].cls : 0, d->config_value, d->dd[17], tt);
     probe_intfs(d);
     /* No built-in driver claimed any interface: ask the module autoload to
      * pull in a module whose USB ID table matches this device (rtl81xx for
@@ -469,9 +460,14 @@ fail:
 /* The device is gone (or failed): children first, then cancel its
  * transfers, tell its drivers, disable the slot.  The memory goes in
  * usb_reap once nobody is in a call on it. */
+static void cand_drop_hub(struct usb_dev *hub);
+static void hub_pwr_drop(struct usb_dev *hub);
+
 static void usb_detach(struct usb_dev *d, int log)
 {
     if (d->gone) return;
+    cand_drop_hub(d);                       /* bootsettle: its ports wait no more */
+    hub_pwr_drop(d);
     for (int p = 1; p <= USB_HUB_MAX_PORTS; p++)
         if (d->child[p]) usb_detach(d->child[p], log);
     d->gone = 1;
@@ -503,18 +499,146 @@ static void usb_reap(void)
     }
 }
 
-static void root_port_change(struct xhci *hc, int port)
+/* A root port whose device never enumerates (the test PC's 1-9: "Address Device failed" at every rescan, every minute for hours):
+ * after 3 failed tries it waits a minute, then 5, then it is left alone until something is plugged in again (a connect change).  One
+ * line for each step, naming only the port. */
+static struct port_bo { uint8_t fails, step; uint64_t next; } port_bo[XHCI_MAX][XHCI_MAX_PORTS];
+static struct port_bo *bo_of(struct xhci *hc, int port)
+{
+    return hc->bus >= 1 && hc->bus <= XHCI_MAX && port >= 1 && port <= XHCI_MAX_PORTS ? &port_bo[hc->bus - 1][port - 1] : 0;
+}
+static void bo_failed(struct xhci *hc, int port, struct port_bo *b)
+{
+    if (!b || (++b->fails < 3 && !b->step)) return;
+    b->fails = 0;
+    if (++b->step < 3) {
+        b->next = clock_ms() + (b->step == 1 ? 60000 : 300000);
+        klog(KLOG_WARN, "usb: %d-%d: the device there did not enumerate %s; the next try in %s", hc->bus, port,
+             b->step == 1 ? "3 times" : "again", b->step == 1 ? "a minute" : "5 minutes");
+    } else klog(KLOG_WARN, "usb: %d-%d: the device there did not enumerate in 5 tries; the port is left alone until something is "
+                "plugged in again", hc->bus, port);
+}
+
+/* ------------------------------------------------------------ bootsettle: the ports waiting for their turn
+ * Something is plugged into a port (a root port or a hub's): it is debounced for 100 ms from when it was seen, every such
+ * port at the same time (it was one port after the other, 100 ms each, and a hub's power-on wait held the task too:
+ * xHCI allows one device at address 0 at a time (Linux's address0_mutex for the same reason), and a USB 2 root port's
+ * reset is 50 ms by itself.  A USB 3 root port needs no debounce: it goes first.  Between two devices the task looks at
+ * new changes and at the hubs whose ports have their power, so their debounce runs while other devices are set up.
+ * The table is new data beside the structs of before (usb.h, struct hub keep their form: a live patch can bring it). */
+#define USB_DEBOUNCE_MS 100
+#define CAND_MAX 64
+struct usb_cand { struct xhci *hc; struct usb_dev *hub; uint8_t port, usb3; uint64_t at; };
+static struct usb_cand usb_cand[CAND_MAX];
+static int usb_ncand;
+
+static int cand_find(struct xhci *hc, struct usb_dev *hub, int port)
+{
+    for (int i = 0; i < usb_ncand; i++)
+        if (usb_cand[i].hc == hc && usb_cand[i].hub == hub && usb_cand[i].port == port) return i;
+    return -1;
+}
+static void cand_del(int i)
+{
+    for (; i < usb_ncand - 1; i++) usb_cand[i] = usb_cand[i + 1];
+    usb_ncand--;
+}
+static void cand_drop(struct xhci *hc, struct usb_dev *hub, int port)
+{
+    int i = cand_find(hc, hub, port);
+    if (i >= 0) cand_del(i);
+}
+static void cand_drop_hub(struct usb_dev *hub)
+{
+    for (int i = 0; i < usb_ncand;)
+        if (usb_cand[i].hub == hub) cand_del(i);
+        else i++;
+}
+/* 0 it waits now (again: its debounce starts over), 1 it waited already, -ENOSPC */
+static int cand_add(struct xhci *hc, struct usb_dev *hub, int port, int usb3, int again)
+{
+    uint64_t at = clock_ms() + (usb3 ? 0 : USB_DEBOUNCE_MS);
+    int i = cand_find(hc, hub, port);
+    if (i >= 0) {
+        if (!again) return 1;
+        usb_cand[i].at = at;
+        return 0;
+    }
+    if (usb_ncand >= CAND_MAX) return -ENOSPC;
+    usb_cand[usb_ncand++] = (struct usb_cand){ hc, hub, (uint8_t)port, (uint8_t)usb3, at };
+    return 0;
+}
+/* the port whose debounce ended first, -1 none yet; *next: the earliest time one ends (unchanged when none waits) */
+static int cand_due(uint64_t now, uint64_t *next)
+{
+    int k = -1;
+    for (int i = 0; i < usb_ncand;) {
+        struct usb_cand *c = &usb_cand[i];
+        if (c->hc->dead || (c->hub && c->hub->gone)) { cand_del(i); continue; }
+        if (c->at <= now) { if (k < 0 || c->at < usb_cand[k].at) k = i; }
+        else if (!*next || c->at < *next) *next = c->at;
+        i++;
+    }
+    return k;
+}
+
+/* A hub's ports are looked at once their power is good (hub_probe): until then its service waits, the task does other
+ * work.  A side table (struct hub keeps its form); full: hub_probe waits as before. */
+#define HUBPWR_MAX 16
+static struct { struct usb_dev *d; uint64_t at; } hub_pwr[HUBPWR_MAX];
+static int hub_pwr_set(struct usb_dev *hub, uint64_t at)
+{
+    for (int i = 0; i < HUBPWR_MAX; i++)
+        if (!hub_pwr[i].d || hub_pwr[i].d == hub) { hub_pwr[i].d = hub; hub_pwr[i].at = at; return 0; }
+    return -ENOSPC;
+}
+static void hub_pwr_drop(struct usb_dev *hub)
+{
+    for (int i = 0; i < HUBPWR_MAX; i++) if (hub_pwr[i].d == hub) hub_pwr[i].d = 0;
+}
+/* 1: this interface is a hub whose ports have no good power yet (*next: when they will) */
+static int hub_pwr_waits(struct usb_dev *hub, uint64_t now, uint64_t *next)
+{
+    for (int i = 0; i < HUBPWR_MAX; i++) {
+        if (hub_pwr[i].d != hub) continue;
+        if (now >= hub_pwr[i].at) { hub_pwr[i].d = 0; return 0; }
+        if (!*next || hub_pwr[i].at < *next) *next = hub_pwr[i].at;
+        return 1;
+    }
+    return 0;
+}
+
+static void root_port_look(struct xhci *hc, int port)
 {
     uint32_t sc = xhci_portsc(hc, port);
     xhci_port_ack(hc, port);
     struct usb_dev *d = hc->port_dev[port - 1];
-    int conn = sc & 1;
-    if (d && (!conn || (sc & (1u << 17)))) { usb_detach(d, 1); d = 0; }
-    if (!conn || d) return;
+    int conn = sc & 1, again = !!(sc & (1u << 17));
+    if (d && (!conn || again)) { usb_detach(d, 1); d = 0; }
+    struct port_bo *b = bo_of(hc, port);
+    if (b && (!conn || again)) memset(b, 0, sizeof *b);    /* unplugged, or plugged in again: from the start */
+    if (!conn || d) { cand_drop(hc, 0, port); return; }
+    if (b && (b->step >= 3 || (b->step && clock_ms() < b->next))) return;  /* backing off: a rescan came too early */
     int usb3 = hc->port_proto[port - 1] == 3;
+    int r = cand_add(hc, 0, port, usb3, again);
+    if (r == 1) return;
+    if (r < 0) { klog(KLOG_WARN, "usb: %d-%d: more than %d ports wait at once: this one is left out until it is plugged in again", hc->bus, port, CAND_MAX); return; }
+    klog(KLOG_INFO, "usb: %d-%d something is plugged in (USB %d port, PORTSC %08x, speed id %u%s)", hc->bus, port,
+         usb3 ? 3 : 2, sc, (sc >> 10) & 15, sc & 2 ? ", enabled" : "");
+}
+
+/* its debounce is over: reset (unless enabled), address, enumerate.  0 also when it went meanwhile */
+static int root_port_attach(struct xhci *hc, int port, int usb3)
+{
+    uint32_t sc = xhci_portsc(hc, port);
+    if (hc->port_dev[port - 1]) return 0;
     if (!usb3) {
-        usb_sleep(100);                         /* debounce */
-        if (!(xhci_portsc(hc, port) & 1)) return;
+        if (!(sc & 1)) return 0;                /* gone during the debounce */
+        if (sc & (1u << 17)) {                  /* it bounced: the debounce starts over */
+            xhci_port_ack(hc, port);
+            cand_add(hc, 0, port, 0, 1);
+            return 0;
+        }
     }
     if (!(xhci_portsc(hc, port) & 2)) {
         if (usb3) {
@@ -527,13 +651,13 @@ static void root_port_change(struct xhci *hc, int port)
             if (r) {
                 klog(KLOG_WARN, "usb: %d-%d port reset failed (%s), PORTSC %08x", hc->bus, port, kstrerror(r),
                      xhci_portsc(hc, port));
-                return;
+                return r;
             }
             usb_sleep(10);                      /* reset recovery */
         }
     }
     sc = xhci_portsc(hc, port);
-    usb_attach(hc, 0, port, (sc >> 10) & 15);
+    return usb_attach(hc, 0, port, (sc >> 10) & 15);
 }
 
 /* ------------------------------------------------------------------- hubs */
@@ -570,6 +694,15 @@ static void hub_arm(struct hub *h)
     if (usb_submit(&h->x, h->ep, 0, 0, h->buf, len) == 0) h->running = 1;
 }
 
+/* the configuration has interface `num` with alternate setting `alt` */
+static int has_alt(const struct usb_dev *d, int num, int alt)
+{
+    const uint8_t *p = d->config, *end = d->config + d->config_len;
+    for (; p + 2 <= end && p[0] >= 2; p += p[0])
+        if (p[1] == USB_DT_INTERFACE && p[0] >= 9 && p[2] == num && p[3] == alt) return 1;
+    return 0;
+}
+
 static int hub_probe(struct usb_dev *d, struct usb_intf *in)
 {
     if (in->cls != 9) return -ENODEV;
@@ -589,11 +722,20 @@ static int hub_probe(struct usb_dev *d, struct usb_intf *in)
     d->hub_ttt = (uint8_t)((get_le16(hd + 3) >> 5) & 3);
     d->is_hub = 1;
     in->priv = h;
+    /* usbfix: a high-speed hub with one TT per port (bDeviceProtocol 2) runs them once its alternate setting 1
+     * is on, as Linux's hub_configure does; its slot and the low/full-speed devices below it then say MTT */
+    if (d->speed == USB_SPEED_HS && d->dd[6] == 2 && has_alt(d, in->num, 1)) {
+        int sr = usb_control(d, 0x01, USB_REQ_SET_INTERFACE, 1, in->num, 0, 0, 1000);
+        d->mtt = sr >= 0;
+        klog(KLOG_INFO, "usb: %s hub has a TT per port: %s", d->name, sr >= 0 ? "on" : kstrerror(sr));
+    }
     if (!h->buf || usb_ep_open(d, in, ep) || xhci_configure(d, 1u << ep->dci)) return -EIO;
     for (int p = 1; p <= d->nports; p++)
         usb_control(d, 0x23, USB_REQ_SET_FEATURE, 8 /* PORT_POWER */, (uint16_t)p, 0, 0, 1000);
-    usb_sleep(hd[5] * 2u > 100 ? hd[5] * 2u : 100);
-    klog(KLOG_INFO, "usb: %s hub, %d ports%s", d->name, d->nports, ss ? ", SuperSpeed" : "");
+    uint32_t pwr = hd[5] * 2u > 100 ? hd[5] * 2u : 100;        /* bPwrOn2PwrGood, 100 ms at least */
+    if (hub_pwr_set(d, clock_ms() + pwr)) usb_sleep(pwr);      /* bootsettle: the task goes on meanwhile (usb_task) */
+    klog(KLOG_INFO, "usb: %s hub, %d ports%s%s (slot %u)", d->name, d->nports, ss ? ", SuperSpeed" : "",
+         d->speed != USB_SPEED_HS ? "" : d->mtt ? ", a TT per port" : ", one TT", d->slot);
     d->hub_pending = (uint16_t)(((1u << (d->nports + 1)) - 1) & ~1u);
     in->want_service = 1;
     usb_kick = 1;
@@ -610,7 +752,9 @@ static int hub_status(struct usb_dev *h, int port, uint16_t *ps, uint16_t *pc)
     return 0;
 }
 
-static void hub_port(struct usb_dev *h, int port)
+/* a change on a hub's port: its child goes if it was unplugged (or plugged in again); something there without a
+ * child waits for its turn (bootsettle: the debounce runs while the task does other work) */
+static void hub_port_look(struct usb_dev *h, int port)
 {
     static const uint8_t feat[8] = { 16, 17, 18, 19, 20, 29, 25, 26 };   /* C_PORT_* for change bits 0-7 */
     uint16_t ps, pc;
@@ -620,15 +764,30 @@ static void hub_port(struct usb_dev *h, int port)
     struct usb_dev *c = h->child[port];
     int conn = ps & 1;
     if (c && (!conn || (pc & 1))) { usb_detach(c, 1); c = 0; }
-    if (!conn || c) return;
-    usb_sleep(100);                             /* debounce */
+    if (!conn || c) { cand_drop(h->hc, h, port); return; }
+    if (cand_add(h->hc, h, port, 0, pc & 1) < 0)
+        klog(KLOG_WARN, "usb: %s.%d: more than %d ports wait at once: this one is left out until it is plugged in again", h->name, port, CAND_MAX);
+}
+
+/* its debounce is over: reset, address, enumerate */
+static void hub_port_attach(struct usb_dev *h, int port)
+{
+    uint16_t ps, pc;
+    if (h->gone || h->child[port] || hub_status(h, port, &ps, &pc)) return;
+    if (!(ps & 1)) return;                      /* gone during the debounce */
+    if (pc & 1) {                               /* it bounced: the debounce starts over */
+        usb_control(h, 0x23, USB_REQ_CLEAR_FEATURE, 16 /* C_PORT_CONNECTION */, (uint16_t)port, 0, 0, 1000);
+        cand_add(h->hc, h, port, 0, 1);
+        return;
+    }
     usb_control(h, 0x23, USB_REQ_SET_FEATURE, 4 /* PORT_RESET */, (uint16_t)port, 0, 0, 1000);
     uint64_t t0 = clock_ms();
+    usb_sleep(10);
     for (;;) {
-        usb_sleep(10);
         if (hub_status(h, port, &ps, &pc)) return;
         if ((pc & 0x10) || !(ps & 0x10)) break;
         if (clock_ms() - t0 > 500) break;
+        usb_sleep(5);
     }
     usb_control(h, 0x23, USB_REQ_CLEAR_FEATURE, 20 /* C_PORT_RESET */, (uint16_t)port, 0, 0, 1000);
     if (!(ps & 1) || !(ps & 2)) {
@@ -650,9 +809,21 @@ static void hub_service(struct usb_dev *d, struct usb_intf *in)
     while (d->hub_pending && !d->gone) {
         int p = __builtin_ctz(d->hub_pending);
         d->hub_pending &= (uint16_t)~(1u << p);
-        hub_port(d, p);
+        hub_port_look(d, p);
     }
     hub_arm(h);
+}
+
+/* bootsettle: a port's debounce is over (usb_task): the next device */
+static void cand_attach(int k)
+{
+    struct usb_cand c = usb_cand[k];
+    cand_del(k);
+    if (c.hub) { hub_port_attach(c.hub, c.port); return; }
+    struct port_bo *b = bo_of(c.hc, c.port);
+    int r = root_port_attach(c.hc, c.port, c.usb3);
+    if (b && r) bo_failed(c.hc, c.port, b);
+    else if (b) memset(b, 0, sizeof *b);
 }
 
 static void hub_release(struct usb_dev *d, struct usb_intf *in)
@@ -679,18 +850,23 @@ static int work_pending(void)
     return 0;
 }
 
+/* bootsettle: what comes first.  Every root port's change, then every interface that asks (a hub looks at all its
+ * ports: their debounce starts), except a hub whose ports have no good power yet; only then the next device whose
+ * debounce is over.  So all the debounces and power-on waits run together, and the devices are set up one at a time.
+ * Nothing to do but wait: it sleeps until the next debounce or power wait ends, or something new comes (usb_kick). */
 static void usb_task(void *arg)
 {
     (void)arg;
     for (;;) {
         usb_kick = 0;
         int did = 0;
+        uint64_t now = clock_ms(), next = 0;
         for (int i = 0; i < xhci_nctl && !did; i++) {
             struct xhci *hc = xhci_ctl[i];
             if (hc->dead || !hc->port_pending) continue;
             int p = __builtin_ctzll(hc->port_pending);
             hc->port_pending &= ~(1ull << p);
-            root_port_change(hc, p + 1);
+            root_port_look(hc, p + 1);
             did = 1;
         }
         for (struct usb_dev *d = usb_devs; d && !did; d = d->next) {
@@ -698,17 +874,28 @@ static void usb_task(void *arg)
             for (int i = 0; i < d->nintf && !did; i++) {
                 struct usb_intf *in = &d->intf[i];
                 if (!in->want_service) continue;
+                if (in->drv == &usb_hub_driver && hub_pwr_waits(d, now, &next)) continue;
                 in->want_service = 0;
                 if (in->drv && in->drv->service) in->drv->service(d, in);
                 did = 1;
             }
         }
-        if (!did && !work_pending()) break;
+        if (!did) {
+            int k = cand_due(now, &next);
+            if (k >= 0) { cand_attach(k); did = 1; }
+        }
+        if (did) continue;
+        if (next) {                             /* a debounce or a hub's power-on wait is not over yet */
+            while (clock_ms() < next && !usb_kick) usb_sleep(next - clock_ms() > 5 ? 5 : (uint32_t)(next - clock_ms()));
+            continue;
+        }
+        if (!work_pending()) break;
     }
     if (!init_logged) {
+        usb_first_ms = (uint32_t)(clock_ms() - init_t0);
         init_logged = 1;
         klog(KLOG_INFO, "usb: init done, %d controller%s, %d device%s, %u ms", xhci_nctl, xhci_nctl == 1 ? "" : "s",
-             usb_ndev, usb_ndev == 1 ? "" : "s", (unsigned)(clock_ms() - init_t0));
+             usb_ndev, usb_ndev == 1 ? "" : "s", (unsigned)usb_first_ms);
     }
     enum_running = 0;
 }
@@ -807,6 +994,43 @@ void usb_lsusb(int t, void (*out)(const char *line, void *ctx), void *ctx)
     }
 }
 
+/* usbfix: lsusb -c, what the controller holds for each device (its output contexts) beside what usbcore meant:
+ * the slot (state, route, speed, TT, hub fields) and every endpoint (state, type, interval, max packet, where the
+ * controller's dequeue pointer is against usbcore's enqueue, transfers waiting).  For a device that never reports. */
+static void usb_ctxdump(void (*out)(const char *line, void *octx), void *octx)
+{
+    static const char *const sst[4] = { "disabled", "default", "addressed", "configured" };
+    static const char *const est[8] = { "disabled", "running", "halted", "stopped", "error", "?5", "?6", "?7" };
+    static const char *const ety[8] = { "-", "isoch-out", "bulk-out", "intr-out", "control", "isoch-in", "bulk-in", "intr-in" };
+    char l[200];
+    for (struct usb_dev *d = usb_devs; d; d = d->next) {
+        if (d->gone || !d->slot || !d->out_ctx) continue;
+        int csz = d->hc->csz;
+        const volatile uint32_t *sc = ctx(d->out_ctx, 0, csz);
+        uint32_t s0 = sc[0], s1 = sc[1], s2 = sc[2], s3 = sc[3];
+        ksnprintf(l, sizeof l, "%s slot %u %s: route %05x speed %u%s%s entries %u root port %u ports %u TT slot %u port %u"
+                  " TTT %u address %u", d->name, d->slot, sst[(s3 >> 27) & 3], s0 & 0xFFFFF, (s0 >> 20) & 15,
+                  s0 & (1u << 25) ? " MTT" : "", s0 & (1u << 26) ? " hub" : "", s0 >> 27, (s1 >> 16) & 0xFF, s1 >> 24,
+                  s2 & 0xFF, (s2 >> 8) & 0xFF, (s2 >> 16) & 3, s3 & 0xFF);
+        out(l, octx);
+        for (int i = 1; i < 32; i++) {
+            struct usb_ep *ep = &d->ep[i];
+            if (!ep->ring.trb) continue;
+            const volatile uint32_t *c = ctx(d->out_ctx, i, csz);
+            uint64_t dq = ((uint64_t)c[3] << 32 | c[2]) & ~0xFull;
+            uint64_t enq = (uint64_t)(uintptr_t)&ep->ring.trb[ep->ring.enq];
+            int np = 0;
+            for (int k = 0; k < 4; k++) if (ep->pend[k]) np++;
+            ksnprintf(l, sizeof l, "  ep %02x dci %u %s %s interval %u (%u us) mps %u burst %u esit %u avg %u cerr %u:"
+                      " dequeue %s enqueue (%lld TRBs), %d waiting%s%s", ep->addr, i, est[c[0] & 7], ety[(c[1] >> 3) & 7],
+                      (c[0] >> 16) & 0xFF, 125u << ((c[0] >> 16) & 15), c[1] >> 16, (c[1] >> 8) & 0xFF, c[4] >> 16,
+                      c[4] & 0xFFFF, (c[1] >> 1) & 3, dq == enq ? "at" : "behind",
+                      (long long)((int64_t)(enq - dq) / 16), np, ep->halted ? ", halted" : "", ep->iso ? ", isoch stream" : "");
+            out(l, octx);
+        }
+    }
+}
+
 static void lsusb_out(const char *line, void *ctx) { (void)ctx; p_printf("%s\n", line); }
 
 static int lsusb_main(int argc, char **argv)
@@ -814,6 +1038,7 @@ static int lsusb_main(int argc, char **argv)
     int t = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-t")) t = 1;
+        else if (!strcmp(argv[i], "-c")) { usb_ctxdump(lsusb_out, 0); return 0; }
         else { p_dprintf(2, "lsusb: invalid option %s\n", argv[i]); return 2; }
     }
     usb_lsusb(t, lsusb_out, 0);
@@ -821,6 +1046,16 @@ static int lsusb_main(int argc, char **argv)
 }
 
 MODCMD(lsusb, lsusb_main)              /* the program is ring 3: user/sys/addon.c */
+
+/* bootsettle: /proc/usbcore (bootsettle.h BS_USB), what dv-session waits for before the desktop.  First line
+ * "first-pass done MS" (how long it took) or "first-pass running MS" (since usbcore started) */
+static void usbstate_text(struct ptext *t)
+{
+    if (init_logged) ptext_printf(t, "first-pass done %u\n", (unsigned)usb_first_ms);
+    else ptext_printf(t, "first-pass running %u\n", (unsigned)(clock_ms() - init_t0));
+    ptext_printf(t, "controllers %d\ndevices %d\n", xhci_nctl, usb_ndev);
+}
+static struct ptext_file usbstate_file = { BS_USB, usbstate_text, 0, 0, 0 };
 
 #ifndef USB_MODULE      /* the module usbcore (usbcore.c) starts it instead */
 /* ------------------------------------------------------------------ init */
@@ -834,6 +1069,7 @@ void usb_init(void)
         xhci_start(p, xhci_nctl + 1);
     }
     ptext_add(&lsusb_file, 0);
+    ptext_add(&usbstate_file, 0);
     kloop_add("usb", usb_poller, 0);
     if (!xhci_nctl) {
         init_logged = 1;

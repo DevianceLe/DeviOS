@@ -1,6 +1,7 @@
-/* bld_chat.c -- the Help chat (builder.h): DeviBuilder's window for an account with assistant=chat in its desktop.conf (user/login/simple.h).  The
+/* bld_chat.c -- the Help chat (builder.h): DeviBuilder's window for any account (Start menu), and in DeviBuilder's place for an account with
+ * assistant=chat in its desktop.conf (user/login/simple.h).  The
  * keeper starts it with DV_CHAT=N (dv-builder --chat, apps/keeper/kp_main.c), N the account's number.  Its words to the model, its log lines and its
- * plain look: big text, the user's messages at the right, the answers at the left, a large input with Send; no steps, commands, cards, files or code.
+ * plain look: big text, the person's messages at the right, the answers at the left, a large input with Send; no steps, commands, cards, files or code.
  *
  * What it may do is the keeper's short list (apps/actions act_chat: the volume, the brightness, the text size, starting and closing a program), each
  * asked for in the keeper's own small window with one sentence, Yes and No.  The talk is kept in the account's home (HOME/.local/share/devios/helpchat).
@@ -11,7 +12,7 @@ int win_chat;                                                /* the account's nu
 
 /* ------------------------------------------------------------ what the model is told */
 static const char words[] =
-    "You are the Help chat on this computer, which runs DeviOS. You talk with the person who uses this account. They are not technical. "
+    "You are the Help chat on this computer, which runs DeviOS. You talk with the person who uses this account, who may not be technical. "
     "Write short, warm, plain sentences, one to three at a time, like a kind neighbour who knows computers. Never use technical words, commands, file names, "
     "code, lists of options, markdown, asterisks or headings.\n\n"
     "You can change only these things, each with its tool, and they are always asked first in a small window with Yes and No: the sound volume (volume), "
@@ -22,7 +23,7 @@ static const char words[] =
     "If they said no, say that nothing was changed.\n\n"
     "You never erase or delete anything, never install or remove programs or drivers, never change accounts or passwords, and never change the system "
     "beyond the things above. If they ask for any of that, or for anything your tools cannot do, say kindly in plain words that you cannot do it from here "
-    "and that the owner of the computer can do it for them. Do not look for a way around it. If they ask how to do something themselves, explain it in a few "
+    "and that the owner of the computer can do it. Do not look for a way around it. If they ask how to do something themselves, explain it in a few "
     "simple steps without technical words.";
 
 void chat_about(struct sb *o)

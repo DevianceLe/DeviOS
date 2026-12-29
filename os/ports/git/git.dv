@@ -53,7 +53,7 @@ cp $(GIT_SRC)/templates/description $(PORT_ROOT)/usr/share/git-core/templates/de
 cp $(GIT_SRC)/templates/info/exclude $(PORT_ROOT)/usr/share/git-core/templates/info/exclude
 output $(PORT_ROOT)/usr/share/git-core/templates/description /usr/share/git-core/templates/description
 output $(PORT_ROOT)/usr/share/git-core/templates/info/exclude /usr/share/git-core/templates/info/exclude
-# git's settings for every account: the Editor app as its editor, more as its pager
+# git's settings for every account: the Editor app as its editor, more as its pager (docs/devtools.md)
 cp ports/git/gitconfig $(PORT_ROOT)/etc/gitconfig
 output $(PORT_ROOT)/etc/gitconfig /etc/gitconfig
 endif

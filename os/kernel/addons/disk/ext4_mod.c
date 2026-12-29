@@ -27,6 +27,12 @@ static struct module *e4_self;
 #include "ext4_write.c"
 
 static int ec_ratask(void) { return mod_task_spawn(e4_self, "ext4ra", e4ra, 0, 0); }
+int e4_hidden(const struct e4_fs *fs)
+{
+    int (*f)(const uint8_t *uuid) = (int (*)(const uint8_t *))(uintptr_t)mod_symbol("nvme_img_host");
+    return f && f(fs->sb + 0x68);
+}
+MOD_EXPORT(e4_hidden)                                   /* 1: the ext4 that holds DeviOS's image file (nvme.ko's nvme_img_host, when there is one) */
 static int ec_task(void) { return mod_task_spawn(e4_self, "ext4d", e4d, 0, 65536); }
 
 static int e_busy(struct module *self, int reload, char *msg, int cap)

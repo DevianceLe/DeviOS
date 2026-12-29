@@ -3,7 +3,7 @@
 DeviOS is under the [MIT licence](../LICENSE). **The parts in this list are other people's work, or follow it closely, and keep their own licences.** Everything that
 is not in the list was written for DeviOS.
 
-A finished add-on or program has the strictest licence of what is in it: `kvm.ko`, `i219.ko`, `aqc113.ko`, `rtl81xx.ko`, `rtl8127.ko`, `ext4.ko`, `snd-hda.ko` and `sensors.ko` are under
+A finished add-on or program has the strictest licence of what is in it: `kvm.ko`, `i219.ko`, `aqc113.ko`, `rtl81xx.ko`, `rtl8127.ko`, `ext4.ko`, `snd-hda.ko`, `sensors.ko` and `nvidia-uvm.ko` are under
 the GPL as a whole. ext4 is also part of `kernel.bin` (its start image).
 
 ## Code
@@ -32,6 +32,16 @@ the GPL as a whole. ext4 is also part of `kernel.bin` (its start image).
 | `kernel/addons/gpu/` | follows Linux's amdgpu; `gpu_regs.h`, `gpu_gfxregs.h` and `gpu_gfxdata.h` are made from AMD's headers. (c) 2017 Advanced Micro Devices, Inc. | MIT ([text](licenses/MIT-AMD.txt)) |
 | `kernel/addons/gpu/igfx*`, `kernel/addons/gpu/intelgfx.c` | register numbers, bit layouts and command encodings from Linux 6.12's i915. (c) 2003 Tungsten Graphics, Inc., Intel Corporation | MIT ([text](licenses/MIT-Intel.txt)) |
 | `kernel/addons/wifi/ath10k*` | follows Linux's ath10k. (c) 2005-2011 Atheros Communications, 2011-2017 Qualcomm Atheros | ISC ([text](licenses/ISC-ath10k.txt)) |
+| `kernel/addons/gpu/radeonhd.c` | register offsets, bit layouts and packet encodings of Linux's radeon driver. (c) Advanced Micro Devices, Inc., Red Hat Inc. | MIT ([text](licenses/MIT-AMD.txt)) |
+| `kernel/addons/gpu/amdigpu.c` | register offsets and the IP discovery table's layout of Linux's amdgpu driver. (c) Advanced Micro Devices, Inc. | MIT ([text](licenses/MIT-AMD.txt)) |
+| `kernel/addons/nvidia/` | written for DeviOS after NVIDIA's open GPU kernel modules 620.85.02 (its Linux layer, `nvidia-modeset-linux.c`, the class and method headers it compiles against); no file of NVIDIA's is in it. (c) NVIDIA Corporation & affiliates | MIT ([text](licenses/MIT-NVIDIA.txt)) |
+| `kernel/addons/nvidia/uvm/` | a small Linux for NVIDIA's UVM module: Linux's names and structure shapes (linux/*.h, asm/*.h) as UVM uses them, and the shapes of NVIDIA's `nv-linux.h` and `nv-kthread-q-os.h` | MIT; Linux's names as in `kernel/ext4_int.h`: GPL-2.0 |
+| `tools/nvidia/` | the build scripts are DeviOS's; the `.patch` files hold lines of NVIDIA's open GPU kernel modules 620.85.02. (c) NVIDIA Corporation & affiliates | MIT ([text](licenses/MIT-NVIDIA.txt)) |
+| `kernel/addons/wifi/rtw89*` | a port of Linux 7.3's rtw89 (drivers/net/wireless/realtek/rtw89); `rtw89_defs.h` and `rtw89_hw.h` are made from its headers by `tools/rtw89/`. (c) 2019-2025 Realtek Corporation | GPL-2.0 OR BSD-3-Clause |
+| `tools/rtw89/` | DeviOS's scripts that make the rtw89 port's headers from Linux's; they write Realtek's names and licence into them | GPL-2.0 OR BSD-3-Clause |
+| `pkg/mod-rtw89.pkg` | the package of the rtw89 port | GPL-2.0 OR BSD-3-Clause |
+| `kernel/addons/power/sensors_asus.c` | the fan curves as Linux's asus-wmi sets them (drivers/platform/x86/asus-wmi.c). (c) 2010 Intel Corporation, 2010-2011 Corentin Chary | GPL-2.0 |
+| `user/bt/bt_intel.c` | written after Linux's btintel.c and btusb.c. (c) 2015 Intel Corporation; 2005-2008 Marcel Holtmann | GPL-2.0 |
 | `user/include/dvwl_protocols.h` | Wayland's protocol descriptions | MIT ([text](licenses/MIT-Wayland.txt)) |
 | `user/libdvwl/dvwl_protocols.c` | the same | MIT ([text](licenses/MIT-Wayland.txt)) |
 | `ports/bash/` | `config.h`, `buildconf.h`, `pathnames.h`, `version.h` are GNU bash's, filled in for DeviOS. (c) 1987-2024 Free Software Foundation, Inc. | GPL-3.0-or-later ([text](licenses/GPL-3.0.txt)) |
@@ -50,6 +60,8 @@ those. The code behind them is DeviOS's. `boot/efi/main.c` uses two facts from L
 | `data/firmware/amdgpu/` | AMD's firmware for the Radeon Vega, unchanged, from linux-firmware | AMD's own, `LICENSE.amdgpu` beside it |
 | `data/firmware/rtl_nic/` | Realtek's firmware for the RTL8127A network chip, unchanged, from linux-firmware | Realtek's own, `LICENSE.r8169` beside it |
 | `data/firmware/ath10k/` | Qualcomm's firmware for the QCA9377 Wi-Fi card, unchanged, from linux-firmware | Qualcomm's own, `LICENSE.QualcommAtheros-ath10k` and the notice beside it |
+| `data/firmware/intel/` | Intel's Bluetooth firmware (ibt-0041-0041), unchanged, from linux-firmware | Intel's own, `LICENCE.ibt_firmware` beside it |
+| `data/firmware/rtw89/` | Realtek's firmware for the RTL8851B Wi-Fi chip, unchanged, from linux-firmware | Realtek's own, `LICENCE.rtlwifi_firmware.txt` beside it |
 | `data/usr/share/fonts/` | Fira Sans, (c) 2012-2015 The Mozilla Foundation and Telefonica S.A.; Noto Sans Mono, (c) 2022 The Noto Project Authors; as pictures of the letters (`tools/mkfont.py`) | SIL Open Font License 1.1, `LICENSE.txt` there |
 | `kernel/font_data.c` | Noto Sans Mono | SIL Open Font License 1.1 |
 | `kernel/addons/boot/panic_font.c` | Noto Sans and Noto Sans Mono, (c) Google LLC | SIL Open Font License 1.1 |
@@ -66,7 +78,7 @@ those. The code behind them is DeviOS's. `boot/efi/main.c` uses two facts from L
 | `data/pictures/wallpaper.bmp` | `tools/mkwallpaper.py` |
 | `data/usr/share/wallpapers/` | `tools/mkwallpaper.py` |
 | `data/usr/share/sounds/` | `tools/mksounds.py`, computed, no recordings |
-| `data/usr/share/icons/` | `tools/mkicons.py`, `tools/mkchaticon.py`, `tools/mksolitaireicon.py`, `tools/mktaskicon.py` |
+| `data/usr/share/icons/` | `tools/mkicons.py`, `tools/mkchaticon.py`, `tools/mksolitaireicon.py`, `tools/mktaskicon.py`, `tools/mkjellyfinicon.py` |
 | `data/usr/share/www/` | drawn for DeviOS |
 | `tools/art/panic.png` | drawn for DeviOS |
 

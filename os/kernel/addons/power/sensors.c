@@ -32,11 +32,16 @@
  *   - Dell's own temperature sensors are listed too: one whose reading
  *     answers but whose type call does not is "Other", never the CPU.
  *     Without a Zen or Intel figure, a sensor of type CPU gives the CPU figure.
- * Fans on a B360M board: its Nuvoton NCT6791D Super I/O (sensors_nct.c,
- * as Linux's nct6775): their speeds; control is full speed or the board's own.
- * Each named after the chip's input (fan2 "CPU Fan" is CPUFANIN). Sensors_ite.c, as Linux's it87):
- * read only, the board runs them. Its CPU temperature (AMD's TSI, else the thermal diode) is the
- * CPU figure where the processor has none DeviOS reads (an FX's Tctl is not a real one).
+ * Fans on a B360M board: its Nuvoton NCT6791D Super I/O, on a B760M its NCT6798D (the kin up to the NCT6799D) (sensors_nct.c,
+ * as Linux's nct6775): their speeds and the board's temperatures; levels low (the board's own SmartFan IV curve lowered,
+ * run by the chip itself) and high (full speed), auto the board's own settings; `sensors curve [learn]`.
+ * Each named after the chip's input (fan2 "CPU Fan" is CPUFANIN). Sensors_ite.c, as Linux's it87): its outputs at low (40%)
+ * or high (100%), auto the board's own curve, each saved and read back (itefans).
+ * Its CPU temperature (AMD's TSI, else the thermal diode) is the CPU figure
+ * where the processor has none DeviOS reads (an FX's Tctl is not a real one). Read in its embedded
+ * controller's I/O window; set as custom fan curves through ASUS's WMI method
+ * (acpi.ko's AML interpreter compiled in, as asus-wmi), auto the firmware's
+ * own curves written back; the throttle policy is never touched (asusfans).
  * The ACPI EC fallback is not here: where a fan's rpm sits in EC memory is
  * in the DSDT, and the OS has no AML interpreter yet.
  *
@@ -49,7 +54,7 @@
  *   - /proc/sensors: line 1 is the taskbar's short text ("54°C · 2400 rpm"),
  *     then a line per sensor (the tooltip), then the lines for programs
  *     ("@..."): @cpu and @fanchip name the source as Linux names the chip
- *     (k10temp, coretemp, dell_smm, nct6791, it8721);
+ *     (k10temp, coretemp, dell_smm, nct6791 ... nct6799, it8721);
  *   - the command `sensors`.
  * It binds the host bridge (00:00.0) of any vendor.  When it finds no
  * sensor (no Zen, no Intel sensor, not a Dell, no board chip) it binds nothing
@@ -111,16 +116,17 @@ static const struct pci_dev *hb;
 static int zen, zen_off;                  /* Tctl readable; the Ryzen offset (m degC) */
 static int dell_pci, hyper, cpu0_done;    /* a Dell's PCI ids; under a hypervisor; the CPU-0 part ran */
 static int dell, fan_mult = 30, fan_big, ndt;
-static int dt_idx[4], dt_type[4];          /* Dell temperature sensors (type -1: the type call gave none) */
-static int t_ctl = -1, dt_val[4];
+#define NDT 6
+static int dt_idx[NDT], dt_type[NDT];      /* Dell temperature sensors (type -1: the type call gave none) */
+static int t_ctl = -1, dt_val[NDT];
 /* the fans: a Dell fan's index or the board chip's input; its rpm (-1 no reading); it answered Dell's
  * status call (only those are ever controlled); shown (status, or it has turned); its hwmon file made */
-#define MAXFAN 6
+#define MAXFAN 7
 static int fan_src, nfan, fan_idx[MAXFAN], fan_rpm[MAXFAN], fan_st[MAXFAN], fan_vis[MAXFAN], fan_pub[MAXFAN];
 static const char *fan_lab[MAXFAN];       /* its name (the BIOS's or the chip input's); 0 none */
-static int fan_type[MAXFAN] = { -1, -1, -1, -1, -1, -1 };   /* a Dell fan's type (0 the processor's); -1 the BIOS did not say */
-enum { SRC_NONE, SRC_DELL, SRC_NCT, SRC_ITE };
-static const char *const src_chip[4] = { "", "dell_smm", "nct6791", "it8721" };   /* as Linux names the hwmon chip */
+static int fan_type[MAXFAN] = { -1, -1, -1, -1, -1, -1, -1 };   /* a Dell fan's type (0 the processor's); -1 the BIOS did not say */
+enum { SRC_NONE, SRC_DELL, SRC_NCT, SRC_ITE, SRC_ASUS };
+static const char *const src_chip[5] = { "", "dell_smm", "nct6791", "it8721", "asus" };   /* as Linux names the hwmon chip (asus-wmi's is "asus") */
 static int fan_ctl;                       /* fan control may run (see the top) */
 static uint64_t next_ms;
 static char cpu_what[112];
@@ -186,10 +192,12 @@ static uint64_t rdmsr(uint32_t m)
     return (uint64_t)hi << 32 | lo;
 }
 
-static void smi_b2(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *s, uint32_t *di)   /* Dell SMM */
+static int smi_b2(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d, uint32_t *s, uint32_t *di)   /* Dell SMM; its carry flag */
 {
-    __asm__ volatile ("outb %%al, $0xb2\n\toutb %%al, $0x84"
-                      : "+a"(*a), "+b"(*b), "+c"(*c), "+d"(*d), "+S"(*s), "+D"(*di) :: "memory");
+    uint8_t cf;
+    __asm__ volatile ("outb %%al, $0xb2\n\toutb %%al, $0x84\n\tsetc %0"
+                      : "=m"(cf), "+a"(*a), "+b"(*b), "+c"(*c), "+d"(*d), "+S"(*s), "+D"(*di) :: "memory", "cc");
+    return cf;
 }
 
 static void smi_da(uint32_t *a, uint32_t *b, uint32_t *c, uint32_t *d)    /* Dell's SMBIOS calling interface */
@@ -324,14 +332,37 @@ static const char *dell_fan_label(int t)
 }
 
 /* ------------------------------------------------------------ Dell SMM */
-static int smm(uint32_t cmd, uint32_t arg, uint32_t *ax, uint32_t *dx)
+/* A call fails when the BIOS leaves eax as it was or answers 0xFFFF, as Linux's dell_smm_call.  Linux also counts a call whose
+ * carry flag the BIOS set as failed (i8k_smm_func); this module did not before 2.4.  So that a BIOS which sets it on calls that do
+ * answer does not lose its readings untried, the carry flag fails the status, type and control calls (strict: the ones
+ * control decisions rest on) and is only counted and logged on the readings (speed, temperature, nominal speed, signature). */
+static int smm_cf;                        /* calls that came back with the carry flag set */
+static uint32_t smm_cf_cmd;               /* the first of them */
+static int smm_x(uint32_t cmd, uint32_t arg, uint32_t *ax, uint32_t *dx, int strict)
 {
     uint32_t a = cmd, b = arg, c = 0, d = 0, s = 0, di = 0;
-    smi_b2(&a, &b, &c, &d, &s, &di);
+    int cf = smi_b2(&a, &b, &c, &d, &s, &di);
     if ((a & 0xFFFF) == 0xFFFF || a == cmd) return -1;
+    if (cf) {
+        if (!smm_cf++) smm_cf_cmd = cmd;
+        if (strict) return -1;
+    }
     if (ax) *ax = a;
     if (dx) *dx = d;
     return 0;
+}
+static int smm(uint32_t cmd, uint32_t arg, uint32_t *ax, uint32_t *dx)    /* the readings */
+{
+    return smm_x(cmd, arg, ax, dx, 0);
+}
+static int smm_s(uint32_t cmd, uint32_t arg, uint32_t *ax)                /* status, type, set and control calls */
+{
+    return smm_x(cmd, arg, ax, 0, 1);
+}
+static int smm_type(uint32_t cmd, uint32_t arg, uint32_t *ax)             /* a type call: three tries (some answer only now and then) */
+{
+    for (int k = 0; k < 3; k++) if (!smm_s(cmd, arg, ax)) return 0;
+    return -1;
 }
 
 /* the scale from real readings when the nominal speed did not show it: two raw speeds above 300 are rpm */
@@ -349,6 +380,41 @@ static int dell_rpm(uint32_t raw)
     return (int)raw * fan_mult;
 }
 
+/* the call fails every time) is named by its place,
+ * as the BIOSes that do give one name them: fan 1 the processor's (the OptiPlex 7010's and every Dell laptop's first fan), fan 2 on
+ * a desktop the motherboard's (the 7010's); any other stays "Fan N".  It still counts as a CPU fan (cpu_fan). */
+static int fan_byplace[MAXFAN], fan_spun[MAXFAN];   /* named by its place; seen turning (only those count for "0 rpm at a level") */
+static const char *dell_place_label(int idx)
+{
+    return idx == 0 ? "Processor Fan" : idx == 1 && dell_desk ? "Motherboard Fan" : 0;
+}
+
+/* the types the BIOS gives (again for those that did not answer: at the probe and once 10 s later); on CPU 0 */
+static int types_asked;
+static void dell_types(void)
+{
+    int banned = fan_type_banned();
+    for (int i = 0; i < nfan; i++) {
+        uint32_t ty;
+        if (fan_type[i] >= 0) continue;
+        fan_type[i] = !banned && !smm_type(0x03A3, (uint32_t)fan_idx[i], &ty) ? (int)(ty & 0xFF) : -1;
+        fan_lab[i] = dell_fan_label(fan_type[i]);
+        fan_byplace[i] = !fan_lab[i] && dell_place_label(fan_idx[i]);
+        if (fan_byplace[i]) fan_lab[i] = dell_place_label(fan_idx[i]);
+    }
+    for (int i = 0; i < ndt; i++) {
+        uint32_t ty;
+        if (dt_type[i] < 0 && !smm_type(0x11A3, (uint32_t)dt_idx[i], &ty)) dt_type[i] = (int)(ty & 0xFF);
+    }
+    types_asked++;
+}
+
+static const char *dt_name(int t)         /* Linux's temp_labels; a type above them is "Other", as Linux clamps it */
+{
+    static const char *const n[] = { "CPU", "GPU", "SODIMM", "Other", "Ambient", "Other" };
+    return t < 0 ? "none" : t < 6 ? n[t] : "Other";
+}
+
 /* on CPU 0 only (the SMI) */
 static void dell_probe(void)
 {
@@ -363,7 +429,7 @@ static void dell_probe(void)
     int raw[MAXFAN];
     for (int f = 0; f < 3; f++) {
         uint32_t st, v;
-        int has_st = !smm(0x00A3, (uint32_t)f, &st, 0), has_sp = !smm(0x02A3, (uint32_t)f, &v, 0);
+        int has_st = !smm_s(0x00A3, (uint32_t)f, &st), has_sp = !smm(0x02A3, (uint32_t)f, &v, 0);
         if (!has_st && !has_sp) continue;                 /* neither call knows it: no such fan */
         fan_st[nfan] = has_st;
         fan_vis[nfan] = has_st;
@@ -379,46 +445,42 @@ static void dell_probe(void)
         fan_rpm[i] = raw[i] < 0 ? -1 : raw[i] * fan_mult;
         if (fan_rpm[i] > 0) fan_vis[i] = 1;
     }
-    int banned = fan_type_banned();
-    for (int i = 0; i < nfan; i++) {
-        uint32_t ty;
-        fan_type[i] = !banned && !smm(0x03A3, (uint32_t)fan_idx[i], &ty, 0) ? (int)(ty & 0xFF) : -1;
-        fan_lab[i] = dell_fan_label(fan_type[i]);
-    }
-    for (int s = 0; s < 10 && ndt < 4; s++) {
-        uint32_t ty, v;
+    for (int s = 0; s < 10 && ndt < NDT; s++) {
+        uint32_t v;
         if (smm(0x10A3, (uint32_t)s, &v, 0)) continue;      /* the reading; some models give it no type */
         if ((v & 0xFF) == 0 || (v & 0xFF) > 127) continue;
         dt_idx[ndt] = s;
         dt_val[ndt] = (int)(v & 0xFF) * 1000;
-        dt_type[ndt++] = smm(0x11A3, (uint32_t)s, &ty, 0) ? -1 : (int)(ty & 0xFF);
+        dt_type[ndt++] = -1;
     }
-    char fl[200] = "";
+    dell_types();
+    int banned = fan_type_banned();
+    char fl[220] = "", tl[120] = "";
     for (int i = 0, n = 0; i < nfan; i++)
-        n = cat(fl, sizeof fl, n, "%sfan%d %d rpm%s%s%s", i ? ", " : ": ", fan_idx[i] + 1, fan_rpm[i], fan_lab[i] ? " " : "",
-                fan_lab[i] ? fan_lab[i] : "", fan_st[i] ? "" : " (speed call only)");
-    klog(KLOG_INFO, "sensors: fans %d (Dell SMM, x%d)%s; Dell temperature sensors %d%s", nfan, fan_mult, fl, ndt,
-         banned ? "; its fans' type not asked (this model)" : "");
+        n = cat(fl, sizeof fl, n, "%sfan%d %d rpm%s%s%s%s", i ? ", " : ": ", fan_idx[i] + 1, fan_rpm[i], fan_lab[i] ? " " : "",
+                fan_lab[i] ? fan_lab[i] : "", fan_byplace[i] ? " (by its place: no type from the BIOS)" : "", fan_st[i] ? "" : " (speed call only)");
+    for (int i = 0, n = 0; i < ndt; i++)
+        n = cat(tl, sizeof tl, n, "%s%d %s %d" DEG "C", i ? ", " : ": ", dt_idx[i] + 1, dt_name(dt_type[i]), dt_val[i] / 1000);
+    klog(KLOG_INFO, "sensors: fans %d (Dell SMM, x%d)%s; Dell temperature sensors %d%s%s; %s %s", nfan, fan_mult, fl, ndt, tl,
+         banned ? "; its fans' type not asked (this model)" : "", sys_vendor[0] ? sys_vendor : "?", sys_product[0] ? sys_product : "?");
     if (nfan > nst) klog(KLOG_INFO, "sensors: %d of them answer only the speed call: under control they are set every 30 s and judged by their speed", nfan - nst);
-}
-
-static const char *dt_name(int t)
-{
-    static const char *const n[] = { "CPU", "GPU", "SODIMM", "Other", "Ambient", "Other" };
-    return t >= 0 && t < 6 ? n[t] : "Other";
+    if (smm_cf) klog(KLOG_INFO, "sensors: %d Dell SMM calls came back with the carry flag set (the first %#x): failed for status, type and control calls, "
+                     "readings kept", smm_cf, (unsigned)smm_cf_cmd);
 }
 
 /* ------------------------------------------------------------ Intel, the board chip */
+#include "sensors_gpu.c"                /* before the families: their fancurves.json writers add the GPU part */
 #include "sensors_coretemp.c"
 #include "sensors_nct.c"
 #include "sensors_ite.c"
+#include "sensors_asus.c"
 
 static void nct_fans(void)                /* the board chip's inputs are the fans */
 {
     int r[NCT_NFAN];
     if (nct_read(r)) {
         if (++nct_bad == 3) {
-            klog(KLOG_WARN, "sensors: the NCT6791D's monitor stopped taking its bank; not read any more");
+            klog(KLOG_WARN, "sensors: the %s's monitor stopped taking its bank; not read any more", nct_name);
             nct_ix = 0;
             for (int i = 0; i < nfan; i++) fan_rpm[i] = -1;
         }
@@ -426,14 +488,15 @@ static void nct_fans(void)                /* the board chip's inputs are the fan
     }
     nct_bad = 0;
     for (int i = 0; i < nfan; i++) {
-        fan_rpm[i] = r[i];
+        fan_rpm[i] = !(nct_has_fan >> i & 1) && r[i] <= 0 ? -1 : r[i];   /* an input the pins do not give: none, unless it turns */
         if (r[i] > 0) fan_vis[i] = 1;
     }
+    nct_temps();
 }
 
-/* the chip's fan inputs by its own names (SYSFANIN, CPUFANIN, AUXFANIN0-3): boards wire their CPU fan header to CPUFANIN;
+/* the chip's fan inputs by its own names (SYSFANIN, CPUFANIN, AUXFANIN0-4): boards wire their CPU fan header to CPUFANIN;
  * the second test PC's fan2 follows the CPU's temperature, fan4 and fan5 do not */
-static const char *const nct_lab[NCT_NFAN] = { "System Fan", "CPU Fan", "Aux Fan 0", "Aux Fan 1", "Aux Fan 2", "Aux Fan 3" };
+static const char *const nct_lab[NCT_NFAN] = { "System Fan", "CPU Fan", "Aux Fan 0", "Aux Fan 1", "Aux Fan 2", "Aux Fan 3", "Aux Fan 4" };
 
 static void nct_start(void)
 {
@@ -441,15 +504,27 @@ static void nct_start(void)
     if (!nct_ix) return;
     fan_src = SRC_NCT;
     fan_ctl = 1;
-    nfan = NCT_NFAN;
+    nfan = nct_nout;
     for (int i = 0; i < nfan; i++) { fan_idx[i] = i; fan_rpm[i] = -1; fan_lab[i] = nct_lab[i]; }
     nct_fans();
-    char fl[160] = "";
+    char fl[200] = "", ol[200] = "";
     int n = 0, k = 0;
     for (int i = 0; i < nfan; i++)
         if (fan_vis[i]) n = cat(fl, sizeof fl, n, "%sfan%d %d rpm (%s)", k++ ? ", " : "", i + 1, fan_rpm[i], nct_lab[i]);
-    klog(KLOG_INFO, "sensors: NCT6791D (id %#x) at %#x, monitor at %#x; fans connected %d%s%s", nct_id, nct_port,
+    klog(KLOG_INFO, "sensors: %s (id %#x) at %#x, monitor at %#x; fans connected %d%s%s", nct_name, nct_id, nct_port,
          nct_ix - 5, k, k ? ": " : "", fl);
+    nct_ctl_start();                      /* what a module before left (a crash): back first (if it did not read back: again at each pass) */
+    n = 0;
+    for (int i = 0; i < nfan; i++) {      /* the board's own settings of every output, read once (nothing written) */
+        if (!(nct_has_pwm >> i & 1) || nct_read_out(i)) continue;
+        int m = nct_sv_mode[i] >> 4;
+        n = cat(ol, sizeof ol, n, "%sout%d %s", n ? ", " : "", i + 1, m == 4 ? "SmartFan IV" : m == 0 ? "manual" : m == 1 ? "Thermal Cruise" :
+                m == 2 ? "Speed Cruise" : "mode ?");
+        if (m == 4) n = cat(ol, sizeof ol, n, " on %s", nct_src_name(nct_sv_src[i]));
+        else if (m == 0) n = cat(ol, sizeof ol, n, " %d%%", nct_pct(nct_sv_duty[i]));
+    }
+    klog(KLOG_INFO, "sensors: %s inputs %#x, outputs %#x (the pins); the board runs %s", nct_name, (unsigned)nct_has_fan, (unsigned)nct_has_pwm,
+         ol[0] ? ol : "no output it could read");
 }
 
 static void ite_fans(void)                /* the ITE chip's: fans and temperatures, read only */
@@ -466,9 +541,12 @@ static void ite_start(void)
 {
     ite_probe();
     if (!ite_ix) return;
-    fan_src = SRC_ITE;                     /* fan_ctl stays 0: the board runs them */
+    fan_src = SRC_ITE;
     nfan = ITE_NFAN;
     for (int i = 0; i < nfan; i++) { fan_idx[i] = i; fan_rpm[i] = -1; }
+    fan_lab[0] = "CPU Fan";
+    fan_lab[1] = "Chassis Fan";
+    fx_probe();
     ite_fans();
     for (int i = 0; i < 3 && ite_cpu < 0; i++) if (ite_ty[i] == 6) ite_cpu = i;
     for (int i = 0; i < 3 && ite_cpu < 0; i++) if (ite_ty[i] == 3) ite_cpu = i;
@@ -480,8 +558,9 @@ static void ite_start(void)
         m = cat(tl, sizeof tl, m, "%stemp%d %s", i ? ", " : "", i + 1, ite_ty_nm(ite_ty[i]));
         if (ite_t[i] != ITE_NONE) m = cat(tl, sizeof tl, m, " %d" DEG "C", ite_t[i] / 1000);
     }
-    klog(KLOG_INFO, "sensors: ITE IT%04x at %#x, monitor at %#x (read only, the board runs the fans); fans turning %d%s%s; %s; the CPU figure: %s",
-         ite_id, ite_port, ite_ix - 5, k, k ? ": " : "", fl, tl, ite_cpu >= 0 ? (ite_cpu == 0 ? "temp1" : ite_cpu == 1 ? "temp2" : "temp3") : "none");
+    klog(KLOG_INFO, "sensors: ITE IT%04x at %#x, monitor at %#x; fans turning %d%s%s; %s; the CPU figure: %s%s", ite_id, ite_port, ite_ix - 5, k,
+         k ? ": " : "", fl, tl, ite_cpu >= 0 ? (ite_cpu == 0 ? "temp1" : ite_cpu == 1 ? "temp2" : "temp3") : "none", fx_t >= 0 ? "; the FX's own Tctl shown too" : "");
+    fan_ctl = ite_ctl_start();
 }
 
 /* ------------------------------------------------------------ the readings */
@@ -507,10 +586,20 @@ static void sample(void)
     }
     intel_sample();
     if (dell && smp_cpu_index() == 0) {
+        static int passes;
+        if (types_asked == 1 && ++passes >= 5) {   /* a type that did not answer at the probe: asked once more */
+            int had = 0, has = 0;
+            for (int i = 0; i < nfan; i++) had += fan_type[i] >= 0;
+            for (int i = 0; i < ndt; i++) had += dt_type[i] >= 0;
+            dell_types();
+            for (int i = 0; i < nfan; i++) has += fan_type[i] >= 0;
+            for (int i = 0; i < ndt; i++) has += dt_type[i] >= 0;
+            if (has > had) klog(KLOG_INFO, "sensors: %d more Dell types answered on the second ask", has - had);
+        }
         for (int i = 0; i < nfan; i++) {
             uint32_t v;
             fan_rpm[i] = smm(0x02A3, (uint32_t)fan_idx[i], &v, 0) ? -1 : dell_rpm(v & 0xFFFF);
-            if (fan_rpm[i] > 0) fan_vis[i] = 1;
+            if (fan_rpm[i] > 0) fan_vis[i] = fan_spun[i] = 1;
         }
         for (int i = 0; i < ndt; i++) {
             uint32_t v;
@@ -519,6 +608,7 @@ static void sample(void)
     }
     if (fan_src == SRC_NCT && nct_ix) nct_fans();
     if (fan_src == SRC_ITE && ite_ix) ite_fans();
+    if (fan_src == SRC_ASUS && asus_on) asus_fans();
 }
 
 static int cpu_mc(void)                   /* the CPU figure, m degC; -1 none */
@@ -549,7 +639,7 @@ static beat_fn fg_beat(void) { return (beat_fn)(uintptr_t)mod_symbol("fanguard_b
 static int fan_state(int f)
 {
     uint32_t v;
-    return smm(0x00A3, (uint32_t)f, &v, 0) ? -1 : (int)(v & 0xFF);
+    return smm_s(0x00A3, (uint32_t)f, &v) ? -1 : (int)(v & 0xFF);
 }
 
 /* Handing the Dell fans back.  A Dell laptop's BIOS takes them back with its enable call (0x35A3, else 0x31A3: the one that
@@ -562,12 +652,17 @@ static int fan_state(int f)
  * module lets go (unload, no reading, no power daemon, a level that did not take): high, then the enable call: loud,
  * and safe without the BIOS.  The core's guard gets no restore call there, so on a panic, a shutdown or a stopped beat
  * it sets high too.  A load that finds such fans at 2000 rpm or more while the CPU is under 60 C counts as after a
- * level (the high a module before left). */
+ * level (the high a module before left).
+ * Since 2.4 this goes by the model as well (no_takeback): the test PC, an OptiPlex 7060 whose status call answers, was
+ * left at full speed (3870/3290 rpm at 47 C) by a module before and shown as "auto (the BIOS's)", since the old test asked
+ * for speed-only fans. */
 #define AGAIN_MS 30000
 #define JUDGE_MS 20000
 #define CURVE_HI 70000
 #define CURVE_LO 60000
-static int took, en_cmd, ctl_used, curve_hi, curve_on, last_set = -1, st_ok[MAXFAN];
+#define HOT_MC 85000
+#define ZERO_MS 12000                      /* a Dell fan takes 25-40 s from one level to the next (about 160 rpm a second) */
+static int took, en_cmd, ctl_used, curve_hi, curve_on, last_set = -1, st_ok[MAXFAN], hot85, zero_n[MAXFAN];
 static int lv_seen[MAXFAN][3];            /* the speed each level gave each fan (fan_control learns it) */
 static uint64_t t_set, t_again;
 static int judge, judge_from, hold, drifts, at_set[MAXFAN], got[MAXFAN];
@@ -576,14 +671,14 @@ static void dell_set(int i, int lvl);
 static int dell_hand_back(void)           /* 0 an enable call answered, -1 none does */
 {
     if (bios_on) {
-        int r = smm(bios_on, 0, 0, 0);
+        int r = smm_s(bios_on, 0, 0);
         bios_on = 0;
         if (!r) return 0;
     }
-    if (en_cmd && !smm((uint32_t)en_cmd, 0, 0, 0)) return 0;
+    if (en_cmd && !smm_s((uint32_t)en_cmd, 0, 0)) return 0;
     static const uint32_t en[2] = { 0x35A3, 0x31A3 };
     for (int i = 0; i < 2; i++)
-        if (!smm(en[i], 0, 0, 0)) { en_cmd = (int)en[i]; return 0; }
+        if (!smm_s(en[i], 0, 0)) { en_cmd = (int)en[i]; return 0; }
     return -1;
 }
 
@@ -593,20 +688,44 @@ static int speed_only(void)               /* a fan that answers only the speed c
     return 0;
 }
 
+/* a BIOS that never takes the fans back once a level was set: fans that answer only the speed call, and the OptiPlex 7060
+ * whether or not its status call answers at the probe (it answers on some starts and not on others) */
+static int no_takeback(void)
+{
+    if (fan_src != SRC_DELL) return 0;
+    return speed_only() || (dell_desk && !strcmp(sys_vendor, "Dell Inc.") && !strcmp(sys_product, "OptiPlex 7060"));
+}
+
 static void give_back_how(const char *why, int can_wait)
 {
     (void)can_wait;
+    if (fan_src == SRC_ASUS) {             /* sensors_asus.c: the firmware's own curves back */
+        al_on = al_req = 0;
+        if (fan_lvl < 0 && !asus_taken()) return;
+        fan_lvl = -1;
+        asus_give_back(why);
+        return;
+    }
+    if (fan_src == SRC_ITE) {              /* sensors_ite.c */
+        ite_learn = 0;
+        if (fan_lvl < 0 && !ite_taken) return;
+        fan_lvl = -1;
+        if (ite_restore()) return;        /* an output that did not read back keeps its saved values: again at the next pass */
+        klog(hold ? KLOG_WARN : KLOG_INFO, "sensors: fans back to the board (%s)%s", why, hold ? "; it keeps them until the fan mode changes" : "");
+        return;
+    }
     if (fan_src == SRC_NCT) {
         nct_try = 0;
         nct_drop = 0;
+        nct_learn_on = nct_learn_req = 0;
         if (fan_lvl < 0 && !nct_taken) return;
         fan_lvl = -1;
         if (nct_restore()) return;        /* an output that did not take keeps its saved values: again at the next pass */
-        klog(KLOG_INFO, "sensors: fans back to the board (%s)", why);
+        klog(hold ? KLOG_WARN : KLOG_INFO, "sensors: fans back to the board (%s)%s", why, hold ? "; it keeps them until the fan mode changes" : "");
         return;
     }
     if (fan_lvl < 0 && !bios_on && !took) return;
-    int so = speed_only();
+    int so = no_takeback();
     if (so) for (int i = 0; i < nfan; i++) if (fan_vis[i]) dell_set(i, 2);
     int how = dell_hand_back();
     took = 0;
@@ -644,9 +763,13 @@ static int followed(int i, int a, int b)  /* 1 it did, 0 it did not, -1 not to b
 static int cpu_fan(int i)
 {
     if (fan_src == SRC_DELL) return fan_type[i] < 0 || (fan_type[i] & 0x0F) == 0;
+    if (fan_src == SRC_ASUS) return 1;     /* a laptop's CPU, GPU and middle fans: never stopped */
     return fan_src == SRC_NCT && fan_idx[i] == 1;
 }
-static int fan_tgt(int i, int lvl) { return lvl == 0 && cpu_fan(i) ? 1 : lvl; }   /* what fan i gets for the machine's level */
+/* what fan i gets for the machine's level.  No Dell fan is stopped (2.4, the fans contract: never a level that stops a fan unless the
+ * firmware itself stops it at that temperature; no Dell BIOS here stops one: idle they turn at 1000-1200 rpm, the test laptop's at
+ * its lowest step): off is low for every Dell fan */
+static int fan_tgt(int i, int lvl) { return lvl == 0 && (cpu_fan(i) || fan_src == SRC_DELL) ? 1 : lvl; }
 static int stoppable(void)                 /* a fan that may be off: one that is no CPU fan */
 {
     for (int i = 0; i < nfan; i++) if (!cpu_fan(i)) return 1;
@@ -660,21 +783,24 @@ static void dell_set(int i, int lvl)
     took = 1;
     ctl_used = 1;
     last_set = lvl;
-    smm(0x01A3, (uint32_t)fan_idx[i] | (uint32_t)lvl << 8, &v, 0);
+    smm_s(0x01A3, (uint32_t)fan_idx[i] | (uint32_t)lvl << 8, &v);
 }
 
 /* every 2 s on CPU 0, after sample() */
 static void fan_control(void)
 {
+    if (fan_src == SRC_ITE && smp_cpu_index() == 0 && ite_ctl_pre(clock_ms())) return;   /* a shutdown, the curve learning */
+    if (fan_src == SRC_ASUS && smp_cpu_index() == 0 && asus_ctl_pre()) return;            /* the same for the ASUS curves */
     if (!fan_ctl || smp_cpu_index() != 0) return;
     uint64_t now = clock_ms();
+    if (fan_src == SRC_NCT && nct_ix && nct_ctl_pre()) return;   /* sensors_nct.c: a shutdown, the curve learning */
     static int ctl_seen;
-    if (fan_src == SRC_DELL && !ctl_seen && speed_only()) {   /* once, with the first reading: a level set before this load? */
+    if (fan_src == SRC_DELL && !ctl_seen && no_takeback()) {   /* once, with the first reading: a level set before this load? */
         int t0 = cpu_mc();
         if (t0 >= 0) {
             ctl_seen = 1;
             for (int i = 0; i < nfan; i++)
-                if (fan_vis[i] && !fan_st[i] && fan_rpm[i] >= 2000 && t0 < 60000 && !ctl_used) {
+                if (fan_vis[i] && fan_rpm[i] >= 2000 && t0 < 60000 && !ctl_used) {
                     ctl_used = 1;
                     klog(KLOG_INFO, "sensors: fan%d at %d rpm at %d" DEG "C: a level was set before this load", fan_idx[i] + 1, fan_rpm[i], t0 / 1000);
                 }
@@ -687,8 +813,9 @@ static void fan_control(void)
         klog(KLOG_WARN, "sensors: no fan level from the power daemon for 10 s");
     }
     int want = th_on ? 2 : lv_want, curve = 0;
+    if (fan_src == SRC_ITE) want = ite_want(want, cpu_mc());   /* 85 C: full; off: low */
     if (hold) want = -1;
-    if (want < 0 && !hold && fan_src == SRC_DELL && ctl_used && speed_only()) {   /* auto after a level: the curve */
+    if (want < 0 && !hold && fan_src == SRC_DELL && ctl_used && no_takeback()) {   /* auto after a level: the curve */
         if (!lv_t || now - lv_t > LEASE_MS) { give_back("no power daemon"); return; }
         curve = 1;
     }
@@ -699,6 +826,13 @@ static void fan_control(void)
         if (!curve_hi && t >= CURVE_HI) curve_hi = 1;
         else if (curve_hi && t < CURVE_LO) curve_hi = 0;
         want = curve_hi ? 2 : 1;
+    }
+    /* the fans contract: from 85 C full speed whatever the level, until under 80 (the Dell fans' high is their full speed:
+     * the test PC's 3876/3290 rpm, the same the BIOS leaves) */
+    if (fan_src == SRC_DELL) {
+        if (!hot85 && t >= HOT_MC) { hot85 = 1; klog(KLOG_WARN, "sensors: %d" DEG "C: fans high whatever the level until under %d" DEG "C", t / 1000, HOT_MC / 1000 - 5); }
+        else if (hot85 && t < HOT_MC - 5000) hot85 = 0;
+        if (hot85) want = 2;
     }
     if (curve != curve_on) {
         curve_on = curve;
@@ -712,39 +846,26 @@ static void fan_control(void)
         return;
     }
     bad = 0;
-    int change = want != fan_lvl, from = fan_lvl;
-    if (fan_src == SRC_NCT) {
-        if (change && from < 0) {          /* on the way to full: the outputs whose fan reads 0 on trial */
-            char fl[64] = "";
-            nct_try = 0;
-            for (int i = 0, n = 0; i < nfan; i++)
-                if (!fan_vis[i] && fan_rpm[i] == 0 && !(nct_taken >> i & 1)) {
-                    nct_try |= 1 << i;
-                    n = cat(fl, sizeof fl, n, "%sfan%d", n ? ", " : "", i + 1);
-                }
-            t_try = now;
-            if (nct_try) klog(KLOG_INFO, "sensors: the outputs of %s (0 rpm) at full for 10 s: does a fan turn?", fl);
-        }
-        if (change || now - t_again >= AGAIN_MS) {
-            t_again = now;
-            int full = nct_full(mask | nct_try);
-            if ((full & mask) != mask) { give_back("an output did not take full speed"); hold = 1; return; }
-        }
-        if (nct_try && now - t_try >= 10000) {
-            char fy[64] = "", fn[64] = "";
-            for (int i = 0, a = 0, c = 0; i < nfan; i++) {
-                if (!(nct_try >> i & 1)) continue;
-                if (fan_vis[i]) a = cat(fy, sizeof fy, a, "%sfan%d %d rpm", a ? ", " : "", i + 1, fan_rpm[i]);
-                else { c = cat(fn, sizeof fn, c, "%sfan%d", c ? ", " : "", i + 1); nct_drop |= 1 << i; }
-            }
-            nct_try = 0;
-            if (fy[0]) klog(KLOG_INFO, "sensors: a fan turns at full: %s; connected", fy);
-            if (fn[0]) klog(KLOG_INFO, "sensors: no fan turns on the outputs of %s: their own settings back", fn);
-        }
-        if (nct_drop) nct_drop = nct_restore_mask(nct_drop);
-        if (change) klog(KLOG_INFO, "sensors: board fans at full speed (mode %s%s, %d" DEG "C)", lv_mode,
-                         th_on ? ", thermal failsafe" : lv_hot ? ", over temperature" : "", t / 1000);
+    if (fan_src == SRC_ITE) {
+        const char *why = "";
+        if (ite_control(want, t, now, lv_mode, &why)) { hold = 1; give_back(why); return; }
         fan_lvl = want;
+        return;
+    }
+    if (fan_src == SRC_ASUS) {             /* sensors_asus.c: the level as the controller's custom curves */
+        int ch = want != fan_lvl;
+        const char *why = asus_level(want, ch, t);
+        if (why) { hold = 1; give_back(why); return; }
+        if (ch) klog(KLOG_INFO, "sensors: fans %s (mode %s%s, %d" DEG "C): the controller's custom curves", lvl_nm[want ? want : 1], lv_mode,
+                     th_on ? ", thermal failsafe" : lv_hot ? ", over temperature" : lv_man >= 0 && want > lv_man ? ", by temperature" : "", t / 1000);
+        fan_lvl = want;
+        return;
+    }
+    int change = want != fan_lvl, from = fan_lvl;
+    if (fan_src == SRC_NCT) {             /* sensors_nct.c: low (the board's curve lowered) or full */
+        const char *why = nct_control(want, mask, from, t, now);
+        if (why) { hold = 1; give_back(why); }
+        (void)change;
         return;
     }
     beat_fn b = fg_beat();
@@ -754,7 +875,7 @@ static void fan_control(void)
     }
     uint32_t fmask = 0;
     for (int i = 0; i < nfan; i++) if (fan_vis[i]) fmask |= 1u << fan_idx[i];
-    int so = speed_only();
+    int so = no_takeback();
     if (so && !fg_said) {
         fg_said = 1;
         klog(KLOG_INFO, "sensors: the core's fan guard sets the fans high if this module stops (this BIOS does not take them back)");
@@ -779,7 +900,7 @@ static void fan_control(void)
         if (again) dell_set(i, want);
     }
     if (change) {
-        klog(KLOG_INFO, "sensors: fans %s (mode %s%s, %d" DEG "C)", lvl_nm[want], lv_mode,
+        klog(KLOG_INFO, "sensors: fans %s (mode %s%s, %d" DEG "C)", want == 0 && fan_src == SRC_DELL ? "low (off: no Dell fan is stopped)" : lvl_nm[want], lv_mode,
              th_on ? ", thermal failsafe" : lv_hot ? ", over temperature" : curve ? ", DeviOS's curve" :
              lv_man >= 0 && want > lv_man ? ", by temperature" : "", t / 1000);
         t_set = now;
@@ -812,11 +933,21 @@ static void fan_control(void)
         }
         if (fl[0]) klog(KLOG_INFO, "sensors: level %s took (%s)", lvl_nm[want], fl);
     }
+    /* the fans contract: a fan that reads 0 rpm while it has a level (never off on a Dell) goes back to the firmware, one line */
+    for (int i = 0; i < nfan; i++) {
+        if (!fan_vis[i] || !fan_spun[i] || fan_rpm[i] != 0 || now - t_set < ZERO_MS) { zero_n[i] = 0; continue; }
+        if (++zero_n[i] < 2) continue;
+        klog(KLOG_WARN, "sensors: fan%d reads 0 rpm at level %s; the fans back to the BIOS until the mode changes", fan_idx[i] + 1, lvl_nm[fan_tgt(i, want)]);
+        hold = 1;
+        last_set = -1;
+        give_back("a fan reads 0 rpm");
+        return;
+    }
     if ((overrides >= 3 || drifts >= 3) && !bios_on && !bios_tried) {
         static const uint32_t pair[2][2] = { { 0x34A3, 0x35A3 }, { 0x30A3, 0x31A3 } };
         bios_tried = 1;
         for (int i = 0; i < 2 && !bios_on; i++)
-            if (!smm(pair[i][0], 0, 0, 0)) bios_on = pair[i][1];
+            if (!smm_s(pair[i][0], 0, 0)) bios_on = pair[i][1];
         if (bios_on) b(bios_on, fmask);
         klog(KLOG_INFO, "sensors: the BIOS keeps setting the fans back; %s", bios_on
              ? "its fan control is off while a manual mode runs" : "this model has no call to stop it, so the level is set again");
@@ -838,8 +969,8 @@ static int lvl_of(const char *l)
 /* what this machine offers: the board chip only what is safe if left stuck (the core's fan guard cannot reach it);
  * "off" only on a Dell desktop with a fan that is no CPU fan, where it is guarded by the temperature (dv-power: low from 60,
  * high from 70); the CPU fan stays at low there (cpu_fan) */
-static int mode_ok(int m) { return fan_src == SRC_NCT ? m == 0 || m == 3 || m == 4 : 1; }
-static int lvl_ok(int l) { return fan_src == SRC_NCT ? l == 2 : l > 0 || (dell_desk && stoppable()); }
+static int mode_ok(int m) { (void)m; return 1; }
+static int lvl_ok(int l) { return fan_src == SRC_NCT ? l > 0 : l > 0 || (fan_src != SRC_DELL && dell_desk && stoppable()); }   /* the board chip and Dell: never off */
 #define EHOOK (-EOPNOTSUPP)                /* "needs the core's fan hook" */
 
 /* a fan mode for the daemon: persist 1 the user's (kept in sensors.conf), 0 a power plan's */
@@ -864,12 +995,62 @@ static int fanlvl_set(const char *l)
     int v = lvl_of(l);
     if (v < 0) return -EINVAL;
     if (!fan_ctl) return -ENODEV;
-    if (!lvl_ok(v)) return fan_src == SRC_NCT && v == 0 ? -EPERM : EHOOK;
+    if (!lvl_ok(v)) return (fan_src == SRC_NCT || fan_src == SRC_ITE) && v == 0 ? -EPERM : EHOOK;
     post_fn post = (post_fn)(uintptr_t)mod_symbol("powerd_post");
     if (!post) return -ENOSYS;
     char ev[24];
     ksnprintf(ev, sizeof ev, "fanlvl %s", lvl_nm[v]);
     post(ev);
+    return 0;
+}
+
+/* "curve learn [observed]": learning the fan curves is the power daemon's (dv_power.c: it runs the load, takes the levels in
+ * turn and writes /var/lib/devios/fancurves.json); observed: only the firmware's own curve under a short load, no level set */
+static int curve_ask(const char *how)
+{
+    if (strcmp(how, "learn") && strcmp(how, "learn observed")) return -EINVAL;
+    if (!nfan) return -ENODEV;
+    if (fan_src != SRC_DELL) return -EOPNOTSUPP;   /* the ITE learns its own (sensors_ite.c) */
+    post_fn post = (post_fn)(uintptr_t)mod_symbol("powerd_post");
+    if (!post) return -ENOSYS;
+    char ev[32];
+    ksnprintf(ev, sizeof ev, "curve %s", how);
+    post(ev);
+    return 0;
+}
+
+/* `sensors curve [learn [observed] | show]` on a Dell: learning asked of the power daemon; show: what fancurves.json holds */
+static int dell_curve_main(int argc, char **argv)
+{
+    if ((argc == 3 || argc == 4) && !strcmp(argv[2], "learn")) {
+        int r = argc == 4 && strcmp(argv[3], "observed") ? -EINVAL : curve_ask(argc == 4 ? "learn observed" : "learn");
+        if (r) {
+            p_printf("sensors: %s\n", r == -ENODEV ? "no fans here" : r == -ENOSYS ? "this core has no power daemon" : "usage: sensors curve learn [observed]");
+            return 1;
+        }
+        p_printf("sensors: fan curve learning asked of the power daemon (%s; about %s); `sensors curve` shows the result\n",
+                 argc == 4 ? "the BIOS's own curve under a short CPU load, no level set" : "the BIOS's own curve under a short CPU load, then each level",
+                 argc == 4 ? "2.5 minutes" : "4 minutes");
+        if (argc == 3 && no_takeback())
+            p_printf("sensors: this BIOS (%s) does not take the fans back once a level is set: auto is DeviOS's curve after it until the next restart\n",
+                     sys_product);
+        return 0;
+    }
+    if (argc != 2 && !(argc == 3 && !strcmp(argv[2], "show"))) { p_printf("usage: sensors curve [learn [observed] | show]\n"); return 2; }
+    void *d = 0;
+    size_t len = 0;
+    if (vfs_read_all("/var/lib/devios/fancurves.json", &d, &len, 32768) || !d) { p_printf("fan curves: not learned on this machine yet\n"); return 0; }
+    for (const char *l = (const char *)d; *l; ) {          /* in pieces of a line or 160 bytes (p_printf's buffer) */
+        const char *e = strchr(l, '\n');
+        int k = e ? (int)(e - l) : (int)strlen(l);
+        char ln[164];
+        int c = k < 160 ? k : 160;
+        memcpy(ln, l, (size_t)c);
+        ln[c] = 0;
+        p_printf(c < k ? "%s" : "%s\n", ln);
+        l += c + (c == k && e ? 1 : 0);
+    }
+    kmfree(d);
     return 0;
 }
 
@@ -895,10 +1076,11 @@ static int level_set(const char *c)
         mn[j] = 0;
     }
     int man = mi == 4 ? lvl_of(mn) : -1;
-    /* the board chip: only full speed or its own; Dell's off only where offered (quiet's off stays the laptops') */
-    if (l >= 0 && (!mode_ok(mi) || (fan_src == SRC_NCT && l != 2) || (mi == 4 && man == 0 && !lvl_ok(0)))) {
+    /* the board chip: only full speed or its own; Dell's off only where offered (quiet's off stays the test
+     * laptop's) */
+    if (l >= 0 && (!mode_ok(mi) || (mi == 4 && man == 0 && !lvl_ok(0)))) {
         if (!refused++) klog(KLOG_WARN, "sensors: fan mode %s%s%s is not offered here (%s); the %s keeps its own control", nm, man >= 0 ? " " : "",
-                             man >= 0 ? lvl_nm[man] : "", fan_src == SRC_NCT ? "needs the core's fan hook" : "no off on this model",
+                             man >= 0 ? lvl_nm[man] : "", fan_src == SRC_NCT ? "never off on this board" : "no off on this model",
                              fan_src == SRC_NCT ? "board" : "BIOS");
         l = -1;
     } else refused = 0;
@@ -1019,6 +1201,8 @@ static int kbd_set(int level, int tmo)
 static int text(char *b, size_t cap)
 {
     int n = 0, c = cpu_mc();
+    struct gpu_heat gh[2];
+    int ngh = gpu_get(gh, 2, 1);           /* the graphics chips (sensors_gpu.c) */
     b[0] = 0;
     if (c >= 0) n = cat(b, cap, n, "%d" DEG "C", (c + 500) / 1000);
     int nf = 0;
@@ -1028,7 +1212,7 @@ static int text(char *b, size_t cap)
         nf++;
     }
     if (nf) n = cat(b, cap, n, " rpm");
-    int lifted = fan_lvl >= 0 && (th_on || lv_hot || (lv_man >= 0 && fan_lvl > lv_man));   /* the temperature overrides the choice */
+    int lifted = fan_lvl >= 0 && (th_on || lv_hot || hot85 || ite_hot_on || (lv_man >= 0 && fan_lvl > lv_man));   /* the temperature overrides the choice */
     if (lifted) n = cat(b, cap, n, " (heat)");
     n = cat(b, cap, n, "\n");
     if (zen) {
@@ -1048,34 +1232,50 @@ static int text(char *b, size_t cap)
         if (ic_never) n = cat(b, cap, n, "%s%d busy, no reading yet", nc ? ", " : "CPU cores  ", ic_never);
         if (nc || ic_never) n = cat(b, cap, n, "\n");
     }
-    for (int i = 0; i < ndt; i++)
-        if (dt_val[i] >= 0) n = cat(b, cap, n, "%s (Dell)  %d" DEG "C\n", dt_name(dt_type[i]), dt_val[i] / 1000);
+    for (int i = 0; i < ndt; i++) {          /* a sensor the BIOS gives no type for is not "Other" (Linux leaves its label out): its number */
+        if (dt_val[i] < 0) continue;
+        if (dt_type[i] >= 0) n = cat(b, cap, n, "%s (Dell)  %d" DEG "C\n", dt_name(dt_type[i]), dt_val[i] / 1000);
+        else n = cat(b, cap, n, "Dell sensor %d (no type)  %d" DEG "C\n", dt_idx[i] + 1, dt_val[i] / 1000);
+    }
+    if (fan_src == SRC_NCT && nct_ix) n = nct_text(b, cap, n, fan_vis);
     for (int i = 0; ite_ix && i < 3; i++)
         if (ite_t[i] != ITE_NONE)
             n = cat(b, cap, n, "%s (IT%04x temp%d, %s)  %d" DEG "C\n", i == ite_cpu ? "CPU" : "Board", ite_id, i + 1, ite_ty_nm(ite_ty[i]), ite_t[i] / 1000);
+    if (fx_t >= 0) n = cat(b, cap, n, "CPU Tctl (k10temp)  %d.%d" DEG "C\n", fx_t / 1000, fx_t % 1000 / 100);
     for (int i = 0; i < nfan; i++) {                /* "Processor Fan (fan 1)  1004 rpm"; a fan without a name: "Fan 1  1004 rpm" */
         if (!fan_vis[i]) continue;
         if (fan_lab[i]) n = cat(b, cap, n, "%s (fan %d)  ", fan_lab[i], fan_idx[i] + 1);
         else n = cat(b, cap, n, "Fan %d  ", fan_idx[i] + 1);
         n = fan_rpm[i] >= 0 ? cat(b, cap, n, "%d rpm\n", fan_rpm[i]) : cat(b, cap, n, "no reading\n");
     }
-    int dv = fan_src == SRC_DELL && ctl_used && speed_only();   /* this BIOS has not had the fans since a level */
-    const char *own = fan_src == SRC_NCT ? " (the board's)" : dv ? " (let go at high)" : " (the BIOS's)";
+    n = gpu_lines(b, cap, n, gh, ngh);
+    int dv = fan_src == SRC_DELL && ctl_used && no_takeback();   /* this BIOS has not had the fans since a level */
+    const char *own = fan_src == SRC_NCT || fan_src == SRC_ITE ? " (the board's)" : fan_src == SRC_ASUS ? " (the controller's own curves)" : dv ? " (let go at high)" : " (the BIOS's)";
     if (fan_ctl && curve_on && fan_lvl >= 0)
         n = cat(b, cap, n, "Fans: auto (DeviOS, until the next restart): %s\n", lvl_nm[fan_lvl]);
     else if (fan_ctl) {
         const char *kept = 0;                       /* level off: the CPU fan that stays at low */
         for (int i = 0; fan_lvl == 0 && i < nfan && !kept; i++) if (fan_vis[i] && cpu_fan(i)) kept = fan_lab[i] ? fan_lab[i] : "the CPU fan";
+        if (fan_lvl == 0 && fan_src == SRC_DELL) kept = "every fan";   /* no Dell fan is stopped */
         n = cat(b, cap, n, "Fans: %s%s%s%s%s%s%s%s\n", lv_mode, lv_man >= 0 ? " " : "", lv_man >= 0 ? lvl_nm[lv_man] : "",
-                fan_lvl >= 0 ? " (" : hold ? " (the level did not take; the BIOS's)" : own, fan_lvl >= 0 ? lvl_nm[fan_lvl] : "",
+                fan_lvl >= 0 ? " (" : hold ? (fan_src == SRC_ITE || fan_src == SRC_NCT ? " (the level did not take; the board's)" : fan_src == SRC_ASUS ? " (the level did not take; the controller's)"
+                : " (the level did not take; the BIOS's)") : own, fan_lvl >= 0 ? lvl_nm[fan_lvl] : "",
                 kept ? "; " : "", kept ? kept : "", fan_lvl >= 0 ? (kept ? " at low)" : lifted ? ", by temperature)" : ")") : "");
     }
     else if (nfan)
-        n = fan_src == SRC_ITE ? cat(b, cap, n, "Fans: the board's own control (IT%04x; DeviOS only reads them)\n", ite_id)
-                               : cat(b, cap, n, "Fans: %s\n", fan_src == SRC_NCT ? "the board's own control (NCT6791D)" : "the BIOS's own control");
+        n = fan_src == SRC_ITE ? cat(b, cap, n, "Fans: the board's own control (IT%04x, read only: %s)\n", ite_id, ite_why)
+          : fan_src == SRC_ASUS ? cat(b, cap, n, "Fans: the embedded controller's own control (ASUS; DeviOS only reads them%s%s)\n", ac_why[0] ? ": " : "", ac_why)
+                               : fan_src == SRC_NCT ? cat(b, cap, n, "Fans: the board's own control (%s)\n", nct_name) : cat(b, cap, n, "Fans: the BIOS's own control\n");
+    n = gpu_fans_line(b, cap, n, gh, ngh);
     if (kbd) n = cat(b, cap, n, "Keyboard light  %d of %d, timeout %d s\n", kbd_level(), kbd_max(), kbd_timeout_s());
     if (cpu_src()[0]) n = cat(b, cap, n, "@cpu %s\n", cpu_src());
-    if (nfan) n = cat(b, cap, n, "@fanchip %s\n", src_chip[fan_src]);
+    if (nfan) n = cat(b, cap, n, "@fanchip %s\n", fan_src == SRC_NCT ? nct_chip : src_chip[fan_src]);
+    if (fan_src == SRC_DELL) {                /* the model, and each Dell sensor as "N=type" (none: the BIOS gives no type) */
+        n = cat(b, cap, n, "@dell %s|%s|%s", sys_product[0] ? sys_product : "?", dell_laptop ? "laptop" : dell_desk ? "desktop" : "?",
+                no_takeback() ? "keeps" : "takes");
+        for (int i = 0; i < ndt; i++) n = cat(b, cap, n, " %d=%s", dt_idx[i] + 1, dt_name(dt_type[i]));
+        n = cat(b, cap, n, "\n");
+    }
     if (fan_ctl) {   /* the mode, the level now, over temperature, the manual level, the power daemon's word is fresh; what is offered */
         n = cat(b, cap, n, "@fan %s %s %d %s %d\n", lv_mode, fan_lvl >= 0 ? lvl_nm[fan_lvl] : "bios", lifted, lv_man >= 0 ? lvl_nm[lv_man] : "-",
                 lv_t && clock_ms() - lv_t <= LEASE_MS);
@@ -1086,13 +1286,15 @@ static int text(char *b, size_t cap)
         n = cat(b, cap, n, "\n");
         if (fan_lvl >= 0) {                        /* each fan's level now ("1=low 2=off": a CPU fan is never off) */
             n = cat(b, cap, n, "@fanlevel");
-            for (int i = 0; i < nfan; i++) if (fan_vis[i]) n = cat(b, cap, n, " %d=%s", fan_idx[i] + 1, lvl_nm[fan_tgt(i, fan_lvl)]);
+            for (int i = 0; i < nfan; i++)
+                if (fan_vis[i]) n = cat(b, cap, n, " %d=%s", fan_idx[i] + 1, fan_src == SRC_ITE && !(ite_mask >> i & 1) ? "board" : lvl_nm[fan_tgt(i, fan_lvl)]);
             n = cat(b, cap, n, "\n");
         }
         if (dv) n = cat(b, cap, n, "@fanauto devios\n");           /* who runs the fans on auto: DeviOS's curve, the board, else the BIOS */
-        else if (fan_src == SRC_NCT) n = cat(b, cap, n, "@fanauto board\n");
+        else if (fan_src == SRC_NCT || fan_src == SRC_ITE) n = cat(b, cap, n, "@fanauto board\n");
     }
     if (kbd) n = cat(b, cap, n, "@kbd %d %d %d %d\n", kbd_level(), kbd_max(), kbd_timeout_s(), kbd_units != 0);
+    n = gpu_at_lines(b, cap, n, gh, ngh);
     return n;
 }
 
@@ -1105,12 +1307,16 @@ static int s_poll(void *arg)
     if (now < next_ms) return 0;
     next_ms = now + 2000;
     cpu0_scan();                           /* the poller runs on CPU 0: the Dell part, when the probe ran elsewhere */
+    if (!dell_pci && !hyper && !asus_on && asus_tries <= 30 && !kcmdline_has("sensors.sio=0")) asus_start();     /* an ASUS laptop's fans, once hwfacts.ko shows the DSDT */
+    if (asus_on && !ac_state && smp_cpu_index() == 0 && cpu_mc() >= 0) ac_probe();   /* then whether its curves may be set (once) */
     if (kbd_pend && smp_cpu_index() == 0) { kbd_pend = 0; kbd_set(kbd_pl, kbd_pt); kbd_pl = kbd_pt = -1; }
     sample();
     therm_fn th = (therm_fn)(uintptr_t)mod_symbol("thermal_sample");
     if (th) th_on = th(cpu_mc());          /* the core's failsafe sees every reading */
     fan_control();
     publish();
+    gpu_sample();                          /* the graphics card's temperature and fans into the observed curve (sensors_gpu.c) */
+    if (al_on || al_req) next_ms = now + 1000;   /* the ASUS curve learning looks every second */
     return 0;
 }
 
@@ -1127,7 +1333,7 @@ static ssize_t give(const char *s, int len, void *buf, size_t n, uint64_t off)
 static ssize_t f_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
 {
     (void)flags;
-    char b[1024];
+    char b[1536];
     int id = (int)(uintptr_t)ctx, len;
     if (id == 0) len = text(b, sizeof b);                                   /* /proc/sensors */
     else if (id == 1) len = ksnprintf(b, sizeof b, "devios_sensors\n");     /* name */
@@ -1165,13 +1371,14 @@ static ssize_t f_write(void *ctx, const void *buf, size_t n, uint64_t off, int f
     else if (!strncmp(c, "kbdtimeout ", 11)) r = kbd_set(-1, (int)kstrtol(c + 11, 0, 10));
     else if (!strncmp(c, "level ", 6)) r = level_set(c + 6);
     else if (!strncmp(c, "fanlvl ", 7)) r = fanlvl_set(c + 7);
+    else if (!strncmp(c, "curve ", 6)) r = curve_ask(c + 6);
     return r ? r : (ssize_t)n;
 }
 static const struct vfs_node_ops f_ops = { .read = f_read, .write = f_write };
 
 static void print_detail(void)
 {
-    char b[1024];
+    char b[1536];
     if (smp_cpu_index() == 0) sample();    /* elsewhere: the poller's last pass (2 s at most) */
     text(b, sizeof b);
     const char *d = strchr(b, '\n');
@@ -1210,8 +1417,14 @@ static int sensors_main(int argc, char **argv)
         char ev[16];
         ksnprintf(ev, sizeof ev, "hot %d", c);
         post(ev);
+    } else if (argc >= 2 && !strcmp(argv[1], "gpu")) {
+        return gpu_cmd(argc, argv);        /* sensors_gpu.c */
+    } else if (argc >= 2 && !strcmp(argv[1], "curve")) {   /* the fan curves (/var/lib/devios/fancurves.json): each chip's own */
+        if (fan_src == SRC_NCT && nct_ix) return nct_curve_cmd(argc, argv);   /* sensors_nct.c */
+        if (fan_src == SRC_ASUS) return asus_curve_cmd(argc, argv);           /* sensors_asus.c */
+        return fan_src == SRC_DELL ? dell_curve_main(argc, argv) : ite_curve_main(argc, argv);
     } else if (argc != 1) {
-        p_printf("usage: sensors [fan auto|quiet|normal|max|manual [off|low|high]]\n");
+        p_printf("usage: sensors [fan auto|quiet|normal|max|manual [off|low|high] | curve [learn%s | show] | gpu [curve]]\n", fan_src == SRC_DELL ? " [observed]" : "");
         return 2;
     }
     print_detail();
@@ -1285,6 +1498,7 @@ static int s_probe(struct module *self, const struct pci_dev *d)
     if (!dell_pci && !hyper && !kcmdline_has("sensors.sio=0")) {
         nct_start();
         if (!nct_ix) ite_start();
+        if (!nct_ix && !ite_ix) asus_start();
     }
     if (!zen && !intel && !dell_pci && !nct_ix && !ite_ix) {
         hb = 0;
@@ -1319,7 +1533,7 @@ static void s_exit(struct module *self, int handover)
     give_back_how("unload", 0);
 }
 
-MOD_INFO_BEGIN("sensors", "2.2", "CPU temperature and fans (Dell SMM, NCT6791D, IT8721F)")
+MOD_INFO_BEGIN("sensors", "2.4", "CPU heat and fans (Dell SMM, NCT6791D-6799D, IT8721F, ASUS EC)")
     .npci = 1, .pci = { { MOD_ANY_ID, MOD_ANY_ID, 0x06, 0x00 } },
     .probe = s_probe, .remove = s_remove, .exit = s_exit,
 MOD_INFO_END

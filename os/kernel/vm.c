@@ -39,6 +39,14 @@ int task_bkl_owner(void);                  /* task.c: the CPU that holds the ker
 #define CHUNK_BYTES 0x200000ull
 #define MM_MAX      4096
 
+/* discord-perf: the area mm_vma found last, for each address space (by id).  The list is in address order, and a program
+ * like Chromium (Discord) has thousands of areas: every fault, split, discard and fork walked it from its start for each
+ * page, with mm->lock held, which the program's other threads spin on.  A walk starts at the hint now when the address lies
+ * at or after it.  The hint is written and read with mm->lock held; whatever takes an area out of the list forgets it first
+ * (unmap_locked, a merge in vma_insert), and an id that is given out or given back starts without one (mm_new, mm_put). */
+static struct vma *vm_hint[MM_MAX];
+static inline void vm_hint_drop(struct mm *mm) { if (mm->id < MM_MAX) vm_hint[mm->id] = 0; }
+
 struct chunk {
     uint64_t base;
     struct chunk *prev, *next;             /* the list it is on */
@@ -50,6 +58,9 @@ struct cinfo { uint16_t free; uint8_t kind, list; uint32_t tried; };
 enum { CL_ANON, CL_FIX, CL_WHOLE, CL_NONE };   /* kind: the first two; list: partly free by kind, all free, full */
 #define FR_HELD 0x10                       /* f->flags: taken by pm_alloc_row while it clears a run */
 #define FR_FIX  0x20                       /* a program page that does not move (its futexes go by frame) */
+/* security fix: struct frame's ref is 16 bits.  A count that reaches this stays there for good, and the frame is never
+ * freed: one page lost, where a count that went round to 0 would give a page that is still mapped to somebody else. */
+#define FR_REF_STUCK 0xFFFF
 static struct cinfo *ci;
 static struct chunk *cl_head[3];
 static struct chunk **chunk_of;            /* by physical address >> 21 */
@@ -58,6 +69,19 @@ static kspinlock pm_lock = KSPINLOCK_INIT;
 static uint64_t nfree, ntotal;
 static uint64_t reserve;
 static int pm_full;                        /* the arenas hit the reserve */
+/* sweep3: pm_full no longer latches.  It was set by the first pm_grow that found the arenas at the reserve and never
+ * cleared, and the arenas never got anything back: after programs had once used most of the RAM the pool kept it all
+ * (gigabytes of free frames) and the kernel's heap had the reserve and nothing else.  Now whole free chunks go back to
+ * the arenas when the kernel runs short (give_back), and a grow tries again once the arenas have more than at its
+ * last failure (full_at). */
+static uint64_t full_at;
+static struct chunk *spare;                /* records of chunks given back, for the next pm_grow (no kzalloc then) */
+static uint32_t nspare;
+static uint64_t give_ms;                   /* pm_free's last look for chunks to give back */
+static uint64_t gave_chunks;               /* given back since the start */
+static uint64_t gave_said, said_ms;        /* how many of them the log has told, and when */
+#define KEEP_WHOLE 32                      /* whole free chunks the pool keeps for itself when it gives back */
+#define GIVE_LOW   (32ull << 20)           /* the arenas below reserve + this: the kernel is short (a heap chunk) */
 static struct mm *mm_tab[MM_MAX];
 static uint32_t mm_next = 1;
 static kspinlock mm_tab_lock = KSPINLOCK_INIT;
@@ -118,16 +142,28 @@ static void give_frame(struct chunk *c, int k)
 static int pm_grow(uint64_t nch)
 {
     struct chunk *cs[32];
-    if (!chunk_of || pm_full) return 0;
-    if (mem_arena_free() < reserve + nch * CHUNK_BYTES) { if (nch == 1) pm_full = 1; return 0; }
-    for (uint64_t i = 0; i < nch; i++)
-        if (!(cs[i] = kzalloc(sizeof *cs[i]))) { while (i) kmfree(cs[--i]); return 0; }
+    if (!chunk_of) return 0;
+    uint64_t af = mem_arena_free();
+    if (pm_full && af <= full_at) return 0;               /* sweep3: nothing came back since the last failure */
+    if (af < reserve + nch * CHUNK_BYTES) { if (nch == 1) { pm_full = 1; full_at = af; } return 0; }
+    for (uint64_t i = 0; i < nch; i++) {
+        if (spare) {                                        /* sweep3: a record of a chunk given back */
+            cs[i] = spare;
+            spare = spare->next;
+            nspare--;
+            memset(cs[i], 0, sizeof *cs[i]);
+        } else if (!(cs[i] = kzalloc(sizeof *cs[i]))) {
+            while (i) kmfree(cs[--i]);
+            return 0;
+        }
+    }
     uint64_t base = (uint64_t)(uintptr_t)kalloc_big_aligned(nch * CHUNK_BYTES, CHUNK_BYTES);
     if (!base || (base >> 21) + nch > nslots) {
         for (uint64_t i = 0; i < nch; i++) kmfree(cs[i]);
-        if (nch == 1) pm_full = 1;
+        if (nch == 1) { pm_full = 1; full_at = mem_arena_free(); }
         return 0;
     }
+    pm_full = 0;
     for (uint64_t i = nch; i-- > 0; ) {
         struct chunk *c = cs[i];
         c->base = base + i * CHUNK_BYTES;
@@ -141,11 +177,90 @@ static int pm_grow(uint64_t nch)
     return 1;
 }
 
+/* sweep3: pm_lock held, and the kernel lock (pm_alloc_row and move_out read chunk_of without pm_lock, under it).
+ * Whole free chunks in a row go back to the arenas: a run of want, else the longest of at least least, while the pool
+ * keeps KEEP_WHOLE whole free chunks besides.  The records go onto the spare list: the caller may hold the heap's
+ * lock.  The number given back, or 0. */
+static uint64_t give_back(uint64_t want, uint64_t least)
+{
+    uint64_t have = 0;
+    for (struct chunk *c = cl_head[CL_WHOLE]; c && have < want + KEEP_WHOLE; c = c->next) have++;
+    if (have < least + KEEP_WHOLE) return 0;
+    uint64_t can = have - KEEP_WHOLE < want ? have - KEEP_WHOLE : want, run = 0, best = 0, bs = 0;
+    for (uint64_t s = 0; s < nslots && best < can; s++) {
+        run = chunk_of[s] && ci[s].free == 512 && ci[s].list == CL_WHOLE ? run + 1 : 0;
+        if (run > best) { best = run; bs = s + 1 - run; }
+    }
+    if (best < least) return 0;
+    uint64_t n = best < can ? best : can;
+    for (uint64_t s = bs; s < bs + n; s++) {
+        struct chunk *c = chunk_of[s];
+        if (c->prev) c->prev->next = c->next; else cl_head[CL_WHOLE] = c->next;
+        if (c->next) c->next->prev = c->prev;
+        chunk_of[s] = 0;
+        ci[s] = (struct cinfo){ 0, CL_FIX, CL_NONE, 0 };
+        c->next = spare;
+        spare = c;
+        nspare++;
+    }
+    if (mem_give_back(bs << 21, n * CHUNK_BYTES)) {        /* no room to note it: the chunks stay in the pool */
+        for (uint64_t k = 0; k < n; k++) {
+            struct chunk *c = spare;
+            spare = c->next;
+            nspare--;
+            chunk_of[c->base >> 21] = c;
+            ci[c->base >> 21] = (struct cinfo){ 512, CL_FIX, CL_NONE, 0 };
+            chunk_list(c);
+        }
+        return 0;
+    }
+    nfree -= n * 512;
+    ntotal -= n * 512;
+    gave_chunks += n;
+    if (mem_arena_free() >= reserve + CHUNK_BYTES) pm_full = 0;   /* the pool may grow into it again */
+    return n;
+}
+
+/* pm_lock held: a chunk just became wholly free.  When the kernel is short (the arenas under reserve + GIVE_LOW),
+ * whole chunks go back until it is not, a heap chunk's worth at least; at most every 100 ms */
+static void give_check(void)
+{
+    uint64_t af = mem_arena_free();
+    if (af >= reserve + GIVE_LOW || task_bkl_owner() != smp_cpu_index()) return;
+    uint64_t now = clock_ms();
+    if (give_ms && now - give_ms < 100) return;
+    give_ms = now;
+    uint64_t want = (reserve + GIVE_LOW - af + CHUNK_BYTES - 1) / CHUNK_BYTES;
+    give_back(want < 16 ? 16 : want, 1);
+    while (nspare > 64) {                                   /* the heap's lock is not ours here */
+        struct chunk *c = spare;
+        spare = c->next;
+        nspare--;
+        kmfree(c);
+    }
+}
+
+/* heap.c's grow, with the heap's lock held: the arenas cannot give it bytes.  Free chunks in a row of the pool go back
+ * for it, if the pool can spare them.  pm_lock only when it is free: its holder may wait for the heap's lock */
+int vm_heap_room(uint64_t bytes)
+{
+    if (!chunk_of || !bytes || task_bkl_owner() != smp_cpu_index()) return 0;
+    uint64_t n = (bytes + CHUNK_BYTES - 1) / CHUNK_BYTES;
+    if (n > nslots) return 0;
+    int got = 0;
+    for (int i = 0; i < 4096 && !(got = kspin_trylock(&pm_lock)); i++) __asm__ volatile ("pause");
+    if (!got) return 0;
+    uint64_t g = give_back(n, n);
+    kspin_unlock(&pm_lock);
+    return g >= n;
+}
+
 struct frame *pm_frame(uint64_t pa)
 {
     uint64_t s = pa >> 21;
-    if (!chunk_of || s >= nslots || !chunk_of[s]) return 0;
-    return &chunk_of[s]->fr[(pa >> 12) & 511];
+    if (!chunk_of || s >= nslots) return 0;
+    struct chunk *c = __atomic_load_n(&chunk_of[s], __ATOMIC_RELAXED);   /* sweep3: once: a chunk may go back meanwhile */
+    return c ? &c->fr[(pa >> 12) & 511] : 0;
 }
 
 uint64_t pm_alloc(int flags, int can_block)
@@ -195,16 +310,35 @@ void pm_free(uint64_t pa)
         kspin_unlock(&pm_lock);
         panic("pm_free: frame %llx freed twice", (unsigned long long)pa);
     }
-    if (--f->ref == 0) give_frame(chunk_of[pa >> 21], (int)(pa >> 12) & 511);
+    if (f->ref == FR_REF_STUCK) { kspin_unlock(&pm_lock); return; }   /* security fix: stuck for good (pm_ref) */
+    uint64_t told = 0;
+    if (--f->ref == 0) {
+        give_frame(chunk_of[pa >> 21], (int)(pa >> 12) & 511);
+        if (ci[pa >> 21].free == 512) {                     /* sweep3 */
+            give_check();
+            if (gave_said != gave_chunks && (!said_ms || clock_ms() - said_ms >= 600000)) {
+                told = gave_chunks - gave_said;
+                gave_said = gave_chunks;
+                said_ms = clock_ms();
+            }
+        }
+    }
     kspin_unlock(&pm_lock);
+    if (told)
+        klog(KLOG_INFO, "vm: %llu MiB of free program frames went back to the kernel's memory (%llu MiB free there now)",
+             (unsigned long long)(told * 2), (unsigned long long)(mem_arena_free() >> 20));
 }
 
 static void pm_ref(uint64_t pa)
 {
+    static int stuck_said;
     struct frame *f = pm_frame(pa);
+    int now_stuck = 0;
     kspin_lock(&pm_lock);
-    f->ref++;
+    if (f->ref != FR_REF_STUCK && ++f->ref == FR_REF_STUCK) now_stuck = 1;     /* security fix: it never goes round */
     kspin_unlock(&pm_lock);
+    if (now_stuck && !__atomic_exchange_n(&stuck_said, 1, __ATOMIC_RELAXED))
+        klog(KLOG_WARN, "vm: frame %llx has %d references: it stays for good (one page is lost)", (unsigned long long)pa, FR_REF_STUCK);
 }
 void pm_get(uint64_t pa) { pm_ref(pa); }       /* one more reference */
 
@@ -245,7 +379,7 @@ struct mm *mm_new(void)
     for (uint32_t i = 0; i < MM_MAX && !mm->id; i++) {
         uint32_t id = mm_next++;
         if (mm_next >= MM_MAX) mm_next = 1;
-        if (id && !mm_tab[id]) { mm_tab[id] = mm; mm->id = id; }
+        if (id && !mm_tab[id]) { mm_tab[id] = mm; mm->id = id; vm_hint[id] = 0; }   /* discord-perf: vm_hint */
     }
     kspin_unlock(&mm_tab_lock);
     if (!mm->id) { pm_free(pa); kmfree(mm); return 0; }
@@ -274,6 +408,18 @@ uint64_t *pte_walk(struct mm *mm, uint64_t va, int create)
     t = pt_next(mm, t, (uint32_t)(va >> 21) & 511, create);
     if (!t) return 0;
     return &t[(va >> 12) & 511];
+}
+
+/* sweep3: va has no page table (pte_walk gave 0): where that empty stretch ends, the next 2 MiB, 1 GiB or 512 GiB.
+ * madvise and mprotect went over big empty reservations 2 MiB or one page at a time (.NET's GC and Chromium reserve
+ * hundreds of GB): madvise took 3-4 ms of CPU 0 a call on the test PC */
+static uint64_t pt_hole_end(struct mm *mm, uint64_t va)
+{
+    uint64_t *t = pt_next(mm, mm->pml4, (uint32_t)(va >> 39) & 511, 0);
+    if (!t) return (va | ((1ull << 39) - 1)) + 1;
+    t = pt_next(mm, t, (uint32_t)(va >> 30) & 511, 0);
+    if (!t) return (va | ((1ull << 30) - 1)) + 1;
+    return (va | 0x1FFFFFull) + 1;
 }
 
 /* drop what one page-table entry holds; mm->lock held */
@@ -331,6 +477,7 @@ void mm_put(struct mm *mm)
     for (struct vma *v = mm->vmas, *n; v; v = n) { n = v->next; vma_free(v); }
     kspin_lock(&mm_tab_lock);
     mm_tab[mm->id] = 0;
+    vm_hint_drop(mm);                       /* discord-perf */
     kspin_unlock(&mm_tab_lock);
     kmfree(mm);
 }
@@ -338,9 +485,13 @@ void mm_put(struct mm *mm)
 /* -------------------------------------------------------------- VMAs */
 struct vma *mm_vma(struct mm *mm, uint64_t va)
 {
-    for (struct vma *v = mm->vmas; v; v = v->next) {
+    struct vma *h = mm->id < MM_MAX ? vm_hint[mm->id] : 0;
+    for (struct vma *v = h && va >= h->start ? h : mm->vmas; v; v = v->next) {
         if (va < v->start) return 0;
-        if (va < v->end) return v;
+        if (va < v->end) {
+            if (mm->id < MM_MAX) vm_hint[mm->id] = v;
+            return v;
+        }
     }
     return 0;
 }
@@ -354,6 +505,7 @@ static void vma_insert(struct mm *mm, struct vma *n)
     /* merge with equal neighbours (brk and mmap grow in small steps) */
     struct vma *nx = n->next;
     if (n->file || (nx && nx->file) || (prev && prev->file)) return;    /* file mappings stay apart */
+    vm_hint_drop(mm);                                                   /* discord-perf: a merge frees an area */
     if (nx && nx->start == n->end && nx->prot == n->prot && nx->flags == n->flags && !(n->flags & VM_STACK)) {
         n->end = nx->end;
         n->next = nx->next;
@@ -398,6 +550,7 @@ static int vma_split(struct mm *mm, uint64_t at)
 static int unmap_locked(struct mm *mm, uint64_t start, uint64_t end)
 {
     if (vma_split(mm, start) || vma_split(mm, end)) return -ENOMEM;
+    vm_hint_drop(mm);                                       /* discord-perf: areas leave the list */
     struct vma **pp = &mm->vmas;
     int touched = 0;
     while (*pp) {
@@ -408,7 +561,7 @@ static int unmap_locked(struct mm *mm, uint64_t start, uint64_t end)
                     /* skip whole empty 2 MiB stretches quickly */
                     uint64_t *p3 = pt_next(mm, mm->pml4, (uint32_t)(a >> 39) & 511, 0);
                     uint64_t *p2 = p3 ? pt_next(mm, p3, (uint32_t)(a >> 30) & 511, 0) : 0;
-                    if (!p2 || !(p2[(a >> 21) & 511] & PTE_P)) { a += 0x200000 - PAGE_SIZE; continue; }
+                    if (!p2 || !(p2[(a >> 21) & 511] & PTE_P)) { a = pt_hole_end(mm, a) - PAGE_SIZE; continue; }   /* sweep3: 1 GiB, 512 GiB */
                 }
                 uint64_t *pte = pte_walk(mm, a, 0);
                 if (pte && *pte) { pte_drop(mm, pte); touched = 1; }
@@ -499,7 +652,8 @@ int mm_protect(struct mm *mm, uint64_t start, uint64_t len, uint32_t prot)
         v->prot = prot;
         for (uint64_t a = v->start; a < v->end; a += PAGE_SIZE) {
             uint64_t *pte = pte_walk(mm, a, 0);
-            if (!pte || !(*pte & PTE_P)) continue;
+            if (!pte) { a = pt_hole_end(mm, a) - PAGE_SIZE; continue; }      /* sweep3: no table, nothing to change */
+            if (!(*pte & PTE_P)) continue;
             uint64_t pa = *pte & PTE_ADDR;
             uint64_t bits = pte_bits(prot);
             struct frame *f = pm_frame(pa);
@@ -888,6 +1042,7 @@ struct mm *mm_fork(struct mm *src)
             continue;
         }
         int r = 0;
+        struct vma **tail = &mm->vmas;              /* discord-perf: in the same order, at the end (vma_insert walked the list for each) */
         for (struct vma *v = src->vmas; v && !r; v = v->next) {
             struct vma *n = kmalloc(sizeof *n);
             if (!n) { r = -ENOMEM; break; }
@@ -895,7 +1050,8 @@ struct mm *mm_fork(struct mm *src)
             n->next = 0;
             if (n->file) n->file->ops->get(n->file);
             if (n->file && (n->flags & VM_FWRITE)) __atomic_add_fetch(&n->file->wmaps, 1, __ATOMIC_SEQ_CST);
-            vma_insert(mm, n);
+            *tail = n;
+            tail = &n->next;
         }
         if (!r) r = fork_level(mm, src, src->pml4, mm->pml4, 4, 0);
         mm->brk_start = src->brk_start;
@@ -935,12 +1091,15 @@ int mm_discard(struct mm *mm, uint64_t start, uint64_t len)
     if (start & 0xFFF || end > USER_TOP || end < start) return -EINVAL;
     kspin_lock(&mm->lock);
     int touched = 0;
-    for (uint64_t a = start; a < end; a += PAGE_SIZE) {
-        struct vma *v = mm_vma(mm, a);
-        if (!v || (v->flags & VM_SHARED)) continue;
-        uint64_t *pte = pte_walk(mm, a, 0);
-        if (!pte) { a = (a | 0x1FFFFF) - (PAGE_SIZE - 1); continue; }
-        if (*pte && !(*pte & (PTE_IOIN))) { pte_drop(mm, pte); touched = 1; }
+    /* discord-perf: area by area; it looked the area up again for every page (0.7 ms a madvise with Discord) */
+    for (struct vma *v = mm->vmas; v && v->start < end; v = v->next) {
+        if (v->end <= start || (v->flags & VM_SHARED)) continue;
+        uint64_t e = v->end < end ? v->end : end;
+        for (uint64_t a = v->start > start ? v->start : start; a < e; a += PAGE_SIZE) {
+            uint64_t *pte = pte_walk(mm, a, 0);
+            if (!pte) { a = pt_hole_end(mm, a) - PAGE_SIZE; continue; }      /* sweep3: past the whole empty stretch */
+            if (*pte && !(*pte & (PTE_IOIN))) { pte_drop(mm, pte); touched = 1; }
+        }
     }
     if (touched) tlb_shootdown(mm);
     kspin_unlock(&mm->lock);

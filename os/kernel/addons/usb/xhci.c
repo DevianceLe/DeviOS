@@ -13,6 +13,7 @@
  * Log markers: "xhci: <bdf> BIOS handoff ...", "xhci: <bdf> started,
  * <n> ports ...", "xhci: <bdf> dead ...". */
 #include "usb.h"
+#include "xhci_ctx.h"
 #include "klib.h"
 #include "debug.h"
 #include "clock.h"
@@ -493,26 +494,12 @@ void xhci_cancel_dev(struct usb_dev *d, int err)
 /* -------------------------------------------------------------- contexts */
 static uint32_t *ctx(void *base, int i, int csz) { return (uint32_t *)((uint8_t *)base + i * csz); }
 
-static void fill_slot(struct usb_dev *d, uint32_t *s, int entries)
-{
-    s[0] = (d->route & 0xFFFFF) | (uint32_t)d->speed << 20 | (d->mtt ? 1u << 25 : 0) |
-           (d->is_hub ? 1u << 26 : 0) | (uint32_t)entries << 27;
-    s[1] = (uint32_t)d->root_port << 16 | (d->is_hub ? (uint32_t)d->nports << 24 : 0);
-    s[2] = d->tt_slot | (uint32_t)d->tt_port << 8 | (d->is_hub ? (uint32_t)(d->hub_ttt & 3) << 16 : 0);
-    s[3] = 0;
-}
+/* usbfix */
+static void fill_slot(struct usb_dev *d, uint32_t *s, int entries) { xctx_slot(d, s, entries); }
 
 static void fill_ep(struct usb_ep *ep, uint32_t *c)
 {
-    static const uint8_t xtype[2][4] = { { 4, 1, 2, 3 }, { 4, 5, 6, 7 } };
-    int in = (ep->addr & 0x80) || ep->type == 0;
-    uint64_t dq = phys(&ep->ring.trb[ep->ring.enq]) | ep->ring.cycle;
-    c[0] = (uint32_t)ep->interval << 16;
-    c[1] = (ep->type == 1 ? 0 : 3u << 1) | (uint32_t)xtype[in][ep->type & 3] << 3 |
-           (uint32_t)ep->burst << 8 | (uint32_t)ep->mps << 16;
-    c[2] = (uint32_t)dq;
-    c[3] = (uint32_t)(dq >> 32);
-    c[4] = (ep->type == 0 ? 8u : ep->type == 2 ? 3072u : ep->esit) | (uint32_t)ep->esit << 16;
+    xctx_ep(ep, phys(&ep->ring.trb[ep->ring.enq]) | ep->ring.cycle, c);
 }
 
 static int max_dci(struct usb_dev *d, uint32_t except)
@@ -712,6 +699,18 @@ int xhci_start(const struct pci_dev *p, int bus)
         else if ((v & 0xFF) == 2) {
             uint32_t d2 = r32(hc->cap, x + 8), d3 = r32(hc->cap, x + 12);
             uint32_t o = d2 & 0xFF, n = (d2 >> 8) & 0xFF;
+            /* rtl8157: each port range and its speed ids in the log (a USB 3.2 port's ids can be the controller's own) */
+            char psi[96];
+            int pl = 0;
+            psi[0] = 0;
+            for (uint32_t k = 0; k < (d2 >> 28) && k < 8 && pl < (int)sizeof psi - 24; k++) {
+                uint32_t e = r32(hc->cap, x + 16 + 4 * k);
+                static const char *const unit[4] = { "b", "K", "M", "G" };
+                pl += ksnprintf(psi + pl, sizeof psi - (size_t)pl, " %u=%u%s%s", e & 15, e >> 16, unit[(e >> 4) & 3],
+                                (e >> 6 & 3) == 2 ? "tx" : (e >> 6 & 3) == 1 ? "rx" : "");
+            }
+            klog(KLOG_INFO, "xhci: %s ports %u-%u USB %x.%02x, slot type %u%s%s", bdf(hc), o, o + n - 1, v >> 24,
+                 (v >> 16) & 0xFF, d3 & 0x1F, psi[0] ? ", speed ids" : "", psi);
             for (uint32_t i = o; i < o + n && i <= (uint32_t)hc->nports; i++) {
                 if (!i) continue;
                 hc->port_proto[i - 1] = (uint8_t)(v >> 24);
@@ -797,8 +796,8 @@ int xhci_start(const struct pci_dev *p, int bus)
         if (hc->port_proto[i] == 3) n3++;
         else n2++;
     }
-    klog(KLOG_INFO, "xhci: %s started, %d ports (%d USB 2, %d USB 3), %d slots, xHCI %x.%02x%s, %u scratchpads",
-         bdf(hc), hc->nports, n2, n3, hc->nslots, hc->version >> 8, hc->version & 0xFF,
+    klog(KLOG_INFO, "xhci: %s %04x:%04x is bus %d: started, %d ports (%d USB 2, %d USB 3), %d slots, xHCI %x.%02x%s, %u scratchpads",
+         bdf(hc), p->vendor, p->device, bus, hc->nports, n2, n3, hc->nslots, hc->version >> 8, hc->version & 0xFF,
          hc->ac64 ? ", 64-bit" : "", nsp);
     xhci_ctl[xhci_nctl++] = hc;
     return 0;
@@ -867,6 +866,8 @@ struct usb_iso {
     usb_iso_cb cb;
     void    *ctx;
     struct usb_iso_stats st;
+    uint16_t *olen;             /* usbfix: OUT only, [n]: the bytes each TD sends (usb_iso_set_len); else len */
+    uint16_t mps;
     uint64_t addr[1];           /* [n]: each TD's buffer, inside buf */
 };
 
@@ -875,7 +876,29 @@ struct usb_iso {
 static void iso_put(struct usb_ep *ep, uint32_t slot)
 {
     struct usb_iso *s = ep->iso;
-    ring_put(&ep->ring, s->addr[slot], s->len, s->ctrl, 0);
+    if (!s->olen) {
+        ring_put(&ep->ring, s->addr[slot], s->len, s->ctrl, 0);
+        return;
+    }
+    /* usbfix: an OUT TD of its own length (an audio packet: 47, 48 or 49 frames); TLBPC follows it (xHCI 1.0+,
+     * below SuperSpeed: packets - 1).  A length of 0 sends a zero-length packet. */
+    uint32_t len = s->olen[slot], ctrl = s->ctrl;
+    if (ep->dev->hc->version >= 0x100 && ep->dev->speed < USB_SPEED_SS) {
+        uint32_t pk = s->mps ? (len + s->mps - 1) / s->mps : 1;
+        ctrl = (ctrl & ~(15u << 16)) | ((pk ? pk - 1 : 0) & 15) << 16;
+    }
+    ring_put(&ep->ring, s->addr[slot], len, ctrl, 0);
+}
+
+/* usbfix: an OUT stream's TD at buf sends len bytes the next time it goes on the ring (up to the stream's size per TD) */
+int usb_iso_set_len(struct usb_ep *ep, const uint8_t *buf, uint32_t len)
+{
+    struct usb_iso *s = ep->iso;
+    if (!s || !s->olen || len > s->len) return -EINVAL;
+    uint64_t a = phys(buf);
+    for (uint32_t i = 0; i < s->n; i++)
+        if (s->addr[i] == a) { s->olen[i] = (uint16_t)len; return 0; }
+    return -EINVAL;
 }
 
 int usb_iso_alloc(struct usb_ep *ep, int ntd)
@@ -892,6 +915,12 @@ int usb_iso_alloc(struct usb_ep *ep, int ntd)
     s->n = (uint32_t)ntd;
     s->len = len;
     s->in = (ep->addr & 0x80) != 0;
+    s->mps = ep->mps;
+    if (!s->in) {
+        s->olen = kzalloc((size_t)ntd * sizeof *s->olen);
+        if (!s->olen) { kmfree(s); return -ENOMEM; }
+        for (int i = 0; i < ntd; i++) s->olen[i] = (uint16_t)len;
+    }
     /* buffers: packed, but never across a 64 KiB boundary (a TRB's buffer must not cross one) */
     uint32_t step = (len + 63) & ~63u;
     s->buf_size = (size_t)step * (size_t)ntd + ((size_t)step * (size_t)ntd / 0x10000 + 2) * step;
@@ -900,6 +929,7 @@ int usb_iso_alloc(struct usb_ep *ep, int ntd)
     if (!s->buf || !ring || (!hc->ac64 && (phys(s->buf) + s->buf_size > FOUR_G || phys(ring) >= FOUR_G))) {
         if (s->buf) dma_free(s->buf, s->buf_size);
         if (ring) usb_dmafree(ring, ISO_RING_BYTES);
+        kmfree(s->olen);
         kmfree(s);
         return -ENOMEM;
     }
@@ -941,6 +971,9 @@ int usb_iso_start(struct usb_ep *ep, usb_iso_cb cb, void *ctx)
     s->ctx = ctx;
     s->done = 0;
     s->started = 1;
+    /* usbfix: an OUT stream's driver fills each TD before it goes out (status USB_ISO_FILL) */
+    if (!s->in && cb)
+        for (uint32_t i = 0; i < s->n; i++) cb(ctx, s->buf + (s->addr[i] - phys(s->buf)), 0, USB_ISO_FILL);
     for (uint32_t i = 0; i + 1 < s->n; i++) iso_put(ep, i);     /* slot n - 1 is the gap */
     mfence();
     w32(d->hc->db, 4u * d->slot, ep->dci);
@@ -1012,6 +1045,7 @@ void usb_iso_free(struct usb_ep *ep)
     ep->ring.trb = 0;
     ep->ring.n = 0;
     dma_free(s->buf, s->buf_size);
+    kmfree(s->olen);
     kmfree(s);
 }
 

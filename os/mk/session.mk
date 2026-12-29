@@ -6,7 +6,7 @@
 SESS_ALL = user/session/dv_session user/login/accounts user/login/simple kernel/klib $(DVSYS_SRCS)
 SESS_CMDS = app dv-open xdg-open
 SESS_CFLAGS = -Ikernel -Iuser/include
-SESS_HDRS = $(wildcard kernel/*.h user/include/*.h user/login/*.h)
+SESS_HDRS = $(wildcard kernel/*.h user/include/*.h user/login/*.h user/session/*.h)
 SESS_OBJS = $(addprefix build/session/,$(addsuffix .o,$(notdir $(SESS_ALL))))
 $(call compile,session,$(SESS_ALL),SESS)
 $(call program,dv-session,$(SESS_OBJS))

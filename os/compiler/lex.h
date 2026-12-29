@@ -87,6 +87,8 @@ void pp_err(PTok *t, const char *a, const char *b, const char *c);
 const char *cxx_suffix(const char *p);
 PTok *pp_tokenize(const char *text, int fidx);
 char *pp_readfile(const char *path);
+/* (fleetbuild) told of every file the preprocessor reads (found 1) or looks for and does not find (found 0) */
+extern void (*pp_trace)(const char *path, int found);
 char *pp_dirname(const char *path);
 char *pp_join(const char *dir, const char *f, uint32_t fl);
 int pp_file_add(const char *name);

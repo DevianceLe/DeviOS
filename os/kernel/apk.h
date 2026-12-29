@@ -1,4 +1,4 @@
-/* apk.h -- Alpine's packages as DeviOS's catalog of programs (apk.c, apk_put.c).
+/* apk.h -- Alpine's packages as DeviOS's catalog of programs (docs/packages-alpine.md; apk.c, apk_put.c).
  * The `apk` command, and what the daemon's queue (user/software/sw_progs.c) and Software's Programs page call. */
 #ifndef APK_H
 #define APK_H

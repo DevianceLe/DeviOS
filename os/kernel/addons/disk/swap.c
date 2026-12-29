@@ -587,6 +587,18 @@ struct papp {
     int nproc;                                  /* root only */
 };
 
+/* sweep3: a has no page table (pte_walk gave 0): where that empty stretch ends, 2 MiB, 1 GiB or 512 GiB (as vm.c's
+ * pt_hole_end).  Chromium's and V8's reservations of a TiB were gone over 2 MiB at a time for every program in each
+ * /proc/memstat */
+static uint64_t sw_hole_end(struct mm *mm, uint64_t a)
+{
+    uint64_t e = mm->pml4[(a >> 39) & 511];
+    if (!(e & PTE_P)) return (a | ((1ull << 39) - 1)) + 1;
+    e = ((const uint64_t *)(uintptr_t)(e & PTE_ADDR))[(a >> 30) & 511];
+    if (!(e & PTE_P)) return (a | ((1ull << 30) - 1)) + 1;
+    return (a | 0x1FFFFFull) + 1;
+}
+
 /* what one address space has in RAM, by kind (a page-table walk, mm->lock
  * held meanwhile); pss_b: its proportional share in bytes (a shared page
  * counts 1/N to each of its N users) */
@@ -598,7 +610,7 @@ static void vm_mm_usage(struct mm *mm, struct vm_use *u)
         int cache = v->file && v->file->ops == vm_vfile_clean;
         for (uint64_t a = v->start; a < v->end; a += PAGE_SIZE) {
             uint64_t *pte = pte_walk(mm, a, 0);
-            if (!pte) { a = (a | 0x1FFFFF) - (PAGE_SIZE - 1); continue; }   /* no table: the next 2 MiB */
+            if (!pte) { a = sw_hole_end(mm, a) - PAGE_SIZE; continue; }      /* no table: past the empty stretch */
             uint64_t e = *pte;
             if (!(e & PTE_P)) continue;
             struct frame *f = pm_frame(e & PTE_ADDR);

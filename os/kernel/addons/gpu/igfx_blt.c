@@ -180,6 +180,29 @@ static int blt_sync(void)
     return 0;
 }
 
+/* a frame whose copies were started and not waited for (igfx_head.c, hl_end) is waited for before anything
+ * new goes on the ring, so the ring is idle at the start of every batch, as ring_room expects; < 0 = the engine failed
+ * (it is off from now on).  Nothing is pending on the test PC: there every frame is waited for in blt_sync. */
+static int blt_idle(void)
+{
+    if (!g.blt_pending) return 0;
+    g.blt_pending = 0;
+    uint64_t t0 = clock_us();
+    int r = ring_wait();
+    uint64_t dt = clock_us() - t0;
+    g.hl_wait_us += dt;
+    if (dt > 20) g.hl_waits++;                   /* the copies were still running: the CPU waited */
+    if (r) {
+        g.blt_fails++;
+        blt_report("a frame's copies did not finish within 100 ms");
+        g.blt_on = 0;
+        ring_halt();
+        return -1;
+    }
+    g.blt_frames++;
+    return 0;
+}
+
 /* ------------------------------------------------------------ gfxaccel
  * dv-compositor's fills and copies (kernel/gfxaccel.h) on the same ring: XY_COLOR_BLT and XY_SRC_COPY_BLT
  * into the scene (GGTT IG_BB_GTT, mapped for the present copies) and the pool (IG_POOL_GTT).  The engine
@@ -242,6 +265,7 @@ static int ixa_note_dst(uint32_t *cpu, uint32_t pitch, int x, int y, int w, int 
 static int ixa_fill(const struct gxa_surf *d, int x, int y, int w, int h, uint32_t color)
 {
     uint32_t pitch, *cpu;
+    if (!ixa_dw && blt_idle() < 0) return -1;            /* the last frame's copies first */
     if (!g.blt_on || ixa_dw + 8 > 3000) return -1;
     uint32_t b = ixa_base(d, &pitch, &cpu);
     if (!b || ixa_note_dst(cpu, pitch, x, y, w, h)) return -1;
@@ -254,6 +278,7 @@ static int ixa_fill(const struct gxa_surf *d, int x, int y, int w, int h, uint32
 static int ixa_copy(const struct gxa_surf *d, int dx, int dy, const struct gxa_surf *s, int sx, int sy, int w, int h)
 {
     uint32_t dp, sp, *dc, *sc;
+    if (!ixa_dw && blt_idle() < 0) return -1;            /* the last frame's copies first */
     if (!g.blt_on || ixa_dw + 10 > 3000) return -1;
     uint32_t db = ixa_base(d, &dp, &dc), sb = ixa_base(s, &sp, &sc);
     if (!db || !sb || ixa_note_dst(dc, dp, dx, dy, w, h)) return -1;
@@ -303,16 +328,189 @@ static void ixa_start(void)
     if (!ig_flag("accel", 1)) { ii("accel: off (intel.accel=0)"); return; }
     if (ig_fail_here("accel")) return;
     ixa_flush = ig_flag("gxaflush", 1);
+    if (g.headless) {                            /* the write check (blt_write_check) decides */
+        if (!g.blt_wcoh && ig_flag("accel", -1) != 1) {
+            ii("accel: off: the CPU's caches do not see what the engine writes, so every batch would need its lines written back and dropped,"
+               " which costs the CPU more than the copies (intel.accel=1: the engine all the same, with the flushes)");
+            return;
+        }
+        ixa_flush = ig_flag("gxaflush", g.blt_wcoh ? 0 : 1);
+        if (!ixa_flush) ii("accel: the CPU's caches see what the engine writes: no lines are flushed around a batch");
+    }
     ixa_dw = 0;
     ixa_n = 0;
     gxa_register(&ixa_engine, ig_self);
 }
 
 /* ------------------------------------------------------------ start-up checks */
+/* the write check.  A RAM page whose first half the CPU holds written (dirty lines) and whose second half it
+ * holds read (clean lines) is filled by the engine; if the CPU then reads the fill everywhere without flushing anything,
+ * the engine's writes reach the CPU's caches, and dv-compositor's batches need no lines flushed around them (which costs
+ * more CPU than the copies:  g.blt_wcoh = 1 then.  Headless only (the test PC keeps its
+ * flushes, intel.gxaflush, as it was shipped; it is the same GPU, so the test PC's answer holds for it). */
+static int blt_write_check(void)
+{
+    void *raw = kmalloc(8192);
+    g.blt_wcoh = 0;
+    if (!raw) return 0;
+    volatile uint32_t *tr = (volatile uint32_t *)(((uintptr_t)raw + 4095) & ~(uintptr_t)4095);
+    for (int i = 0; i < 1024; i++) tr[i] = 0x22222222u;
+    clflush_range((const void *)tr, 4096);
+    __asm__ volatile ("mfence" ::: "memory");
+    uint32_t sum = 0;
+    for (int i = 0; i < 512; i++) tr[i] = 0x33333333u;              /* dirty in the CPU's caches */
+    for (int i = 512; i < 1024; i++) sum += tr[i];                   /* clean in them */
+    gtt_map(IG_TEST_GTT, (uint64_t)(uintptr_t)tr, 4096);
+    emit_fill(IG_TEST_GTT, 1024, 0, 0, 256, 4, 0x00C0FFEEu);
+    ring_fence();
+    ring_kick();
+    int r = ring_wait(), dirty = 0, clean = 0;
+    for (int i = 0; i < 512; i++) dirty += tr[i] == 0x00C0FFEEu;
+    for (int i = 512; i < 1024; i++) clean += tr[i] == 0x00C0FFEEu;
+    gtt_set(IG_TEST_GTT >> 12, 0);
+    gtt_flush(IG_TEST_GTT >> 12);
+    clflush_range((const void *)tr, 4096);                           /* nothing of it is written back later */
+    __asm__ volatile ("mfence" ::: "memory");
+    kmfree(raw);
+    if (r) { blt_report("the write check's fill did not finish"); return -1; }
+    g.blt_wcoh = dirty == 512 && clean == 512 && !ig_fail_is("coherence");
+    (void)sum;
+    ii("blt: write check: the CPU %s what the engine writes (new words: %d of 512 in lines it had written, %d of 512 in lines it had read)",
+       g.blt_wcoh ? "sees" : "does NOT see", dirty, clean);
+    return 0;
+}
+
+/* a fill of the test area (256 pixels x 16 rows in the misc pages) reads back: 0, 1 = it read back wrong, -1 = the ring
+ * did not finish */
+static int chk_fill(uint32_t color)
+{
+    volatile uint32_t *tc = (volatile uint32_t *)(g.misc_cpu + IG_MISC_TEST);
+    for (int i = 0; i < 4096; i++) tc[i] = 0;
+    __asm__ volatile ("mfence" ::: "memory");
+    emit_fill(g.misc_gtt + IG_MISC_TEST, 1024, 0, 0, 256, 16, color);
+    ring_fence();
+    ring_kick();
+    if (ring_wait()) return -1;
+    int bad = 0;
+    for (int i = 0; i < 4096; i++) bad += tc[i] != color;
+    return bad ? 1 : 0;
+}
+
+/* the snoop check: memory holds A, the CPU's caches B; the engine copies the page into the test area.  The words it
+ * copied new (B), *oldv those it copied old (A); -1 = the ring did not finish (or no memory: *oldv = -1) */
+static int chk_snoop(int *oldv)
+{
+    volatile uint32_t *tc = (volatile uint32_t *)(g.misc_cpu + IG_MISC_TEST);
+    *oldv = -1;
+    if (!g.test_ram) g.test_ram = kmalloc(8192);
+    if (!g.test_ram) return -1;
+    uint32_t *tr = (uint32_t *)(((uintptr_t)g.test_ram + 4095) & ~(uintptr_t)4095);
+    for (int i = 0; i < 1024; i++) tr[i] = 0x11111111u;
+    clflush_range(tr, 4096);
+    __asm__ volatile ("mfence" ::: "memory");
+    for (int i = 0; i < 1024; i++) tr[i] = 0xA5000000u + (uint32_t)i;
+    gtt_map(IG_TEST_GTT, (uint64_t)(uintptr_t)tr, 4096);
+    emit_copy(g.misc_gtt + IG_MISC_TEST, 1024, 0, 0, IG_TEST_GTT, 1024, 0, 0, 256, 4);
+    ring_fence();
+    ring_kick();
+    int r = ring_wait();
+    int newv = 0;
+    *oldv = 0;
+    for (int i = 0; i < 1024; i++) { newv += tc[i] == 0xA5000000u + (uint32_t)i; *oldv += tc[i] == 0x11111111u; }
+    gtt_set(IG_TEST_GTT >> 12, 0);
+    gtt_flush(IG_TEST_GTT >> 12);
+    return r ? -1 : newv;
+}
+
+/* the ring's tail round to its start: MI_NOOPs to the end, which the engine reads, so the next commands go into lines it
+ * has read before.  0, or -1 when the engine did not get there within 100 ms */
+static int ring_lap(void)
+{
+    if (!g.tail) {                               /* at the start already: one step first, or the lap would be empty */
+        ring_emit(MI_NOOP);
+        ring_emit(MI_NOOP);
+        ring_kick();
+        if (ring_wait()) return -1;
+    }
+    while (g.tail < IG_RING_SIZE) ring_emit(MI_NOOP);
+    g.tail = 0;
+    ring_kick();
+    return ring_wait();
+}
+
+/* the engine through the LLC, headless only.
+ * WHY.  the test PC and the test PC (no monitor) logged "write check: the CPU does NOT see what the engine writes (new
+ * words: 0 of 512 ..., 0 of 512 ...)": PPAT entry 0 (the GGTT's only entry: a GGTT PTE has no PAT bits on gen8-gen11) is
+ * uncached, as blt_start sets it for the display engine, which reads memory and never the LLC.  An uncached write of the
+ * engine goes to memory and leaves the CPU's cached copy of the line as it was, so dv-compositor's batches into the scene
+ * would need every line written back and dropped around them (the CPU cost that keeps gfxaccel off there).  Without a
+ * monitor nothing scans out, so nothing needs the engine's writes in memory: PPAT entry 0 becomes write-back in the LLC,
+ * i915's own entry 0 for the GGTT (GEN8_PPAT_WB | GEN8_PPAT_LLC, bdw_setup_private_ppat).  The LLC is shared and inclusive,
+ * so the CPU's caches see what the engine writes there, as i915 relies on for every object it maps through the GGTT on
+ * these chips. CHECKED before it stays (else entry 0 is uncached again and everything goes on as the checks before proved):
+ *   - two laps of the ring, a fence between them: the commands after them replace ring lines the engine read through the
+ *     LLC, written by the CPU through its write-combined mapping of the stand-in (a stale line would run the old fence);
+ *   - a fill of the test area read back through that mapping (the CPU's uncached reads see the engine's LLC lines);
+ *   - the snoop check's copy reads the CPU's dirty lines new; the write check sees all 1024 words new.
+ * intel.llc=0 leaves entry 0 uncached; intel.fail=llc fails the try on purpose (the way back). */
+#define PPAT_WB_LLC 0x07u
+
+static int blt_llc_try(void)
+{
+    if (!g.headless || g.blt_wcoh || !ig_flag("ppat", 1)) return 0;
+    if (!ig_flag("llc", 1)) { ii("blt: llc: not tried (intel.llc=0): the engine's memory stays uncached"); return 0; }
+    uint32_t uc = rd(PRIVATE_PAT_LO);
+    const char *why = 0;
+    wr(PRIVATE_PAT_LO, (uc & ~0xFFu) | PPAT_WB_LLC);
+    wr(GFX_FLSH_CNTL, 1);
+    g.pat_set = 1;                               /* blt_unpat puts the firmware's entries back (g.pat_lo) */
+    int r = ring_lap();
+    if (!r) { ring_fence(); ring_kick(); r = ring_wait(); }
+    if (!r) r = ring_lap();
+    if (r) why = "the ring stopped";
+    if (!why) {
+        int f = chk_fill(0x005A1A5Au);
+        if (f < 0) r = -1;
+        if (f) why = f < 0 ? "the ring stopped" : "a fill read back wrong through the CPU's mapping";
+    }
+    if (!why) {
+        int oldv, newv = chk_snoop(&oldv);
+        if (newv < 0 && oldv >= 0) r = -1;
+        if (newv != 1024) why = newv < 0 ? (oldv < 0 ? "no memory for the copy check" : "the ring stopped") : "a copy read old words";
+    }
+    if (!why) {
+        if (blt_write_check() < 0) { why = "the ring stopped"; r = -1; }
+        else if (!g.blt_wcoh) why = "the CPU still does not see what the engine writes";
+    }
+    if (!why && ig_fail_here("llc")) { why = "deliberate failure (intel.fail=llc)"; g.blt_wcoh = 0; }
+    if (!why) {
+        g.blt_llc = 1;
+        g.blt_flush = 0;
+        ii("blt: llc: on: PPAT entry 0 write-back in the LLC (%02x, i915's own; was %02x): no monitor reads the engine's writes from "
+           "memory, and the CPU's caches see them, so nothing is flushed around a batch", PPAT_WB_LLC, uc & 0xFF);
+        return 0;
+    }
+    /* back to uncached, as the checks before proved; nothing the engine left in the LLC in the misc pages is read later */
+    g.blt_wcoh = 0;
+    wr(PRIVATE_PAT_LO, uc);
+    wr(GFX_FLSH_CNTL, 1);
+    clflush_range(g.misc_cpu, IG_MISC_SIZE);
+    __asm__ volatile ("mfence" ::: "memory");
+    if (r) ring_halt();
+    if (!r || ring_init() == 0) {
+        ring_fence();
+        ring_kick();
+        if (ring_wait() == 0) {
+            ii("blt: llc: off: %s; PPAT entry 0 is uncached again (%02x) and the engine runs as before", why, uc & 0xFF);
+            return 0;
+        }
+    }
+    blt_report("the ring did not come back after the LLC try");
+    return -1;
+}
+
 static int blt_checks(void)
 {
-    uint32_t test = g.misc_gtt + IG_MISC_TEST, pitch = 1024;     /* 256 pixels x 16 rows */
-    volatile uint32_t *tc = (volatile uint32_t *)gtt_cpu(test);
     /* the ring reaches a fence */
     uint64_t t0 = clock_us();
     ring_fence();
@@ -320,39 +518,23 @@ static int blt_checks(void)
     if (ring_wait()) { blt_report("the ring did not reach its first fence"); return -1; }
     ii("blt: ring on at GGTT %08x, first fence in %llu us", g.misc_gtt, (unsigned long long)(clock_us() - t0));
     /* a fill reads back */
-    for (int i = 0; i < 4096; i++) tc[i] = 0;
-    __asm__ volatile ("mfence" ::: "memory");
-    emit_fill(test, pitch, 0, 0, 256, 16, 0x00C0FFEEu);
-    ring_fence();
-    ring_kick();
-    if (ring_wait()) { blt_report("a fill did not finish"); return -1; }
-    int bad = 0;
-    for (int i = 0; i < 4096; i++) bad += tc[i] != 0x00C0FFEEu;
-    if (bad || ig_fail_here("blt")) { blt_report(bad ? "a fill read back wrong" : "deliberate failure"); return -1; }
+    int f = chk_fill(0x00C0FFEEu);
+    if (f < 0) { blt_report("a fill did not finish"); return -1; }
+    if (f || ig_fail_here("blt")) { blt_report(f ? "a fill read back wrong" : "deliberate failure"); return -1; }
     /* the snoop check: memory holds A, the CPU's caches B; the engine copies the page */
-    g.test_ram = kmalloc(8192);
-    if (!g.test_ram) { ii("blt failed: no memory for the snoop check"); return -1; }
-    uint32_t *tr = (uint32_t *)(((uintptr_t)g.test_ram + 4095) & ~(uintptr_t)4095);
-    for (int i = 0; i < 1024; i++) tr[i] = 0x11111111u;
-    clflush_range(tr, 4096);
-    __asm__ volatile ("mfence" ::: "memory");
-    for (int i = 0; i < 1024; i++) tr[i] = 0xA5000000u + (uint32_t)i;
-    gtt_map(IG_TEST_GTT, (uint64_t)(uintptr_t)tr, 4096);
-    emit_copy(test, pitch, 0, 0, IG_TEST_GTT, 1024, 0, 0, 256, 4);
-    ring_fence();
-    ring_kick();
-    int r = ring_wait();
-    int newv = 0, oldv = 0;
-    for (int i = 0; i < 1024; i++) { newv += tc[i] == 0xA5000000u + (uint32_t)i; oldv += tc[i] == 0x11111111u; }
-    gtt_set(IG_TEST_GTT >> 12, 0);
-    gtt_flush(IG_TEST_GTT >> 12);
-    if (r) { blt_report("the snoop check's copy did not finish"); return -1; }
+    int oldv, newv = chk_snoop(&oldv);
+    if (newv < 0 && oldv < 0) { ii("blt failed: no memory for the snoop check"); return -1; }
+    if (newv < 0) { blt_report("the snoop check's copy did not finish"); return -1; }
     if (newv == 1024) g.blt_flush = 0;
     else if (oldv + newv == 1024) g.blt_flush = 1;
     else { blt_report("the snoop check's copy read back neither old nor new words"); return -1; }
     ii("blt: fill and copy check out; the engine %s the CPU's caches (%d of 1024 words new)%s", g.blt_flush ? "does NOT see" : "sees",
        newv, g.blt_flush ? ": the CPU flushes the scene's lines before each copy" : "");
     if (ig_flag("bltflush", 0) && !g.blt_flush) { g.blt_flush = 1; ii("blt: flushing anyway (intel.bltflush=1)"); }
+    if (g.headless && blt_write_check() == 0) {          /* its ring stopping fails nothing here, as before */
+        if (blt_llc_try() < 0) return -1;
+        if (g.blt_llc && ig_flag("bltflush", 0)) g.blt_flush = 1;
+    }
     return 0;
 }
 
@@ -369,8 +551,8 @@ static int blt_start(void)
     uint32_t bbsize = (uint32_t)vga_w * (uint32_t)vga_h * 4;
     if ((uintptr_t)bb & 4095) { ii("blt failed: the core's back buffer is not page-aligned"); return -1; }
     if (((uint64_t)IG_BB_GTT + bbsize) >> 12 > g.gtt_entries) { ii("blt failed: the GGTT is too small (%u entries)", g.gtt_entries); return -1; }
-    g.ring_cpu = (uint32_t *)gtt_cpu(g.misc_gtt);
-    g.status_cpu = (volatile uint32_t *)gtt_cpu(g.misc_gtt + IG_MISC_STATUS);
+    g.ring_cpu = (uint32_t *)g.misc_cpu;
+    g.status_cpu = (volatile uint32_t *)(g.misc_cpu + IG_MISC_STATUS);
     g.status_cpu[0] = 0;
     g.seqno = 0;
     if (fw_get()) { ii("blt failed: the GT did not acknowledge forcewake (ack %08x)", rd(FORCEWAKE_ACK_GT)); return -1; }
@@ -395,6 +577,7 @@ static int blt_start(void)
 
 static void blt_stop(void)
 {
+    if (g.blt_on) blt_idle();
     gxa_unregister(&ixa_engine);
     if (g.blt_on && g.blt_queued) blt_sync();
     if (g.fw_held) {
@@ -404,6 +587,7 @@ static void blt_stop(void)
         fw_put();
     }
     g.blt_on = 0;
+    g.blt_llc = 0;
     if (g.bb_mapped) {
         uint32_t n = ((uint32_t)vga_w * (uint32_t)vga_h * 4 + 4095) >> 12;
         for (uint32_t i = 0; i < n; i++) gtt_set((IG_BB_GTT >> 12) + i, 0);

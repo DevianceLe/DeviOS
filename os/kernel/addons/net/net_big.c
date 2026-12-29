@@ -41,6 +41,8 @@ static int big_want(void)
 
 static int netp_mtu(const struct netp_if *n)
 {
+    int v = vpn_if_mtu(n);                                       /* windscribe: a VPN interface's own */
+    if (v) return v;
     int m = big_mtu[n - netp_ifs];
     return m ? m : 1500;
 }
@@ -84,6 +86,7 @@ static int netp_mss(uint32_t src, uint32_t dst)
     struct netp_if *n;
     uint32_t hop, rs;
     if (!src || route_from(src, dst, &n, &hop)) if (netp_route(dst, &n, &hop, &rs)) return NETP_MSS;
+    if (vpn_if_mtu(n)) return vpn_if_mtu(n) - 40;            /* windscribe: through a VPN, what fits its MTU */
     if (netp_mtu(n) <= 1500 || big_want() <= 1500 || hop != dst) return NETP_MSS;
     uint64_t now = clock_ms();
     struct big_peer *p = big_find(n, dst);
@@ -209,11 +212,12 @@ static int big_cmd(struct ptext *t, char *line)
 }
 static struct ptext_file big_file;
 /* net_mod.c, at every start; how: mod_live_reason.  The file's functions are this version's, its data may be adopted. */
+NL_PT_TEXT(big_text, big_text_nl) NL_PT_CMD(big_cmd, big_cmd_nl)     /* smp-net: with the network's lock (net_lock.c) */
 static void big_start(struct module *self, int how)
 {
     if (how == 2 && big_hand > 1500) big_off("net.ko crashed");
     big_file.path = "/proc/netmtu";
-    big_file.text = big_text;
-    big_file.cmd = big_cmd;
+    big_file.text = big_text_nl;
+    big_file.cmd = big_cmd_nl;
     ptext_add(&big_file, self);
 }

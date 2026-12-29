@@ -3,6 +3,7 @@
  * Pure functions over the buffers they are given: the compositor calls the
  * blit/shadow helpers from every CPU at once (smp_run), each on its own rows. */
 #include "ui_priv.h"
+#include "font_tt.h"
 #ifdef UI_BACKEND_WAYLAND
 #include "dvsys.h"
 #endif
@@ -645,12 +646,43 @@ int ui_utf8_next(const char *s, int n, int *i)
 
 static inline int slen(const char *s, int n) { return n < 0 ? (int)strlen(s) : n; }
 
+/* (unicode; docs/fonts.md) A character the face lacks comes from the fallback chain (lib/ui/font_fb.c):
+ * other installed fonts by coverage, colour emoji, and a box only when no font has it.  Text is measured, drawn and
+ * cut a character (cluster) at a time: a letter with its marks, an emoji with its variation selector, skin tone and
+ * joiners, a flag.  ASCII and what the face has go the way they always went. */
+#define TEXT_COLD __attribute__((noinline, cold))          /* out of the way of the ASCII loops */
+static TEXT_COLD int text_cluster_w(const struct font *f, const char *s, int len);
+static TEXT_COLD int text_cluster_draw(ui_gc *g, const struct font *f, int x, int y, const char *s, int len, ui_color c);
+
+/* a code point the face has no glyph for: the fallback chain's width, or a box's */
+static TEXT_COLD int text_cp_missing_w(const struct font *f, uint32_t cp)
+{
+    if (cp < 0x20 || cp == 0x7F) return f->px * 6 / 10 + 2;
+    char u[4];
+    return text_cluster_w(f, u, utf8_encode(cp, u));
+}
+
 int gfx_text_width_cp(const struct font *f, uint32_t cp)
 {
     if (cp == '\t') { const struct font_glyph *sp = font_glyph(f, ' '); return sp ? sp->adv * 4 : 16; }
     const struct font_glyph *gl = font_glyph(f, cp);
     if (gl) return gl->adv;
-    return f->px * 6 / 10 + 2;
+    return text_cp_missing_w(f, cp);
+}
+
+/* the character (cluster) at s[*i] of n bytes: its width; *i moves past it */
+static int text_next_w(const struct font *f, const char *s, int n, int *i)
+{
+    int j = *i;
+    if ((unsigned char)s[j] < 0x80 && (j + 1 >= n || (unsigned char)s[j + 1] < 0x80)) {
+        *i = j + 1;
+        return gfx_text_width_cp(f, (unsigned char)s[j]);
+    }
+    int e = fx_cluster_end(s, n, j);
+    uint32_t cp;
+    *i = e;
+    if (utf8_decode(s + j, (size_t)(e - j), &cp) == e - j) return gfx_text_width_cp(f, cp);
+    return text_cluster_w(f, s + j, e - j);
 }
 
 int ui_font_height(const struct font *f) { return f->line_h; }
@@ -661,9 +693,10 @@ int ui_text_width(const struct font *f, const char *s, int n)
     int w = 0, i = 0;
     n = slen(s, n);
     while (i < n) {
-        int cp = ui_utf8_next(s, n, &i);
-        if (cp == '\n') break;
-        w += gfx_text_width_cp(f, (uint32_t)cp);
+        unsigned char b = (unsigned char)s[i];
+        if (b == '\n') break;
+        if (b < 0x80 && (i + 1 >= n || (unsigned char)s[i + 1] < 0x80)) { w += gfx_text_width_cp(f, b); i++; continue; }
+        w += text_next_w(f, s, n, &i);
     }
     return w;
 }
@@ -672,10 +705,9 @@ int ui_text_fit(const struct font *f, const char *s, int n, int max_w)
 {
     int w = 0, i = 0;
     n = slen(s, n);
-    while (i < n) {
+    while (i < n) {                                  /* whole characters only: never inside one, nor between an emoji and its joiners */
         int j = i;
-        int cp = ui_utf8_next(s, n, &j);
-        int cw = gfx_text_width_cp(f, (uint32_t)cp);
+        int cw = text_next_w(f, s, n, &j);
         if (w + cw > max_w) break;
         w += cw;
         i = j;
@@ -707,17 +739,104 @@ static void glyph_blit(ui_gc *g, const struct font *f, const struct font_glyph *
     }
 }
 
+/* the box of a character no font has */
+static TEXT_COLD int text_box(ui_gc *g, const struct font *f, int x, int y, ui_color c)
+{
+    int bw = f->px * 6 / 10 + 2;
+    ui_frame(g, x + 1, y + f->ascent - f->px * 7 / 10, bw - 2, f->px * 7 / 10, 1, c);
+    return x + bw;
+}
+
+/* a fallback glyph's coverage, or its colours (emoji: blended with the text colour's alpha), top-left at target (X, Y) */
+static TEXT_COLD void fx_blit(ui_gc *g, const struct tt_bitmap *b, int X, int Y, ui_color c)
+{
+    int a = a256(c);
+    int cx0 = g->clip.x, cy0 = g->clip.y, cx1 = g->clip.x + g->clip.w, cy1 = g->clip.y + g->clip.h;
+    if (!(X < cx1 && Y < cy1 && X + b->w > cx0 && Y + b->h > cy0)) return;
+    for (int j = 0; j < b->h; j++) {
+        int ty = Y + j;
+        if (ty < cy0 || ty >= cy1) continue;
+        uint32_t *row = g->px + ty * g->stride;
+        int i0 = X < cx0 ? cx0 - X : 0, i1 = X + b->w > cx1 ? cx1 - X : b->w;
+        if (b->color) {
+            const uint32_t *sp = b->px + (size_t)j * (size_t)b->w;
+            for (int i = i0; i < i1; i++) {
+                int sa = (int)(sp[i] >> 24);
+                if (sa) put(g, row + X + i, sp[i], (sa + (sa >> 7)) * a >> 8);
+            }
+        } else {
+            const uint8_t *cr = b->cov + (size_t)j * (size_t)b->w;
+            for (int i = i0; i < i1; i++) {
+                int v = cr[i];
+                if (v) put(g, row + X + i, c, (v + (v >> 7)) * a >> 8);
+            }
+        }
+    }
+}
+
+static int piece_w(const struct font *f, const struct fx_piece *p)
+{
+    if (p->kind == FXP_PACK) {
+        const struct font_glyph *gl = font_glyph(f, p->cp);
+        return gl ? gl->adv : gfx_text_width_cp(f, p->cp);   /* only \t \n \r come here without a glyph */
+    }
+    if (p->kind == FXP_FONT) return fx_advance(f, p, 0);
+    if (p->kind == FXP_BOX) return f->px * 6 / 10 + 2;
+    return 0;
+}
+
+static TEXT_COLD int text_cluster_w(const struct font *f, const char *s, int len)
+{
+    struct fx_piece p[FX_PIECES];
+    int k = fx_resolve(f, s, len, p), w = 0;
+    for (int i = 0; i < k; i++) w += piece_w(f, &p[i]);
+    return w;
+}
+
+static TEXT_COLD int text_cluster_draw(ui_gc *g, const struct font *f, int x, int y, const char *s, int len, ui_color c)
+{
+    struct fx_piece p[FX_PIECES];
+    int k = fx_resolve(f, s, len, p);
+    int bx0 = x, bslot = -1;                     /* the last base: where it starts, and its font (-1 the face's) */
+    for (int i = 0; i < k; i++) {
+        int x0 = x;
+        if (p[i].kind == FXP_PACK) { x = gfx_text_cp(g, f, x, y, p[i].cp, c); bx0 = x0; bslot = -1; continue; }
+        if (p[i].kind == FXP_BOX) { x = text_box(g, f, x, y, c); bx0 = x0; bslot = -1; continue; }
+        if (p[i].kind != FXP_FONT) continue;
+        int dx, adv = fx_advance(f, &p[i], &dx), em = SC() ? (f->px * gfx_draw_pct + 50) / 100 : f->px;
+        fx_lock();
+        const struct tt_bitmap *b = fx_glyph(&p[i], em);
+        if (b && b->w && b->h) {
+            int X, Y = SC() ? g->oy + gfx_px(y + f->ascent) + b->by : g->oy + y + f->ascent + b->by;
+            if (!adv && i && bslot != p[i].slot && x > bx0)
+                /* a mark on a base from another face (e + U+0301, the base from the interface face): its own place
+                 * is made for its font's letters, so it goes centred over the base */
+                X = SC() ? g->ox + (gfx_px(bx0) + gfx_px(x) - b->w) / 2 : g->ox + (bx0 + x - b->w) / 2;
+            else X = SC() ? g->ox + gfx_px(x + dx) + b->bx : g->ox + x + dx + b->bx;
+            fx_blit(g, b, X, Y, c);
+        }
+        fx_unlock();
+        if (adv) { bx0 = x0; bslot = p[i].slot; }
+        x += adv;
+    }
+    return x;
+}
+
+/* a code point the face has no glyph for: the fallback chain's, or a box */
+static TEXT_COLD int text_cp_missing(ui_gc *g, const struct font *f, int x, int y, uint32_t cp, ui_color c)
+{
+    if (cp == '\t' || cp == '\n' || cp == '\r') return x + gfx_text_width_cp(f, cp);
+    if (cp < 0x20 || cp == 0x7F) return text_box(g, f, x, y, c);
+    char u[4];
+    return text_cluster_draw(g, f, x, y, u, utf8_encode(cp, u), c);
+}
+
 int gfx_text_cp(ui_gc *g, const struct font *f, int x, int y, uint32_t cp, ui_color c)
 {
     const struct font_glyph *gl = font_glyph(f, cp);
     int a = a256(c);
+    if (!gl) return text_cp_missing(g, f, x, y, cp, c);
     if (SC()) {                                  /* logical pen and line; the glyph from the larger face */
-        if (!gl) {
-            if (cp == '\t' || cp == '\n' || cp == '\r') return x + gfx_text_width_cp(f, cp);
-            int bw = f->px * 6 / 10 + 2;
-            ui_frame(g, x + 1, y + f->ascent - f->px * 7 / 10, bw - 2, f->px * 7 / 10, 1, c);
-            return x + bw;
-        }
         if (gl->w) {
             const struct font *hf = ui_font_hi(f);
             const struct font_glyph *hg = hf ? font_glyph(hf, cp) : 0;
@@ -732,12 +851,6 @@ int gfx_text_cp(ui_gc *g, const struct font *f, int x, int y, uint32_t cp, ui_co
             }
         }
         return x + gl->adv;
-    }
-    if (!gl) {
-        if (cp == '\t' || cp == '\n' || cp == '\r') return x + gfx_text_width_cp(f, cp);
-        int bw = f->px * 6 / 10 + 2;
-        ui_frame(g, x + 1, y + f->ascent - f->px * 7 / 10, bw - 2, f->px * 7 / 10, 1, c);
-        return x + bw;
     }
     if (gl->w) {
         int X = g->ox + x + gl->bx, Y = g->oy + y + gl->by;
@@ -770,10 +883,19 @@ int gfx_text_n(ui_gc *g, const struct font *f, int x, int y, const char *s, int 
     int clip_r = g->clip.x + g->clip.w - g->ox;
     if (SC()) clip_r = gfx_lx(clip_r) + 1;
     while (i < n) {
-        int cp = ui_utf8_next(s, n, &i);
-        if (cp == '\n') break;
-        if (x > clip_r) { x += gfx_text_width_cp(f, (uint32_t)cp); continue; }
-        x = gfx_text_cp(g, f, x, y, (uint32_t)cp, c);
+        if (s[i] == '\n') break;
+        if (x > clip_r) { x += text_next_w(f, s, n, &i); continue; }
+        int j = i;
+        if ((unsigned char)s[j] < 0x80 && (j + 1 >= n || (unsigned char)s[j + 1] < 0x80)) {
+            i = j + 1;
+            x = gfx_text_cp(g, f, x, y, (unsigned char)s[j], c);
+            continue;
+        }
+        int e = fx_cluster_end(s, n, j);
+        uint32_t cp;
+        i = e;
+        if (utf8_decode(s + j, (size_t)(e - j), &cp) == e - j) x = gfx_text_cp(g, f, x, y, cp, c);
+        else x = text_cluster_draw(g, f, x, y, s + j, e - j, c);
     }
     return x;
 }
@@ -827,11 +949,10 @@ int ui_text_box(ui_gc *g, const struct font *f, struct ui_rect box, const char *
         while (i <= n) {
             int start = i, last_space = -1, w = 0, j = i;
             while (j < n && s[j] != '\n') {
-                int k = j;
-                int cp = ui_utf8_next(s, n, &k);
-                int cw = gfx_text_width_cp(f, (uint32_t)cp);
+                int k = j, sp = s[j] == ' ';
+                int cw = text_next_w(f, s, n, &k);
                 if (w + cw > box.w && j > start) break;
-                if (cp == ' ') last_space = j;
+                if (sp) last_space = j;
                 w += cw;
                 j = k;
             }

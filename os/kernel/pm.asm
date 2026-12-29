@@ -228,7 +228,6 @@ UE_SIZE         equ 8192            ; = UE_SIZE in uproc.h: per-CPU entry block
 ALIAS_DELTA     equ 0x80000000      ; identity - alias
 extern uentry_cpu                   ; uentry.c: uint8_t [SMP_MAX_CPUS][UE_SIZE]
 extern utrap                        ; uentry.c: void utrap(struct uregs *), never returns
-extern pt_pml4
 
 section .text.uentry progbits alloc exec nowrite align=4096
 global uentry_text_start

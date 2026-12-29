@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Jellyfin
+Comment=Your films and series, served by this computer
+Exec=/usr/bin/dv-open http://127.0.0.1:8096/
+Icon=jellyfin
+Categories=AudioVideo;
+X-DeviOS-Instance=single

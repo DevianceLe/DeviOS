@@ -458,33 +458,86 @@ static void lapic_slept(struct kvm_vcpu *v)            /* it runs again: how lon
     else if (ns < 2 * KVM_POLL_MAX) v->poll_ns = v->poll_ns ? KMIN(v->poll_ns * 2, KVM_POLL_MAX) : 20000;
 }
 
+/* Everywhere else in a session interrupts stay off and a host interrupt waits in
+ * the local APIC until the program takes it (kvm_int.h).  The halt below is the one place that takes them: `sti; hlt`,
+ * in kernel mode, where the stubs only EOI.  What such an interrupt was for -- this CPU's part of a smp_run job (powerplan
+ * and the temperatures ask every second, the live patcher's stop too), a thread that goes first, a TLB shootdown, the
+ * 10 ms slice -- the CPU's own loop (ap_run_thread's job()) never heard of then, and nothing told it again: the halt had
+ * taken it for its own timer when it came within 50 us of it, or for the guest's when the guest had something too, and
+ * even an interrupt that ended the halt was lost when the thread was not parked after all (kvm_fast: ready again).  The
+ * slice could not help either: the halt sets this CPU's timer for itself, and lapic_disarm starts the 10 ms again, so a
+ * vCPU that halts more often than that never sees it, and one that never leaves its session (an idle Linux with a short
+ * timer) kept the CPU's part of the job until the watchdog.
+ * So the halt gives every host interrupt back (host_again: the same IPI to itself; with IF=0 it waits, the next entry
+ * exits at once (KX_INTR) or the program takes it, and job() looks):
+ *  - one that is waiting already is not taken: no halt (host_pending);
+ *  - a wake that is neither its own timer (the timer's count says whether it went off) nor the guest's: at once;
+ *  - a wake that is, may have brought a host interrupt in the same moment: the halt owes the CPU's loop a look from then on
+ *    (halt_owes) and pays within a slice, as the tick it stands in for would have done.  A trip out of the session pays it
+ *    too (KX_INTR, the thread parked or sent the slow way: kvm_main.c). */
+#define KVM_SLICE_NS 10000000ull             /* uentry.c's slice: what the tick would have given the CPU's loop */
+#ifndef KVM_HLT
+#define KVM_HLT() __asm__ volatile ("sti\n\thlt\n\tcli" : : : "memory")
+#endif
+static uint64_t halt_owes[SMP_MAX_CPUS];     /* clock_ns of the first wake since this CPU's loop last looked, 0 none */
+static int host_pending(volatile uint32_t *L)  /* an interrupt waits for this CPU in its local APIC (IRR, vectors 32-255) */
+{
+    for (int k = 1; k < 8; k++)
+        if (L[(0x200 + 16 * k) / 4]) return 1;
+    return 0;
+}
+static void host_again(volatile uint32_t *L, int cpu)
+{
+    for (int i = 0; i < 100000 && (L[0x300 / 4] & 0x1000); i++) __asm__ volatile ("pause");
+    L[0x300 / 4] = 0x44000 | UV_IPI;         /* fixed, to itself (shorthand 01) */
+    halt_owes[cpu] = 0;
+}
+static void halt_paid(int cpu)               /* this CPU's loop looks: a host interrupt waits for it, or the thread leaves */
+{
+    if (cpu > 0 && cpu < SMP_MAX_CPUS) halt_owes[cpu] = 0;
+}
+static void halt_check_owed(struct percpu *pc)   /* before an entry: a look owed for a slice is given now */
+{
+    volatile uint32_t *L;
+    int c = pc->idx;
+    if (c > 0 && c < SMP_MAX_CPUS && halt_owes[c] && clock_ns() - halt_owes[c] >= KVM_SLICE_NS && (L = host_lapic()))
+        host_again(L, c);
+}
+
 /* Then the thread keeps this CPU and halts it, as long as another CPU has nothing to do either: the guest's timer wakes it to
  * the microsecond (a parked thread waits for CPU 0's next look at the clock, half a millisecond on average) and another
  * virtual processor's IPI with no scheduler in between.  Threads that wake go to the idle CPUs; it looks every millisecond
  * whether there still is one, so none waits longer than that for this CPU.  An interrupt that is neither the guest's nor its
- * own timer (a job for this CPU, a thread that goes first, the 10 ms tick) ends it: the CPU sees to that in its own loop.
+ * own timer (a job for this CPU, a thread that goes first, a shootdown) ends it and is given back (above).
  * 1: there is something to run; 0: park the thread */
 #define KVM_HALT_NS 3000000ull               /* this long, or up to 10 ms when the guest's timer comes by then */
 static int lapic_halt(struct kvm_vcpu *v, struct percpu *pc, struct uthread *t)
 {
     struct lapic *l = lapic_of(v);
     volatile uint32_t *L = host_lapic();
-    if (!pc->idx || !pc->tick_init || !L) return 0;
+    if (!pc->idx || pc->idx >= SMP_MAX_CPUS || !pc->tick_init || !L) return 0;
+    int c = pc->idx;
     uint64_t t0 = clock_ns(), now = t0, end = l->timer && l->timer - t0 < 10000000ull ? l->timer : t0 + KVM_HALT_NS;
     int r = 0;
     v->halt_at = t0;
     __atomic_store_n(&l->in_guest, pc->idx + 1, __ATOMIC_SEQ_CST);       /* an interrupt for the guest comes with an IPI */
     while (!(r = lapic_waiting(v)) && now < end && !t->kick && !v->vm->stop) {
-        if (!lapic_spare(pc)) break;
+        if (!lapic_spare(pc) || host_pending(L)) break;                  /* (what waits for the host is not taken here) */
         uint64_t d = KMIN(end - now, 1000000ull);
-        L[0x380 / 4] = (uint32_t)(d * pc->tick_init / 10000000ull) + 1;
+        uint32_t cnt = (uint32_t)(d * pc->tick_init / 10000000ull) + 1;
+        L[0x380 / 4] = cnt;
         l->armed = 1;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (!lapic_waiting(v) && !t->kick && !v->vm->stop) __asm__ volatile ("sti\n\thlt\n\tcli" : : : "memory");
-        uint64_t at = now + d;
+        if (lapic_waiting(v) || t->kick || v->vm->stop) continue;
+        KVM_HLT();
+        uint32_t left = L[0x390 / 4];                                    /* periodic: it starts at cnt again when it went off */
+        uint64_t at = now + d, was = now;
         now = clock_ns();
-        if (now + 50000 < at && !lapic_waiting(v)) break;                /* not the timer: for the CPU's own loop */
-        while (now < at && !lapic_waiting(v) && !t->kick) {              /* (it may go off a little early) */
+        int mine = (now - was) * 2 >= d && left > cnt / 2;
+        if (!mine && !lapic_waiting(v)) { host_again(L, c); break; }    /* the host's: for the CPU's own loop */
+        if (!halt_owes[c]) halt_owes[c] = now;
+        else if (now - halt_owes[c] >= KVM_SLICE_NS) { host_again(L, c); break; }
+        while (now < at && !lapic_waiting(v) && !t->kick && !v->vm->stop) {   /* (it may go off a little early) */
             __asm__ volatile ("pause");
             now = clock_ns();
         }

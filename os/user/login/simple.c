@@ -1,3 +1,4 @@
+/* simple.c -- an account's desktop.conf (simple.h, docs/accounts.md "Simple desktop"). */
 #include "simple.h"
 #include "accounts.h"
 #include "klib.h"
@@ -78,6 +79,47 @@ void sd_tile_text(const struct sd_tile *t, char *out, size_t cap)
     else ksnprintf(out, cap, "%s|%s|%s", t->label, sd_kind_word(t->kind), t->target);
 }
 
+int sd_browser(const struct sd_conf *c, int (*there)(const char *id, char *out, size_t cap), char *out, size_t cap)
+{
+    char list[sizeof c->browser + 32];
+    ksnprintf(list, sizeof list, "%s%schrome,firefox,browser", c->browser, c->browser[0] ? "," : "");
+    for (char *s = list, *e; *s; s = *e ? e + 1 : e) {
+        char one[48];
+        for (e = s; *e && *e != ','; e++) { }
+        size_t l = (size_t)(e - s);
+        while (l && s[l - 1] == ' ') l--;
+        while (l && *s == ' ') s++, l--;
+        if (!l || l >= sizeof one) continue;
+        memcpy(one, s, l);
+        one[l] = 0;
+        if (!strchr(one, '/') && there(one, out, cap)) return 1;
+    }
+    return 0;
+}
+
+void sd_browser_choose(struct sd_conf *c, const char *id)
+{
+    char was[sizeof c->browser];
+    strlcpy(was, c->browser, sizeof was);
+    strlcpy(c->browser, id, sizeof c->browser);
+    for (char *s = was, *e; *s; s = *e ? e + 1 : e) {
+        char one[48], have[sizeof c->browser + 2];
+        for (e = s; *e && *e != ','; e++) { }
+        size_t l = (size_t)(e - s), n = strlen(c->browser);
+        while (l && s[l - 1] == ' ') l--;
+        while (l && *s == ' ') s++, l--;
+        if (!l || l >= sizeof one) continue;
+        memcpy(one, s, l);
+        one[l] = 0;
+        ksnprintf(have, sizeof have, ",%s,", c->browser);
+        char find[52];
+        ksnprintf(find, sizeof find, ",%s,", one);
+        if (strstr(have, find) || n + 1 + l >= sizeof c->browser) continue;     /* had it already; or it does not fit */
+        c->browser[n] = ',';
+        memcpy(c->browser + n + 1, one, l + 1);
+    }
+}
+
 int sd_load_home(const char *home, struct sd_conf *c)
 {
     sd_defaults(c);
@@ -153,7 +195,7 @@ int sd_save_home(const char *home, const struct sd_conf *c)
     ksnprintf(tmp, sizeof tmp, "%s.new", path);
     char *b = kmalloc(8192);
     if (!b) return -ENOMEM;
-    int k = ksnprintf(b, 8192, "# this account's desktop (Settings > Accounts; docs/accounts.md)\nsimple=%d\n", c->simple ? 1 : 0);
+    int k = ksnprintf(b, 8192, "# this account's desktop (Settings > Accounts, Programs > Default browser; docs/accounts.md)\nsimple=%d\n", c->simple ? 1 : 0);
     if (c->lock_min >= 0) k += ksnprintf(b + k, 8192 - (size_t)k, "lock_after_min=%d\n", c->lock_min);
     if (c->pointer) k += ksnprintf(b + k, 8192 - (size_t)k, "pointer=%d\n", c->pointer);
     if (c->browser[0]) k += ksnprintf(b + k, 8192 - (size_t)k, "browser=%s\n", c->browser);

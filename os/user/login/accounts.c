@@ -1,4 +1,4 @@
-/* accounts.c -- the accounts file and the account that signed in (accounts.h). */
+/* accounts.c -- the accounts file and the account that signed in (accounts.h, docs/accounts.md). */
 #include "accounts.h"
 #include "klib.h"
 #include "vfs.h"
@@ -263,7 +263,7 @@ int acct_current(struct acct *out)
 static void own(const char *path, int uid)
 {
     /* linux.ko answers chown with 0 and changes nothing yet (every program is uid 0): the call is here for when
-     * it does */
+     * it does (docs/accounts.md, "uid") */
     dv_syscall(NR_CHOWN, (long)path, uid, uid, 0, 0, 0);
 }
 

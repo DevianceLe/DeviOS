@@ -8,6 +8,11 @@
  * (user/net/cmd-stub), so dvnet runs the command its script is named after
  * (or the one argv[0] names, or `dvnet COMMAND ...`).
  *
+ * windscribe: `vpn` (net.ko's /proc/vpn: VPN interfaces, rules, routes, the kill switch; also openvpn's --up script) and `resolvconf` (what VPN
+ * programs and their scripts call to set name servers: a VPN interface's go to /proc/vpn, the rest is nothing to do).
+ * `ip` hands over to iproute2's /sbin/ip when it is installed (apk add iproute2): that one speaks netlink, which knows
+ * routes, rules and VPN interfaces; `ip addr dhcp` stays ours.
+ *
  * Built like the other ring-3 programs: kernel/klib.c and kernel/clock.c's
  * ring-3 half with user/libdvsys (mk/bootcheck.mk, build.dv step net). */
 #include <stdint.h>
@@ -191,8 +196,136 @@ static void show_link(int i, struct dvnet_ifinfo *f)
         up && f->link_up ? ",LOWER_UP" : "", !up ? "DOWN" : f->link_up ? "UP" : "DOWN");
     out("    link/ether %s brd ff:ff:ff:ff:ff:ff\n", macstr(f->mac, m));
 }
+#define NR_execve 59
+#define VPN_FILE "/proc/vpn"
+static int vpn_write(const char *line)
+{
+    int fd = dv_open(VPN_FILE, 1, 0);
+    if (fd < 0) return fd;
+    long r = dv_write(fd, line, strlen(line));
+    dv_close(fd);
+    return r < 0 ? (int)r : 0;
+}
+/* vpn [kill on [lan] [ADDR[/BITS] ...] | kill off | dns IFNAME ADDR [ADDR] | dns IFNAME -] */
+/* openvpn's --up script (script_type=up): the name servers it was given (foreign_option_N "dhcp-option DNS A") for its interface */
+static int vpn_openvpn_up(void)
+{
+    const char *dev = dv_getenv("dev");
+    char line[96], ns[2][16];
+    int got = 0;
+    for (int i = 1; i <= 32 && got < 2 && dev; i++) {
+        char k[24];
+        ksnprintf(k, sizeof k, "foreign_option_%d", i);
+        const char *v = dv_getenv(k);
+        if (!v) break;
+        if (strncmp(v, "dhcp-option DNS ", 16)) continue;
+        uint32_t a;
+        if (strlen(v + 16) < 16 && parse_ip(v + 16, &a) == 0) strlcpy(ns[got++], v + 16, sizeof ns[0]);
+    }
+    if (!got || strlen(dev) > 15) return 0;
+    ksnprintf(line, sizeof line, "dns %s %s%s%s\n", dev, ns[0], got > 1 ? " " : "", got > 1 ? ns[1] : "");
+    vpn_write(line);
+    return 0;                                            /* never stop openvpn over this */
+}
+static int vpn_main(int argc, char **argv)
+{
+    const char *st = dv_getenv("script_type");
+    if (st && !strcmp(st, "up")) return vpn_openvpn_up();
+    if (argc < 2) {
+        int fd = dv_open(VPN_FILE, 0, 0);
+        if (fd < 0) { out("vpn: this DeviOS has no VPN interfaces yet (net.ko is older)\n"); return 1; }
+        char b[2048];
+        long n;
+        oflush();
+        while ((n = dv_read(fd, b, sizeof b)) > 0) dv_write(1, b, (size_t)n);
+        dv_close(fd);
+        return 0;
+    }
+    char line[512];
+    int l = 0;
+    for (int i = 1; i < argc && l < (int)sizeof line - 2; i++) l += ksnprintf(line + l, sizeof line - (size_t)l, "%s%s", i > 1 ? " " : "", argv[i]);
+    line[l++] = '\n';
+    line[l] = 0;
+    int r = vpn_write(line);
+    if (r) { out("vpn: %s\n", r == -ENODEV ? "no VPN interface of that name" : "not taken (see vpn --help)"); return 1; }
+    return 0;
+}
+/* resolvconf -a IFACE[.PROTO] [-m N] [-x] < "nameserver A" lines;  resolvconf -d IFACE [-f];  -u, -l, the rest: 0 */
+static int resolvconf_main(int argc, char **argv)
+{
+    const char *ifn = 0;
+    int add = 0, del = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-a") && i + 1 < argc) { add = 1; ifn = argv[++i]; }
+        else if (!strcmp(argv[i], "-d") && i + 1 < argc) { del = 1; ifn = argv[++i]; }
+        else if (!strcmp(argv[i], "-l")) {
+            int fd = dv_open("/etc/resolv.conf", 0, 0);
+            char b[1024];
+            long n;
+            oflush();
+            while (fd >= 0 && (n = dv_read(fd, b, sizeof b)) > 0) dv_write(1, b, (size_t)n);
+            if (fd >= 0) dv_close(fd);
+            return 0;
+        }
+    }
+    if (!ifn) return 0;
+    char name[16];
+    int k = 0;
+    if (!strncmp(ifn, "tun.", 4)) ifn += 4;              /* wg-quick's "tun.wg0"; openvpn's "tun0.openvpn" */
+    while (ifn[k] && ifn[k] != '.' && k < 15) { name[k] = ifn[k]; k++; }
+    name[k] = 0;
+    char line[96];
+    if (del) {
+        ksnprintf(line, sizeof line, "dns %s -\n", name);
+        vpn_write(line);
+        return 0;
+    }
+    if (!add) return 0;
+    char in[4096], ns[2][16];
+    int n = 0, got = 0;
+    long r;
+    while (n < (int)sizeof in - 1 && (r = dv_read(0, in + n, sizeof in - 1 - (size_t)n)) > 0) n += (int)r;
+    in[n] = 0;
+    for (char *p = in; p && *p && got < 2; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : 0) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "nameserver", 10) || (p[10] != ' ' && p[10] != '\t')) continue;
+        p += 10;
+        while (*p == ' ' || *p == '\t') p++;
+        int j = 0;
+        while (j < 15 && ((p[j] >= '0' && p[j] <= '9') || p[j] == '.')) { ns[got][j] = p[j]; j++; }
+        ns[got][j] = 0;
+        if (j && (p[j] == 0 || p[j] == '\n' || p[j] == ' ' || p[j] == '\t' || p[j] == '\r')) got++;    /* IPv6 servers: left out */
+    }
+    if (!got) return 0;
+    ksnprintf(line, sizeof line, "dns %s %s%s%s\n", name, ns[0], got > 1 ? " " : "", got > 1 ? ns[1] : "");
+    vpn_write(line);                                     /* not a VPN interface: nothing to do, as on a system without resolvconf */
+    return 0;
+}
+
 static int ip_main(int argc, char **argv)
 {
+    static const char *const full[] = { "/sbin/ip", "/usr/sbin/ip", "/usr/alpine/bin/ip" };   /* wg-laptop: DeviOS's apk puts it beside ours */
+    if (!(argc > 2 && !strcmp(argv[2], "dhcp")))       /* windscribe: iproute2, when installed, does all the rest */
+        for (unsigned i = 0; i < sizeof full / sizeof full[0]; i++) {
+            int fd = dv_open(full[i], 0, 0);
+            if (fd < 0) continue;
+            char m[4] = { 0 };
+            long r = dv_read(fd, m, 4);
+            dv_close(fd);
+            if (r != 4 || memcmp(m, "\177ELF", 4)) continue;     /* a program, not a script that comes back here */
+            oflush();
+            argv[0] = (char *)full[i];
+            dv_syscall(NR_execve, (long)full[i], (long)argv, (long)dv_environ, 0, 0, 0);
+        }
+    int fam = 0, one = 0;                                /* iproute2's options before the object: -4, -6, -o; the rest taken and ignored */
+    while (argc > 1 && argv[1][0] == '-' && argv[1][1]) {
+        const char *o = argv[1];
+        if (!strcmp(o, "-4")) fam = 4;
+        else if (!strcmp(o, "-6")) fam = 6;
+        else if (!strcmp(o, "-o") || !strcmp(o, "-oneline")) one = 1;
+        for (int k = 1; k < argc - 1; k++) argv[k] = argv[k + 1];
+        argc--;
+    }
     const char *obj = argc > 1 ? argv[1] : "addr";
     const char *verb = argc > 2 ? argv[2] : "show";
     struct dvnet_ifinfo f;
@@ -231,6 +364,14 @@ static int ip_main(int argc, char **argv)
             out("%s/%d dev %s proto kernel scope link src %s\n", ipstr(f.addr & f.netmask, a), prefix(f.netmask), f.name, ipstr(f.addr, b));
             continue;
         }
+        if (fam == 6 && addr) continue;                 /* no IPv6 addresses */
+        if (addr && one) {                               /* "N: dev    inet A/P brd B scope global dev\       valid_lft ..." */
+            if (!f.configured) continue;
+            out("%d: %s    inet %s/%d brd %s scope global %s%s\\       valid_lft forever preferred_lft forever\n", i + 1, f.name,
+                ipstr(f.addr, a), prefix(f.netmask), ipstr(f.addr | ~f.netmask, b), f.dhcp_state == DVNET_DHCP_BOUND ? "dynamic " : "", f.name);
+            continue;
+        }
+        if (fam == 4 && addr && !f.configured) continue;
         show_link(i, &f);
         if (!addr || !f.configured) continue;
         out("    inet %s/%d brd %s scope global %s%s\n", ipstr(f.addr, a), prefix(f.netmask), ipstr(f.addr | ~f.netmask, b),
@@ -670,6 +811,38 @@ static int nslookup_main(int argc, char **argv) { return dns_cmd(argc, argv, 1);
 static int ss_main(int argc, char **argv) { return sockets_cmd(argc, argv, 0); }
 static int netstat_main(int argc, char **argv) { return sockets_cmd(argc, argv, 1); }
 
+/* wg-laptop: iptables-restore and ip6tables-restore, for wg-quick only.  DeviOS has no netfilter.  For a tunnel that takes all
+ * traffic, wg-quick (without nft) feeds two kinds of rules, each with its comment "wg-quick(8) rule for IFACE": in *raw a drop of
+ * packets for the VPN interface's address that come by another interface, in *mangle the CONNMARK pair that lets Linux's
+ * reverse-path filter see the mark on the answers.  net.ko does the first by itself (an interface takes only packets for its own
+ * address: netp_ours), and it has no reverse-path filter, so the second has nothing to do.  Those are taken (exit 0, nothing
+ * changes); any other rule refuses the whole input, as there is nobody to keep it. */
+static int iptrestore_main(int argc, char **argv)
+{
+    (void)argc;
+    char in[16384];
+    int n = 0, rules = 0, other = 0;
+    long r;
+    while (n < (int)sizeof in - 1 && (r = dv_read(0, in + n, sizeof in - 1 - (size_t)n)) > 0) n += (int)r;
+    in[n] = 0;
+    if (n == (int)sizeof in - 1) other++;
+    for (char *l = in, *nx; l && *l; l = nx) {
+        nx = strchr(l, '\n');
+        if (nx) *nx++ = 0;
+        while (*l == ' ' || *l == '\t') l++;
+        size_t k = strlen(l);
+        while (k && (l[k - 1] == '\r' || l[k - 1] == ' ')) l[--k] = 0;
+        if (!*l || *l == '#' || *l == '*' || !strcmp(l, "COMMIT")) continue;
+        if (*l == '-' && strstr(l, "wg-quick(8) rule for ")) rules++;
+        else other++;
+    }
+    if (other || !rules) {
+        out("%s: DeviOS has no iptables; only wg-quick's own rules are taken (net.ko does what they do)\n", argv[0]);
+        return 1;
+    }
+    return 0;
+}
+
 struct cmd { const char *name; int (*main)(int, char **); const char *usage; };
 static const struct cmd cmds[] = {
     { "ip", ip_main, "ip addr|link|route [show]\nip link set DEV up|down\nip addr add A.B.C.D/N dev DEV\nip addr dhcp dev DEV\n" },
@@ -680,6 +853,12 @@ static const struct cmd cmds[] = {
     { "ntpdate", ntpdate_main, "ntpdate [server]\n" },
     { "ss", ss_main, "ss [-tuna]\n" },
     { "netstat", netstat_main, "netstat [-tuna]\n" },
+    { "vpn", vpn_main, "vpn                                    VPN interfaces, rules, routes, kill switch\n"
+                       "vpn kill on [lan] [ADDR[/BITS] ...]    only the VPN (and these, and the local networks) out\n"
+                       "vpn kill off\nvpn dns IFNAME ADDR [ADDR] | dns IFNAME -\n" },
+    { "resolvconf", resolvconf_main, "resolvconf -a IFACE < \"nameserver ADDR\" lines | -d IFACE | -l\n" },
+    { "iptables-restore", iptrestore_main, "iptables-restore < RULES   (wg-quick's own rules only: DeviOS has no iptables)\n" },
+    { "ip6tables-restore", iptrestore_main, "ip6tables-restore < RULES   (wg-quick's own rules only: DeviOS has no iptables)\n" },
 };
 
 static const char *base(const char *p)
@@ -694,7 +873,7 @@ int main(int argc, char **argv)
     const char *me = argc > 0 ? base(argv[0]) : "dvnet";
     if (!strcmp(me, "dvnet")) {
         if (argc < 2) {
-            out("usage: dvnet COMMAND [ARGS] (commands: ip ifconfig ping host nslookup ntpdate ss netstat)\n");
+            out("usage: dvnet COMMAND [ARGS] (commands: ip ifconfig ping host nslookup ntpdate ss netstat vpn resolvconf iptables-restore ip6tables-restore)\n");
             oflush();
             return 2;
         }

@@ -1,5 +1,5 @@
-/* wl_tasks.h -- dv_tasks_v1: the open windows for the Task Manager (user/tasks/), and whether
- * their programs still answer.  Part of wl_server.c, which includes it once (see wl_input.h).
+/* wl_tasks.h -- dv_tasks_v1: the open windows for the Task Manager (user/tasks/, docs/task-manager.md), and whether
+ * their programs still answer; "Not responding" (alive_*, below).  Part of wl_server.c, which includes it once (see wl_input.h).
  *
  *   list (0)            -> window (0: handle, pid, app id, title, state) for each window, then done (1)
  *   close (1: handle)   asks the program to close that window, as the window's close button does
@@ -23,6 +23,68 @@ static void tasks_ping(void)
                 flush(c);
                 break;
             }
+    }
+}
+
+/* notresp: "Not responding", for DeviOS's programs and every other one alike, means only this: the person clicked or typed into
+ * one of its windows, or pressed its close button, and the program has not answered xdg_wm_base.ping for ALIVE_MS since.  A
+ * program that is starting (no window yet), idle, hidden or minimised is never pinged for it, and one whose windows are all
+ * gone by then (it is closing) is not called that.  Time in which we do not read it (held for the GPU, its share of time used up)
+ * or do not run at all (a stall, the computer asleep) does not count.  Said once a wait; its pong ends the wait. */
+#define ALIVE_MS 10000
+
+static uint32_t wmbase_of(struct wlc *c)
+{
+    for (uint32_t id = 1; id < c->nobjs; id++) if (c->objs[id] && c->objs[id]->ifc == &I_wmbase) return id;
+    return 0;
+}
+
+static struct wtop *alive_top(struct wlc *c)              /* one of its windows on the screen, 0 */
+{
+    for (int i = 0; i < WL_TOPS; i++)
+        if (tops[i].used && tops[i].o && tops[i].o->c == c && tops[i].win && !tops[i].orphan) return &tops[i];
+    return 0;
+}
+
+static void alive_want(struct wlc *c)
+{
+    if (!c || !c->used || c->dead || c->alive_t) return;
+    uint32_t id = wmbase_of(c);
+    if (!id || !alive_top(c)) return;
+    c->alive_t = clock_ms();
+    if (c->pinged) return;                                /* the Task Manager's ping is open: its pong does as well */
+    c->pinged = c->alive_t;
+    post(c, id, 0, "u", next_serial());
+    flush(c);
+}
+
+static void alive_pong(struct wlc *c)
+{
+    if (c->silent) klog(KLOG_INFO, "wl: client %d pid %d answers again", c->idx, c->pid);
+    c->pinged = 0;
+    c->alive_t = 0;
+    c->silent = 0;
+}
+
+static void alive_tick(void)
+{
+    static uint64_t last;
+    uint64_t now = clock_ms(), gap = last && now > last ? now - last : 0;
+    last = now;
+    for (int i = 0; i < WLC_MAX; i++) {
+        struct wlc *c = &clients[i];
+        if (!c->used || c->dead || !c->alive_t || c->silent) continue;
+        if (gap > 2000 || c->held || c->late) { c->alive_t += gap; continue; }   /* not its time */
+        if (now - c->alive_t < ALIVE_MS) continue;
+        struct wtop *t = alive_top(c);
+        if (!t) { c->alive_t = 0; continue; }             /* its windows are gone: nobody waits for it */
+        c->silent = 1;
+        char name[64], b[160];
+        if (c->known[0]) strlcpy(name, c->kname, sizeof name);
+        else if (!comp_prog_name(t->win, name, sizeof name)) strlcpy(name, "This program", sizeof name);
+        klog(KLOG_INFO, "wl: client %d pid %d does not answer (no pong %d s after a click, key or close)", c->idx, c->pid, ALIVE_MS / 1000);
+        ksnprintf(b, sizeof b, "%s is not answering. It may be busy: wait a little, or close it.", name);
+        ui_notify("Not responding", b, UI_ICON_WARNING);
     }
 }
 

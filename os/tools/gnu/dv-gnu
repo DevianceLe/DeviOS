@@ -1,0 +1,10 @@
+#!/bin/sh
+# dv-gnu [COMMAND [ARG...]] -- package dev-gnu (docs/devtools.md): runs COMMAND (without one: your shell) with the GNU
+# tools first: /usr/lib/devios-gnu/bin (cc, c++, as, ld, ar and sed as GNU's) before /usr/bin, CC=gcc, CXX=g++, and
+# ./configure reads /usr/share/devios/config.site.  For Makefiles that call cc, as, ld or sed by name.
+case "$1" in -h|--help) sed -n '2,4p' "$0" | cut -c3-; exit 0 ;; esac
+PATH=/usr/lib/devios-gnu/bin:$PATH
+CC=gcc CXX=g++ CONFIG_SITE=${CONFIG_SITE:-/usr/share/devios/config.site}
+export PATH CC CXX CONFIG_SITE
+[ $# -gt 0 ] || set -- "${SHELL:-/bin/sh}"
+exec "$@"

@@ -1,7 +1,7 @@
 # ports/bash/port.dv -- DeviOS: GNU bash 5.3 with its 20 official patches, built by the
 # OS itself (its cc, as, ld, ar) against the staged musl.  Included by ports/ports.dv after musl.
-# Result: /usr/bin/bash (package base-shell, pkg/base-shell.pkg).
-# Configure's part is ports/bash/config.h + buildconf.h (mkconfig.py from bash's config.h.in and
+# Result: /usr/bin/bash (package base-shell, pkg/base-shell.pkg).  docs/bash.md.
+# configure's part is ports/bash/config.h + buildconf.h (mkconfig.py from bash's config.h.in and
 # config.table), version.h, pathnames.h, pipesize.h; the generators run here; GNU's patches go in
 # with ports/bash/dvpatch.c, compiled here.  (ports/bash/bash.dv is the PC test build's recipe.)
 BASH_V = 5.3

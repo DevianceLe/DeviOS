@@ -15,7 +15,8 @@
  *
  * What never happens here:
  *   - a file of DeviOS is replaced or deleted (apk_owned: the signed release's list, linked folders followed; no list,
- *     no change);
+ *     no change).  A command of the package that DeviOS has too, at that path or by that name in /usr/bin or /usr/sbin,
+ *     goes to A_SIDE instead (unix-tools: GNU's od beside DeviOS's own), so DeviOS's stays the one on PATH;
  *   - what the owner wrote goes: a changed file in /etc stays, and the package's own comes beside it as .apk-new when
  *     it differs from the last one; a file nobody owns is moved to .apk-save, not overwritten; /home is out of reach;
  *   - a library goes that a program still needs: what a newer version of its package no longer has stays, with a record
@@ -290,6 +291,58 @@ static void apath(const char *name, char *out, size_t cap)
     if (!strcmp(name, "bin")) strlcpy(out, "/usr/bin", cap);
     else if (!strncmp(name, "bin/", 4)) ksnprintf(out, cap, "/usr/bin/%s", name + 4);
     else ksnprintf(out, cap, "/%s", name);
+}
+
+/* unix-tools: Alpine's command where DeviOS has its own of that name (coreutils' od, pciutils' lspci, curl).  Not on PATH:
+ * DeviOS's stays the command scripts and the system run; /usr/alpine/bin/lspci -vv is Alpine's (docs/unix-tools.md) */
+#define A_SIDE_TOP "/usr/alpine"
+#define A_SIDE A_SIDE_TOP "/bin"
+
+/* path (where an archive name goes) is a command that DeviOS has too: 1, with DeviOS's file in dv and the side path in
+ * side.  By its path (DeviOS owns it) or by its name: /sbin/swapon of util-linux beside DeviOS's /usr/bin/swapon */
+static int side_of(const char *path, int dvs, char *dv, char *side, size_t cap)
+{
+    static const char *const cmd[] = { "/usr/bin", "/usr/sbin", "/sbin" };
+    const char *n = strrchr(path, '/');
+    size_t dl = n ? (size_t)(n - path) : 0;
+    int in = 0;
+    for (size_t i = 0; i < KARRAY_SIZE(cmd); i++) in |= dl == strlen(cmd[i]) && !memcmp(path, cmd[i], dl);
+    if (!in || !n[1] || strlen(A_SIDE) + strlen(n) + 1 > cap) return 0;
+    if (dvs) strlcpy(dv, path, cap);
+    else {
+        int own = 0;
+        for (size_t i = 0; i < 2 && !own; i++) {
+            if (strlen(cmd[i]) + strlen(n) + 1 > cap) return 0;
+            ksnprintf(dv, cap, "%s%s", cmd[i], n);
+            own = strcmp(dv, path) && dv_state == 1 && apk_owned(dv);
+        }
+        if (!own) return 0;
+    }
+    ksnprintf(side, cap, A_SIDE "%s", n);
+    return 1;
+}
+
+/* a link's target as an absolute path, as it is in DeviOS (a relative one is meant from the link's folder in the archive,
+ * and /bin/X is /usr/bin/X); a target that is itself a command gone to A_SIDE: that one */
+static void side_target(const struct apk_tent *e, char *out, size_t cap)
+{
+    char t[VFS_PATH_MAX], r[VFS_PATH_MAX], dv[VFS_PATH_MAX], sd[VFS_PATH_MAX];
+    const char *sl = strrchr(e->name, '/');
+    size_t o = 0;
+    if (e->link[0] == '/') strlcpy(t, e->link, sizeof t);
+    else ksnprintf(t, sizeof t, "/%.*s/%s", sl ? (int)(sl - e->name) : 0, e->name, e->link);
+    r[0] = 0;
+    for (char *s = t; *s; ) {                                 /* . and .. by the names alone */
+        while (*s == '/') s++;
+        size_t l = 0;
+        while (s[l] && s[l] != '/') l++;
+        if (!l) break;
+        if (l == 2 && s[0] == '.' && s[1] == '.') { while (o && r[--o] != '/') {} r[o] = 0; }
+        else if (!(l == 1 && s[0] == '.') && o + l + 2 < sizeof r) { r[o++] = '/'; memcpy(r + o, s, l); o += l; r[o] = 0; }
+        s += l;
+    }
+    apath(r[0] ? r : "/", out, cap);
+    if (side_of(out, apk_owned(out), dv, sd, sizeof sd)) strlcpy(out, sd, cap);
 }
 
 /* ================================================================ sums */
@@ -786,7 +839,7 @@ struct xst {
     vfs_file *f;
     int num, skip;
     union crypto_hash_ctx h;
-    int skipped, kept, moved;
+    int skipped, kept, moved, side;
 };
 
 static void stage_path(int num, char *out, size_t cap) { ksnprintf(out, cap, A_STAGE "/%03x/%x", num >> 8, num); }
@@ -949,7 +1002,19 @@ static int s_ent(void *arg, const struct apk_tent *e)
         return refuse(x, -EPERM, "has a file DeviOS won't write:");
     if (real_path(x->path, real, sizeof real) || !path_area(real)) return refuse(x, -EPERM, "would write through a link:");
     i = pt_find(&s->now, x->path);
-    if (apk_owned(x->path) || (dv_state == 2 && i < 0 && pt_find(&s->was, x->path) < 0 && !path_q1(x->path, sum))) {
+    int dvs = apk_owned(x->path) || (dv_state == 2 && i < 0 && pt_find(&s->was, x->path) < 0 && !path_q1(x->path, sum));
+    char dv[VFS_PATH_MAX], side[VFS_PATH_MAX];
+    int si = -1;
+    if (side_of(x->path, dvs, dv, side, sizeof side) &&   /* DeviOS has this command: Alpine's goes beside it */
+        ((si = pt_find(&s->now, side)) < 0 || s->now.who[si] == NEWP(x->k))) {      /* unless another package's is there */
+        klog(KLOG_INFO, "apk: DeviOS's %s stays; %s %s's is %s", dv, x->p->name, x->p->ver, side);
+        tb_add(&x->rec, "X:%s\n", dv + 1);               /* when DeviOS's goes, the package comes again to the real path */
+        x->side++;
+        strlcpy(x->path, side, sizeof x->path);
+        if (!way_ok(x)) return refuse(x, -EPERM, "has a file DeviOS won't write:");
+        if (real_path(x->path, real, sizeof real) || !path_area(real)) return refuse(x, -EPERM, "would write through a link:");
+        i = pt_find(&s->now, x->path);
+    } else if (dvs) {
         klog(KLOG_NOTICE, "apk: kept DeviOS's %s (%s %s skips it)", x->path, x->p->name, x->p->ver);
         tb_add(&x->rec, "X:%s\n", x->path + 1);
         x->skipped++;
@@ -971,12 +1036,16 @@ static int s_ent(void *arg, const struct apk_tent *e)
         char tg[VFS_PATH_MAX];
         struct vfs_stat ls;
         const char *t = e->link;
-        if (!strncmp(t, "/bin/", 5) && vfs_lstat(t, &ls)) { apath(t, tg, sizeof tg); t = tg; }    /* to a moved file */
+        if (x->side && !strncmp(x->path, A_SIDE "/", sizeof A_SIDE)) { side_target(e, tg, sizeof tg); t = tg; }   /* from A_SIDE */
+        else if (!strncmp(t, "/bin/", 5) && vfs_lstat(t, &ls)) { apath(t, tg, sizeof tg); t = tg; }    /* to a moved file */
         q1(t, strlen(t), sum);
         rc = vfs_symlink(t, x->tmp);
     } else if (e->type == '1') {                          /* a hard link: a copy of the file */
-        char from[VFS_PATH_MAX];
+        char from[VFS_PATH_MAX], fdv[VFS_PATH_MAX], fside[VFS_PATH_MAX];
         apath(e->link, from, sizeof from);
+        if (x->side && side_of(from, apk_owned(from), fdv, fside, sizeof fside) && (i = pt_find(&s->now, fside)) >= 0 &&
+            s->now.who[i] == NEWP(x->k))
+            strlcpy(from, fside, sizeof from);            /* its file went to A_SIDE */
         i = pt_find(&s->now, from);
         if (i >= 0 && s->now.num[i] >= 0) stage_path(s->now.num[i], from, sizeof from);
         rc = upd_copy_hashed(from, x->tmp, real, 0);      /* real: room for its SHA-256, not used */
@@ -1136,6 +1205,7 @@ static int stage_pkg(struct stg *s, int k)
         ksnprintf(path, sizeof path, A_INST "/%s", p->name);
         rc = stage_text(s, x->rec.s, x->rec.n, path);
         if (x->skipped) say("  %s: %d of its files are DeviOS's own and were kept", p->name, x->skipped);
+        if (x->side) say("  %s: DeviOS has %d of its commands too; Alpine's are in " A_SIDE, p->name, x->side);
     }
     kmfree(x->rec.s);
     kmfree(x);
@@ -1433,8 +1503,10 @@ int apk_put(struct apk_chg *v, int n, struct apk_inst *iv, int in, const char *w
     if (!rc) rc = stage_text(s, world, wlen, A_WORLD);
     for (int k = 0; k < n && !rc; k++) if (v[k].old) rc = gone(s, &v[k], &dirs);
     if (!rc && dirs.n) {                                  /* the emptied folders, deepest first */
+        int side = pt_find(&dirs, A_SIDE) >= 0;          /* (before the sort: it leaves the table's index behind) */
         kqsort(dirs.path, (size_t)dirs.n, sizeof *dirs.path, deeper);
         for (int i = 0; i < dirs.n; i++) tb_add(&s->jr, "R\t%s\n", dirs.path[i]);
+        if (side) tb_add(&s->jr, "R\t" A_SIDE_TOP "\n");                               /* and its folder, when that is empty too */
     }
     if (!rc && s->late.n) tb_add(&s->jr, "%s", s->late.s);
     if (!rc && s->tail.n) tb_add(&s->jr, "%s", s->tail.s);

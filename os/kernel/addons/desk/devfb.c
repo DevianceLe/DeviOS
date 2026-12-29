@@ -15,6 +15,9 @@
  *                 while acquired; during the boot intro the frame waits for
  *                 the cross-fade (kdisp.c).
  *   FBIO_CURSOR   the pointer's shape (kcursor.c moves it).
+ *   FBIO_BOUNDS   { w, h }: the pointer's range (multimon: a desktop over several
+ *                 outputs; the compositor draws the pointer then); back to the
+ *                 screen's size at release.
  * Markers: "fb: acquired by pid N", "fb: released". */
 #include "ui_priv.h"
 #include "devshell.h"
@@ -23,6 +26,7 @@
 #include "vfs.h"
 #include "kcursor.h"
 #include "kdisp.h"
+#include "input.h"
 
 /* offset 0 maps the kernel's back buffer itself (vga.c's), so
  * what dv-compositor composes there needs no copy before a present; the
@@ -31,6 +35,7 @@ static void *owner;                     /* the file that acquired the screen */
 static int owner_pid;
 static volatile int frame_waiting;      /* a frame came while presenting was off (the intro) */
 uint64_t devfb_present_us, devfb_frames;
+static int bounds_set;                  /* multimon: FBIO_BOUNDS changed the pointer's range */
 static struct fbio_rects fb_rs;         /* PRESENTV's: system calls into here run one at a time */
 
 int devfb_owner(void) { return owner ? owner_pid : 0; }
@@ -51,6 +56,7 @@ static void release(void)
     if (!owner) return;
     owner = 0;
     klog(KLOG_INFO, "fb: released (pid %d)", owner_pid);
+    if (bounds_set) { bounds_set = 0; input_set_bounds(vga_w, vga_h); }   /* multimon: the screen's own range again */
     kdisp_fb_owner(0);
 }
 
@@ -77,13 +83,14 @@ static int present(struct fbio_rect *r, int n)
     if (!kdisp_presenting()) { frame_waiting = 1; return 0; }
     if (vga_driver_in_module() && smp_cpu_index() != 0) task_go_cpu0();   /* amdgpu: its calls are guarded on CPU 0 */
     uint64_t t0 = clock_us();
-    int fr = vga_present_begin();
+    kcursor_present_begin();
+    int fr = vga_present_begin(), hit = 0;
     for (int i = 0; i < n; i++) {
         if (!clip(&r[i])) continue;
-        vga_present_rect(r[i].x, r[i].y, r[i].w, r[i].h);
-        kcursor_after_present(r[i].x, r[i].y, r[i].w, r[i].h);
+        hit |= kcursor_present_rect(r[i].x, r[i].y, r[i].w, r[i].h, fr);
     }
     if (fr) vga_present_end();
+    kcursor_present_end(hit);
     devfb_present_us += clock_us() - t0;
     devfb_frames++;
     return 0;
@@ -147,6 +154,16 @@ static int fb_ioctl(void *ctx, uint32_t req, void *arg)
         if (fb_rs.n > FB_RECTS_MAX) return -EINVAL;
         if (fb_rs.n && ucopy_in(li->mm, fb_rs.r, li->arg + 8, fb_rs.n * sizeof fb_rs.r[0], 1)) return -EFAULT;
         return present(fb_rs.r, (int)fb_rs.n);
+    }
+    case FBIO_BOUNDS: {
+        struct fbio_size b;
+        if (owner != ctx) return -EPERM;
+        if (ucopy_in(li->mm, &b, li->arg, sizeof b, 1)) return -EFAULT;
+        if (b.w < vga_w || b.h < vga_h || b.w > 16384 || b.h > 16384) return -EINVAL;
+        bounds_set = b.w != vga_w || b.h != vga_h;
+        input_set_bounds(b.w, b.h);
+        klog(KLOG_INFO, "fb: the pointer's range %dx%d (pid %d)", b.w, b.h, owner_pid);
+        return 0;
     }
     case FBIO_CURSOR:
         if (owner != ctx) return -EPERM;

@@ -1,4 +1,4 @@
-/* netmount.c -- netmount: the mounts of /etc/devios/netmounts, other computers' shares and this computer's other volumes.
+/* netmount.c -- netmount: the mounts of /etc/devios/netmounts, other computers' shares and this computer's other volumes (docs/netmount.md).
  *
  *   //HOST/SHARE        /mnt/share   smb   guest,ro   a share over SMB2/3 (smbfs.ko, /proc/smbfs): always read only, as guest.  It is there
  *                                                     at once; the server is asked at the first use and again after it went away (nofail)

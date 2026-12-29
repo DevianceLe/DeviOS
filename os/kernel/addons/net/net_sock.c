@@ -1,8 +1,10 @@
 /* net_sock.c -- UDP and TCP sockets (net.h).
  *
- * 64 sockets.  A slot's buffers (512 KiB receive ring, 32 KiB send ring) come
- * from kmalloc the first time the slot is used and stay with the slot, so
- * opening and closing sockets never churns the heap.
+ * As many sockets as memory holds: they come in blocks of 64, a new block when
+ * every socket is taken (socks-grow; the block machinery is below struct sock).
+ * A slot's buffers (512 KiB receive ring, 32 KiB send ring) come from kmalloc
+ * the first time the slot is used and stay with the slot, so opening and
+ * closing sockets never churns the heap.
  *
  * TCP (RFC 793/9293): active and passive open, MSS option (1460 out), window
  * scaling (RFC 7323: we offer shift 4 and take the peer's), a receive window
@@ -34,7 +36,7 @@
 #include "tls.h"
 #include "net_priv.h"
 
-#define NSOCK 64
+#define NSOCK 64                  /* a block of sockets; socks[] below is block 0 */
 #define RXCAP (512u << 10)        /* a power of two (the ring masks) */
 #define WSHIFT 4                  /* our window scale: 65535 << 4 > RXCAP */
 #define TXCAP 32768u
@@ -65,21 +67,60 @@ struct sock {
 static struct sock socks[NSOCK];
 /* net_switch.c, beside struct sock so its shape stays: the check after its address moved, since when
  * nobody has that address, autosrc: net_connect picked it (not a bind), told: a UDP socket got its error */
-static struct { uint64_t check_end, check_next, gone; uint8_t checks, autosrc, told; } ssw[NSOCK];
+struct sock_sw { uint64_t check_end, check_next, gone; uint8_t checks, autosrc, told; };
+static struct sock_sw ssw[NSOCK];
 /* the last DNS questions: asked again when the interface they left on is lost right after */
 static struct { const struct netp_if *via; uint64_t t; uint32_t to; int sock, len; uint16_t lport; uint8_t d[512]; } dnsq[4];
 static unsigned dnsq_n;
 static struct { uint32_t laddr, raddr, snd, rcv; uint16_t lport, rport; uint64_t until; } tw[NTW];
+static struct sock *nf_hit;                                  /* smp-net: the socket the last segment was for (net_fast.c) */
 
 /* 32 KB on the way are 700 Mbit/s when the answer takes 0.38 ms, and it does at 10 Gbit/s: both cards wait for
  * more frames before they interrupt.  A connection over an interface of 2500 Mbit/s or more gets 512 KB once a program
  * fills its 32, and its window opens by what was answered, not by the number of answers (Linux answers up to 64 KB at
  * once); every other one stays as it was.  Beside struct sock like ssw. */
+/* windscribe: SO_MARK (linux.ko through netvpn.h): ip rules with fwmark see it, the kill switch lets it out.  Beside
+ * struct sock like ssw */
+static uint32_t sock_mark[NSOCK];
+
 #define TX_FAST 4
+/* a card that had no room for a segment (cdc-ncm's send blocks full: -ENOBUFS) */
+static uint8_t tx_stalled[NSOCK];
+static int tx_busy(int rc) { return rc == -ENOBUFS || rc == -EBUSY || rc == -EAGAIN; }
 static uint8_t tx_shift[NSOCK];                              /* the send ring has TXCAP << this */
 static uint64_t tx_from;                                     /* not before this: netp_sock_tick */
-#define TXC(s) (TXCAP << tx_shift[(s) - socks])
-static struct sock *S(net_sock s) { return s >= 0 && s < NSOCK && socks[s].used ? &socks[s] : 0; }
+
+/* socks-grow ("No limited sockets"): past the 64 above, sockets come in blocks of 64, made when
+ * every socket is taken and kept, with their sockets' buffers, for the next ones; memory is the only limit.  socks[] and
+ * its companions ssw, sock_mark, tx_stalled and tx_shift stay as they are, as block 0: a live swap adopts variables by
+ * name and refuses one whose size changed (module.c).  Block k (k >= 1) is sock_dir[k - 1]; a handle stays an index,
+ * socket i is place i % 64 of block i / 64.  A block starts at a multiple of SOCK_ALIGN, so a socket's block (and with
+ * it its index and its companions) is its address rounded down.  Blocks are never given back. */
+#define SOCK_ALIGN 32768u
+struct sock_block {
+    struct sock s[NSOCK];
+    struct sock_sw sw[NSOCK];
+    uint32_t mark[NSOCK];
+    uint8_t stalled[NSOCK], shift[NSOCK];
+    int base;                                                /* the index of s[0] */
+};
+_Static_assert(sizeof(struct sock_block) <= SOCK_ALIGN, "a block fits in its alignment");
+static struct sock_block **sock_dir;                         /* the blocks after block 0; the directory grows too */
+static int sock_nblk, sock_dir_cap;                          /* blocks in sock_dir, and its room */
+static uint64_t sock_grow_said;                              /* when "sockets in use" was last logged */
+#define NSOCKS (NSOCK * (1 + sock_nblk))                     /* every socket there is: 0 .. NSOCKS - 1 */
+#define TW_H 0x40000000                                      /* net_sock_list's handles for tw[]: past any socket's */
+static inline struct sock *SK(int i) { return i < NSOCK ? &socks[i] : &sock_dir[i / NSOCK - 1]->s[i % NSOCK]; }
+static inline int in0(const struct sock *s) { return (uintptr_t)s - (uintptr_t)socks < sizeof socks; }
+static inline struct sock_block *BLK(const struct sock *s) { return (struct sock_block *)((uintptr_t)s & ~(uintptr_t)(SOCK_ALIGN - 1)); }
+static inline int SIX(const struct sock *s) { return in0(s) ? (int)(s - socks) : BLK(s)->base + (int)(s - BLK(s)->s); }
+static inline struct sock_sw *SW(const struct sock *s) { return in0(s) ? &ssw[s - socks] : &BLK(s)->sw[s - BLK(s)->s]; }
+static inline uint32_t *MARK(const struct sock *s) { return in0(s) ? &sock_mark[s - socks] : &BLK(s)->mark[s - BLK(s)->s]; }
+static inline uint8_t *STALL(const struct sock *s) { return in0(s) ? &tx_stalled[s - socks] : &BLK(s)->stalled[s - BLK(s)->s]; }
+static inline uint8_t *SHIFT(const struct sock *s) { return in0(s) ? &tx_shift[s - socks] : &BLK(s)->shift[s - BLK(s)->s]; }
+#define TXC(s) (TXCAP << *SHIFT(s))
+static struct sock *S(net_sock s) { return s >= 0 && s < NSOCKS && SK(s)->used ? SK(s) : 0; }
+static void vpn_sock_mark(int ns, uint32_t mark) { struct sock *s = S(ns); if (s) *MARK(s) = mark; }
 static void ring_w(uint8_t *r, uint32_t cap, uint32_t pos, const uint8_t *d, uint32_t n)
 {
     pos &= cap - 1;
@@ -95,41 +136,69 @@ static void ring_r(const uint8_t *r, uint32_t cap, uint32_t pos, uint8_t *d, uin
     memcpy(d + k, r, n - k);
 }
 
+/* one more block when every socket is taken */
+static int sock_grow(void)
+{
+    if (NSOCKS + NSOCK > TW_H) return -ENOBUFS;
+    if (sock_nblk == sock_dir_cap) {
+        int cap = sock_dir_cap ? 2 * sock_dir_cap : 16;
+        struct sock_block **d = kmalloc((size_t)cap * sizeof *d), **was = sock_dir;
+        if (!d) return -ENOBUFS;
+        for (int k = 0; k < sock_nblk; k++) d[k] = sock_dir[k];
+        sock_dir = d; sock_dir_cap = cap;
+        kmfree(was);
+    }
+    uint8_t *m = kzalloc(sizeof(struct sock_block) + SOCK_ALIGN);
+    if (!m) return -ENOBUFS;
+    struct sock_block *b = (struct sock_block *)(((uintptr_t)m + SOCK_ALIGN - 1) & ~(uintptr_t)(SOCK_ALIGN - 1));
+    b->base = NSOCKS;
+    sock_dir[sock_nblk++] = b;
+    return 0;
+}
 static int sock_new(int type)
 {
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
+    int grew = 0;
+    for (int i = 0;; i++) {
+        if (i == NSOCKS) { if (sock_grow()) return -ENOBUFS; grew = 1; }
+        struct sock *s = SK(i);
         if (s->used) continue;
         if (!s->rx) s->rx = kmalloc(RXCAP);
-        if (tx_shift[i]) { kmfree(s->tx); s->tx = 0; tx_shift[i] = 0; }
+        if (*SHIFT(s)) { kmfree(s->tx); s->tx = 0; *SHIFT(s) = 0; }
+        *STALL(s) = 0;
         if (!s->tx) s->tx = kmalloc(TXCAP);
         if (!s->rx || !s->tx) return -ENOBUFS;
         uint8_t *rx = s->rx, *tx = s->tx;
         memset(s, 0, sizeof *s);
         s->rx = rx; s->tx = tx;
-        memset(&ssw[i], 0, sizeof ssw[i]);
+        memset(SW(s), 0, sizeof(struct sock_sw));
+        *MARK(s) = 0;
         s->used = 1; s->type = (uint8_t)type; s->parent = -1; s->rto = 1000; s->mss = 536;
+        if (grew && NSOCKS > 256 && (!sock_grow_said || clock_ms() - sock_grow_said >= 60000)) {    /* growth shows, once a minute */
+            sock_grow_said = clock_ms() ? clock_ms() : 1;
+            klog(KLOG_INFO, "net: %d sockets in use", netp_sock_count());
+        }
         return i;
     }
-    return -ENOBUFS;
 }
 int netp_sock_count(void)
 {
     int n = 0;
-    for (int i = 0; i < NSOCK; i++) n += socks[i].used;
+    for (int i = 0; i < NSOCKS; i++) n += SK(i)->used;
     return n;
 }
+/* linux.ko's fence looks this up (ux_fence.c): the network's sockets are no fixed 64 that it has to keep free for others */
+int netp_sock_grows(void) { return 1; }
 /* heap held by socket buffers (they stay with their slot): leak checks */
 uint64_t netp_sock_heap(void)
 {
-    uint64_t n = 0;
-    for (int i = 0; i < NSOCK; i++) n += (socks[i].rx ? RXCAP : 0) + (socks[i].tx ? TXC(&socks[i]) : 0);
+    uint64_t n = (uint64_t)sock_nblk * (sizeof(struct sock_block) + SOCK_ALIGN) + (uint64_t)sock_dir_cap * sizeof *sock_dir;   /* the blocks too */
+    for (int i = 0; i < NSOCKS; i++) { struct sock *s = SK(i); n += (s->rx ? RXCAP : 0) + (s->tx ? TXC(s) : 0); }
     return n;
 }
 
 static int port_used(int type, uint16_t p)
 {
-    for (int i = 0; i < NSOCK; i++) if (socks[i].used && socks[i].type == type && socks[i].lport == p) return 1;
+    for (int i = 0; i < NSOCKS; i++) { struct sock *s = SK(i); if (s->used && s->type == type && s->lport == p) return 1; }
     if (type == NET_TCP) for (int i = 0; i < NTW; i++) if (tw[i].until && tw[i].lport == p) return 1;
     return 0;
 }
@@ -137,7 +206,7 @@ static int port_used(int type, uint16_t p)
  * (TIME_WAIT, a client that is still there) does not keep it from starting again, as with Linux's SO_REUSEADDR */
 static int port_bound(int type, uint16_t p)
 {
-    for (int i = 0; i < NSOCK; i++) if (socks[i].used && socks[i].type == type && socks[i].lport == p && (type != NET_TCP || !socks[i].rport)) return 1;
+    for (int i = 0; i < NSOCKS; i++) { struct sock *s = SK(i); if (s->used && s->type == type && s->lport == p && (type != NET_TCP || !s->rport)) return 1; }
     return 0;
 }
 static uint16_t ephemeral(int type)
@@ -172,22 +241,28 @@ static int tcp_raw(uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp, uint32_
     if (ws) { t[24] = 1; t[25] = 3; t[26] = 3; t[27] = WSHIFT; }
     if (len) ring_r(s->tx, TXC(s), s->tx_head + off, t + hl, (uint32_t)len);
     put_be16(t + 16, netp_csum(t, hl + len, netp_pseudo(src, dst, 6, hl + len)));
-    return netp_ip_out(0, src, dst, 0, 6, f, hl + len);
+    uint32_t om = vpn_mark_now;
+    if (s) vpn_mark_now = *MARK(s);
+    int rc = netp_ip_out(0, src, dst, 0, 6, f, hl + len);
+    vpn_mark_now = om;
+    return rc;
 }
-static void tcp_seg(struct sock *s, uint32_t seq, int flags, uint32_t off, int len)
+static int tcp_seg(struct sock *s, uint32_t seq, int flags, uint32_t off, int len)
 {
     uint32_t w = rcv_wnd(s);
     if (flags & F_SYN) w = w > 65535 ? 65535 : w;    /* a SYN's window is never scaled */
-    tcp_raw(s->laddr, s->raddr, s->lport, s->rport, seq, s->rcv_nxt, flags, flags & F_SYN ? w : w >> s->rcv_ws, s, off, len);
+    int rc = tcp_raw(s->laddr, s->raddr, s->lport, s->rport, seq, s->rcv_nxt, flags, flags & F_SYN ? w : w >> s->rcv_ws, s, off, len);
+    if (tx_busy(rc)) { if (flags & F_ACK) s->ack_now = 1; return rc; }    /* not sent: the ACK goes with the next round */
     s->rcv_adv = s->rcv_nxt + w;
     if (flags & F_ACK) { s->ack_now = 0; s->ack_seq = s->rcv_nxt; }
+    return rc;
 }
 
 void netp_more(struct netp_if *n, int on);                   /* net_if.c */
 static void tcp_burst(struct sock *s);
 static void tcp_output(struct sock *s)
 {
-    struct netp_if *via = tx_shift[s - socks] ? netp_holder(s->laddr) : 0;
+    struct netp_if *via = *SHIFT(s) ? netp_holder(s->laddr) : 0;
     if (via) netp_more(via, 1);
     tcp_burst(s);
     if (via) netp_more(via, 0);
@@ -202,13 +277,17 @@ static void tcp_burst(struct sock *s)
         uint32_t avail = s->tx_len - off, room = wnd > off ? wnd - off : 0;
         uint32_t len = avail < room ? avail : room;
         if (len > s->mss) len = s->mss;
-        else if (len < avail && off && tx_shift[s - socks]) return;             /* the window's odd end: with the next answer, in a full segment */
+        else if (len < avail && off && *SHIFT(s)) return;                       /* the window's odd end: with the next answer, in a full segment */
         int fin = s->fin_queued && off + len == s->tx_len;
         if (!len && !fin) {
             if (avail && !s->rto_at) s->rto_at = clock_ms() + s->rto;     /* zero window: probe later */
             return;
         }
-        tcp_seg(s, s->snd_nxt, F_ACK | (fin ? F_FIN : 0) | (len && off + len == s->tx_len ? F_PSH : 0), off, (int)len);
+        if (tx_busy(tcp_seg(s, s->snd_nxt, F_ACK | (fin ? F_FIN : 0) | (len && off + len == s->tx_len ? F_PSH : 0), off, (int)len))) {
+            *STALL(s) = 1;                                 /* the card had no room: again from the next round */
+            if (!s->rto_at) s->rto_at = clock_ms() + s->rto;
+            return;
+        }
         if (!s->rtt_on && len && !LT(s->snd_nxt, s->snd_max)) { s->rtt_on = 1; s->rtt_seq = s->snd_nxt; s->rtt_t0 = clock_us(); }
         s->snd_nxt += len + (uint32_t)fin;
         if (LT(s->snd_max, s->snd_nxt)) s->snd_max = s->snd_nxt;
@@ -333,8 +412,8 @@ static void data_in(struct sock *s, uint32_t seq, const uint8_t *d, uint32_t len
 
 static struct sock *find(uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp, int listen)
 {
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
         if (!s->used || s->type != NET_TCP) continue;
         if (!listen && s->state != LISTEN && s->state != CLOSED && s->lport == dp && s->rport == sp && s->raddr == src && s->laddr == dst)
             return s;
@@ -354,17 +433,18 @@ void netp_tcp_input(struct netp_if *n, uint32_t src, uint32_t dst, const uint8_t
     const uint8_t *d = t + hl;
     uint32_t dl = (uint32_t)(len - hl);
     struct sock *s = find(src, dst, sp, dp, 0);
-    if (s) ssw[s - socks].check_end = 0;                  /* it lives */
+    nf_hit = s;                                           /* smp-net: net_fast.c kicks its waiting threads */
+    if (s) SW(s)->check_end = 0;                          /* it lives */
     if (s && !(fl & F_SYN)) win <<= s->snd_ws;            /* a SYN's window is never scaled */
 #ifdef NETP_LISTEN
     if (!s && (fl & (F_SYN | F_ACK | F_RST)) == F_SYN) {    /* a new connection for a listener */
         struct sock *l = find(src, dst, sp, dp, 1);
-        int q = 0;
-        if (l) for (int i = 0; i < NSOCK; i++) q += socks[i].used && socks[i].parent == l - socks && !socks[i].accepted;
+        int q = 0, li = l ? SIX(l) : -1;
+        if (l) for (int i = 0; i < NSOCKS; i++) { struct sock *c = SK(i); q += c->used && c->parent == li && !c->accepted; }
         int c = l && q < l->backlog ? sock_new(NET_TCP) : -1;
         if (c >= 0) {
-            s = &socks[c];
-            s->parent = (int)(l - socks); s->laddr = dst; s->raddr = src; s->lport = dp; s->rport = sp;
+            s = SK(c);
+            s->parent = li; s->laddr = dst; s->raddr = src; s->lport = dp; s->rport = sp;
             s->state = SYN_RCVD; s->rcv_nxt = seq + 1; s->snd_wnd = win; s->snd_wl1 = seq;
             parse_mss(s, t, hl);
             s->rcv_ws = s->ws_peer ? WSHIFT : 0;
@@ -438,7 +518,7 @@ void netp_tcp_input(struct netp_if *n, uint32_t src, uint32_t dst, const uint8_t
         if (s->recovery) {
             if (LT(ack, s->recover)) tcp_seg(s, s->snd_una, F_ACK, 0, (int)(s->tx_len < s->mss ? s->tx_len : s->mss));
             else { s->recovery = 0; s->cwnd = s->ssthresh; }
-        } else if (tx_shift[s - socks]) s->cwnd += s->cwnd < s->ssthresh ? acked : (uint32_t)((uint64_t)s->mss * acked / s->cwnd) + 1;
+        } else if (*SHIFT(s)) s->cwnd += s->cwnd < s->ssthresh ? acked : (uint32_t)((uint64_t)s->mss * acked / s->cwnd) + 1;
         else if (s->cwnd < s->ssthresh) s->cwnd += acked < s->mss ? acked : s->mss;
         else s->cwnd += (uint32_t)s->mss * s->mss / s->cwnd + 1;
         if (s->cwnd > 1u << 20) s->cwnd = 1u << 20;
@@ -456,7 +536,9 @@ void netp_tcp_input(struct netp_if *n, uint32_t src, uint32_t dst, const uint8_t
             s->recovery = 1; s->recover = s->snd_max;
             s->retransmits++;
             s->rtt_on = 0;
-            tcp_seg(s, s->snd_una, F_ACK, 0, (int)(s->tx_len < s->mss ? s->tx_len : s->mss));
+            if (tx_busy(tcp_seg(s, s->snd_una, F_ACK, 0, (int)(s->tx_len < s->mss ? s->tx_len : s->mss)))) {
+                s->snd_nxt = s->snd_una; *STALL(s) = 1;                      /* the card had no room: resend from the next round */
+            }
             s->cwnd = s->ssthresh + 3u * s->mss;
         } else if (s->dupacks > 3 && s->recovery) s->cwnd += s->mss;
     } else if (LT(s->snd_max, ack)) { s->ack_now = 2; return; }
@@ -477,7 +559,7 @@ void netp_tcp_input(struct netp_if *n, uint32_t src, uint32_t dst, const uint8_t
 
 static void netp_small_again(void)
 {
-    for (int i = 0; i < NSOCK; i++) if (socks[i].used && socks[i].type == NET_TCP && socks[i].mss > NETP_MSS) socks[i].mss = NETP_MSS;
+    for (int i = 0; i < NSOCKS; i++) { struct sock *s = SK(i); if (s->used && s->type == NET_TCP && s->mss > NETP_MSS) s->mss = NETP_MSS; }
 }
 
 /* ------------------------------------------------------------ timers */
@@ -521,9 +603,10 @@ void netp_sock_tick(uint64_t now)
     /* a net.ko that crashes in its first minute is followed by the one before it, with this data, and that one may know
      * nothing of longer send rings: none in that time, unless the computer has just started */
     if (!tx_from) tx_from = now < 30000 ? 1 : now + 90000;
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
         if (!s->used || s->type != NET_TCP) continue;
+        if (*STALL(s)) { *STALL(s) = 0; tcp_output(s); }
         tcp_timer(s, now);
         if (s->used && s->ack_now && s->state >= SYN_RCVD && s->state != TIME_WAIT)
             tcp_seg(s, s->snd_nxt, F_ACK, 0, 0);
@@ -533,8 +616,8 @@ void netp_sock_tick(uint64_t now)
 /* the link came back (net_if.c): every connection sends again now */
 void netp_sock_link_back(uint64_t now)
 {
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
         if (!s->used || s->type != NET_TCP || !s->rto_at) continue;
         s->rto_at = now;
         if (s->rto > 1000) s->rto = 1000;
@@ -543,7 +626,7 @@ void netp_sock_link_back(uint64_t now)
 
 int netp_sock_busy(void)
 {
-    for (int i = 0; i < NSOCK; i++) if (socks[i].used && socks[i].ack_now) return 1;
+    for (int i = 0; i < NSOCKS; i++) if (SK(i)->used && SK(i)->ack_now) return 1;
     return 0;
 }
 
@@ -558,9 +641,9 @@ void netp_udp_input(struct netp_if *n, uint32_t src, uint32_t dst, const uint8_t
     const uint8_t *p = u + 8;
     int pl = ul - 8;
     if (dp == 68 && sp == 67) { netd_dhcp_in(netp_home(n, dst), p, pl); return; }   /* to dv-netd */
-    if (!netp_ours(n, dst) && dst != 0xFFFFFFFFu && !(n->i.configured && dst == (n->i.addr | ~n->i.netmask))) return;
-    for (int i = 0; i < NSOCK; i++) {
-        struct sock *s = &socks[i];
+    if (!netp_ours(n, dst) && dst != 0xFFFFFFFFu && !netp_bcast_of(n, dst)) return;
+    for (int i = 0; i < NSOCKS; i++) {
+        struct sock *s = SK(i);
         if (!s->used || s->type != NET_UDP || s->lport != dp || (s->laddr && s->laddr != dst)) continue;
         if (s->rport && (s->raddr != src || s->rport != sp)) continue;
         if (RXCAP - s->rx_len < (uint32_t)pl + 8) { n->i.rx_dropped++; return; }
@@ -598,11 +681,14 @@ int net_connect(net_sock h, uint32_t addr, uint16_t port, uint32_t timeout_ms)
     struct sock *s = S(h);
     if (!s) return -EBADF;
     struct netp_if *n;
-    uint32_t hop, src;
-    if (netp_route(addr, &n, &hop, &src)) return -EHOSTUNREACH;
+    uint32_t hop, src, om = vpn_mark_now;
+    vpn_mark_now = *MARK(s);
+    int nr = netp_route(addr, &n, &hop, &src);
+    vpn_mark_now = om;
+    if (nr) return -EHOSTUNREACH;
     if (!s->lport && !(s->lport = ephemeral(s->type))) return -EADDRINUSE;
-    if (!s->laddr) ssw[h].autosrc = 1;
-    if (ssw[h].autosrc && s->state == CLOSED) s->laddr = src;
+    if (!s->laddr) SW(s)->autosrc = 1;
+    if (SW(s)->autosrc && s->state == CLOSED) s->laddr = src;
     if (s->type == NET_UDP) { s->raddr = addr; s->rport = port; return 0; }
     if (s->state != CLOSED) return s->state == SYN_SENT ? -EALREADY : -EISCONN;
     s->raddr = addr; s->rport = port; s->err = 0;
@@ -628,7 +714,9 @@ ssize_t net_sendto(net_sock h, const void *buf, size_t n, uint32_t addr, uint16_
     if (s->type != NET_UDP) return addr ? -EISCONN : net_send(h, buf, n, 0);
     if (n > 1472) return -EMSGSIZE;
     if (!s->lport && !(s->lport = ephemeral(NET_UDP))) return -EADDRINUSE;
-    if (ssw[h].told) { s->err = 0; return -ENETUNREACH; }      /* bound to an address that is gone */
+    if (SW(s)->told) { s->err = 0; return -ENETUNREACH; }      /* bound to an address that is gone */
+    uint32_t om = vpn_mark_now;
+    vpn_mark_now = *MARK(s);                                    /* windscribe: its rules and the kill switch see the mark */
     if (port == 53 && n <= sizeof dnsq[0].d) {
         struct netp_if *via;
         uint32_t hop, src;
@@ -642,6 +730,7 @@ ssize_t net_sendto(net_sock h, const void *buf, size_t n, uint32_t addr, uint16_
     static uint8_t f[NETP_FRAME];
     memcpy(f + NETP_UDPH, buf, n);
     int rc = netp_udp_out(0, s->laddr, s->lport, addr, port, 0, f, (int)n);
+    vpn_mark_now = om;
     return rc < 0 ? (rc == -ENETUNREACH ? -ENETUNREACH : rc) : (ssize_t)n;
 }
 
@@ -649,7 +738,7 @@ static int tx_grow(struct sock *s)
 {
     struct netp_if *n;
     uint32_t hop, src;
-    if (tx_shift[s - socks] || s->state != ESTAB || clock_ms() < tx_from || netp_route(s->raddr, &n, &hop, &src) || n->i.mbps < 2500) return 0;
+    if (*SHIFT(s) || s->state != ESTAB || clock_ms() < tx_from || netp_route(s->raddr, &n, &hop, &src) || n->i.mbps < 2500) return 0;
     uint8_t *t = kmalloc(TXCAP << TX_FAST);
     if (!t) return 0;
     uint32_t a = s->tx_head & (TXCAP - 1), k = TXCAP - a;    /* it is full: all of it, from its head on */
@@ -657,12 +746,12 @@ static int tx_grow(struct sock *s)
     ring_w(t, TXCAP << TX_FAST, s->tx_head + k, s->tx, a);
     kmfree(s->tx);
     s->tx = t;
-    tx_shift[s - socks] = TX_FAST;
+    *SHIFT(s) = TX_FAST;
     if (!s->retransmits) s->ssthresh = TXCAP << TX_FAST;     /* nothing was lost yet: it may open quickly */
     return 1;
 }
 /* room for a program that waits: a long ring wakes it for a quarter, not for each answer */
-static int tx_space(struct sock *s) { return tx_shift[s - socks] ? TXC(s) - s->tx_len >= TXC(s) / 4 : s->tx_len < TXC(s); }
+static int tx_space(struct sock *s) { return *SHIFT(s) ? TXC(s) - s->tx_len >= TXC(s) / 4 : s->tx_len < TXC(s); }
 static int tx_room(void *a) { struct sock *s = a; return s->err || tx_space(s) || s->state == CLOSED; }
 
 ssize_t net_send(net_sock h, const void *buf, size_t n, int flags)
@@ -758,8 +847,8 @@ int net_close(net_sock h)
     if (!s) return -EBADF;
     if (s->type == NET_TCP) {
 #ifdef NETP_LISTEN
-        for (int i = 0; i < NSOCK; i++) {                 /* a listener's unaccepted children: reset */
-            struct sock *c = &socks[i];
+        for (int i = 0; i < NSOCKS; i++) {                /* a listener's unaccepted children: reset */
+            struct sock *c = SK(i);
             if (!c->used || c->parent != h || c->accepted) continue;
             tcp_raw(c->laddr, c->raddr, c->lport, c->rport, c->snd_nxt, 0, F_RST, 0, 0, 0, 0);
             sock_free(c);
@@ -788,9 +877,10 @@ int net_sock_poll(net_sock h)
     if (!s) return NET_POLLERR;
 #ifdef NETP_LISTEN
     if (s->type == NET_TCP && s->state == LISTEN) {        /* a connection to accept */
-        for (int i = 0; i < NSOCK; i++)
-            if (socks[i].used && socks[i].parent == s - socks && !socks[i].accepted && socks[i].state >= ESTAB)
-                return NET_POLLIN;
+        for (int i = 0; i < NSOCKS; i++) {
+            struct sock *c = SK(i);
+            if (c->used && c->parent == h && !c->accepted && c->state >= ESTAB) return NET_POLLIN;
+        }
         return 0;
     }
 #endif
@@ -815,8 +905,10 @@ struct acc { struct sock *l; int c; };
 static int acceptable(void *a)
 {
     struct acc *x = a;
-    for (int i = 0; i < NSOCK; i++)
-        if (socks[i].used && socks[i].parent == x->l - socks && !socks[i].accepted && socks[i].state >= ESTAB) { x->c = i; return 1; }
+    for (int i = 0, li = SIX(x->l); i < NSOCKS; i++) {
+        struct sock *c = SK(i);
+        if (c->used && c->parent == li && !c->accepted && c->state >= ESTAB) { x->c = i; return 1; }
+    }
     return x->l->state != LISTEN;
 }
 net_sock net_accept(net_sock h, uint32_t *addr, uint16_t *port, uint32_t timeout_ms)
@@ -827,9 +919,10 @@ net_sock net_accept(net_sock h, uint32_t *addr, uint16_t *port, uint32_t timeout
     int rc = task_wait_until(acceptable, &x, timeout_ms);
     if (rc) return rc;
     if (x.c < 0) return -EINVAL;
-    socks[x.c].accepted = 1;
-    if (addr) *addr = socks[x.c].raddr;
-    if (port) *port = socks[x.c].rport;
+    struct sock *c = SK(x.c);
+    c->accepted = 1;
+    if (addr) *addr = c->raddr;
+    if (port) *port = c->rport;
     return x.c;
 }
 
@@ -845,8 +938,8 @@ net_sock net_accept(net_sock h, uint32_t *addr, uint16_t *port, uint32_t timeout
 int net_sock_info(net_sock h, struct net_sockinfo *o)
 {
     memset(o, 0, sizeof *o);
-    if (h >= 1000 && h < 1000 + NTW && tw[h - 1000].until) {
-        int i = h - 1000;
+    if (h >= TW_H && h < TW_H + NTW && tw[h - TW_H].until) {
+        int i = h - TW_H;
         o->type = NET_TCP; o->state = TIME_WAIT;
         o->laddr = tw[i].laddr; o->raddr = tw[i].raddr; o->lport = tw[i].lport; o->rport = tw[i].rport;
         return 0;
@@ -862,8 +955,8 @@ int net_sock_info(net_sock h, struct net_sockinfo *o)
 int net_sock_list(net_sock *out, int max)
 {
     int n = 0;
-    for (int i = 0; i < NSOCK && n < max; i++) if (socks[i].used) out[n++] = i;
-    for (int i = 0; i < NTW && n < max; i++) if (tw[i].until) out[n++] = 1000 + i;
+    for (int i = 0; i < NSOCKS && n < max; i++) if (SK(i)->used) out[n++] = i;
+    for (int i = 0; i < NTW && n < max; i++) if (tw[i].until) out[n++] = TW_H + i;
     return n;
 }
 

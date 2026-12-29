@@ -1,0 +1,3 @@
+#!/bin/sh
+# /usr/lib/devios-gnu/bin/cc -- package dev-gnu (docs/devtools.md): GNU's cc, for dv-gnu and ./configure
+exec /usr/bin/gcc "$@"

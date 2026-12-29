@@ -4,7 +4,7 @@
 # kernel keeps the DMA ring (/dev/snd/dvhw, kernel/addons/sound/sound.c).  `make dv-sound` on the PC; build.dv's steps
 # `sound` and `dvmixer` in the OS.
 SOUND_LSRCS = user/sound/sndlib kernel/klib $(DVSYS_SRCS)
-SOUND_DSRCS = $(addprefix user/sound/,dv_sound alsa ctl cap)
+SOUND_DSRCS = $(addprefix user/sound/,dv_sound alsa ctl cap devs)
 SOUND_ALL = $(SOUND_DSRCS) user/sound/play user/sound/mixer $(SOUND_LSRCS)
 SOUND_CFLAGS = -Ikernel -Iuser/include -Iuser/sound
 SOUND_HDRS = $(wildcard kernel/*.h user/include/*.h user/sound/*.h)

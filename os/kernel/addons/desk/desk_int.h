@@ -12,4 +12,11 @@ static void __attribute__((unused)) cpy_str(char *dst, size_t cap, const uint8_t
     while (k < n && k + 1 < cap && src[k]) { dst[k] = (char)src[k]; k++; }
     dst[k] = 0;
 }
+/* A planned swap of dv-compositor (an update: sessrelay.c asks dv-session to start the new version): its end is no crash, so devwm.c and
+ * kdisp.c log it as information and show no rescue screen ("The desktop stopped"), for the first end within 30 s of the ask.  A new one that
+ * then does not draw still gets kdisp.c's rescue screen after 20 s, as after a crash. */
+#include "clock.h"
+static uint64_t desk_swap_until;
+static void __attribute__((unused)) desk_swap_planned(void) { desk_swap_until = clock_ms() + 30000; }
+static int __attribute__((unused)) desk_swap_now(void) { return desk_swap_until && clock_ms() < desk_swap_until; }
 #endif

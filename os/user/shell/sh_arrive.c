@@ -12,8 +12,14 @@
  * has run ARRIVE_AT of its way, or is done, it starts.  A wave done more than 4 s ago means this is not a start of the
  * machine (dv-shell started again): nothing.  Without the file (an older intro.ko, none) it starts at once within the
  * first 90 s of the machine.  The sign-in screen at the start (LA_WAIT): it waits for the first sign-in and plays as
- * the sign-in screen goes.  Waiting, the taskbar is hidden and the desktop shows no icons. */
+ * the sign-in screen goes.  Waiting, the taskbar is hidden and the desktop shows no icons.
+ *
+ * THE STARTUP SOUND (startup-sound) starts with the arrival: dv-sound has it ready and waits for this cue
+ * (dv_sound.c, chime_*); boot.wav's drops are timed on the icons' landings.  dv-sound may come up a moment after the
+ * arrival began: the cue is tried each round for CUE_TRY_MS and tells how late it is, so dv-sound skips that much of
+ * the swell.  animations=0 at a start: the cue at once.  dv-sound plays it once a start, whoever asks again. */
 #include "sh.h"
+#include "devsnd.h"                     /* SND_EV_LATE */
 #include "../login/login_auth.h"        /* LA_WAIT */
 
 #define ARRIVE_AT   40                  /* % of the intro's wave: it has reached the icons by the time they fall */
@@ -22,6 +28,29 @@
 enum { A_NONE, A_WAIT, A_PLAY, A_DONE };
 static int st = A_NONE;
 static uint64_t a0, w0;
+
+#define CUE_TRY_MS 2000
+static int cue;                         /* 0 none, 1 to send, 2 sent or given up */
+static uint64_t cue_t0;
+
+static void cue_try(void)
+{
+    if (cue != 1) return;
+    uint64_t late = arrive_clock() - cue_t0;
+    if (late > CUE_TRY_MS) { cue = 2; ui_mk("shell: startup sound: no dv-sound to cue"); return; }
+    if (!sound_ready()) return;
+    sound_play_event(SND_EV_LATE(SOUND_EV_BOOT, late));
+    cue = 2;
+    ui_mk("shell: startup sound cued (%u ms late)", (unsigned)late);
+}
+
+static void cue_arm(void)
+{
+    if (cue) return;
+    cue = 1;
+    cue_t0 = arrive_clock();
+    cue_try();
+}
 
 uint64_t (*arrive_clock)(void) = wm_now;
 
@@ -48,12 +77,14 @@ static int intro_state(int *since, int *fade)
 void arrive_decide(void)
 {
     int since, fade, s = intro_state(&since, &fade);
+    int start = !(s == 2 && since > fade + 4000) && !(s < 0 && clock_ms() > 90000);   /* else not a start of the machine */
+    struct vfs_stat lw;
     if (!ui_cur_theme.animations) st = A_DONE;
-    else if (s == 2 && since > fade + 4000) st = A_DONE;          /* not a start of the machine */
-    else if (s < 0 && clock_ms() > 90000) st = A_DONE;
+    else if (!start) st = A_DONE;
     else st = A_WAIT;
     w0 = arrive_clock();
     ui_mk("shell: arrive %s", st == A_WAIT ? "waits for the hand-over" : "off");
+    if (start && st == A_DONE && vfs_lstat(LA_WAIT, &lw)) cue_arm();   /* no arrival to start on (the sign-in screen cues itself) */
 }
 
 int arrive_waiting(void) { return st == A_WAIT; }
@@ -75,6 +106,7 @@ void arrive_skip(void)
 
 void arrive_tick(void)
 {
+    cue_try();
     if (st == A_WAIT) {
         struct vfs_stat lw;
         uint64_t now = arrive_clock();
@@ -85,6 +117,7 @@ void arrive_tick(void)
         st = A_PLAY;
         a0 = now;
         ui_mk("shell: arrive starts (%s)", s == 1 ? "in the wave" : s == 2 ? "after the wave" : "no intro");
+        cue_arm();
     }
     if (st != A_PLAY) return;
     int t = arrive_ms();
@@ -93,4 +126,4 @@ void arrive_tick(void)
     desk_repaint();
 }
 
-int arrive_timeout(int t) { return st == A_PLAY ? 16 : st == A_WAIT && t > 30 ? 30 : t; }
+int arrive_timeout(int t) { return st == A_PLAY || cue == 1 ? 16 : st == A_WAIT && t > 30 ? 30 : t; }

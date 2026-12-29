@@ -259,13 +259,28 @@ static void us_close(void *ctx)
     kmfree(s);
 }
 
+/* idle-wake: sound.c queued a record for the mixer on /dev/snd/dvhw (an event sound, a setting, the ring), which
+ * dv-sound reads between its waits here: the wait of that pid's server ends at once (-EAGAIN), and a record that came while it
+ * was not waiting ends its next wait before it begins (uc_kicked_pid), so it is never missed for a whole wait.  At file level
+ * with names of their own (MOD_F_LIVE: small-core.md) */
+static int uc_kicked_pid;
+static void uchr_wake(int pid)
+{
+    if (pid <= 0) return;
+    uc_kicked_pid = pid;
+    for (int i = 0; i < UCHR_NODES; i++)
+        if (nodes[i].srv && nodes[i].srv->pid == pid) { waitq_wake_all(&nodes[i].srv->q); return; }
+}
+
 static ssize_t us_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
 {
     (void)off;
     struct ucsrv *s = ctx;
     if (!s->qh) {
         if (flags & O_NONBLOCK) return -EAGAIN;
+        if (uc_kicked_pid > 0 && uc_kicked_pid == s->pid) { uc_kicked_pid = 0; return -EAGAIN; }    /* idle-wake: one came meanwhile */
         int r = proc_block(&s->q, s->wait_ms);
+        if (uc_kicked_pid > 0 && uc_kicked_pid == s->pid) uc_kicked_pid = 0;
         if (r == -EINTR) return -EINTR;
         if (!s->qh) return -EAGAIN;
     }

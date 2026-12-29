@@ -1,4 +1,4 @@
-/* dv_login.c -- /usr/bin/dv-login.
+/* dv_login.c -- /usr/bin/dv-login (docs/accounts.md).
  *   dv-login --screen W H    the sign-in screen's painter: dv-compositor starts it, with its socket as fd 0 and the
  *                            picture's memory as fd 3 (lock_proto.h).  It decides nothing and is never told a key.
  *   dv-login --lock | --signout | --switch    asks the compositor (user/comp/lock.c) to lock, to sign the account on
@@ -23,6 +23,7 @@
 #include "ui_palette.h"     /* Purple: the letters' discs turned to its hue */
 #include "login_bg.h"
 #include "machcolor.h"       /* machine-color: the computer's own colour, by its name */
+#include "devsnd.h"          /* startup-sound: SND_EV_LATE */
 
 /* lib/ui's scale for every face (the scaling branch): without it the faces are swapped for larger ones here */
 void ui_set_scale(int pct) __attribute__((weak));
@@ -498,10 +499,35 @@ static void widgets(int full, int tick, int mid)
  * At the start of the machine the boot intro hands over to this screen with its wave of the sun's light; the panel
  * (the accounts, the password, the buttons) then rises from below and fades in, the clock and the rest fade in with
  * it (RISE_MS).  It waits for the wave as dv-shell's arrival does (/proc/intro, user/shell/sh_arrive.c); any new view
- * (a key, a click) ends it; animations=0 or a later lock: none. */
+ * (a key, a click) ends it; animations=0 or a later lock: none.
+ * startup-sound: the startup sound starts with the rise (or at once with animations=0), as with dv-shell's arrival
+ * (user/shell/sh_arrive.c: the cue, tried for CUE_TRY_MS, with how late it is). */
 #define RISE_MS 800
 static int rise_st;                     /* 0 none, 1 waiting for the wave, 2 rising */
 static uint64_t rise_t0, rise_w0;
+
+#define CUE_TRY_MS 2000
+static int cue;                         /* 0 none, 1 to send, 2 sent or given up */
+static uint64_t cue_t0;
+
+static void cue_try(void)
+{
+    if (cue != 1) return;
+    uint64_t late = clock_ms() - cue_t0;
+    if (late > CUE_TRY_MS) { cue = 2; klog(KLOG_INFO, "login: startup sound: no dv-sound to cue"); return; }
+    if (!sound_ready()) return;
+    sound_play_event(SND_EV_LATE(SOUND_EV_BOOT, late));
+    cue = 2;
+    klog(KLOG_INFO, "login: startup sound cued (%u ms late)", (unsigned)late);
+}
+
+static void cue_arm(void)
+{
+    if (cue) return;
+    cue = 1;
+    cue_t0 = clock_ms();
+    cue_try();
+}
 
 static int intro_state(int *since, int *fade)       /* /proc/intro: 0 rest, 1 wave, 2 done, -1 no file */
 {
@@ -532,7 +558,8 @@ static void rise_band(int *y0, int *y1)
 static void rise_decide(void)
 {
     int since, fade, s = intro_state(&since, &fade);
-    if (!ui_cur_theme.animations || (s == 2 && since > fade + 4000) || (s < 0 && clock_ms() > 90000)) return;
+    if ((s == 2 && since > fade + 4000) || (s < 0 && clock_ms() > 90000)) return;     /* not a start of the machine */
+    if (!ui_cur_theme.animations) { cue_arm(); return; }
     rise_st = 1;
     rise_w0 = clock_ms();
     int y0, y1;
@@ -559,6 +586,7 @@ static int rise_step(uint64_t now)
         if (!(s < 0 || s == 2 || (s == 1 && since * 100 >= fade * 30) || (s == 0 && now - rise_w0 > 6000))) return 0;
         rise_st = 2;
         rise_t0 = now;
+        cue_arm();
     }
     int t = (int)(now - rise_t0);
     if (t >= RISE_MS) { rise_end(); return 1; }
@@ -595,7 +623,7 @@ static int screen(int w, int h)
         int moving = shown && !v.idle && !screen_off(now);
         int wait = v.idle && web_state == 1 ? 200 : 1000;
         if (moving) wait = next > now ? (int)KMIN(next - now, (uint64_t)LBG_FRAME_MS) : 0;
-        if (rise_st && shown) wait = 16;
+        if ((rise_st && shown) || cue == 1) wait = 16;
         struct dv_pollfd p = { 0, DV_POLLIN, 0 };
         int r = dv_poll(&p, 1, wait);
         while (r > 0) {
@@ -661,6 +689,7 @@ static int screen(int w, int h)
             next = next + LBG_FRAME_MS > now ? next + LBG_FRAME_MS : now + LBG_FRAME_MS;
         }
         if (rise_step(clock_ms())) { struct ui_rect all = { 0, 0, W, H }; lbg_add(&moved, all); }
+        cue_try();
         if (dirty.w || moved.n || r > 0) flush();
     }
 }

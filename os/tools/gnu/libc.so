@@ -1,0 +1,4 @@
+/* GNU ld script, package dev-gnu (docs/devtools.md): gcc's -lc is Alpine's musl, whose one file is the
+   loader (soname libc.musl-x86_64.so.1).  DeviOS's package format has no symlinks, so this stands for
+   Alpine musl-dev's link usr/lib/libc.so -> ../../lib/ld-musl-x86_64.so.1. */
+INPUT(/lib/ld-musl-x86_64.so.1)

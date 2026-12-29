@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Disk Usage
+Comment=What takes the room on a drive, folder by folder, the largest first
+Exec=/usr/bin/dv-diskuse
+Icon=disk
+Categories=System;
+X-DeviOS-Instance=single
+X-DeviOS-Restore=none

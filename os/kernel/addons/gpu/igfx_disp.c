@@ -263,7 +263,7 @@ static int cursor_start(void)
         return -1;
     }
     if (ig_fail_here("cursor")) return -1;
-    g.cur_cpu = (uint32_t *)gtt_cpu(g.misc_gtt + IG_MISC_CURSOR);
+    g.cur_cpu = (uint32_t *)(g.misc_cpu + IG_MISC_CURSOR);
     for (int i = 0; i < CUR_SZ * CUR_SZ; i++) g.cur_cpu[i] = 0;
     g.cur_img = 0;
     wr(CURPOS(p), 0);
@@ -445,6 +445,7 @@ static int flip_start(void)
     g.fb_size = size;
     g.misc_gtt = misc;
     g.misc_phys = phm;
+    g.misc_cpu = (uint8_t *)gtt_cpu(misc);
     g.buf_gtt[0] = g.surf0;
     g.buf_gtt[1] = b1;
     g.buf_cpu[0] = (uint32_t *)(uintptr_t)gtt_cpu(g.surf0);
@@ -499,5 +500,6 @@ static void flip_stop(void)
         kmfree(g.buf1_ram); kmfree(g.misc_ram);
         g.buf1_ram = g.misc_ram = 0;
         g.misc_gtt = 0;
+        g.misc_cpu = 0;
     }
 }

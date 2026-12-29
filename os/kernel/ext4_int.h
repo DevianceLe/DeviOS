@@ -107,6 +107,8 @@
 #define I_ATIMEX 0x8C
 #define I_CRTIME 0x90
 #define I_CRTIMEX 0x94
+#define EF_IMMUTABLE 0x10u           /* chattr +i: nobody changes, renames or deletes it (the image file under image-root is so) */
+#define EF_APPEND   0x20u            /* chattr +a: written at its end only, never renamed or deleted */
 #define EF_ENCRYPT  0x800u
 #define EF_INDEX    0x1000u
 #define EF_HUGE     0x40000u
@@ -257,6 +259,10 @@ int  ec_sync(struct e4_fs *fs);
 int  ec_fsync(struct e4_fs *fs, uint32_t ino, int wait);
 int  ec_quiet(struct e4_fs *fs);
 int  e4_check_disk(uint32_t *checked, char *why, size_t cap);
+/* 1 when this is the ext4 that holds DeviOS's image file, the one devios.efi reads at every start
+ * (nvme.ko knows it from the map: nvme_img_host).  On it the super block never says "not unmounted" (RECOVER) while DeviOS writes:
+ * devios.efi would refuse the image after a crash.  Its journal is replayed at a mount whenever it holds something */
+int  e4_hidden(const struct e4_fs *fs);
 
 /* --- ext4_dir.c --- */
 struct e4_dent { uint32_t ino; uint8_t ft; uint8_t nl; };

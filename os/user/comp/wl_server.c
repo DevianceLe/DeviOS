@@ -28,10 +28,12 @@
 #include "wl.h"
 #include "input.h"
 #include "comp.h"
+#include "comp_out.h"   /* multimon */
 #include "lock.h"
 #include "comp_sess.h"
 #include "devwm.h"
 #include "devshell.h"
+#include "utf8cut.h"    /* titles cut at a character, not inside one */
 
 /* the session manager's side of dv_session_v1
  * (sess_identify, sess_toplevel*, sess_ready, sess_keep_fd ...). */
@@ -42,7 +44,6 @@ extern const char wl_keymap_us[];
 extern const unsigned wl_keymap_us_len;
 int wl_hid_to_evdev(uint16_t hid);
 
-#define WLC_MAX    32
 #define WL_INCAP   16384
 #define WL_GO_US   10000          /* microseconds a client gets in one go: then the others, the mouse and the
                                    * picture have their turn (a program that sends without a pause held up all for seconds) */
@@ -104,14 +105,17 @@ struct wlc {
     uint32_t commits, frames, keys;
     int deco;                   /* bound a decoration manager */
     int kdedecos;               /* org_kde_kwin_server_decoration objects alive */
+    uint32_t press_serial;      /* deco-csd: the serial of the last button press it was sent (xdg_toplevel.move/resize) */
     struct sess_client *sess;   /* the client, after identify */
     int nkeys;                  /* dv_session keys handed out */
     uint64_t held;              /* since when its next commit waits for the GPU (wl_dmabuf.c), 0 */
     uint64_t nudge;             /* its picture came after a hang: ask for a fresh one then (hang_nudge), 0 */
     int nudged;
-    int clipctl, scrctl;        /* it runs dv-chat: may have ext-data-control; dv-builder: dv_screen_v1 (wl_clip.h) */
+    int clipctl, scrctl;        /* it runs dv-rcclip: may have ext-data-control; dv-builder: dv_screen_v1 (wl_clip.h) */
     int tasksctl;               /* it runs dv-tasks: may have dv_tasks_v1 (wl_tasks.h) */
     uint64_t pinged;            /* when it was sent the ping it has not answered (wl_tasks.h), 0 */
+    uint64_t alive_t;           /* notresp: since when a click, key or close of the person waits for its pong (wl_tasks.h), 0 */
+    int silent;                 /* notresp: "Not responding" said for that wait */
     /* wl_fence.h */
     int fenced, who;            /* made by a fenced program; the last other process that wrote to it */
     int64_t go;                 /* when this go began */
@@ -191,13 +195,18 @@ struct wtop {
     ui_window *ghost;           /* the session's ghost window this toplevel takes over */
     int want_w, want_h;         /* the first configure's size (a ghost's) */
     int orphan;                 /* the client is gone: the window keeps its last picture */
-    int xdeco;                  /* has a zxdg_toplevel_decoration (we said server-side) */
+    int xdeco;                  /* has a zxdg_toplevel_decoration */
+    int xmode;                  /* deco-csd: the mode it asked for there: 0 none (unset), 1 client-side, 2 server-side */
+    int csd;                    /* deco-csd: it draws its own title bar: its window has no DeviOS frame */
+    uint64_t title_ms;          /* sweep3: when its title was last logged; title_due: a newer one waits (title_tick) */
+    int title_due;
     uint32_t *opx;
     int ow, oh;
     int fs;                     /* the client asked for the whole screen */
     uint32_t fs_serial;         /* the configure a change of fs sent: older sizes do not count */
     int nudge_h;                /* hang_nudge's: the height to go back to, 0 */
     int waits;                  /* a fenced client's: too many opened just now, it opens later (fence_tick) */
+    uint64_t refocus_ms;        /* activate_again took the focus from it; it gets it back at this time (refocus_tick) */
 };
 struct wpop {
     int used;
@@ -208,6 +217,7 @@ struct wpop {
     struct ui_layer *L;
     int x, y;                   /* screen position of the window geometry's origin */
     int grab;
+    uint64_t shown_ms;          /* when its layer first showed (a fenced client's popup takes no press before 300 ms) */
 };
 
 static struct wlc clients[WLC_MAX];
@@ -229,6 +239,7 @@ static uint32_t now32(void) { return (uint32_t)clock_ms(); }
 /* ------------------------------------------------------------ interface tables */
 static void d_display(struct wlc *, struct wlo *, int, struct wla *);
 static void d_registry(struct wlc *, struct wlo *, int, struct wla *);
+#define OUT_GLOBAL 1000u                                  /* multimon: wl_output globals of outputs 1.. */
 static void d_compositor(struct wlc *, struct wlo *, int, struct wla *);
 static void d_surface(struct wlc *, struct wlo *, int, struct wla *);
 static void d_region(struct wlc *, struct wlo *, int, struct wla *);
@@ -309,7 +320,7 @@ static const char *const r_ddevice[] = { "?oo?ou", "?ou", "" };
 static const char *const r_viewporter[] = { "", "no" };
 static const char *const r_viewport[] = { "", "ffff", "ii" };
 static const char *const r_fsmgr[] = { "", "no" };
-static const char *const r_session[] = { "s", "os", "u", "sh", "sss", "ss" };
+static const char *const r_session[] = { "s", "os", "u", "sh", "sss", "ss", "" };     /* 6, version 2 */
 static const char *const r_shell[] = { "s", "s", "", "s" };
 static const char *const r_kdemgr[] = { "no" };
 static const char *const r_kdedeco[] = { "", "u" };
@@ -367,11 +378,14 @@ static int dmabuf_there(void);
 static int dmabuf_hold(struct wlc *c, struct wsurf *s);
 static void bind_deco(struct wlc *c, struct wlo *o) { (void)o; c->deco = 1; }
 static void bind_session(struct wlc *c, struct wlo *o) { o->next = c->sessions; c->sessions = o; }
+static void bind_cast(struct wlc *c, struct wlo *o);        /* wl_cast.h */
 
 /* wl_input.h: for games */
 extern const struct wli I_relmgr, I_conmgr, I_inhmgr;
-extern const struct wli I_dcmgr, I_scr;                      /* wl_clip.h: for dv-chat, for dv-builder only (global_there) */
+extern const struct wli I_dcmgr, I_scr;                      /* wl_clip.h: for dv-rcclip, for dv-builder only (global_there) */
 extern const struct wli I_tasks;                             /* wl_tasks.h: for dv-tasks only */
+extern const struct wli I_cast;                              /* wl_cast.h: screen-share, for fenced programs only */
+static int cap_conf(int now);
 
 struct wlg { const struct wli *ifc; int version; void (*bind)(struct wlc *c, struct wlo *o); };
 static const struct wlg globals[] = {
@@ -384,7 +398,7 @@ static const struct wlg globals[] = {
     { &I_decomgr, 1, bind_deco },
     { &I_ddm, 3, 0 },
     { &I_viewporter, 1, 0 },
-    { &I_session, 1, bind_session },
+    { &I_session, 2, bind_session },                    /* 2: activate_again */
     { &I_shell, 1, 0 },
     { &I_kdemgr, 1, bind_kdemgr },
     { &I_shapemgr, 1, 0 },
@@ -396,6 +410,7 @@ static const struct wlg globals[] = {
     { &I_scr, 1, 0 },
     { &I_tasks, 1, 0 },
     { &I_fsmgr, 1, 0 },                                   /* scaling: announced only while the scale is not 100 */
+    { &I_cast, 1, bind_cast },                                    /* screen-share: fenced clients only (wl_cast.h) */
 };
 
 #include "wl_fence.h"
@@ -817,6 +832,7 @@ static void ptr_button(struct wsurf *s, int bit, int down)
     else btn_held &= (uint8_t)~bit;
     if (down) c->input_ms = c->act_ms = clock_ms();
     uint32_t ser = next_serial();
+    if (down) c->press_serial = ser;                      /* deco-csd: a move or resize names this press */
     for (struct wlo *p = c->pointers; p; p = p->next) post(c, p->id, 3, "uuuu", ser, now32(), b, (uint32_t)down);
     ptr_frame(c);
     flush(c);
@@ -1163,6 +1179,56 @@ static void top_dpaint(struct wm_dpaint *op)
     paint_surf((struct wsurf *)op->p, &op->g, op->a, op->b, 0);
 }
 
+static void alive_want(struct wlc *c);                    /* wl_tasks.h */
+/* What UI_EV_FOCUS and UI_EV_BLUR tell the client (top_event below): activated or not, the keyboard, a configure */
+static void top_activated(struct wtop *t, int on)
+{
+    struct wsurf *s = t->xs ? t->xs->s : 0;
+    t->active = on;
+    if (on && s) kbd_enter(s);
+    else if (!on && s && kbd_focus == s) kbd_leave();
+    if (t->win) { int cw, ch; ui_window_size(t->win, &cw, &ch); top_configure(t, cw, ch); }
+}
+
+/* dv_session_v1.activate_again (request 6, version 2).  A package's starter asks that the windows of its own fence that have the focus
+ * lose it and get it back once, as when the owner clicks another window and comes back: BLUR now, FOCUS REFOCUS_MS later if the window still has
+ * the focus then.  Nothing for any other window: only from a client outside the fence whose pid is the starter of a fenced
+ * client (fence_known: the parent of the process that walked in, /usr/bin/dv-ID with its entry), only that client's toplevels, only one that the
+ * desktop has focused now, once at a time.  The focus itself (wm) does not move; a click elsewhere meanwhile simply wins */
+#define REFOCUS_MS 500
+static void activate_again(struct wlc *c)
+{
+    int n = 0;
+    if (c->fenced || c->pid <= 1) return;
+    for (int i = 0; i < WL_TOPS; i++) {
+        struct wtop *t = &tops[i];
+        struct wlc *o = t->used && t->o ? t->o->c : 0;
+        if (!o || !o->used || o->closing || !o->fenced || !o->known[0] || o->starter != c->pid || !t->win || !t->active || t->refocus_ms) continue;
+        struct ui_window *w = wm_win(t->win);
+        if (!w || wm_focused() != w) continue;
+        top_activated(t, 0);
+        flush(o);
+        t->refocus_ms = clock_ms() + REFOCUS_MS;
+        n++;
+    }
+    klog(KLOG_INFO, "wl: client %d asked to activate its fence's windows again: %d", c->idx, n);
+}
+/* the FOCUS that activate_again owes; ms until the next one, 1000 when none waits */
+static uint32_t refocus_tick(void)
+{
+    uint64_t now = clock_ms(), next = 1000;
+    for (int i = 0; i < WL_TOPS; i++) {
+        struct wtop *t = &tops[i];
+        if (!t->refocus_ms) continue;
+        if (!t->used || !t->o || !t->o->c->used || t->o->c->closing) { t->refocus_ms = 0; continue; }
+        if (now < t->refocus_ms) { if (t->refocus_ms - now < next) next = t->refocus_ms - now; continue; }
+        t->refocus_ms = 0;
+        struct ui_window *w = t->win ? wm_win(t->win) : 0;
+        if (w && wm_focused() == w && !t->active) { top_activated(t, 1); flush(t->o->c); }
+    }
+    return (uint32_t)next;
+}
+
 static int top_event(const struct ui_event *ev)
 {
     struct wtop *t = top_of_win(ev->win);
@@ -1195,6 +1261,7 @@ static int top_event(const struct ui_event *ev)
     case UI_EV_MOUSE_DOWN:
     case UI_EV_MOUSE_UP:
         if (!s) return 1;
+        if (ev->type == UI_EV_MOUSE_DOWN) alive_want(s->o->c);
         if (ptr_focus != s) ptr_move(s, ev->mouse.x + gx, ev->mouse.y + gy);
         ptr_button(s, ev->mouse.button, ev->type == UI_EV_MOUSE_DOWN);
         return 1;
@@ -1207,6 +1274,7 @@ static int top_event(const struct ui_event *ev)
         if (s && ptr_focus == s) ptr_leave();
         return 1;
     case UI_EV_KEY:
+        if (s && ev->key.down && !ev->key.repeat) alive_want(s->o->c);
         if (s) kbd_key(s, &ev->key);
         return 1;
     case UI_EV_FOCUS:
@@ -1224,6 +1292,7 @@ static int top_event(const struct ui_event *ev)
         return 1;
     case UI_EV_CLOSE:
         if (!t->o) return 0;
+        alive_want(t->o->c);
         post(t->o->c, t->o->id, 1, "");
         flush(t->o->c);
         return 1;
@@ -1259,6 +1328,44 @@ static const char *log_title(struct wlc *c, const char *title, char *b, size_t c
     return b;
 }
 
+/* ------------------------------------------------------------ deco-csd: who draws the title bar
+ * xdg-decoration's rule: a toplevel without a zxdg_toplevel_decoration is client-side.  So a window has no DeviOS frame
+ * when its program draws a title bar of its own:
+ * zxdg's server_side or unset_mode, and a program with an org_kde_kwin_server_decoration (GTK: Firefox), keep the DeviOS
+ * frame as before.  A change after the map (a decoration made, dropped or switched) shows at the toplevel's next
+ * commit, as the protocol says.  The command line's wl.csd: 1 (the default) as said; 2 only windows without a
+ * decoration object (zxdg is answered server-side as before); 0 the DeviOS frame on every window, as before. */
+static int csd_level(void)
+{
+    static int lv = -1;
+    if (lv < 0) { lv = (int)kcmdline_int("wl.csd", 1); if (lv < 0 || lv > 2) lv = 1; }
+    return lv;
+}
+static int top_wants_csd(struct wtop *t)
+{
+    int lv = csd_level();
+    if (!lv || !t->o) return 0;
+    if (t->xdeco) return lv == 1 && t->xmode == 1;
+    return t->o->c->kdedecos == 0;
+}
+/* the one line at the map: which it is (its app id only, never its title) */
+static void top_deco_log(struct wtop *t)
+{
+    const char *app = t->app_id[0] ? t->app_id : "-";
+    if (t->csd) klog(KLOG_INFO, "wl: deco app %s: client-side, no DeviOS frame (%s)", app, t->xdeco ? "xdg asks client-side" : "no decoration object");
+    else klog(KLOG_INFO, "wl: deco app %s: %s", app, t->xdeco ? "xdg decoration, server-side"
+              : t->o->c->kdedecos ? "kde decoration, server-side" : "no decoration object, the DeviOS frame (wl.csd=0)");
+}
+/* after the map: the window follows what the program wants now */
+static void top_frame(struct wtop *t)
+{
+    int want = top_wants_csd(t);
+    if (want == t->csd || !t->win || wm_frame_set(t->win, !want)) return;
+    t->csd = want;
+    klog(KLOG_INFO, "wl: deco app %s: %s now", t->app_id[0] ? t->app_id : "-",
+         want ? "client-side, no DeviOS frame" : "server-side, the DeviOS frame");
+}
+
 static void top_map(struct wtop *t)
 {
     struct wsurf *s = t->xs->s;
@@ -1281,12 +1388,13 @@ static void top_map(struct wtop *t)
     if (pic_icon(c, pic) > 0) d.icon = pic_icon(c, pic);   /* the app's own */
     d.on_event = top_event;
     if (t->fs) d.flags |= UI_WIN_FULLSCREEN;              /* it opens over the whole screen */
+    if ((t->csd = top_wants_csd(t)) != 0) d.flags |= UI_WIN_NO_FRAME;   /* deco-csd: its own title bar */
     struct ui_window *pw = t->parent ? wm_win(t->parent) : 0;
     if (pw) {
         struct ui_rect r;
         wm_frame_rect(pw, &r);
         d.x = r.x + (r.w - w) / 2;
-        d.y = r.y + (r.h - h - UI_TITLE_H) / 2;
+        d.y = r.y + (r.h - h - (t->csd ? 0 : UI_TITLE_H)) / 2;
         if (d.x < 0) d.x = 0;
         if (d.y < 0) d.y = 0;
         d.owner = t->parent;
@@ -1299,6 +1407,7 @@ static void top_map(struct wtop *t)
         t->ghost = 0;
         if (sess_toplevel_shown(c->sess, t->o->id, top_event, 0) == 1) {
             wm_ghost_claim(t->win, top_event, 0);         /* the kernel said yes; the window is ours */
+            wm_frame_set(t->win, !t->csd);                /* deco-csd: the ghost had the frame of the last one */
             t->mapped_once = 1;
             if (t->title[0]) ui_window_set_title(t->win, t->title);
             int cw, ch;
@@ -1308,6 +1417,7 @@ static void top_map(struct wtop *t)
             if ((!c->app_id[0] || c->fenced) && wm_win(t->win)) wm_win(t->win)->flags |= UI_WIN_PRIVATE_TITLE;
             klog(KLOG_INFO, "wl: toplevel \"%s\" app %s took over its ghost %dx%d", log_title(c, d.title, lt, sizeof lt),
                  t->app_id[0] ? t->app_id : "-", w, h);
+            top_deco_log(t);
             for (struct wlo *o = c->outputs; o; o = o->next) post(c, s->o->id, 0, "o", o->id);
             if (wm_win(t->win) && wm_focused() == wm_win(t->win)) {      /* it had the keyboard all the time: no FOCUS event comes */
                 t->active = 1;
@@ -1333,9 +1443,7 @@ static void top_map(struct wtop *t)
     t->mapped_once = 1;
     klog(KLOG_INFO, "wl: toplevel \"%s\" app %s map %dx%d", log_title(c, d.title, lt, sizeof lt),
          t->app_id[0] ? t->app_id : "-", w, h);
-    klog(KLOG_INFO, "wl: deco app %s: %s", t->app_id[0] ? t->app_id : "-",
-         t->xdeco ? "xdg decoration, server-side" : c->kdedecos ? "kde decoration, server-side"
-         : "no decoration object (the client may draw a title bar of its own)");
+    top_deco_log(t);                                      /* deco-csd */
     for (struct wlo *o = c->outputs; o; o = o->next) post(c, s->o->id, 0, "o", o->id);   /* wl_surface.enter */
     if (c->sessions && !c->sess && !t->key_sent && c->app_id[0]) {   /* no session manager: keys of our own */
         char key[96];
@@ -1372,6 +1480,7 @@ static void top_commit(struct wtop *t, struct ui_rect *dmg, int full, int quiet)
     if (!t->win) { top_map(t); return; }
     struct ui_window *w = wm_win(t->win);
     if (!w) return;
+    top_frame(t);                                         /* deco-csd: a decoration made, dropped or switched since */
     int lw = xs->geom_set ? xs->geom.w : surf_lw(s), lh = xs->geom_set ? xs->geom.h : surf_lh(s);
     if (t->fs_serial && (int32_t)(xs->acked - t->fs_serial) >= 0) t->fs_serial = 0;
     if (!w->maximized && !(w->flags & UI_WIN_FULLSCREEN) && !t->fs_serial && lw > 0 && lh > 0 && (lw != w->cw || lh != w->ch)) {
@@ -1521,6 +1630,7 @@ static void pop_show(struct wpop *p)
         p->L->shadow = GFX_SH_NONE;
         p->L->radius = 0;
         p->L->owner = 0;
+        p->shown_ms = clock_ms();
         klog(KLOG_INFO, "wl: popup %u %dx%d at %d,%d", p->o->id, lw, lh, p->x, p->y);
     } else {
         if (p->L->w != lw || p->L->h != lh) wm_layer_resize(p->L, lw, lh);
@@ -1557,14 +1667,71 @@ static struct wpop *pop_grabbing(void)
     return best;
 }
 
-/* wm.c: every pointer event first; 1 = taken (a popup grab is active) */
+/* the pointer's event to popup p's surface */
+static void pop_send(struct wpop *p, int x, int y, uint8_t pressed, uint8_t released, int wheel, int hwheel, int moved)
+{
+    struct wsurf *s = p->xs->s;
+    int gx = p->xs->geom_set ? p->xs->geom.x : 0, gy = p->xs->geom_set ? p->xs->geom.y : 0;
+    int lx = x - p->x + gx, ly = y - p->y + gy;
+    if (moved || ptr_focus != s) ptr_move(s, lx, ly);
+    for (int b = 0; b < 3; b++) {
+        uint8_t bit = (uint8_t)(1 << b);
+        if (pressed & bit) ptr_button(s, bit, 1);
+        if (released & bit) ptr_button(s, bit, 0);
+    }
+    if (wheel || hwheel) ptr_wheel(s, wheel, hwheel);
+}
+
+/* a popup without a grab is a surface like any other.  Firefox's menus are such popups (on Wayland it maps
+ * them as xdg_popup and asks for no grab), and no pointer event went to them: wm.c found a menu layer and no window under
+ * the pointer, so an item never lit up or took a click, and a right click on the menu opened the desktop's own menu.
+ * Now the pointer over such a popup goes to it, and a press there holds the pointer, as a press on a window does, until
+ * its last button is up.  A press that began elsewhere (the right click that opened the menu) stays wm.c's until its
+ * release.  Closing the menu on a click elsewhere is the program's part, as everywhere without a grab. */
+static struct wpop *plain_pop;           /* the popup without a grab that took a press */
+static uint8_t plain_btn;                /* the buttons it holds */
+static uint8_t wm_btn;                   /* buttons pressed where wm.c took them */
+
+static int pop_plain_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, int hwheel, int moved)
+{
+    if (wm_btn) {
+        wm_btn = (uint8_t)((wm_btn | pressed) & ~released);
+        return 0;
+    }
+    struct wpop *p;
+    if (plain_btn) {
+        p = plain_pop;
+        if (p && (!p->used || !p->L || !p->o || !p->xs || !p->xs->s)) p = plain_pop = 0;      /* gone while held */
+        if (!p) { plain_btn = (uint8_t)((plain_btn | pressed) & ~released); return 1; }     /* the rest of that click too */
+    } else {
+        p = lock_is_on ? 0 : pop_at(x, y);              /* the lock */
+        if (p && pressed) {
+            if (start_menu_open() || ui_menu_open_any() || devshell_grab()) p = 0;   /* wm.c closes those first */
+            else if (p->o->c->fenced && clock_ms() - p->shown_ms < 300) p = 0;   /* nothing pops up under a click to take it */
+        }
+    }
+    if (!p) {
+        if (moved && ptr_focus && ptr_focus->xs && ptr_focus->xs->pop && !ptr_focus->xs->pop->grab)
+            ptr_leave();                                  /* off the menu: wm.c enters a window there, if there is one */
+        wm_btn = (uint8_t)(pressed & ~released);
+        return 0;
+    }
+    pop_send(p, x, y, pressed, released, wheel, hwheel, moved);
+    plain_pop = p;
+    plain_btn = (uint8_t)((plain_btn | pressed) & ~released);
+    return 1;
+}
+
+/* wm.c: every pointer event first; 1 = taken (a popup grab is active, or the pointer is on a popup without one) */
 int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, int hwheel, int moved)
 {
     struct wpop *g = pop_grabbing();
     if (!g) {
         if (swallow_btn && released) { swallow_btn &= (uint8_t)~released; return 1; }
-        return 0;
+        return pop_plain_mouse(x, y, pressed, released, wheel, hwheel, moved);
     }
+    wm_btn = plain_btn = 0;                               /* a grab takes every button from here */
+    plain_pop = 0;
     struct wpop *p = pop_at(x, y);
     if (p && p->o->c != g->o->c) p = 0;
     if (!p) {
@@ -1585,16 +1752,7 @@ int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, in
          * list: the program thought the button was still down, and the next click anywhere in it opened the same list again. */
         return 0;
     }
-    struct wsurf *s = p->xs->s;
-    int gx = p->xs->geom_set ? p->xs->geom.x : 0, gy = p->xs->geom_set ? p->xs->geom.y : 0;
-    int lx = x - p->x + gx, ly = y - p->y + gy;
-    if (moved || ptr_focus != s) ptr_move(s, lx, ly);
-    for (int b = 0; b < 3; b++) {
-        uint8_t bit = (uint8_t)(1 << b);
-        if (pressed & bit) ptr_button(s, bit, 1);
-        if (released & bit) ptr_button(s, bit, 0);
-    }
-    if (wheel || hwheel) ptr_wheel(s, wheel, hwheel);
+    pop_send(p, x, y, pressed, released, wheel, hwheel, moved);
     if (released) wm_set_capture_none();
     return 1;
 }
@@ -1602,6 +1760,7 @@ int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, in
 #include "wl_input.h"
 #include "wl_clip.h"
 #include "wl_tasks.h"
+#include "wl_cast.h"
 
 /* ------------------------------------------------------------ commits */
 /* returns 1 when every copied pixel is opaque (alpha 255, or a format without alpha) */
@@ -1793,10 +1952,11 @@ static void surf_commit(struct wsurf *s)
             xs->initial_done = 1;
             if (xs->top) {
                 struct wlc *cc = xs->top->o->c;
-                if (xs->top->o->ver >= 4) post(cc, xs->top->o->id, 2, "ii", ls(wm_screen_w()), ls(wm_work_h() - UI_TITLE_H));
+                if (xs->top->o->ver >= 4)
+                    post(cc, xs->top->o->id, 2, "ii", ls(wm_screen_w()), ls(wm_work_h() - (top_wants_csd(xs->top) ? 0 : UI_TITLE_H)));
                 if (xs->top->o->ver >= 5) { uint32_t caps[3] = { 2, 3, 4 }; post(cc, xs->top->o->id, 3, "a", (const void *)caps, 12u); }
                 top_sess(xs->top, 0);
-                if (xs->top->fs) top_configure(xs->top, wm_screen_w(), vga_h);
+                if (xs->top->fs) { int ow, oh; wm_out_size(0, 0, &ow, &oh); top_configure(xs->top, ow, oh); }   /* multimon: the primary */
                 else top_configure(xs->top, xs->top->want_w, xs->top->want_h);
             } else {
                 int x, y;
@@ -1879,6 +2039,7 @@ static int frames_tick(void)
 /* ------------------------------------------------------------ wl_display, wl_registry */
 static int global_there(struct wlc *c, const struct wlg *g)
 {
+    if (g->ifc == &I_cast) return c->fenced;              /* screen-share: what our own programs need they read from /dev/fb */
     if (c->fenced) return fence_global(g->ifc);
     return g->ifc == &I_dmabuf ? dmabuf_there() : g->ifc == &I_dcmgr ? c->clipctl : g->ifc == &I_scr ? c->scrctl : g->ifc == &I_tasks ? c->tasksctl :
            g->ifc == &I_fsmgr ? wsc != 100 : 1;
@@ -1895,6 +2056,7 @@ static void d_display(struct wlc *c, struct wlo *o, int op, struct wla *a)
         struct wlo *r = obj_new(c, a[0].u, &I_registry, 1, 0);
         if (!r) return;
         for (int i = 0; i < N(globals); i++) if (global_there(c, &globals[i])) post(c, r->id, 0, "usu", (uint32_t)(i + 1), globals[i].ifc->name, (uint32_t)globals[i].version);
+        for (int i = 1; i < comp_nout; i++) post(c, r->id, 0, "usu", (uint32_t)(OUT_GLOBAL + i), "wl_output", 4u);   /* multimon: the other outputs */
     }
 }
 
@@ -1902,6 +2064,13 @@ static void d_registry(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     (void)o; (void)op;
     uint32_t name = a[0].u, ver = a[2].u;
+    if (name > OUT_GLOBAL && name < OUT_GLOBAL + (uint32_t)comp_nout) {     /* multimon: output name - OUT_GLOBAL */
+        if (strcmp(a[1].s ? a[1].s : "", "wl_output")) { wl_error(c, o->id, 0, "bind: wrong interface"); return; }
+        if (!ver || ver > 4) { wl_error(c, o->id, 0, "bind: bad version"); return; }
+        struct wlo *n = obj_new(c, a[3].u, &I_output, (int)ver, (void *)(uintptr_t)(name - OUT_GLOBAL + 1));
+        if (n) bind_output(c, n);
+        return;
+    }
     if (!name || name > (uint32_t)N(globals)) { wl_error(c, o->id, 0, "bind: no such global"); return; }
     const struct wlg *g = &globals[name - 1];
     if (!global_there(c, g)) { wl_error(c, o->id, 0, "bind: no such global"); return; }
@@ -2123,15 +2292,21 @@ static void d_buffer(struct wlc *c, struct wlo *o, int op, struct wla *a)
 #include "wl_dmabuf.c"          /* zwp_linux_dmabuf_v1 */
 
 /* ------------------------------------------------------------ output */
+/* multimon: output 0 is the old global, the others are OUT_GLOBAL + i (o->data = i + 1); each says its place in the
+ * desktop, size and name.  With one output: the screen at 0,0, "DV-1", as before. */
 static void bind_output(struct wlc *c, struct wlo *o)
 {
-    int w = wm_screen_w(), h = vga_h;
+    int i = o->data ? (int)(uintptr_t)o->data - 1 : 0;
+    if (i < 0 || i >= comp_nout) i = 0;
+    const struct comp_out *out = &comp_outs[i];
+    int w = comp_nout > 1 ? out->w : wm_screen_w(), h = comp_nout > 1 ? out->h : vga_h;
+    int mw = out->mm_w ? out->mm_w : w * 254 / 960, mh = out->mm_h ? out->mm_h : h * 254 / 960;
     o->next = c->outputs;
     c->outputs = o;
-    post(c, o->id, 0, "iiiiissi", 0, 0, w * 254 / 960, h * 254 / 960, 0, "DeviOS", "Display", 0);
-    post(c, o->id, 1, "uiii", 3u, w, h, 60000);
+    post(c, o->id, 0, "iiiiissi", out->x, out->y, mw, mh, 0, "DeviOS", "Display", 0);
+    post(c, o->id, 1, "uiii", 3u, w, h, out->mhz ? out->mhz : 60000);
     if (o->ver >= 2) post(c, o->id, 3, "i", (wsc + 99) / 100);   /* scaling: 2 above 100 % (integer clients draw larger) */
-    if (o->ver >= 4) { post(c, o->id, 4, "s", "DV-1"); post(c, o->id, 5, "s", "DeviOS display"); }
+    if (o->ver >= 4) { post(c, o->id, 4, "s", comp_nout > 1 ? out->name : "DV-1"); post(c, o->id, 5, "s", "DeviOS display"); }
     if (o->ver >= 2) post(c, o->id, 2, "");
 }
 static void d_output(struct wlc *c, struct wlo *o, int op, struct wla *a)
@@ -2206,7 +2381,7 @@ static void d_wmbase(struct wlc *c, struct wlo *o, int op, struct wla *a)
         s->role = ROLE_XDG;
         return;
     }
-    case 3: c->pinged = 0; return;                        /* pong */
+    case 3: alive_pong(c); return;                        /* pong */
     }
 }
 static void x_positioner(struct wlo *o) { kmfree(o->data); o->data = 0; }
@@ -2335,13 +2510,34 @@ static void top_fullscreen(struct wtop *t, int on)
     }
     t->fs = on;
     if (!t->win) {
-        if (t->xs && t->xs->initial_done) top_configure(t, on ? wm_screen_w() : 0, on ? vga_h : 0);
+        int ow, oh;
+        wm_out_size(0, 0, &ow, &oh);                      /* multimon: it opens on the primary */
+        if (t->xs && t->xs->initial_done) top_configure(t, on ? ow : 0, on ? oh : 0);
         return;
     }
     int known = wm_fullscreen(t->win, on);                /* its RESIZE event sends the configure */
     if (known == 0) top_configure(t, 0, 0);               /* it opened fullscreen: the client picks a size */
     if (t->xs && known > 0) t->fs_serial = t->xs->serial;
     klog(KLOG_INFO, "wl: fullscreen %s app %s", on ? "on" : "off", t->app_id[0] ? t->app_id : "-");
+}
+/* deco-csd: xdg_toplevel.move / resize: a program's own title bar or edge was pressed.  Only for the press that is still
+ * down on its window: the serial is that press's or a later one of ours, wm_begin_grab checks the rest (the left button
+ * down, the press on this window's content, not fullscreen).  The pointer leaves the program's surface for the drag, as
+ * the protocol says; it enters again with the next motion after the button is up. */
+static void top_grab(struct wlc *c, struct wtop *t, uint32_t serial, int resize, uint32_t edges)
+{
+    if (!t->win || !c->press_serial || (int32_t)(serial - c->press_serial) < 0 || (int32_t)(serial_n - serial) <= 0) {
+        if (wl_debug) klog(KLOG_INFO, "wl: client %d: %s refused (serial %u, its press %u)", c->idx, resize ? "resize" : "move", serial, c->press_serial);
+        return;
+    }
+    int e = 0;                                            /* xdg's top 1, bottom 2, left 4, right 8 -> wm.c's left 1, right 2, top 4, bottom 8 */
+    if (resize) e = (edges & 1 ? 4 : 0) | (edges & 2 ? 8 : 0) | (edges & 4 ? 1 : 0) | (edges & 8 ? 2 : 0);
+    if (wm_begin_grab(t->win, resize ? 2 : 1, e)) {
+        if (wl_debug) klog(KLOG_INFO, "wl: client %d: %s refused (no press held on its window)", c->idx, resize ? "resize" : "move");
+        return;
+    }
+    if (ptr_focus && ptr_focus->o->c == c) ptr_leave();
+    if (btn_client == c) btn_held = 0;                    /* it gets no release for that press */
 }
 static void d_toplevel(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
@@ -2353,16 +2549,23 @@ static void d_toplevel(struct wlc *c, struct wlo *o, int op, struct wla *a)
         t->parent = p ? p->win : 0;
         return;
     }
-    case 2:
+    case 2: {
         if (c->known[0]) return;                                  /* the taskbar shows the package's name, not what it says */
-        if (strncmp(t->title, a[0].s, sizeof t->title - 1))       /* page loads show in the log */
-        {
-            char lt[32];
-            klog(KLOG_INFO, "wl: title \"%.60s\" app %s", log_title(c, a[0].s, lt, sizeof lt), t->app_id[0] ? t->app_id : "-");
+        char nt[sizeof t->title];
+        utf8_cpy(nt, a[0].s, sizeof nt);                          /* a long title cut at a character, not inside one (utf8cut.h) */
+        if (strcmp(t->title, nt)) {                               /* page loads show in the log */
+            uint64_t now = clock_ms();
+            if (!t->title_ms || now - t->title_ms >= 5000) {      /* sweep3: a title that changes every second (a spinner) */
+                char lt[32];                                      /* waits: the newest goes 5 s after it (title_tick) */
+                klog(KLOG_INFO, "wl: title \"%.60s\" app %s", log_title(c, a[0].s, lt, sizeof lt), t->app_id[0] ? t->app_id : "-");
+                t->title_ms = now;
+                t->title_due = 0;
+            } else t->title_due = 1;
         }
-        strlcpy(t->title, a[0].s, sizeof t->title);
+        memcpy(t->title, nt, sizeof t->title);
         if (t->win) ui_window_set_title(t->win, t->title);
         return;
+    }
     case 3: {
         if (c->fenced) fence_id(c, t->app_id, sizeof t->app_id, c->app_id[0] ? c->app_id : a[0].s);
         else strlcpy(t->app_id, a[0].s, sizeof t->app_id);
@@ -2378,7 +2581,7 @@ static void d_toplevel(struct wlc *c, struct wlo *o, int op, struct wla *a)
         return;
     }
     case 4: return;                                       /* show_window_menu */
-    case 5: case 6: return;                               /* move / resize: the DeviOS frame does it */
+    case 5: case 6: top_grab(c, t, a[1].u, op == 6, op == 6 ? a[2].u : 0); return;   /* deco-csd: move / resize */
     case 7: t->max_w = sp(near0((int)a[0].u)); t->max_h = sp(near0((int)a[1].u)); return;
     case 8: t->min_w = sp(near0((int)a[0].u)); t->min_h = sp(near0((int)a[1].u)); return;
     case 9: if (t->win) ui_window_maximize(t->win, 1); return;   /* under a fullscreen window: for when it ends */
@@ -2387,7 +2590,7 @@ static void d_toplevel(struct wlc *c, struct wlo *o, int op, struct wla *a)
         if (!c->fenced || t->fs) top_fullscreen(t, op == 11);
         else if (op == 11 && fence_full(c, t)) { top_fullscreen(t, 1); fence_full_says(c, t); }
         else if (t->win) ui_window_maximize(t->win, op == 11);
-        else if (op == 11) { t->want_w = wm_screen_w(); t->want_h = wm_work_h() - UI_TITLE_H; }
+        else if (op == 11) { t->want_w = wm_screen_w(); t->want_h = wm_work_h() - (top_wants_csd(t) ? 0 : UI_TITLE_H); }
         return;
     case 13: { struct ui_window *w = t->win ? wm_win(t->win) : 0; if (w) wm_minimize(w); return; }
     }
@@ -2398,6 +2601,7 @@ static void x_popup(struct wlo *o)
     struct wpop *p = o->data;
     if (!p) return;
     if (p->L) { wm_layer_free(p->L); p->L = 0; }
+    if (plain_pop == p) plain_pop = 0;                    /* its slot may be a new popup before the click's release */
     struct wsurf *s = p->xs ? p->xs->s : 0;
     if (s && ptr_focus == s) ptr_focus = 0;
     if (p->xs) p->xs->pop = 0;
@@ -2427,41 +2631,54 @@ static void d_popup(struct wlc *c, struct wlo *o, int op, struct wla *a)
     }
 }
 
-/* ------------------------------------------------------------ decorations: always the DeviOS frame */
-/* the DeviOS frame (wm.c) is every toplevel's one title bar, so both
- * protocols always answer server-side.  A client that has no decoration object
- * (Qt with Qt::FramelessWindowHint, e.g. Telegram's own title bar) or asks for
- * client-side and ignores our answer (GTK when Firefox puts its tabs in the
- * title bar) draws a bar of its own anyway: the log says which, once per
- * request change ("wl: deco ..."), and once at the map. */
+/* ------------------------------------------------------------ decorations */
+/* deco-csd: the DeviOS frame (wm.c) is a toplevel's title bar unless its program draws its own (top_wants_csd).
+ * zxdg_toplevel_decoration: server-side until the client asks; set_mode(client_side) is answered client-side (wl.csd=0
+ * or 2: server-side), set_mode(server_side) and unset_mode server-side.  org_kde_kwin_server_decoration always answers
+ * server-side (d_kdedeco).  The log says what was asked and answered, once per change of mind ("wl: deco ..."), and
+ * which it is at the map. */
 static const char *deco_mode(uint32_t m) { return m == 1 ? "client-side" : m == 2 ? "server-side" : "?"; }
 static const char *deco_app(struct wlc *c) { return c->app_id[0] ? c->app_id : "-"; }
+/* o->data: the toplevel's object id (low 32 bits), what it asked for last (bits 32-39: 0 nothing yet, mode + 1, 0xff
+ * unset_mode) and the mode we said last (bits 40-47) */
+#define DECO_ASKED(d) ((uint32_t)((d) >> 32) & 0xff)
+#define DECO_SAID(d)  ((uint32_t)((d) >> 40) & 0xff)
 static void d_decomgr(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     if (op == 0) { obj_destroy(o); return; }
     struct wtop *t = a[1].o && a[1].o->ifc == &I_toplevel ? a[1].o->data : 0;
-    struct wlo *n = obj_new(c, a[0].u, &I_deco, 1, (void *)(uintptr_t)(a[1].o ? a[1].o->id : 0));
-    if (t) t->xdeco = 1;
-    if (n) post(c, n->id, 0, "u", 2u);                    /* server_side */
+    uint64_t d = (uint64_t)(a[1].o ? a[1].o->id : 0) | (uint64_t)2 << 40;
+    struct wlo *n = obj_new(c, a[0].u, &I_deco, 1, (void *)(uintptr_t)d);
+    if (t) { t->xdeco = 1; t->xmode = 0; }
+    if (n) post(c, n->id, 0, "u", 2u);                    /* server_side until it asks */
 }
-/* o->data: the toplevel's object id (low 32 bits) and the mode last asked for (bits 32-39, 0xff = unset) */
 static void d_deco(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     uint64_t d = (uint64_t)(uintptr_t)o->data;
     struct wtop *t = top_by_id(c, (uint32_t)d);
-    if (op == 0) {
-        if (t) t->xdeco = 0;
-        if (t && t->win) klog(KLOG_INFO, "wl: deco client %d app %s: xdg decoration dropped (it draws its own title bar)", c->idx, deco_app(c));
+    if (op == 0) {                                        /* client-side from its next commit (top_frame) */
+        if (t) { t->xdeco = 0; t->xmode = 0; }
+        if (t && t->win) klog(KLOG_INFO, "wl: deco client %d app %s: xdg decoration dropped", c->idx, deco_app(c));
         obj_destroy(o);
         return;
     }
-    uint32_t m = op == 1 ? a[0].u & 0xff : 0xff;
-    if (((d >> 32) & 0xff) != m + 1) {                    /* log a change of mind only */
-        o->data = (void *)(uintptr_t)((d & 0xffffffffull) | ((uint64_t)(m + 1) << 32));
-        klog(KLOG_INFO, "wl: deco client %d app %s: xdg %s%s, we say server-side", c->idx, deco_app(c),
-             op == 1 ? "asks " : "unset", op == 1 ? deco_mode(m) : "");
+    uint32_t m = op == 1 ? a[0].u : 0, ask = op == 1 ? (m & 0x7f) + 1 : 0xff;
+    uint32_t say = op == 1 && m == 1 && csd_level() == 1 ? 1u : 2u;
+    if (t) t->xmode = op == 1 && (m == 1 || m == 2) ? (int)m : 0;
+    if (DECO_ASKED(d) != ask)                             /* log a change of mind only */
+        klog(KLOG_INFO, "wl: deco client %d app %s: xdg %s%s, we say %s", c->idx, deco_app(c),
+             op == 1 ? "asks " : "unset", op == 1 ? deco_mode(m) : "", deco_mode(say));
+    int changed = DECO_SAID(d) != say;
+    o->data = (void *)(uintptr_t)((d & 0xffffffffull) | (uint64_t)ask << 32 | (uint64_t)say << 40);
+    post(c, o->id, 0, "u", say);
+    /* deco-csd: a new mode for a window that is configured already: an xdg_surface.configure for the client to ack, as
+     * the protocol says; its next commit brings the frame along (top_frame).  Only on a change: a client that asks again
+     * gets the same answer and nothing more, so no request/event ping-pong */
+    if (changed && t && t->xs && t->xs->initial_done) {
+        int cw = t->want_w, ch = t->want_h;
+        if (t->win) ui_window_size(t->win, &cw, &ch);
+        top_configure(t, cw, ch);
     }
-    post(c, o->id, 0, "u", 2u);
 }
 static void bind_kdemgr(struct wlc *c, struct wlo *o)
 {
@@ -2642,7 +2859,7 @@ static void d_session(struct wlc *c, struct wlo *o, int op, struct wla *a)
         else if (strstr(a[1].s, "://")) ui_open_url(a[1].s);
         else if (a[1].s[0]) ui_open_path(a[1].s);
         return;
-    case 6: if (c->sess) sess_widget(c->sess, a[0].s, a[1].s); return;   /* a taskbar widget next to Start */
+    case 6: activate_again(c); return;                   /* The kernel's taskbar widget had this number, never on the wire here */
     }
     (void)o;
 }
@@ -2754,7 +2971,7 @@ static void client_new(struct usock *s)
     c->fenced = fenced;
     struct wlo *d = obj_new(c, 1, &I_display, 1, 0);
     if (!d) { client_gone(c, "out of memory"); return; }
-    c->clipctl = !fenced && client_is(c->pid, "/usr/bin/dv-chat");
+    c->clipctl = !fenced && client_is(c->pid, "/usr/bin/dv-rcclip");      /* screen-clip: the clipboard with the screen viewer */
     c->scrctl = !fenced && client_is(c->pid, "/usr/bin/dv-builder");
     c->tasksctl = !fenced && client_is(c->pid, "/usr/bin/dv-tasks");
     if (fenced) fence_known(c);
@@ -2831,7 +3048,7 @@ static uint32_t hang_nudge(struct wlc *c)
         int w, h;
         if (!t->used || !t->o || t->o->c != c || !t->win || t->orphan || !t->xs || !t->xs->initial_done) continue;
         ui_window_size(t->win, &w, &h);
-        if (t->fs) { w = wm_screen_w(); h = vga_h; }
+        if (t->fs) wm_out_size(t->win, 0, &w, &h);        /* multimon: the output it is on */
         if (first) { t->nudge_h = h; top_configure(t, w, h - 1); n++; }
         else if (t->nudge_h) { top_configure(t, w, h == t->nudge_h - 1 ? t->nudge_h : h); t->nudge_h = 0; }     /* (or resized meanwhile) */
     }
@@ -2846,11 +3063,31 @@ static uint32_t hang_nudge(struct wlc *c)
     return 1000;
 }
 
+/* sweep3: the titles that changed within 5 s of the last one logged, 5 s after the last logged, the newest (it counts
+ * */
+static void title_tick(void)
+{
+    static uint64_t next;
+    uint64_t now = clock_ms();
+    if (now < next) return;
+    next = now + 500;
+    for (int i = 0; i < WL_TOPS; i++) {
+        struct wtop *t = &tops[i];
+        if (!t->used || !t->title_due || now - t->title_ms < 5000) continue;
+        t->title_due = 0;
+        t->title_ms = now;
+        if (!t->o || !t->o->c) continue;
+        char lt[32];
+        klog(KLOG_INFO, "wl: title \"%.60s\" app %s", log_title(t->o->c, t->title, lt, sizeof lt), t->app_id[0] ? t->app_id : "-");
+    }
+}
+
 int wl_step(uint32_t *wait_ms)
 {
     if (!wl_up) { *wait_ms = 1000; return 0; }
     int work = 0;
     fence_tick();
+    title_tick();                                         /* sweep3 */
     scale_tick();
     for (int k = 0; k < 2; k++) {
         struct usock *ns;
@@ -2865,11 +3102,12 @@ int wl_step(uint32_t *wait_ms)
         work |= client_pump(c);
         fence_serving = 0;
     }
+    alive_tick();                                         /* right after reading them all: a pong that came is seen */
     int pending = frames_tick();
     orphans_reap();
     con_update();
     inh_tick();
-    uint32_t nms = 1000;
+    uint32_t nms = refocus_tick();
     for (int i = 0; i < WLC_MAX; i++) if (clients[i].used && clients[i].nudge) { uint32_t d = hang_nudge(&clients[i]); if (d < nms) nms = d; }
     if (cur_hidden) wm_cursor_update();                   /* it shows while the Start menu is open */
     wst_loops++;

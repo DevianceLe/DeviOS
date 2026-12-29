@@ -84,6 +84,7 @@ void netp_detach(struct netp_if *n)
 /* ---- the driver's operations, through its module's guard (module.h) */
 static int d_tx(struct netp_if *n, const void *frame, int len)
 {
+    NL_HELD();
     if (!n->drv) return -ENETDOWN;
     return (int)mod_call(n->owner, (const void *)(uintptr_t)n->drv->tx, (long)(uintptr_t)n, (long)(uintptr_t)frame, len, 0);
 }
@@ -95,6 +96,7 @@ void netp_more(struct netp_if *n, int on)
 }
 static int d_rx(struct netp_if *n, uint8_t *buf, int cap)
 {
+    NL_HELD();
     if (!n->drv) return 0;
     int r = (int)mod_call(n->owner, (const void *)(uintptr_t)n->drv->rx, (long)(uintptr_t)n, (long)(uintptr_t)buf, cap, 0);
     return r < 0 ? 0 : r;
@@ -131,9 +133,12 @@ static int br_rx(const uint8_t *f, int len);
 static int br_tx(const uint8_t *f, int len);
 static void br_tick(void);
 
+static int vpn_blocks(struct netp_if *n, const uint8_t *f, int len);     /* windscribe, net_vpn.c: the kill switch */
+static void vpn_tick(uint64_t now);
 int netp_tx(struct netp_if *n, const void *frame, int len)
 {
     if (netp_tx_off || !n->admin_up) return 0;
+    if (vpn_blocks(n, frame, len)) return 0;
     if (n == br_if && br_tx(frame, len)) return 0;
     return netp_tx_card(n, frame, len);
 }
@@ -361,8 +366,11 @@ void net_poll(void)
     if (!in_poll) {
         in_poll = 1;
         uint64_t now = clock_ms();
+        nf_drain();    /* smp-net: what the network's CPU left to the main loop, first (net_fast.c) */
         rx_all(512);   /* drain the whole rx ring per poll (NRX is 512) */
+        nf_ntouch = 0;
         if (now - last_link >= 500) {
+            nf_tick(now);                                    /* smp-net: the network's CPU */
             last_link = now;
             for (int i = 0; i < netp_nifs; i++) {
                 struct netp_if *n = &netp_ifs[i];
@@ -379,6 +387,7 @@ void net_poll(void)
             why_tick(now);
             gw_watch(now);
             netp_sw_tick(now);                               /* a lost interface's address moves */
+            vpn_tick(now);                                   /* windscribe: the kill switch's wait for a VPN */
         }
         if (back_t0) back_check(now);
         if (now - last_ip >= 50) { last_ip = now; netp_ip_tick(now); netp_sw_tick(now); }
@@ -389,10 +398,11 @@ void net_poll(void)
 }
 /* the re-check of empty USB root ports for the test laptop's
  * RTL8152 ("net: usb rescan ...") went with the USB core into usbcore.c */
-static int net_kloop(void *arg) { (void)arg; net_poll(); return net_busy(); }
+static int net_kloop(void *arg) { (void)arg; nl_enter(); net_poll(); int b = net_busy(); nl_leave(); return b; }
 
 int net_busy(void)
 {
+    if (nf_dq_waiting()) return 1;
     for (int i = 0; i < netp_nifs; i++) if (d_rx_ready(&netp_ifs[i])) return 1;
     return netp_sock_busy() != 0;
 }
@@ -459,6 +469,7 @@ static void first_attach(struct netp_if *n)
 /* a driver's module went away without netp_detach (a crash) or for good */
 static void net_mod_gone(struct module *m, int handover)
 {
+    nl_enter();                                  /* smp-net: the network's CPU must not be in the card's ring meanwhile */
     for (int i = 0; i < netp_nifs; i++) {
         struct netp_if *n = &netp_ifs[i];
         if (n->owner != m || !m) continue;
@@ -470,6 +481,8 @@ static void net_mod_gone(struct module *m, int handover)
             txq_flush(n, 0);
         }
     }
+    nf_mod_gone(m, handover);                    /* smp-net: linux.ko's kick */
+    nl_leave();
 }
 
 /* net_mod.c's init.  how: modlive.h's mod_live_reason (0 the first load; else a

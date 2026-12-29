@@ -2,7 +2,7 @@
 # against its musl and zlib (included by ports/ports.dv after them).
 #
 # No configure and no makesetup: ports/python/pyconfig.h and config.c are written
-# for the OS, the file lists are python-lists.dv
+# for the OS (docs/ports.md), the file lists are python-lists.dv
 # (ports/python/gen-dv.py).  The build is CPython's own Makefile in dvmake terms:
 #   the core and the built-in modules -> _freeze_module (the core with getpath_noop)
 #   -> the frozen modules (importlib's bootstrap, os, site, ... and getpath.py as C

@@ -151,7 +151,7 @@ struct msg {
     struct run *runs;
     int nruns, cruns, lay_w, lay_n, h;
 };
-#define MAXMSG 400
+#define MAXMSG 3000                                /* in memory; older ones go to <talk>.older on the disk, never away (chat_talk.c) */
 #define CODE_NONE (-100000)
 void att_free(struct att *a);
 extern struct msg msgs[MAXMSG];
@@ -179,6 +179,8 @@ int  talk_can_again(void);
 void talk_go_on(void);                              /* it stopped at its number of calls: on from there */
 int  talk_can_go_on(void);
 void talk_new(void);
+void talk_find_model(void);                         /* no model named: ask the server which one it runs (talk_found then) */
+const char *talk_found(void);                       /* that name, "" not known yet */
 int  talk_doing(char *out, int cap);                /* 1: what goes on now, in words */
 struct msg *talk_tool(void);                        /* the call that goes on, 0: none */
 void talk_tool_done(void);                          /* its res is there: on with the answer */

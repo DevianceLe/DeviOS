@@ -998,7 +998,11 @@ static int apply(const uint8_t *file, size_t len, int how, char *why, size_t cap
         d->rq.p = &d->pt;
         if (mod_task_spawn(self, "livepatch-retry", defer_task, d, 0) >= 0) d = 0;
         else rc = -EBUSY;
-    } else klog(KLOG_ERR, "livepatch: FAILED %s: %s", lb, why);
+    } else if ((how & LP_TRUSTED) && (!strncmp(why, "made for ", 9) || strstr(why, "runs this version already")))
+        /* the updater's try of a patch made from another version than the one running (a release skipped, a reload refused, the
+         * release's base was another machine's): no failure, the updater reloads the add-on or the core waits for the restart */
+        klog(KLOG_INFO, "livepatch: not taken: %s: %s", lb, why);
+    else klog(KLOG_ERR, "livepatch: FAILED %s: %s", lb, why);
     if (locked) mod_op_end();
     kmfree(t.off);
     if (d) {

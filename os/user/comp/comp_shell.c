@@ -20,6 +20,7 @@
 #include "devwm.h"
 #include "input.h"
 #include "comp.h"
+#include "comp_out.h"
 
 #define NLAYER 32
 
@@ -324,6 +325,43 @@ void comp_shell_state(uint32_t st, uint32_t pr)
     state = (int)st;
     proto = pr;
     comp_wins_dirty();
+    if (st == 1) comp_shell_screen();          /* after the kernel's own size, which the hello got */
+}
+
+/* The shell (taskbar, Start menu, desktop) draws at the canvas's 0,0.  The kernel tells it the kernel's screen size at its
+ * hello; then the shell gets the primary's size, here, when it says hello and whenever
+ * the outputs are set up again.  Only a primary at 0,0 (Settings > Displays puts the main screen there). */
+/* wm-tiling: every monitor and its work area (SHE_OUTPUTS), the primary first: the shell snaps and tiles windows on the
+ * monitor they are on.  An older shell leaves the event alone. */
+static void shell_outputs(void)
+{
+    uint8_t b[4 + COMP_OUT_MAX * 32];
+    int n = 0, pri = comp_out_primary();
+    for (int k = 0; k < comp_nout && n < COMP_OUT_MAX; k++) {
+        int i = k == 0 ? pri : k == pri ? 0 : k;            /* the primary first */
+        int v[8];
+        comp_out_rect(i, 0, UI_TB_H, &v[0], &v[1], &v[2], &v[3]);
+        comp_out_rect(i, 1, UI_TB_H, &v[4], &v[5], &v[6], &v[7]);
+        if (v[2] <= 0 || v[3] <= 0) continue;
+        for (int j = 0; j < 8; j++) wr32(b + 4 + n * 32 + j * 4, (uint32_t)v[j]);
+        n++;
+    }
+    wr32(b, (uint32_t)n);
+    ev_put(SHE_OUTPUTS, b, 4 + (uint32_t)n * 32);
+}
+
+void comp_shell_screen(void)
+{
+    if (!state || comp_nout <= 0) return;
+    shell_outputs();
+    const struct comp_out *o = &comp_outs[comp_out_primary()];
+    if (o->x || o->y || o->w < 320 || o->h < 200 || o->w > 4096 || o->h > 4096) return;
+    uint8_t b[16];
+    wr32(b, (uint32_t)o->w);
+    wr32(b + 4, (uint32_t)o->h);
+    wr32(b + 8, (uint32_t)(o->h - UI_TB_H));
+    wr32(b + 12, UI_TB_H);
+    ev_put(SHE_SCREEN, b, sizeof b);
 }
 
 void comp_shell_tick(void) { decos_tick(); }

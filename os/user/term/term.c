@@ -95,6 +95,9 @@ struct term {
     int mouse_down;
     int fg;                      /* the foreground process group last seen */
     int ready;                   /* the shell reached its first prompt */
+    struct vt_cell *shd;         /* t_damage: the screen's cells as the window was last told to show them */
+    int shd_r, shd_c, shd_ok;
+    int pcx, pcy, pcur;          /* ... and the cursor: its cell, shown */
 };
 
 int apps_autorun_done;
@@ -310,15 +313,21 @@ static int t_copy(struct term *t)
 }
 
 /* ----------------------------------------------------------------- paint */
-static void t_paint(struct term *t, ui_gc *g, int pw, int ph)
+/* d: what is painted (canvas pixels); only the rows it touches are drawn (t_damage) */
+static void t_paint(struct term *t, ui_gc *g, int dx, int dy, int dw, int dh)
 {
     const struct font *f = ui_font(UI_FONT_MONO);
-    ui_fill(g, 0, 0, pw, ph, UI_HEX(T_BG));
+    int pw = 0, ph = 0;
+    ui_canvas_size(t->cv, &pw, &ph);
+    ui_fill(g, dx, dy, dw, dh, UI_HEX(T_BG));
     struct vt *v = t->vt;
     int asc = ui_font_ascent(f);
     int show_cur = (v->modes & VT_M_CURSOR) && !t->exited;
     int cur_r = v->cy + t->view;
-    for (int r = 0; r < t->rows; r++) {
+    int r0 = t->chh > 0 ? (dy - T_PAD) / t->chh - 1 : 0, r1 = t->chh > 0 ? (dy + dh - T_PAD) / t->chh + 1 : t->rows;
+    if (r0 < 0) r0 = 0;
+    if (r1 > t->rows) r1 = t->rows;
+    for (int r = r0; r < r1; r++) {
         int y = r - t->view, n = 0;
         const struct vt_cell *c = vt_row(v, y, &n);
         int py = T_PAD + r * t->chh;
@@ -554,6 +563,70 @@ static int t_mouse(struct term *t, const struct ui_event *ev)
     return 0;
 }
 
+/* ---------------------------------------------------------- what to paint again */
+/* after output, only the cells that differ from what the window was last told to show are painted
+ * again (and the cursor's old and new cell).  Every byte from the program repainted the whole window:  The whole screen is
+ * compared (rows x cols cells, some microseconds), not the vt's dirty rows: they miss a few paths and a program often
+ * writes a row again as it was.  Scrolled back: the whole view. */
+static void t_damage(struct term *t)
+{
+    struct vt *v = t->vt;
+    int R = t->rows, C = t->cols, cur = (v->modes & VT_M_CURSOR) && !t->exited;
+    if (t->view || R <= 0 || C <= 0) { t->shd_ok = 0; ui_canvas_invalidate(t->cv, 0, 0, -1, -1); return; }
+    if (!t->shd || t->shd_r != R || t->shd_c != C) {
+        kmfree(t->shd);
+        t->shd = kmalloc(sizeof *t->shd * (size_t)R * (size_t)C);
+        t->shd_r = R; t->shd_c = C; t->shd_ok = 0;
+    }
+    int all = !t->shd || !t->shd_ok, x0 = C, x1 = -1, y0 = R, y1 = -1;
+    const struct vt_cell none = { 0, VT_COL_DEFAULT, VT_COL_DEFAULT };
+    for (int y = 0; t->shd && y < R; y++) {
+        int n = 0;
+        const struct vt_cell *c = vt_row(v, y, &n);
+        struct vt_cell *s = t->shd + (size_t)y * (size_t)C;
+        if (!c || n < 0) n = 0;
+        if (n > C) n = C;
+        if (!all && n == C && !memcmp(c, s, sizeof *s * (size_t)C)) continue;
+        int a = -1, b = -1;
+        for (int x = 0; x < C; x++) {
+            const struct vt_cell *e = x < n ? &c[x] : &none;
+            if (!all && e->ch == s[x].ch && e->fg == s[x].fg && e->bg == s[x].bg) continue;
+            s[x] = *e;
+            if (a < 0) a = x;
+            b = x;
+        }
+        if (a < 0) continue;
+        if (a < x0) x0 = a;
+        if (b > x1) x1 = b;
+        if (y < y0) y0 = y;
+        y1 = y;
+    }
+    if (all) {
+        t->shd_ok = t->shd != 0;
+        t->pcx = v->cx; t->pcy = v->cy; t->pcur = cur;
+        ui_canvas_invalidate(t->cv, 0, 0, -1, -1);
+        return;
+    }
+    if (cur != t->pcur || v->cx != t->pcx || v->cy != t->pcy) {     /* the cursor's old cell and its new one */
+        int cx[2] = { t->pcx, v->cx }, cy[2] = { t->pcy, v->cy }, on[2] = { t->pcur, cur };
+        for (int i = 0; i < 2; i++) {
+            if (!on[i] || cy[i] < 0 || cy[i] >= R) continue;
+            int x = cx[i] < 0 ? 0 : cx[i] >= C ? C - 1 : cx[i];
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (cy[i] < y0) y0 = cy[i];
+            if (cy[i] > y1) y1 = cy[i];
+        }
+        t->pcx = v->cx; t->pcy = v->cy; t->pcur = cur;
+    }
+    if (x1 < 0) return;
+    x0 = x0 > 0 ? x0 - 1 : 0;                  /* a wide character's other half, a bold glyph's extra pixel */
+    x1 = x1 < C - 1 ? x1 + 1 : C - 1;
+    int px = x0 ? T_PAD + x0 * t->cw : 0, pw = T_PAD + (x1 + 1) * t->cw - px + (x1 == C - 1 ? T_PAD + t->cw : 0);
+    int py = y0 ? T_PAD + y0 * t->chh : 0, ph = T_PAD + (y1 + 1) * t->chh - py + (y1 == R - 1 ? T_PAD + t->chh : 0);
+    ui_canvas_invalidate(t->cv, px, py, pw, ph);
+}
+
 /* ---------------------------------------------------------- the pty pump */
 static void t_close_window(struct term *t) { if (ui_window_alive(t->win)) ui_window_close(t->win); }
 static void t_fallback(struct term *t, const char *why);
@@ -571,11 +644,12 @@ static void t_pump(struct term *t)
         v->scrolled = 0;
         if (t->view) t->view = KMIN(t->view + s, vt_sb_lines(v));
         if (t->sel) {
+            t->shd_ok = 0;                 /* the selection moved with the text: all of it again */
             t->ay -= s; t->by -= s;
             if (KMIN(t->ay, t->by) < -vt_sb_lines(v)) t->sel = 0;
         }
     }
-    if (total) ui_canvas_invalidate(t->cv, 0, 0, -1, -1);
+    if (total) t_damage(t);
     if (v->title_changed) {
         v->title_changed = 0;
         ui_window_set_title(t->win, v->title[0] ? v->title : t_x(t)->mode == TM_RESCUE ? "Rescue Terminal" : "Terminal");
@@ -640,7 +714,7 @@ static int t_spawn(struct term *t, const char *shell, char *const argv[], const 
     struct t_shx *x = t_x(t);
     char shenv[112], e_home[128], e_user[48], e_log[48];
     ksnprintf(shenv, sizeof shenv, "SHELL=%s", shell);
-    /* the account's own (dv-session gives every program its HOME and USER), else as before */
+    /* the account's own (dv-session gives every program its HOME and USER; docs/accounts.md), else as before */
     const char *h = env_or("HOME", "/home/user"), *u = env_or("USER", "user");
     ksnprintf(e_home, sizeof e_home, "HOME=%s", h);
     ksnprintf(e_user, sizeof e_user, "USER=%s", u);
@@ -712,6 +786,7 @@ static void t_free(struct term *t)
     t_master_close(t);
     if (!t->exited) t_child_forget(t->pid);
     vt_free(t->vt);
+    kmfree(t->shd);
     kmfree(t->ar_cmd);
     for (int i = 0; i < T_MAXREG; i++) if (t_reg[i] == t) t_reg[i] = 0;
     for (int i = 0; i < T_SHX_MAX; i++) if (t_shx_tab[i].t == t) t_shx_tab[i].t = 0;
@@ -756,7 +831,7 @@ static int t_cv_event(const struct ui_event *ev)
     struct term *t = ui_widget_user(ev->widget);
     if (!t) return 0;
     switch (ev->type) {
-    case UI_EV_PAINT: t_paint(t, ev->paint.gc, ev->paint.w, ev->paint.h); return 1;
+    case UI_EV_PAINT: t_paint(t, ev->paint.gc, ev->paint.x, ev->paint.y, ev->paint.w, ev->paint.h); return 1;
     case UI_EV_KEY: return t_key(t, &ev->key);
     case UI_EV_MOUSE_DOWN: case UI_EV_MOUSE_UP: case UI_EV_MOUSE_MOVE: return t_mouse(t, ev);
     case UI_EV_WHEEL:
@@ -804,6 +879,9 @@ static struct term *t_open(int mode, const char *cmd, const char *restored, int 
     t->vt->reply = t_reply;
     t->vt->bell = t_bell;
     t->vt->ctx = t;
+    t->vt->col_fg = T_FG;                /* what OSC 10/11/12 queries are told */
+    t->vt->col_bg = T_BG;
+    t->vt->col_cursor = T_CURSOR;
     t_set_winsize(t, t->rows, t->cols);
     const char *home = env_or("HOME", "/home/user");
 #ifndef UI_BACKEND_WAYLAND

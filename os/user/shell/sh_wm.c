@@ -28,7 +28,7 @@ struct frame {
     int hover, press;            /* title buttons: 1 close 2 max 3 min */
     /* what was drawn last */
     int d_ok, d_w, d_active, d_hover, d_press, d_max, d_mb, d_flags, d_icon;
-    uint32_t d_rev;
+    uint32_t d_rev, d_tabrev;
     const struct sh_app *d_app;
     char d_title[64];
 };
@@ -59,6 +59,8 @@ const char *sh_log_title(const struct sh_win *w)
     return o;
 }
 
+static int iabs_(int v) { return v < 0 ? -v : v; }
+
 static void wop(uint32_t win, int op, int x, int y, int w, int h)
 {
     uint8_t b[24];
@@ -73,6 +75,7 @@ static void wop(uint32_t win, int op, int x, int y, int w, int h)
 }
 
 void sh_win_move(uint32_t win, int x, int y) { wop(win, 6, x, y, 0, 0); }
+void sh_wop(uint32_t win, int op, int x, int y, int w, int h) { wop(win, op, x, y, w, h); }   /* sh_tile.c */
 
 static int title_buttons(const struct sh_win *w)
 {
@@ -100,6 +103,13 @@ static void button_centre(const struct sh_win *w, int b, int *cx, int *cy)
 static int button_half_w(const struct sh_win *w, int b)
 {
     return simple_frames(w) ? (b == 1 ? SB_CLOSE_W / 2 : SB_W / 2) : 13;
+}
+
+/* how wide the title buttons are, from the right end in (the title or the tabs end before them) */
+static int buttons_w(const struct sh_win *w)
+{
+    int nb = title_buttons(w);
+    return simple_frames(w) ? (nb ? SB_CLOSE_W + (nb - 1) * (SB_W + 10) + 12 : 0) : nb * 30;
 }
 
 static int button_at(const struct sh_win *w, int x, int y)
@@ -172,15 +182,18 @@ static void frame_paint(struct frame *f, const struct sh_win *w)
     ui_color tc = active ? ui_tint(UI_T_TITLE_TEXT) : ui_color_of(UI_C_TEXT_DIM);
     int x = 14;
     f->d_app = sh_win_app(w);
-    if (w->icon > 0) {
-        sh_win_icon(g, w, 16, x, (TITLE_LH - 16) / 2);
-        x += 24;
-    }
-    const struct font *fn = ui_font(UI_FONT_BOLD);
     int nb = title_buttons(w);
-    int simple = simple_frames(w), bw = simple ? (nb ? SB_CLOSE_W + (nb - 1) * (SB_W + 10) + 12 : 0) : nb * 30;
-    struct ui_rect tb = { x, (TITLE_LH - fn->line_h) / 2, W - x - 16 - bw, fn->line_h };
-    ui_text_box(g, fn, tb, w->title, tc, UI_TEXT_ELLIPSIS);
+    int simple = simple_frames(w), bw = buttons_w(w);
+    if (tile_tabs(w->id) >= 2) tile_tabs_paint(g, w, bw, active, tc);   /* wm-tiling: a tab for each window of the group */
+    else {
+        if (w->icon > 0) {
+            sh_win_icon(g, w, 16, x, (TITLE_LH - 16) / 2);
+            x += 24;
+        }
+        const struct font *fn = ui_font(UI_FONT_BOLD);
+        struct ui_rect tb = { x, (TITLE_LH - fn->line_h) / 2, W - x - 16 - bw, fn->line_h };
+        ui_text_box(g, fn, tb, w->title, tc, UI_TEXT_ELLIPSIS);
+    }
     for (int b = 1; b <= nb; b++) {
         int kind = (nb == 2 && b == 2) ? 3 : b, cx, cy;
         button_centre(w, b, &cx, &cy);
@@ -227,6 +240,7 @@ static void frame_paint(struct frame *f, const struct sh_win *w)
     f->d_ok = 1; f->d_w = w->pcw; f->d_active = active; f->d_hover = f->hover; f->d_press = f->press;
     f->d_max = (w->state & SH_WIN_MAX) != 0; f->d_mb = w->mb_h; f->d_flags = (int)w->flags; f->d_icon = w->icon;
     f->d_rev = w->deco_rev;
+    f->d_tabrev = tile_tab_rev(w->id);
     strlcpy(f->d_title, w->title, sizeof f->d_title);
     uint8_t b[12];
     uint32_t v[3] = { w->id, (uint32_t)w->pcw, w->deco_rev ? w->deco_rev : 1 };      /* the width the compositor knows */
@@ -240,8 +254,16 @@ static void frame_update(struct frame *f, const struct sh_win *w, int force)
     int active = (w->state & SH_WIN_FOCUSED) != 0;
     if (!force && f->d_ok && f->d_w == w->pcw && f->d_active == active && f->d_hover == f->hover && f->d_press == f->press &&
         f->d_max == ((w->state & SH_WIN_MAX) != 0) && f->d_mb == w->mb_h && f->d_flags == (int)w->flags &&
-        f->d_icon == w->icon && f->d_app == sh_win_app(w) && f->d_rev == w->deco_rev && !strcmp(f->d_title, w->title)) return;
+        f->d_icon == w->icon && f->d_app == sh_win_app(w) && f->d_rev == w->deco_rev && f->d_tabrev == tile_tab_rev(w->id) &&
+        !strcmp(f->d_title, w->title)) return;
     frame_paint(f, w);
+}
+
+/* sh_tile.c: a tab bar changed (a tab came or went, another shows, the pointer is on another tab) */
+void wm_frame_redraw(uint32_t win)
+{
+    struct sh_win *w = wm_shwin(win);
+    if (w) frame_update(frame_of(win), w, 0);
 }
 
 void wm_frames_theme(void)
@@ -272,18 +294,23 @@ void wm_ev_deco(uint32_t win, uint32_t map, int stride, int rows)
     if (w) frame_update(f, w, 1);
 }
 
-/* ------------------------------------------------------------------ the pointer on frames */
-static struct { int kind; uint32_t win; int edges; struct ui_rect r0; int px, py, dx, dy; int unmax; } drag;
+/* ------------------------------------------------------------------ the pointer on frames
+ * drag.grab is the window whose frame got the press (its events, part 5, come until the buttons are up); drag.win
+ * the one that moves: the same, but for a tab dragged out of its group (wm-tiling, sh_tile.c).  Kinds: 1 a move,
+ * 2 a resize, 3 a press on a tab (along the bar it moves the tab; out of the bar the tab becomes a window, a move). */
+static struct {
+    int kind; uint32_t win, grab; int edges; struct ui_rect r0; int px, py, dx, dy; int unmax, moved, mods;
+} drag;
 
 static void drag_begin(int kind, const struct sh_win *w, int edges, int sx, int sy)
 {
     drag.kind = kind;
-    drag.win = w->id;
+    drag.win = drag.grab = w->id;
     drag.edges = edges;
     drag.r0.x = w->x; drag.r0.y = w->y; drag.r0.w = w->cw; drag.r0.h = w->top + w->ch;
     drag.px = sx; drag.py = sy;
     drag.dx = sx - w->x; drag.dy = sy - w->y;
-    drag.unmax = 0;
+    drag.unmax = drag.moved = 0;
 }
 
 static void frame_set_hover(uint32_t win, int hb)
@@ -304,21 +331,44 @@ static void win_menu_cb(void *arg, int command, int index)
     if (command == 1) wop(win, SH_WOP_MIN, 0, 0, 0, 0);
     else if (command == 2) wop(win, SH_WOP_MAX, !(w->state & SH_WIN_MAX), 0, 0, 0);
     else if (command == 3) wop(win, SH_WOP_CLOSE, 0, 0, 0, 0);
+    else tile_menu_cmd(w, command);              /* wm-tiling: docking, tiling, tabs */
 }
 
 static void win_menu(struct sh_win *w, int x, int y)
 {
-    static struct ui_menu_item it[4];
+    static struct ui_menu_item it[16];
     int nb = title_buttons(w), n = 0;
     if (nb >= 2 && !(w->flags & UI_WIN_DIALOG)) it[n++] = (struct ui_menu_item){ "Minimize", 1, 0, 0, 0, 0, 0 };
     if (nb == 3) it[n++] = (struct ui_menu_item){ (w->state & SH_WIN_MAX) ? "Restore" : "Maximize", 2, 0, 0, 0, 0, 0 };
     if (n) it[n++] = (struct ui_menu_item){ 0, 0, 0, 0, 0, 0, 0 };
+    if (!(w->flags & UI_WIN_DIALOG)) {
+        int k = tile_menu_items(w, it, n);
+        if (k > n) { n = k; it[n++] = (struct ui_menu_item){ 0, 0, 0, 0, 0, 0, 0 }; }
+    }
     it[n++] = (struct ui_menu_item){ "Close", 3, 0, 0, (w->flags & UI_WIN_NO_CLOSE) ? UI_MI_DISABLED : 0, 0, 0 };
-    sh_menu_popup(x, y, it, n, "Window", win_menu_cb, (void *)(uintptr_t)w->id, 180);
+    sh_menu_popup(x, y, it, n, "Window", win_menu_cb, (void *)(uintptr_t)w->id, 200);
 }
 
 static void drag_motion(struct sh_win *w, int sx, int sy)
 {
+    if (!drag.moved) {                          /* a click on the title bar moves nothing */
+        if (iabs_(sx - drag.px) + iabs_(sy - drag.py) < 4) return;
+        drag.moved = 1;
+    }
+    if (drag.kind == 3) {                       /* a tab: along its bar, or out of it */
+        struct sh_win *g = wm_shwin(drag.win);
+        if (!g) return;
+        int out = sy < g->y - 24 || sy > g->y + TITLE_LH + 24 || sx < g->x - 24 || sx > g->x + g->cw + 24;
+        if (!out) { tile_tab_reorder(g, drag.win, buttons_w(g), sx - g->x); return; }
+        drag.dx = drag.px - g->x;
+        drag.dy = drag.py - g->y;
+        if (drag.dx > g->cw - 60) drag.dx = g->cw / 2;
+        drag.r0.x = g->x; drag.r0.y = g->y; drag.r0.w = g->cw; drag.r0.h = g->top + g->ch;
+        tile_tab_detach(drag.win, 0);
+        drag.kind = 1;
+        w = g;
+        ui_mk("wm: titlebar \"%s\" (a tab dragged out)", sh_log_title(w));
+    }
     if (drag.kind == 1) {
         if (drag.unmax) {                       /* unmaximised under the pointer: re-anchor once the size is known */
             if (w->state & SH_WIN_MAX) return;
@@ -326,15 +376,21 @@ static void drag_motion(struct sh_win *w, int sx, int sy)
             drag.dx = drag.px - w->x;
         }
         int nx = sx - drag.dx, ny = sy - drag.dy;
-        if (ny < 0) ny = 0;
-        if (ny > sh_work_h - 24) ny = sh_work_h - 24;
+        struct ui_rect wa;
+        tile_work_at(sx, sy, &wa);              /* multimon: the title bar stays on the monitor under the pointer */
+        if (ny < wa.y) ny = wa.y;
+        if (ny > wa.y + wa.h - 24) ny = wa.y + wa.h - 24;
         if (w->state & SH_WIN_MAX) {
             wop(w->id, SH_WOP_UNMAX_AT, sx, ny, drag.dx, 0);
             drag.unmax = 1;
             drag.px = sx;
             return;
         }
-        wop(w->id, SH_WOP_MOVE, nx, ny, 0, 0);
+        if (tile_drag_unsnap(w, sx, ny, &drag.r0, &drag.dx)) { tile_drag(w, sx, sy, drag.mods); return; }   /* docked: its own size back */
+        struct ui_rect r = { nx, ny, w->cw, w->top + w->ch };
+        tile_magnet(w, 15, drag.mods, &r);      /* the edges cling to the screen's and the other windows' */
+        wop(w->id, SH_WOP_MOVE, r.x, r.y, 0, 0);
+        tile_drag(w, sx, sy, drag.mods);        /* at a monitor's edge: where it would dock; on a title bar: a tab */
     } else if (drag.kind == 2) {
         int dx = sx - drag.px, dy = sy - drag.py;
         struct ui_rect r = drag.r0;
@@ -342,28 +398,34 @@ static void drag_motion(struct sh_win *w, int sx, int sy)
         if (drag.edges & 8) r.h += dy;
         if (drag.edges & 1) { int nw = r.w - dx; if (nw < w->min_w) nw = w->min_w; r.x += r.w - nw; r.w = nw; }
         if (drag.edges & 4) { int nh = r.h - dy; if (nh < w->min_h + w->top) nh = w->min_h + w->top; r.y += r.h - nh; r.h = nh; }
+        tile_magnet(w, drag.edges, drag.mods, &r);
         wop(w->id, SH_WOP_GEOM, r.x, r.y, r.w, r.h);
     }
 }
 
-void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32_t buttons, uint32_t changed, int clicks)
+void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32_t buttons, uint32_t changed, int clicks,
+                  uint32_t mods)
 {
     struct sh_win *w = wm_shwin(win);
     if (!w) return;
     uint32_t down = changed & buttons, up = changed & ~buttons;
     int kind = part & 0xFF, edges = part >> 8;
     struct frame *f = frame_of(win);
-    if (kind == 4) { frame_set_hover(win, 0); return; }
+    if (kind == 4) { frame_set_hover(win, 0); tile_tab_hover(win, -1, 0); return; }
     if (kind == 5) {                            /* everything after a press on the frame */
-        if (drag.kind && drag.win == win && !up) { drag_motion(w, sx, sy); return; }
+        drag.mods = (int)mods;
+        struct sh_win *dw = drag.kind && drag.grab == win ? wm_shwin(drag.win) : 0;
+        if (drag.kind && drag.grab == win && !dw) { drag.kind = 0; tile_drag_cancel(); }
+        if (dw && !up) { drag_motion(dw, sx, sy); return; }
         if (f && f->press && !up) { frame_set_hover(win, button_at(w, fx, fy) == f->press ? f->press : 0); return; }
         if (!(up & INPUT_BTN_LEFT)) return;
-        if (drag.kind && drag.win == win) {
+        if (dw) {
             int k = drag.kind;
             drag.kind = 0;
-            ui_mk("wm: %s \"%s\" from %d,%d,%d,%d to %d,%d,%d,%d", k == 1 ? "moved" : "resized", sh_log_title(w),
-                  drag.r0.x, drag.r0.y, drag.r0.w, drag.r0.h, w->x, w->y, w->cw, w->top + w->ch);
-            wop(win, SH_WOP_LOG, 0, 0, 0, 0);
+            if (k == 3 || !drag.moved) { tile_drag_cancel(); return; }
+            ui_mk("wm: %s \"%s\" from %d,%d,%d,%d to %d,%d,%d,%d", k == 1 ? "moved" : "resized", sh_log_title(dw),
+                  drag.r0.x, drag.r0.y, drag.r0.w, drag.r0.h, dw->x, dw->y, dw->cw, dw->top + dw->ch);
+            if (k != 1 || !tile_drop(dw, &drag.r0, sx, sy)) wop(dw->id, SH_WOP_LOG, 0, 0, 0, 0);
             return;
         }
         if (f && f->press) {
@@ -379,10 +441,13 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
         }
         return;
     }
+    int tclose = 0, tab = kind == 1 && !button_at(w, fx, fy) ? tile_tab_at(w, buttons_w(w), fx, fy, &tclose) : -1;
     if (!down) {                                /* hovering */
         frame_set_hover(win, kind == 1 ? button_at(w, fx, fy) : 0);
+        tile_tab_hover(win, tab, tclose);
         return;
     }
+    if (tab >= 0 && (down & INPUT_BTN_MIDDLE)) { tile_tab_press(w, tab, 1); return; }   /* a middle click closes a tab */
     wop(win, SH_WOP_FOCUS, 0, 0, 0, 0);         /* a press: focus and raise */
     if (kind == 3) return;
     if (down & INPUT_BTN_RIGHT) {
@@ -390,6 +455,7 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
         return;
     }
     if (!(down & INPUT_BTN_LEFT)) return;
+    drag.mods = (int)mods;
     if (kind == 2) {
         drag_begin(2, w, edges, sx, sy);
         ui_mk("wm: grip \"%s\"", sh_log_title(w));
@@ -401,6 +467,14 @@ void wm_ev_winptr(uint32_t win, int part, int fx, int fy, int sx, int sy, uint32
         return;
     }
     if (clicks == 2 && (w->flags & UI_WIN_RESIZABLE)) { wop(win, SH_WOP_MAX, !(w->state & SH_WIN_MAX), 0, 0, 0); return; }
+    if (tab >= 0) {                             /* a tab: it shows, and a drag may follow */
+        uint32_t id = tile_tab_press(w, tab, tclose);
+        struct sh_win *t = id ? wm_shwin(id) : 0;
+        if (!t) return;
+        drag_begin(3, t, 0, sx, sy);
+        drag.grab = win;
+        return;
+    }
     drag_begin(1, w, 0, sx, sy);
     ui_mk("wm: titlebar \"%s\"", sh_log_title(w));
 }
@@ -446,7 +520,8 @@ void wm_ev_wins(void)
     simple_maximise();
     for (int i = 0; i < NFR; i++)               /* the title bars of windows that went */
         if (frs[i].px && !wm_shwin(frs[i].win)) frame_drop(&frs[i]);
-    if (drag.kind && !wm_shwin(drag.win)) drag.kind = 0;
+    if (drag.kind && (!wm_shwin(drag.win) || !wm_shwin(drag.grab))) { drag.kind = 0; tile_drag_cancel(); }
+    tile_wins();                                /* wm-tiling: tab groups, docked windows, keep tiled */
     struct sh_win *top = 0;
     int focused = 0;
     for (int i = 0; i < sh_nwins; i++) {
@@ -560,10 +635,9 @@ void wm_ev_hotkey(int key)
         ui_mk("wm: alt+f4");
         if (w) wop(w->id, SH_WOP_CLOSE, 0, 0, 0, 0);
         break;
-    case 4: if (w) wop(w->id, SH_WOP_MAX, !(w->state & SH_WIN_MAX), 0, 0, 0); break;
-    case 5:
-        if (w && (w->state & SH_WIN_MAX)) wop(w->id, SH_WOP_MAX, 0, 0, 0, 0);
-        else if (w) wop(w->id, SH_WOP_MIN, 0, 0, 0, 0);
+    case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12:
+        /* wm-tiling: Super+arrows dock, PageUp/Down tabs, T tiles, Super+Shift+Left/Right to the monitor beside */
+        tile_key(w, key);
         break;
     }
 }
@@ -622,72 +696,7 @@ void wm_ev_kmenu(const uint8_t *p, uint32_t len)
     ui_menu_popup_cb(x, y, km.it, (int)n, km.title, km_cb, (void *)(uintptr_t)km.serial, mw);
 }
 
-/* ------------------------------------------------------------------ toasts (ui_dialog.c's) */
-#define TOAST_MAX 4
-#define TOAST_W 380
-static struct toast { struct ui_layer *L; uint64_t until; int h; } toasts[TOAST_MAX];
-
-static void toast_layout(void)
-{
-    int y = sh_work_h - 16, uh = sh_lceil(sh_tray.upd_toast_h);
-    if (uh) y -= uh + 12;
-    for (int i = 0; i < TOAST_MAX; i++) {
-        struct toast *t = &toasts[i];
-        if (!t->L) continue;
-        y -= t->h;
-        if (t->L->y != y) wm_layer_move(t->L, sh_scr_w - TOAST_W - 16, y);
-        y -= 12;
-    }
-}
-
-static void toast_show(const char *title, const char *body, const uint32_t *icon32, int icon)
-{
-    struct toast *t = 0;
-    for (int i = 0; i < TOAST_MAX; i++) if (!toasts[i].L) { t = &toasts[i]; break; }
-    if (!t) {
-        wm_layer_free(toasts[0].L);
-        memmove(&toasts[0], &toasts[1], sizeof toasts[0] * (TOAST_MAX - 1));
-        t = &toasts[TOAST_MAX - 1];
-        memset(t, 0, sizeof *t);
-    }
-    int has_icon = icon32 || (icon > 0 && icon < UI_ICON_DYN);
-    const struct font *fb = ui_font(UI_FONT_BOLD), *fs = ui_font(UI_FONT_BODY);
-    int tx = has_icon ? 64 : 20, tw = TOAST_W - tx - 20;
-    struct ui_rect m = { 0, 0, tw, 0 };
-    int bh = body && *body ? ui_text_box(0, fs, m, body, 0, UI_TEXT_WRAP) : 0;
-    if (bh > fs->line_h * 4) bh = fs->line_h * 4;
-    int h = 16 + fb->line_h + (bh ? 4 + bh : 0) + 16;
-    if (h < 72) h = 72;
-    struct ui_layer *L = wm_layer_new(LK_TOAST, sh_scr_w - TOAST_W - 16, 0, TOAST_W, h, 0);
-    if (!L) return;
-    t->L = L;
-    t->h = h;
-    t->until = wm_now() + 5000;
-    ui_gc g;
-    wm_layer_gc(L, &g);
-    ui_fill(&g, 0, 0, TOAST_W, h, ui_tint(UI_T_TOAST));
-    ui_fill(&g, 0, 0, 4, h, ui_cur_theme.accent);
-    ui_frame_round(&g, 0, 0, TOAST_W, h, 12, 1, ui_color_of(UI_C_BORDER));
-    if (icon32) {
-        struct image im = { 0 };
-        im.px = (uint32_t *)icon32; im.w = im.h = im.stride = 32; im.has_alpha = 1;
-        ui_image_scaled(&g, 20, (h - 32) / 2, 32, 32, &im);
-    } else if (has_icon) ui_icon(&g, icon, 32, 20, (h - 32) / 2);
-    ui_text(&g, fb, tx, 16, title ? title : "", -1, ui_color_of(UI_C_TEXT));
-    if (bh) {
-        struct ui_rect b = { tx, 16 + fb->line_h + 4, tw, bh };
-        ui_push(&g, 0, 0, TOAST_W, b.y + bh);
-        ui_text_box(&g, fs, b, body, ui_color_of(UI_C_TEXT_DIM), UI_TEXT_WRAP);
-        ui_pop(&g);
-    }
-    L->radius = 12;
-    L->shadow = GFX_SH_SMALL;
-    toast_layout();
-    L->visible = 1;
-    struct ui_rect to = { L->x, L->y, TOAST_W, h }, from = { L->x + 60, L->y, TOAST_W, h };
-    wm_layer_animate(L, AN_SLIDE, wm_anim_ms(250), from, to, 0, 256, 0);
-}
-
+/* ------------------------------------------------------------------ toasts: sh_note.c */
 /* the Simple desktop shows no technical notification (updates, drivers, builds, memory, Wi-Fi faults): the log has them */
 int sh_simple_note_hidden(const char *title)
 {
@@ -708,49 +717,30 @@ void wm_ev_note(const uint8_t *p, uint32_t len)
     int icon = (int)r32(p + 320);
     static uint32_t px[32 * 32];
     if (icon > 0 && len >= 324 + sizeof px) memcpy(px, p + 324, sizeof px);
-    toast_show(t, b, icon > 0 && len >= 324 + sizeof px ? px : 0, icon);
+    note_show(t, b, icon > 0 && len >= 324 + sizeof px ? px : 0, icon);
 }
 
 /* the shell's own ui_notify (the toolkit's) */
 void ui_notify(const char *title, const char *body, int icon)
 {
     ui_mk("ui: notify \"%s\"", title ? title : "");
-    toast_show(title, body, 0, icon);
+    note_show(title, body, 0, icon);
 }
-
-static void toast_gone(struct ui_layer *l) { (void)l; }
 
 /* scaling: the scale changed (dv_shell.c): Alt+Tab ends, the toasts go, the title bars are drawn again */
 void wm_rescale(void)
 {
     at_end(0);
-    for (int i = 0; i < TOAST_MAX; i++) if (toasts[i].L) wm_layer_free(toasts[i].L);
-    memset(toasts, 0, sizeof toasts);
+    drag.kind = 0;
+    tile_rescale();
+    note_rescale();
+    nh_close();
     wm_frames_theme();
 }
 
 void sh_wm_tick(void)
 {
-    uint64_t now = wm_now();
-    int any = 0;
-    for (int i = 0; i < TOAST_MAX; i++) {
-        struct toast *t = &toasts[i];
-        if (!t->L || now < t->until) continue;
-        struct ui_layer *l = t->L;
-        t->L = 0;
-        struct ui_rect from = { l->x, l->y, l->w, l->h }, to = { l->x + 60, l->y, l->w, l->h };
-        wm_layer_animate(l, AN_FADE_OUT, wm_anim_ms(200), from, to, 256, 0, toast_gone);
-        any = 1;
-    }
-    if (any) {                                  /* close the gaps */
-        struct toast c[TOAST_MAX];
-        int k = 0;
-        for (int i = 0; i < TOAST_MAX; i++) if (toasts[i].L) c[k++] = toasts[i];
-        memset(toasts, 0, sizeof toasts);
-        memcpy(toasts, c, sizeof c[0] * (size_t)k);
-        toast_layout();
-    }
-    static int uh;
-    if (uh != sh_tray.upd_toast_h) { uh = sh_tray.upd_toast_h; toast_layout(); }
+    tile_tick();                                /* wm-tiling: a drag that stays at an edge between two monitors */
+    note_tick();
     wm_grab_sync();
 }

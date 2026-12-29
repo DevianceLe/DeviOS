@@ -30,6 +30,12 @@ see the members as ordinary files (their own sizes and data offsets).
 
 Usage:
   python3 tools/mkmanifest.py <img> <srcdir> [MANIFEST_PATH=HOST_PATH]...
+  python3 tools/mkmanifest.py --leave-optional TREE [--keep NAME,...] <img> <srcdir> [...]
+      a medium that installs DeviOS (dv-install copies all of it onto the drive): the
+      files of <srcdir> that belong to optional packages (TREE/pkg/*.pkg, neither
+      required nor default; their add-ons and firmware aside) stay out, unless an
+      extra argument brings one or --keep names its package (tools/pkgopt.py).
+      Without it every file of <srcdir> goes in, as before.
   python3 tools/mkmanifest.py --list <img>
       one line per entry: path, size in bytes, data offset in sectors from
       the data LBA (4001000)
@@ -217,7 +223,7 @@ def cmd_extract(img, path, out):
     return 1
 
 
-def cmd_write(img, src, extra_args):
+def cmd_write(img, src, extra_args, leave=None):
     extras = []
     for a in extra_args:
         if "=" not in a:
@@ -228,7 +234,17 @@ def cmd_write(img, src, extra_args):
             mpath = "/" + mpath
         extras.append((mpath, hpath))
 
-    files_src = walk_data(src) + extras
+    walked = walk_data(src)
+    if leave is not None:               # --leave-optional: a medium that installs; the optional packages' files of srcdir stay out
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import pkgopt
+        gone = pkgopt.optional_paths(leave[0], keep=leave[1])
+        kept = [(m, h) for m, h in walked if not pkgopt.left_out(m, gone)]     # an extra argument may still name one
+        if len(kept) != len(walked):
+            err("left out %d files of optional packages (%s)" % (len(walked) - len(kept), ", ".join(
+                sorted(m for m, _ in walked if (m, _) not in kept)[:4]) + (" ..." if len(walked) - len(kept) > 4 else "")))
+        walked = kept
+    files_src = walked + extras
 
     # --- validate everything before the image is touched ---
     problems = []
@@ -339,10 +355,21 @@ def main():
             sys.stderr.write(__doc__)
             return 2
         return cmd_extract(argv[1], argv[2], argv[3])
+    leave = None
+    while argv[:1] in (["--leave-optional"], ["--keep"]):
+        if len(argv) < 2:
+            sys.stderr.write(__doc__)
+            return 2
+        if argv[0] == "--leave-optional":
+            leave = (argv[1], leave[1] if leave else ())
+        else:
+            leave = (leave[0] if leave else os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."),
+                     tuple(x for x in argv[1].replace(",", " ").split() if x))
+        argv = argv[2:]
     if len(argv) < 2 or argv[0].startswith("--"):
         sys.stderr.write(__doc__)
         return 2
-    return cmd_write(argv[0], argv[1], argv[2:])
+    return cmd_write(argv[0], argv[1], argv[2:], leave)
 
 
 if __name__ == "__main__":

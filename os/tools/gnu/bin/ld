@@ -1,0 +1,3 @@
+#!/bin/sh
+# /usr/lib/devios-gnu/bin/ld -- package dev-gnu (docs/devtools.md): GNU's ld, for dv-gnu and ./configure
+exec /usr/x86_64-alpine-linux-musl/bin/ld "$@"

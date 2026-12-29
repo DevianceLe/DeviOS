@@ -3,7 +3,7 @@
 # crti.o, crtn.o and the empty libm.a, librt.a, libpthread.a, libcrypt.a, libutil.a,
 # libxnet.a, libresolv.a, libdl.a, as musl's own `make install` lays them out.
 #
-# Differences from musl's Makefile:
+# Differences from musl's Makefile (docs/ports.md, "musl"):
 #   - long double is double (-mlong-double-64): ports/musl/overlay/arch/x86_64/bits/float.h
 #     replaces the x87 values, and src/math/x86_64 is left out (generic C math);
 #   - src/complex is left out (no _Complex in the OS compiler);

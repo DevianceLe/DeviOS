@@ -30,7 +30,11 @@
  *    wait up to 6 s for a mixer, so the boot chime waits for dv-sound),
  *    SNDM_STATE (someone else changed a setting: apply and save it),
  *    SNDM_RING (a driver attached or detached: read HWIO_POS again).
- *    Never blocks; poll() says POLLIN while records wait.
+ *    Never blocks; poll() says POLLIN while records wait.  HWIO_WAKES (the
+ *    mixer; 0 from a sound.ko that does it, else -ENOTTY): each record also
+ *    ends the mixer's wait in read() on /dev/uchr (-EAGAIN), and one that
+ *    comes while it is not waiting ends its next wait at once, so dv-sound may
+ *    wait long while nothing plays (idle-wake).
  *
  * 2. /dev/snd/dvsnd (dv-sound, through uchr)
  *    Each open file may have one stream: SNDIO_STREAM(frames) makes a ring of
@@ -45,6 +49,15 @@
  *    SNDIO_SET are /dev/snd/dvhw's INFO and SET with dv-sound's pid in
  *    `daemon`; SNDIO_EVENT plays an event sound.  Without dv-sound the open
  *    fails (ENODEV): programs treat that as "no sound".
+ *    netaudio: SNDIO_TAP makes the file the
+ *    tap, a copy of the mix before the output's volume, mute and balance
+ *    (after each program's own volume) in a ring the program maps (mmap
+ *    offset 0; the answer is its size in frames).  One tap at a time (EBUSY),
+ *    never on a file that has a stream.  SNDT_QUIET: this computer's own
+ *    output is silent while the tap is open (closing it brings it back).
+ *    SNDIO_TAPPOS: frames before `end` are final (frame f in slot f % frames),
+ *    the ring still holds them from `first` on; `gen` moves when the frame
+ *    numbers start over (another sound driver).  Unused, it costs nothing.
  *
  * Markers: "sound: dv-sound pid N is the mixer", "sound: play NAME (N ms)",
  * "sound: the mixer (pid N) is gone", "sound: starting dv-sound". */
@@ -95,6 +108,29 @@ struct snd_evdone { uint32_t seq; int32_t ev; uint32_t ms, pad; };
 #define HWIO_MIXER   SND_IOC(0, 'H', 4, 0)      /* this file is the mixer: -EBUSY if another is */
 #define HWIO_EVDONE  SND_IOC(1, 'H', 5, 16)     /* struct snd_evdone in (the mixer) */
 #define HWIO_EVENT   SND_IOC(0, 'H', 6, 0)      /* arg = SOUND_EV_* */
+#define HWIO_WAKES   SND_IOC(0, 'H', 7, 0)      /* the mixer: 0 when a record here ends its /dev/uchr wait */
+/* app-audio (docs/sound-routes.md): SIDE RINGS.  An output that does not play the ring (another of sound.ko's drivers,
+ * /dev/snd/dvdev) may play a ring of its own while its driver can (snd-usb-audio's outputs can, the card cannot), so a
+ * program can be heard on another output than the rest.  The mixer only.  HWIO_SIDE {slot, on}: 1 starts slot's side ring
+ * (0; -ENODEV no driver there, -EBUSY it plays the main ring, -EOPNOTSUPP its driver cannot, -ENOMEM), 0 stops it.  Its
+ * ring is mmap offset SNDHW_SIDE_OFF(ring_frames, slot), ring_frames frames as the main one: absolute frame a is in slot
+ * (a + ring_off) % ring_frames, zeroed behind the device, never an echo.  HWIO_SIDES: every slot (n of them); `gen` moves
+ * whenever a side's frame numbers start over (on, off, its driver gone or made the main one).  All sides stop when the
+ * mixer's file is closed; a slot that becomes the main one plays the main ring (SNDM_RING says so: read HWIO_SIDES). */
+struct sndhw_side { int32_t slot, on; };
+struct sndhw_slot {
+    int32_t slot;
+    int32_t can;            /* a driver is there that can play a side ring now (it is not the main one) */
+    int32_t on;             /* its side ring plays */
+    int32_t main;           /* it plays the main ring */
+    uint64_t pos, ns;       /* the side's absolute frame and when (as sndhw_pos) */
+    uint32_t ring_off, gen;
+};
+#define SNDHW_NSLOT  4
+struct sndhw_sides { uint32_t n, pad; struct sndhw_slot s[SNDHW_NSLOT]; };
+#define SNDHW_SIDE_OFF(frames, slot) ((uint64_t)(frames) * 4u * (uint64_t)((slot) + 1))
+#define HWIO_SIDE    SND_IOC(1, 'H', 8, 8)      /* struct sndhw_side in (the mixer) */
+#define HWIO_SIDES   SND_IOC(2, 'H', 9, 168)    /* struct sndhw_sides out */
 
 /* ---- /dev/snd/dvsnd */
 struct snd_info {
@@ -121,5 +157,20 @@ struct snd_write {
 #define SNDIO_STOP    SND_IOC(0, 'S', 6, 0)
 #define SNDIO_FLAGS   SND_IOC(0, 'S', 7, 0)     /* arg = SNDF_* */
 #define SNDIO_EVENT   SND_IOC(0, 'S', 9, 0)     /* arg = SOUND_EV_* */
+/* netaudio: the tap (above) */
+struct snd_tappos {
+    uint64_t end;           /* frames before it are final */
+    uint64_t first;         /* the oldest frame the ring still holds */
+    uint32_t frames;        /* the ring's size */
+    uint32_t gen;           /* moves when the frame numbers start over */
+    uint32_t voices;        /* streams mixed now (0: silence) */
+    uint32_t quiet;         /* SNDT_QUIET is on */
+};
+#define SNDT_QUIET    0x1
+#define SNDIO_TAP     SND_IOC(0, 'S', 10, 0)    /* arg = SNDT_*: the ring's frames, or -errno; again: new flags */
+#define SNDIO_TAPPOS  SND_IOC(2, 'S', 11, 32)   /* struct snd_tappos out */
+/* startup-sound: SOUND_EV_BOOT from a program is the startup sound's cue (the desktop's arrival begins, dv-sound's
+ * chime_*); with how many ms late it comes, dv-sound skips that much of its start.  Ring 3 only, no kernel part. */
+#define SND_EV_LATE(ev, ms) ((ev) | ((ms) > 65535 ? 65535 : (int)(ms)) << 8)
 
 #endif /* DEVSND_H */

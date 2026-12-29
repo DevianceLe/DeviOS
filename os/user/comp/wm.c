@@ -25,8 +25,10 @@
 #include "devshell.h"
 #include "input.h"
 #include "comp.h"
+#include "comp_out.h"     /* multimon: the outputs */
 #include "lock.h"         /* the sign-in screen and the lock */
 #include "comp_sess.h"    /* the sessions of the accounts */
+#include "utf8cut.h"      /* titles cut at a character */
 void smp_run(void (*fn)(int part, int parts, void *arg), void *arg);   /* comp_sys.c: helper threads */
 struct module;                    /* comp_sys.c: no modules in ring 3 (w->mod is never set) */
 long mod_call(struct module *m, const void *fn, long a, long b, long c, long d);
@@ -107,6 +109,24 @@ int wm_anim_ms(int ms)
 }
 
 int wm_screen_w(void) { return scr_w; }
+/* multimon (docs/multi-monitor.md): the output a window is on (most of its frame; 0: the primary) and
+ * its rectangle; work = 1: without the taskbar, which is on the primary.  With one output this is the
+ * screen, (0, 0, scr_w, scr_h) or (0, 0, scr_w, wm_work_h()) as before. */
+static void out_area_of(int x, int y, int w, int h, int work, struct ui_rect *r)
+{
+    comp_out_rect(comp_out_of_rect(x, y, w, h), work, UI_TB_H, &r->x, &r->y, &r->w, &r->h);
+}
+static void out_area(struct ui_window *w, int work, struct ui_rect *r)
+{
+    if (!w) { comp_out_rect(comp_out_primary(), work, UI_TB_H, &r->x, &r->y, &r->w, &r->h); return; }
+    out_area_of(w->x, w->y, w->cw, wm_content_top(w) + w->ch, work, r);
+}
+void wm_out_size(struct ui_window *h, int work, int *w, int *hh)
+{
+    struct ui_rect r;
+    out_area(h ? wm_win(h) : 0, work, &r);
+    *w = r.w; *hh = r.h;
+}
 int wm_work_h(void) { return scr_h - UI_TB_H; }
 void ui_screen_size(int *w, int *h) { if (w) *w = scr_w; if (h) *h = scr_h; }
 
@@ -467,6 +487,7 @@ static int nsnap;
 static void snap_take(void)
 {
     nsnap = 0;
+    if (wm_blank_on) return;                                  /* the screen is off: nothing but black (compose_from) */
     if (lock_is_on) {                                         /* the lock: the lock's picture and nothing else */
         struct ui_layer *l = lock_layer();
         if (l && l->px) snap[nsnap++] = *l;
@@ -493,6 +514,10 @@ static int cover_index(const struct ui_rect *r)    /* the topmost layer that hid
 static void compose_from(const struct ui_rect *r, int first, int start)
 {
     uint32_t *bb = vga_backbuf_rw();
+    if (wm_blank_on) {                                        /* the screen is off: black, without the pointer or the corner text */
+        for (int y = r->y; y < r->y + r->h; y++) memset(bb + (size_t)y * (size_t)vga_w + r->x, 0, (size_t)r->w * 4);
+        return;
+    }
     if (first < 0 && lock_is_on) {                            /* the lock: no memory for its picture: dark */
         for (int y = r->y; y < r->y + r->h; y++) memset(bb + (size_t)y * (size_t)vga_w + r->x, 0, (size_t)r->w * 4);
     } else if (first < 0) {
@@ -704,6 +729,43 @@ static int compose_accel(int64_t area)
     return 1;
 }
 
+/* the engine only while it is the faster way.  the test PC's Intel blitter (the CPU writes back and drops
+ * the cache lines of every rectangle around each batch, then waits) composed its frames in 28 ms where the CPU alone took 14
+ * for the same frames (`dvsys gfxaccel off` for 30 s), and the waiting counted as CPU time: a third of a CPU.  Frames of at
+ * least ACC_MIN_PX are timed (compose only, per megapixel) on the way they went; the faster one is kept (15% margin), and
+ * every ACC_PROBE_MS the other gets ACC_TRIES big frames again (a window over another, the clock, the engine itself change).
+ * Whatever the engine does not take the CPU draws anyway, so the picture is the same either way. */
+#define ACC_MIN_PX   250000
+#define ACC_PROBE_MS 60000
+#define ACC_TRIES    12
+static uint64_t acc_us[2], acc_px[2];        /* decayed sums: [0] the CPU alone, [1] with the engine */
+static int acc_n[2], acc_cpu, acc_probe;     /* acc_cpu: the CPU composes, it was faster; acc_probe: big frames left the other way */
+static uint64_t acc_probe_ms;
+static int acc_use_engine(void) { return !acc_cpu ^ (acc_probe > 0); }
+static uint64_t acc_rate(int k) { return acc_px[k] ? acc_us[k] * 1000000ull / acc_px[k] : 0; }   /* us a megapixel */
+static void acc_note(int eng, uint64_t us, int64_t px)
+{
+    uint64_t now = clock_ms();
+    acc_us[eng] = acc_us[eng] - acc_us[eng] / 8 + us;
+    acc_px[eng] = acc_px[eng] - acc_px[eng] / 8 + (uint64_t)px;
+    if (acc_n[eng] < 1000) acc_n[eng]++;
+    if (acc_probe > 0) { if (!--acc_probe) acc_probe_ms = now; return; }
+    int cur = !acc_cpu, other = !cur;
+    if (acc_n[other] < ACC_TRIES) {             /* the other way not measured yet: its frames now */
+        if (acc_n[cur] >= ACC_TRIES) acc_probe = ACC_TRIES;
+        return;
+    }
+    uint64_t c = acc_rate(0), e = acc_rate(1);
+    int want_cpu = c * 115 < e * 100 ? 1 : e * 115 < c * 100 ? 0 : acc_cpu;
+    if (want_cpu != acc_cpu) {
+        acc_cpu = want_cpu;
+        klog(KLOG_INFO, "gxa: %s composes: %llu us a megapixel by the CPU alone, %llu with the engine %s (both timed again every %d s)",
+             want_cpu ? "the CPU" : "the engine", (unsigned long long)c, (unsigned long long)e, gxa_engine() ? gxa_engine() : "",
+             ACC_PROBE_MS / 1000);
+    }
+    if (now - acc_probe_ms >= ACC_PROBE_MS) acc_probe = ACC_TRIES;
+}
+
 static void paint_windows(void);
 
 static int compose_frame(void);
@@ -784,10 +846,13 @@ static int compose_frame(void)
         if (wm_worker_post()) return 1;      /* the worker CPU composes and presents it */
     }
     dp_run();
-    if (!(present_on && gxa_ready() && compose_accel(area))) {   /* the graphics engine's share */
+    int eng = 0, can = present_on && gxa_ready() && !wm_blank_on;
+    uint64_t tc = clock_us();
+    if (!(can && acc_use_engine() && (eng = compose_accel(area)) != 0)) {   /* the graphics engine's share (not for black: it would copy the wallpaper) */
         if (area > 60000) smp_run(compose_band, 0);
         else compose_band(0, 1, 0);
     }
+    if (can && area >= ACC_MIN_PX) acc_note(eng, clock_us() - tc, area);   /* which way is faster here */
     if (present_on) frame_present();
     wm_compose_us_last = (int)(clock_us() - t0);
     return 1;
@@ -801,25 +866,33 @@ void wm_present_enable(int on)
 }
 
 /* ------------------------------------------------------------------ wallpaper */
+/* cover: scale to fill one output's rectangle of the wallpaper, crop the overflow, centred */
+static void wallpaper_img_on(const struct image *img, int ox0, int oy0, int ow, int oh)
+{
+    int64_t sx = ((int64_t)img->w << 16) / ow, sy = ((int64_t)img->h << 16) / oh;
+    int64_t s = sx < sy ? sx : sy;
+    int64_t ox = (((int64_t)img->w << 16) - s * ow) / 2, oy = (((int64_t)img->h << 16) - s * oh) / 2;
+    uint32_t *base = wm_wallpaper + (size_t)oy0 * (size_t)vga_w + (size_t)ox0;
+    ui_gc g;
+    gfx_gc_init(&g, base, vga_w, ow, oh, 0);
+    if (s == 65536 && !ox && !oy) {
+        for (int y = 0; y < oh; y++)
+            for (int x = 0; x < ow; x++) base[(size_t)y * (size_t)vga_w + x] = img->px[(size_t)y * (size_t)img->stride + x] & 0xFFFFFF;
+    } else {
+        /* draw the whole image scaled so its visible part lands on the output */
+        int dw = (int)(((int64_t)img->w << 16) / s), dh = (int)(((int64_t)img->h << 16) / s);
+        ui_image_scaled(&g, -(int)(ox / s), -(int)(oy / s), dw, dh, img);
+    }
+}
+
 int wm_set_wallpaper_img(const struct image *img)
 {
     if (!img || !img->px || img->w <= 0 || img->h <= 0 || !wm_wallpaper) return -EINVAL;
     wm_worker_wait();                        /* the worker may be reading the wallpaper */
-    /* cover: scale to fill the screen, crop the overflow, centred */
-    int64_t sx = ((int64_t)img->w << 16) / scr_w, sy = ((int64_t)img->h << 16) / scr_h;
-    int64_t s = sx < sy ? sx : sy;
-    int64_t ox = (((int64_t)img->w << 16) - s * scr_w) / 2, oy = (((int64_t)img->h << 16) - s * scr_h) / 2;
-    ui_gc g;
-    gfx_gc_init(&g, wm_wallpaper, vga_w, scr_w, scr_h, 0);
-    if (s == 65536 && !ox && !oy) {
-        for (int y = 0; y < scr_h; y++)
-            for (int x = 0; x < scr_w; x++) wm_wallpaper[y * vga_w + x] = img->px[(size_t)y * (size_t)img->stride + x] & 0xFFFFFF;
-    } else {
-        int vw = (int)(((int64_t)img->w << 16) * scr_w / (s * scr_w > 0 ? s * scr_w : 1));
-        (void)vw;
-        /* draw the whole image scaled so its visible part lands on the screen */
-        int dw = (int)(((int64_t)img->w << 16) / s), dh = (int)(((int64_t)img->h << 16) / s);
-        ui_image_scaled(&g, -(int)(ox / s), -(int)(oy / s), dw, dh, img);
+    for (int i = 0; i < comp_nout; i++) {    /* multimon: each output its own whole picture */
+        struct ui_rect r;
+        comp_out_rect(i, 0, 0, &r.x, &r.y, &r.w, &r.h);
+        wallpaper_img_on(img, r.x, r.y, r.w, r.h);
     }
     wp_is_image = 1;
     wm_damage_all();
@@ -833,8 +906,12 @@ void wm_wallpaper_gradient(void)
     ui_gc g;
     if (!wm_wallpaper) return;
     wm_worker_wait();
-    gfx_gc_init(&g, wm_wallpaper, vga_w, scr_w, scr_h, 0);
-    ui_gradient(&g, 0, 0, scr_w, scr_h, ui_tint(UI_T_DESK0), ui_tint(UI_T_DESK1));   /* appearance: from the accent */
+    for (int i = 0; i < comp_nout; i++) {    /* multimon: one gradient an output */
+        struct ui_rect r;
+        comp_out_rect(i, 0, 0, &r.x, &r.y, &r.w, &r.h);
+        gfx_gc_init(&g, wm_wallpaper + (size_t)r.y * (size_t)vga_w + (size_t)r.x, vga_w, r.w, r.h, 0);
+        ui_gradient(&g, 0, 0, r.w, r.h, ui_tint(UI_T_DESK0), ui_tint(UI_T_DESK1));   /* appearance: from the accent */
+    }
     wp_is_image = 0;
     wm_damage_all();
 }
@@ -951,7 +1028,9 @@ struct ui_window *wm_win_by_index(int k)
     return 0;
 }
 
-int wm_content_top(struct ui_window *w) { return (w->flags & UI_WIN_FULLSCREEN) ? 0 : UI_TITLE_H + w->mb_h; }
+/* deco-csd: a window that draws its own title bar (UI_WIN_NO_FRAME) has no DeviOS frame, as a fullscreen one */
+#define NO_FRAME(w) (((w)->flags & (UI_WIN_FULLSCREEN | UI_WIN_NO_FRAME)) != 0)
+int wm_content_top(struct ui_window *w) { return NO_FRAME(w) ? 0 : UI_TITLE_H + w->mb_h; }
 
 void wm_frame_rect(struct ui_window *w, struct ui_rect *r)
 {
@@ -1001,10 +1080,18 @@ static void title_esc(char *out, const char *t)
 
 static int title_buttons(struct ui_window *w);
 static void title_button_centre(struct ui_window *w, int b, int *cx, int *cy);
+/* sweep3: a window whose title changes again and again (a program's spinner in a Terminal's title, once a second for
+ * hours) logged its frame's markers each time: 30,000 times in a night on the test PC, three quarters of its log.  A new
+ * title is logged at once when the last one is 5 s old, else the newest 5 s after the last one logged (wm_tick, title_log_tick). */
+#define TITLE_LOG_MS 5000
+static uint64_t title_log_ms[WIN_MAX];
+static uint8_t title_log_due[WIN_MAX];
+
 void wm_log_geometry(struct ui_window *w)
 {
     struct ui_rect f, c;
     char t[64];
+    if (w >= wins && w < wins + WIN_MAX) title_log_due[w - wins] = 0;     /* sweep3: the markers carry the title now */
     title_esc(t, wm_log_title(w));
     wm_frame_rect(w, &f);
     wm_content_rect(w, &c);
@@ -1013,7 +1100,7 @@ void wm_log_geometry(struct ui_window *w)
     if (!(w->flags & UI_WIN_FULLSCREEN)) {
         static const char *const bn[4] = { 0, "closebox", "maxbox", "minbox" };
         int n = title_buttons(w);
-        ui_mk("wm: titlebar \"%s\" %d,%d,%d,%d", t, f.x, f.y, f.w - 16 - n * 30, UI_TITLE_H);
+        if (!NO_FRAME(w)) ui_mk("wm: titlebar \"%s\" %d,%d,%d,%d", t, f.x, f.y, f.w - 16 - n * 30, UI_TITLE_H);
         for (int b = 1; b <= n; b++) {
             int bb = (n == 2 && b == 2) ? 3 : b, cx, cy;
             title_button_centre(w, b, &cx, &cy);
@@ -1162,8 +1249,10 @@ ui_window *ui_window_open(const struct ui_window_desc *d)
     memset(w, 0, sizeof *w);
     w->gen = gen;
     w->used = 1;
+    title_log_ms[slot] = 0;                               /* sweep3 */
+    title_log_due[slot] = 0;
     csess_tag(w);                                         /* the session it belongs to (comp_sess.c) */
-    strlcpy(w->title, d->title ? d->title : "", sizeof w->title);
+    utf8_cpy(w->title, d->title, sizeof w->title);         /* cut at a character, not inside one (utf8cut.h) */
     w->flags = d->flags;
     w->icon = d->icon;
     w->owner = d->owner;
@@ -1179,11 +1268,14 @@ ui_window *ui_window_open(const struct ui_window_desc *d)
     w->min_w = d->min_w > 0 ? d->min_w : 160;
     w->min_h = d->min_h > 0 ? d->min_h : 60;
     if (w->min_w < 160) w->min_w = 160;
-    if (w->flags & UI_WIN_FULLSCREEN) { w->x = 0; w->y = 0; w->cw = scr_w; w->ch = scr_h; }
+    struct ui_rect oa, of;                                  /* multimon: the owner's output, else the primary */
+    out_area(wm_win(d->owner), 1, &oa);
+    out_area(wm_win(d->owner), 0, &of);
+    if (w->flags & UI_WIN_FULLSCREEN) { w->x = of.x; w->y = of.y; w->cw = of.w; w->ch = of.h; }
     int fh = wm_content_top(w) + w->ch;
-    if (w->cw > scr_w) w->cw = scr_w;
+    if (w->cw > oa.w) w->cw = oa.w;
     if (!(w->flags & UI_WIN_FULLSCREEN)) {
-        if (fh > wm_work_h()) { w->ch -= fh - wm_work_h(); fh = wm_work_h(); }
+        if (fh > oa.h) { w->ch -= fh - oa.h; fh = oa.h; }
         struct ui_window *o = wm_win(d->owner);
         if (d->x == UI_POS_CENTER || (d->x == UI_POS_CASCADE && o && (d->flags & UI_WIN_DIALOG))) {
             if (o) {
@@ -1192,18 +1284,19 @@ ui_window *ui_window_open(const struct ui_window_desc *d)
                 w->x = orc.x + (orc.w - w->cw) / 2;
                 w->y = orc.y + (orc.h - fh) / 3;
             } else {
-                w->x = (scr_w - w->cw) / 2;
-                w->y = (wm_work_h() - fh) / 2;
+                w->x = oa.x + (oa.w - w->cw) / 2;
+                w->y = oa.y + (oa.h - fh) / 2;
             }
         } else if (d->x == UI_POS_CASCADE || d->x < 0) {
-            w->x = 160 + 36 * (cascade_n % 10);
-            w->y = 72 + 36 * (cascade_n % 10);
+            w->x = oa.x + 160 + 36 * (cascade_n % 10);
+            w->y = oa.y + 72 + 36 * (cascade_n % 10);
             cascade_n++;
         } else { w->x = d->x; w->y = d->y; }
-        if (w->x + w->cw > scr_w) w->x = scr_w - w->cw;
-        if (w->y + fh > wm_work_h()) w->y = wm_work_h() - fh;
-        if (w->x < 0) w->x = 0;
-        if (w->y < 0) w->y = 0;
+        out_area_of(w->x, w->y, w->cw, fh, 1, &oa);         /* kept inside the output it is on */
+        if (w->x + w->cw > oa.x + oa.w) w->x = oa.x + oa.w - w->cw;
+        if (w->y + fh > oa.y + oa.h) w->y = oa.y + oa.h - fh;
+        if (w->x < oa.x) w->x = oa.x;
+        if (w->y < oa.y) w->y = oa.y;
     }
     if (w->flags & UI_WIN_FULLSCREEN) memset(&fs_was[slot], 0, sizeof fs_was[slot]);   /* nothing to go back to */
     w->seq = ++win_seq;
@@ -1306,11 +1399,31 @@ void ui_window_set_title(ui_window *h, const char *title)
 {
     struct ui_window *w = wm_win(h);
     if (!w) return;
-    if (!strcmp(w->title, title ? title : "")) return;
-    strlcpy(w->title, title ? title : "", sizeof w->title);
+    char t[sizeof w->title];
+    utf8_cpy(t, title, sizeof t);                         /* a long title cut at a character, not inside one: utf8cut.h */
+    if (!strcmp(w->title, t)) return;                     /* (cut first: a long title that did not change is no change) */
+    memcpy(w->title, t, sizeof w->title);
     w->frame_dirty = 1;
     taskbar_update();
+    int slot = (int)(w - wins);
+    uint64_t now = wm_now();
+    if (title_log_ms[slot] && now - title_log_ms[slot] < TITLE_LOG_MS) { title_log_due[slot] = 1; return; }   /* sweep3 */
+    title_log_ms[slot] = now;
     wm_log_geometry(w);         /* the markers carry the title: log them under the new one */
+}
+
+/* sweep3: a title that changed within 5 s of the one logged before it, 5 s after the last one logged: the newest */
+static void title_log_tick(void)
+{
+    uint64_t now = wm_now();
+    for (int i = 0; i < WIN_MAX; i++) {
+        if (!title_log_due[i] || now - title_log_ms[i] < TITLE_LOG_MS) continue;
+        if (wins[i].used && !wins[i].closing) {
+            title_log_ms[i] = now;
+            wm_log_geometry(&wins[i]);
+        }
+        title_log_due[i] = 0;
+    }
 }
 
 /* ui.h addition: the content's top-left on screen */
@@ -1336,8 +1449,10 @@ static void win_geometry(struct ui_window *w, int x, int y, int cw, int ch, int 
     if (cw < w->min_w) cw = w->min_w;
     if (ch < w->min_h) ch = w->min_h;
     int top = wm_content_top(w);
-    if (cw > scr_w) cw = scr_w;
-    if (!(w->flags & UI_WIN_FULLSCREEN) && top + ch > wm_work_h()) ch = wm_work_h() - top;
+    struct ui_rect oa;
+    out_area_of(x, y, cw, top + ch, !(w->flags & UI_WIN_FULLSCREEN), &oa);   /* multimon: no larger than its output */
+    if (cw > oa.w) cw = oa.w;
+    if (!(w->flags & UI_WIN_FULLSCREEN) && top + ch > oa.h) ch = oa.h - top;
     int resized = cw != w->cw || ch != w->ch;
     if (resized) {
         if (wm_layer_resize(w->L, cw, top + ch)) return;
@@ -1387,6 +1502,8 @@ int wm_fullscreen(ui_window *h, int on)
     struct ui_rect from = w->L->dr;
     if (on) {
         int max = w->maximized, top = wm_content_top(w);
+        struct ui_rect of;
+        out_area(w, 0, &of);                                  /* multimon: the output it is on */
         fs_was[i].max = max;
         fs_was[i].x = max ? w->restore.x : w->x;
         fs_was[i].y = max ? w->restore.y : w->y;
@@ -1395,20 +1512,23 @@ int wm_fullscreen(ui_window *h, int on)
         w->maximized = 0;
         w->flags |= UI_WIN_FULLSCREEN;
         win_set_shadow(w);
-        win_geometry(w, 0, 0, scr_w, scr_h, 0);
+        win_geometry(w, of.x, of.y, of.w, of.h, 0);
     } else {
         int cw = fs_was[i].cw, ch = fs_was[i].ch, x = fs_was[i].x, y = fs_was[i].y;
+        struct ui_rect of, oa;
+        out_area(w, 0, &of);
+        out_area(w, 1, &oa);
         w->flags &= ~UI_WIN_FULLSCREEN;
         int top = wm_content_top(w);
         if (cw <= 0 || ch <= 0) {                             /* it opened fullscreen */
-            cw = scr_w * 2 / 3; ch = scr_h * 2 / 3;
-            x = (scr_w - cw) / 2; y = (wm_work_h() - top - ch) / 2;
+            cw = of.w * 2 / 3; ch = of.h * 2 / 3;
+            x = of.x + (of.w - cw) / 2; y = oa.y + (oa.h - top - ch) / 2;
             known = 0;
         }
         w->restore = (struct ui_rect){ x, y, cw, top + ch };
         w->maximized = fs_was[i].max;
         win_set_shadow(w);
-        if (w->maximized) win_geometry(w, 0, 0, scr_w, wm_work_h() - top, 0);
+        if (w->maximized) win_geometry(w, oa.x, oa.y, oa.w, oa.h - top, 0);
         else win_geometry(w, x, y, cw, ch, 0);
         fs_was[i].cw = fs_was[i].ch = fs_was[i].max = 0;
     }
@@ -1439,10 +1559,12 @@ void ui_window_maximize(ui_window *h, int on)
     struct ui_rect from = w->L->dr;
     int top = wm_content_top(w);
     if (on) {
+        struct ui_rect oa;
+        out_area(w, 1, &oa);                                  /* multimon: the output it is on */
         wm_frame_rect(w, &w->restore);
         w->maximized = 1;
         win_set_shadow(w);
-        win_geometry(w, 0, 0, scr_w, wm_work_h() - top, 0);
+        win_geometry(w, oa.x, oa.y, oa.w, oa.h - top, 0);
     } else {
         w->maximized = 0;
         win_set_shadow(w);
@@ -1452,6 +1574,41 @@ void ui_window_maximize(ui_window *h, int on)
     wm_layer_animate(w->L, AN_MAX, wm_anim_ms(200), from, to, 256, 256, max_done);
     ui_mk("wm: %s \"%s\"", on ? "maximize" : "unmaximize", wm_log_title(w));
     wm_log_geometry(w);
+}
+
+/* deco-csd: the DeviOS frame of a window on or off.  Off (UI_WIN_NO_FRAME, a Wayland program that draws its own title
+ * bar): no title bar, no outline, the content is the whole window; its edges still resize it, maximize fills the
+ * output's work area, the taskbar, Alt+Tab and the focus are as for any window.  The content keeps its place on the
+ * screen; a maximised window fills its output again.  0 done (or nothing to do), -1 not. */
+int wm_frame_set(ui_window *h, int on)
+{
+    struct ui_window *w = wm_win(h);
+    if (!w || w->closing || !w->L) return -1;
+    if (!on == !!(w->flags & UI_WIN_NO_FRAME)) return 0;
+    int t0 = wm_content_top(w), dd = UI_TITLE_H + w->mb_h;
+    if (on) w->flags &= ~(uint32_t)UI_WIN_NO_FRAME;
+    else w->flags |= UI_WIN_NO_FRAME;
+    int t1 = wm_content_top(w);
+    if (w->maximized) w->restore.h += on ? dd : -dd;     /* restore is a frame rectangle */
+    if (t1 != t0) {                                       /* not fullscreen: the frame's height changes */
+        struct ui_rect oa;
+        out_area(w, 1, &oa);
+        if (w->maximized) win_geometry(w, oa.x, oa.y, oa.w, oa.h - t1, 0);
+        else {
+            int y = w->y + t0 - t1;
+            if (y < oa.y) y = oa.y;
+            if (wm_layer_resize(w->L, w->cw, t1 + w->ch)) { w->flags ^= UI_WIN_NO_FRAME; return -1; }   /* no memory: as it was */
+            win_invalidate_all(w);
+            w->y = y;
+            wm_layer_move(w->L, w->x, y);
+        }
+    }
+    w->frame_dirty = 1;
+    wm_layer_damage(w->L);
+    ui_mk("wm: frame %s \"%s\"", on ? "on" : "off", wm_log_title(w));
+    wm_log_geometry(w);
+    comp_wins_dirty();
+    return 0;
 }
 
 static void min_done(struct ui_layer *l)
@@ -1618,7 +1775,7 @@ static void title_button_centre(struct ui_window *w, int b, int *cx, int *cy)
 
 static int title_buttons(struct ui_window *w)
 {
-    if (w->flags & UI_WIN_FULLSCREEN) return 0;
+    if (NO_FRAME(w)) return 0;
     if (w->flags & UI_WIN_DIALOG) return (w->flags & UI_WIN_NO_CLOSE) ? 0 : 1;
     return (w->flags & UI_WIN_RESIZABLE) ? 3 : ((w->flags & UI_WIN_NO_TASKBAR) ? 1 : 2);
 }
@@ -1685,7 +1842,7 @@ static void paint_title(struct ui_window *w, ui_gc *g)
 
 static void paint_outline(struct ui_window *w, ui_gc *g)
 {
-    if ((w->flags & UI_WIN_FULLSCREEN) || w->maximized) return;
+    if (NO_FRAME(w) || w->maximized) return;             /* deco-csd: no outline round a program's own frame either */
     ui_color c = UI_TINT_A(UI_T_OUTLINE, ui_cur_theme.dark ? 150 : 120);
     ui_frame_round(g, 0, 0, w->L->w, w->L->h, UI_WIN_RADIUS, 1, c);
 }
@@ -1731,7 +1888,7 @@ static void paint_window(struct ui_window *w)
         wm_layer_gc(L, &og);
         gfx_gc_clip(&og, d.x, top + d.y, d.w, d.h);
         struct wm_dpaint *op;
-        if (ndp > nd0 && !(w->flags & UI_WIN_FULLSCREEN) && !w->maximized &&
+        if (ndp > nd0 && !NO_FRAME(w) && !w->maximized &&
             (op = wm_paint_defer(dp_outline, &og)) != 0) {   /* after the deferred content */
             op->a = L->w; op->b = L->h;
             op->col = UI_TINT_A(UI_T_OUTLINE, ui_cur_theme.dark ? 150 : 120);
@@ -2089,11 +2246,14 @@ static int want_shape(void)
     return 0;
 }
 
+int wm_ptr_shape = -1;                    /* the shape shown now, -1 hidden */
 void wm_cursor_update(void)
 {
     if (!present_on || install_active()) return;
+    if (wm_blank_on) { wm_ptr_shape = -1; comp_cursor(-1); return; }
     int s = wl_pointer_locked() ? -1 : want_shape();
-    if (!lock_is_on && comp_ptr_wanted()) {          /* the account's larger pointer: ours, the kernel's hidden (comp_ptr.c) */
+    wm_ptr_shape = s;
+    if ((!lock_is_on || comp_ptr_force) && comp_ptr_wanted()) {          /* the account's larger pointer: ours, the kernel's hidden (comp_ptr.c) */
         comp_ptr_set(ptr_x, ptr_y, s);
         comp_cursor(-1);
         return;
@@ -2266,6 +2426,22 @@ static void drag_motion(void)
     }
 }
 
+/* the left button is up: the move or resize ends */
+static void drag_end(void)
+{
+    struct ui_window *w = drag_win;
+    int kind = drag_kind;
+    drag_kind = 0;
+    drag_win = 0;
+    if (w && w->used && !w->closing) {
+        struct ui_rect f;
+        wm_frame_rect(w, &f);
+        ui_mk("wm: %s \"%s\" from %d,%d,%d,%d to %d,%d,%d,%d", kind == 1 ? "moved" : "resized", wm_log_title(w),
+              drag_r0.x, drag_r0.y, drag_r0.w, drag_r0.h, f.x, f.y, f.w, f.h);
+        wm_log_geometry(w);
+    }
+}
+
 static void pointer_motion_hover(void)
 {
     /* title button hover */
@@ -2273,7 +2449,7 @@ static void pointer_motion_hover(void)
         struct ui_window *w = &wins[i];
         if (!w->used || w->closing || !w->L) continue;
         int hb = 0;
-        if (!devshell_wm() && wm_layer_at(ptr_x, ptr_y) == w->L && ptr_y - w->y < UI_TITLE_H && !(w->flags & UI_WIN_FULLSCREEN))
+        if (!devshell_wm() && wm_layer_at(ptr_x, ptr_y) == w->L && ptr_y - w->y < UI_TITLE_H && !NO_FRAME(w))
             hb = title_button_at(w, ptr_x - w->x, ptr_y - w->y);
         if (hb != w->hover_btn) { w->hover_btn = hb; w->frame_dirty = 1; }
         /* leaving the content */
@@ -2329,12 +2505,29 @@ int wm_pointer_in(struct ui_window *w)               /* a client may take the po
            (!cap_win || cap_win == w);
 }
 
+/* deco-csd: xdg_toplevel.move (kind 1) or resize (kind 2, edges: 1 left 2 right 4 top 8 bottom) from a program that
+ * draws its own title bar.  The left button that pressed on w's content is still down: that press becomes a drag of
+ * the window, as one on the DeviOS title bar or a resize edge would (begin_drag, drag_motion; under dv-shell too, which
+ * never saw this press).  0: it started; -1: no such press, or the window is fullscreen, or a maximised one to resize. */
+int wm_begin_grab(ui_window *h, int kind, int edges)
+{
+    struct ui_window *w = wm_win(h);
+    if (!w || w->closing || !w->L || w->minimized || lock_is_on || (w->flags & UI_WIN_FULLSCREEN)) return -1;
+    if (cap_win != w || !(ptr_btn & INPUT_BTN_LEFT) || drag_kind || fr_grab || (devshell_grab() & 1)) return -1;
+    edges &= 15;
+    if (kind != 1 && (kind != 2 || !edges || !(w->flags & UI_WIN_RESIZABLE) || w->maximized)) return -1;
+    cap_win = 0;                                    /* the program gets no more of this press */
+    begin_drag(w, kind, kind == 2 ? edges : 0);
+    wm_cursor_update();
+    return drag_kind ? 0 : -1;
+}
+
 static int frame_part(struct ui_window *w, int x, int y)
 {
     if (w->flags & UI_WIN_FULLSCREEN) return 0;
     int e = hit_edges(w, x, y);
-    if (e) return 2 | e << 8;
-    return y - w->y < UI_TITLE_H ? 1 : 0;
+    if (e) return 2 | e << 8;                       /* deco-csd: a window without our frame keeps its resize edges */
+    return !NO_FRAME(w) && y - w->y < UI_TITLE_H ? 1 : 0;
 }
 
 static void click_count_at(int x, int y, uint8_t bit)
@@ -2354,6 +2547,11 @@ static void mouse_shell(const struct input_event *ie, int x, int y, int moved, u
     for (int b = 0; b < 3; b++) {
         uint8_t bit = (uint8_t)(1 << b);
         if (pressed & bit) { click_count_at(x, y, bit); ui_mk("wm: click %d,%d%s", x, y, bit == 1 ? "" : bit == 2 ? " right" : " middle"); }
+    }
+    if (drag_kind) {                                /* deco-csd: a program's own title bar or edge moves or resizes it */
+        if (moved) drag_motion();
+        if (!(ptr_btn & INPUT_BTN_LEFT)) drag_end();
+        return;
     }
     if (devshell_grab() & 1) { devshell_grab_mouse(ie, x, y, click_count); return; }      /* its menus, Alt+Tab */
     if (fr_grab) {                                  /* a press on a frame: all of it to the shell */
@@ -2447,6 +2645,15 @@ static int key_shell(const struct input_key *k)
     if (k->code == KEY_F4 && (mods & MOD_ALT)) { devshell_hotkey(3); return 1; }
     if (k->code == KEY_UP && (mods & MOD_GUI)) { devshell_hotkey(4); return 1; }
     if (k->code == KEY_DOWN && (mods & MOD_GUI)) { devshell_hotkey(5); return 1; }
+    /* wm-tiling: snapping to halves (+Shift: to the monitor beside), the tabs of a group, tiling (the shell's; an older
+     * one leaves them) */
+    if ((mods & MOD_GUI) && !(mods & (MOD_CTRL | MOD_ALT))) {
+        if (k->code == KEY_LEFT) { devshell_hotkey((mods & MOD_SHIFT) ? 11 : 6); return 1; }
+        if (k->code == KEY_RIGHT) { devshell_hotkey((mods & MOD_SHIFT) ? 12 : 7); return 1; }
+        if (k->code == KEY_PAGEUP) { devshell_hotkey(8); return 1; }
+        if (k->code == KEY_PAGEDOWN) { devshell_hotkey(9); return 1; }
+        if (k->code == KEY_T && !k->repeat) { devshell_hotkey(10); return 1; }
+    }
     return 0;
 }
 
@@ -2463,11 +2670,14 @@ void wm_shell_op(uint32_t id, int op, int x, int y, int fw, int fh)
     case SH_WOP_RESTORE: wm_restore(w); break;
     case SH_WOP_MAX: ui_window_maximize(wm_handle(w), x); break;
     case SH_WOP_CLOSE: wm_request_close(w); break;
-    case SH_WOP_MOVE:
-        if (y < 0) y = 0;
-        if (y > wm_work_h() - 24) y = wm_work_h() - 24;
+    case SH_WOP_MOVE: {
+        struct ui_rect oa;                                    /* multimon: the title bar stays on an output */
+        out_area_of(x, y, w->cw, 24, 1, &oa);
+        if (y < oa.y) y = oa.y;
+        if (y > oa.y + oa.h - 24) y = oa.y + oa.h - 24;
         win_geometry(w, x, y, w->cw, w->ch, 0);
         break;
+    }
     case SH_WOP_GEOM:
         if (w->maximized) { w->maximized = 0; win_set_shadow(w); w->frame_dirty = 1; }
         win_geometry(w, x, y, fw, fh - top, 0);
@@ -2480,6 +2690,26 @@ void wm_shell_op(uint32_t id, int op, int x, int y, int fw, int fh)
         win_set_shadow(w);
         win_geometry(w, x - dx, y, rw, w->restore.h - top, 0);
         w->frame_dirty = 1;
+        break;
+    }
+    case SH_WOP_TABHIDE: {                                    /* wm-tiling: a tab behind another one of its group */
+        if (!w->L || w->minimized) break;
+        if (x) {
+            if (!w->L->visible) break;
+            wm_layer_show(w->L, 0);
+            wm_damage(w->L->x - 40, w->L->y - 40, w->L->w + 80, w->L->h + 80);   /* its shadow too */
+            ui_mk("wm: tab hidden \"%s\"", wm_log_title(w));
+            if (focus_win == w) { focus_win = 0; focus_next(w); }
+        } else {
+            if (!w->L->visible) {
+                wm_layer_show(w->L, 1);
+                ui_mk("wm: tab shown \"%s\"", wm_log_title(w));
+            }
+            win_focus(w);
+            wm_layer_damage(w->L);
+        }
+        taskbar_update();
+        comp_wins_dirty();
         break;
     }
     }
@@ -2535,6 +2765,11 @@ static void mouse_event1(const struct input_event *ie)
     if (ptr_y < 0) ptr_y = 0;
     if (ptr_x >= scr_w) ptr_x = scr_w - 1;
     if (ptr_y >= scr_h) ptr_y = scr_h - 1;
+    if (comp_out_multi()) {                             /* multimon: never in a gap between outputs */
+        int cx = ptr_x, cy = ptr_y;
+        comp_out_clamp(&cx, &cy);
+        if (cx != ptr_x || cy != ptr_y) { ptr_x = cx; ptr_y = cy; comp_ptr_put(); }
+    }
     uint8_t pressed = m->changed & m->buttons, released = m->changed & ~m->buttons;
     ptr_btn = m->buttons;
     int x = ptr_x, y = ptr_y;
@@ -2610,7 +2845,7 @@ static void mouse_event1(const struct input_event *ie)
             if (bit == INPUT_BTN_LEFT && !(w->flags & UI_WIN_FULLSCREEN)) {
                 int e = hit_edges(w, x, y);
                 if (e) { begin_drag(w, 2, e); continue; }
-                if (fy < UI_TITLE_H) {
+                if (fy < UI_TITLE_H && !NO_FRAME(w)) {
                     int tbn = title_button_at(w, fx, fy);
                     if (tbn) { w->press_btn = tbn; w->frame_dirty = 1; continue; }
                     if (click_count == 2 && (w->flags & UI_WIN_RESIZABLE)) {
@@ -2628,20 +2863,7 @@ static void mouse_event1(const struct input_event *ie)
             }
         }
         if (released & bit) {
-            if (drag_kind && bit == INPUT_BTN_LEFT) {
-                struct ui_window *w = drag_win;
-                int kind = drag_kind;
-                drag_kind = 0;
-                drag_win = 0;
-                if (w && w->used && !w->closing) {
-                    struct ui_rect f;
-                    wm_frame_rect(w, &f);
-                    ui_mk("wm: %s \"%s\" from %d,%d,%d,%d to %d,%d,%d,%d", kind == 1 ? "moved" : "resized", wm_log_title(w),
-                          drag_r0.x, drag_r0.y, drag_r0.w, drag_r0.h, f.x, f.y, f.w, f.h);
-                    wm_log_geometry(w);
-                }
-                continue;
-            }
+            if (drag_kind && bit == INPUT_BTN_LEFT) { drag_end(); continue; }
             if (ui_menu_open_any() && ui_menu_route_mouse(ie, x, y)) continue;
             for (int i = 0; i < WIN_MAX; i++) {
                 struct ui_window *w = &wins[i];
@@ -2700,6 +2922,10 @@ static void key_event(const struct input_key *k)
     }
     if (k->down && !k->repeat && k->code == KEY_L && (k->mods & MOD_GUI) && !(k->mods & (MOD_CTRL | MOD_ALT)) && lock_wanted()) {
         lock_now("Super+L");                        /* the lock (lock.c) */
+        return;
+    }
+    if (k->down && k->code == KEY_SYSRQ && !(k->mods & (MOD_CTRL | MOD_GUI))) {    /* screenshots (comp_shot.c), whatever has the keys */
+        if (!k->repeat) comp_shot_take(k->mods & MOD_ALT ? SHOT_WINDOW : k->mods & MOD_SHIFT ? SHOT_SCREEN : SHOT_DESKTOP);
         return;
     }
     if (devshell_wm() && key_shell(k)) return;      /* Alt+Tab, Alt+F4, Super+arrows, its grabs */
@@ -2820,8 +3046,26 @@ void wm_lock(int on)
 }
 int wm_lock_busy(void) { return wm_win_count(); }
 
+/* the whole screen black and the pointer hidden, as a monitor switched off would look; DeviOS's
+ * display drivers have no power saving of the monitor itself, so it stays lit (a laptop's backlight goes down too:
+ * It ends with "unblank" on /run/dv-lock or with any key or movement here, as a monitor wakes; that event itself goes to nobody. */
+int wm_blank_on;
+void wm_blank(int on, const char *why)
+{
+    if (!on == !wm_blank_on) return;
+    wm_blank_on = on;
+    if (on) vfs_write_all("/run/dv-screen-off", "1\n", 2); else dv_unlink("/run/dv-screen-off");
+    klog(KLOG_INFO, "comp: screen %s (%s)", on ? "off" : "on", why);
+    wm_lock_damage(0, 0, vga_w, vga_h);
+    if (on) comp_cursor(-1); else wm_cursor_update();
+}
+
 void wm_route(const struct input_event *ev)
 {
+    if (wm_blank_on) {                               /* a key or the pointer wakes the screen; the event itself goes to nobody */
+        if (ev->type == INPUT_KEY || (ev->type == INPUT_MOUSE && (ev->mouse.dx || ev->mouse.dy || ev->mouse.changed || ev->mouse.wheel))) wm_blank(0, "input");
+        return;
+    }
     if (lock_is_on) { lock_input(ev); return; }      /* the lock: no program, menu or shortcut */
     if (ev->type == INPUT_MOUSE) mouse_event(ev);
     else if (ev->type == INPUT_KEY) {
@@ -2862,12 +3106,39 @@ void wm_tick(void)
     if (gxa_tick()) gx_adopt();
     gx_log(0);                               /* the engine's share, every 10 s while it changes */
     win_reap();
+    title_log_tick();                        /* sweep3 */
     timers_tick();
     layers_tick();
     ui_widgets_tick();
     ui_toast_tick();
     if (!install_active()) taskbar_tick();
     if (!install_active()) wm_stats_tick();   /* the corner text, once a second */
+}
+
+/* multimon: the canvas has a new size (comp_outputs_reload): the wallpaper's memory, the check buffer, windows that are
+ * on no output now (to the primary), the pointer.  The wallpaper's picture is drawn again by comp_relayout. */
+void wm_relayout(void)
+{
+    wm_worker_wait();
+    scr_w = vga_w; scr_h = vga_h;
+    if (wm_wallpaper && !gxa_free(wm_wallpaper)) kmfree(wm_wallpaper);
+    wm_wallpaper = gxa_alloc((size_t)vga_w * (size_t)vga_h * 4);
+    if (!wm_wallpaper) wm_wallpaper = kmalloc((size_t)vga_w * (size_t)vga_h * 4);
+    if (wm_wallpaper) memset(wm_wallpaper, 0, (size_t)vga_w * (size_t)vga_h * 4);
+    if (chk_buf) { kmfree(chk_buf); chk_buf = 0; }
+    int moved = 0;
+    for (int i = 0; i < WIN_MAX; i++) {
+        struct ui_window *w = &wins[i];
+        if (!w->used || w->closing) continue;
+        if (comp_out_at(w->x + 24, w->y + 8) >= 0) continue;     /* its title bar is on a screen */
+        struct ui_rect a;
+        comp_out_rect(comp_out_primary(), 1, UI_TB_H, &a.x, &a.y, &a.w, &a.h);
+        ui_window_move(wm_handle(w), a.x + 40 + 32 * (moved % 8), a.y + 40 + 32 * (moved % 8));
+        moved++;
+    }
+    comp_out_clamp(&ptr_x, &ptr_y);
+    if (moved) klog(KLOG_INFO, "wm: %d windows moved to the primary screen (theirs went)", moved);
+    wm_damage_all();
 }
 
 void wm_init(void)

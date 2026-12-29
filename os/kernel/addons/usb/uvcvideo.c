@@ -16,6 +16,10 @@
 #include "uvc_v4l2.c"
 #undef start_locked
 #undef stop_locked
+/* every camera here is a USB one: c->net is never set in this source */
+static int  ncam_start(struct uvc_cam *c, int frame, uint32_t ival) { (void)c; (void)frame; (void)ival; return -ENODEV; }
+static void ncam_stop(struct uvc_cam *c) { (void)c; }
+static void ncam_free(struct uvc_cam *c) { (void)c; }
 #include "uvc_parse.c"
 #include "module.h"
 #include "drvmod.h"

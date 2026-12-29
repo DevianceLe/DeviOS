@@ -136,7 +136,7 @@ static void build(void)
     f_head("Size");
     f_choice(ID_SCALE, 0, "Display size", "Makes text and everything else on the screen larger.", scale_name, NSCALE, sel);
     f_head("Colours");
-    f_choice(ID_THEME, 0, "Theme", 0, themes, 2, t.dark ? 0 : 1);
+    f_choice(ID_THEME, 0, "Theme", "Linux apps such as Firefox, Chrome and Discord take it when they start again.", themes, 2, t.dark ? 0 : 1);
     f_colors(ID_ACCENT, "Accent colour", acc_rgb, acc_name, NACC, acc);
     {
         char mc[48];

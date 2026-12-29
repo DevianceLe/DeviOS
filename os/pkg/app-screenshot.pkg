@@ -1,0 +1,12 @@
+# pkg/app-screenshot.pkg -- a package of DeviOS (docs/packages.md): Screenshot, pictures of the screen from the Start menu
+# (dv-compositor takes them, as Print Screen does: docs/screenshots.md)
+name     = app-screenshot
+kind     = app
+summary  = Screenshot: pictures of the whole desktop, one screen, a window or an area
+section  = Apps
+required = 0
+default  = 1
+depends  = core
+app      = screenshot
+files    = /usr/share/applications/screenshot.desktop=data/usr/share/applications/screenshot.desktop \
+           /usr/bin/dv-screenshot=build/apps/dv-screenshot

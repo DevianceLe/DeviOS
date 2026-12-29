@@ -125,6 +125,31 @@ struct usock {
 };
 
 static struct usock *all_socks;
+/* windscribe: netlink sockets (ux_netlink.c) and SO_MARK.  struct usock keeps its form (a live update keeps the open
+ * sockets): a mark stands beside it here until the socket has its net.ko socket, which then carries it (netvpn.h) */
+static long nl_socket(struct uthread *t, int type, int proto, int flags);
+static long nl_sys(struct uthread *t, long nr, int fd, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+extern const struct kobj_ops nl_ops;
+#define US_MARKS 32
+static struct { struct usock *s; uint32_t mark; } us_marks[US_MARKS];
+static uint32_t us_mark_of(struct usock *s)
+{
+    for (int i = 0; i < US_MARKS; i++) if (us_marks[i].s == s) return us_marks[i].mark;
+    return 0;
+}
+static int us_mark_set(struct usock *s, uint32_t mark)
+{
+    int free = -1;
+    for (int i = 0; i < US_MARKS; i++) {
+        if (us_marks[i].s == s) { if (mark) us_marks[i].mark = mark; else us_marks[i].s = 0; free = -2; break; }
+        if (!us_marks[i].s && free < 0) free = i;
+    }
+    if (free == -1 && mark) return -ENOMEM;
+    if (free >= 0 && mark) { us_marks[free].s = s; us_marks[free].mark = mark; }
+    const struct netvpn_ops *v = vpn_ops();
+    if (v && s->ns >= 0) v->sock_mark(s->ns, mark);
+    return 0;
+}
 static uint16_t ephem_next = EPHEM_LO;
 const struct kobj_ops sock_ops;
 
@@ -367,6 +392,17 @@ static struct usock *unix_bound(const struct saddr *a)
             return b;
     return 0;
 }
+/* wg-laptop: is the absolute path abs the name a socket is bound to?  Its file is a plain empty file on DeviOS's file
+ * systems; stat calls it a socket then, as Linux's socket node is one (wg finds wireguard-go's /var/run/wireguard/NAME.sock
+ * only so: S_ISSOCK, else it asks the kernel's WireGuard by generic netlink) */
+int ux_sock_named(const char *abs)
+{
+    size_t n = strlen(abs);
+    for (struct usock *b = all_socks; b; b = b->next_all)
+        if (b->family == AF_UNIX && b->bound && b->name.kind == 1 && (size_t)b->name.len == n && !memcmp(b->name.name, abs, n))
+            return 1;
+    return 0;
+}
 
 /* ------------------------------------------------------------ life */
 static struct usock *us_new(int family, int type, int proto)
@@ -413,6 +449,7 @@ static void us_free(struct usock *s)
     for (struct usock **pp = &all_socks; *pp; pp = &(*pp)->next_all)
         if (*pp == s) { *pp = s->next_all; break; }
     ln_drop_obj(s);
+    for (int i = 0; i < US_MARKS; i++) if (us_marks[i].s == s) us_marks[i].s = 0;    /* windscribe */
     kmfree(s);
 }
 
@@ -541,6 +578,7 @@ static uint32_t timeo(uint32_t ms) { return ms; }
 static long stream_send(struct usock *s, const uint8_t *buf, size_t n, struct sendinfo *si, int nonblock)
 {
     size_t done = 0;
+    uint64_t t0 = clock_ms();
     for (;;) {
         struct usock *r = s->peer;
         if (s->shut_wr || s->peer_gone || (r && r->shut_rd)) return done ? (long)done : -EPIPE;
@@ -554,9 +592,15 @@ static long stream_send(struct usock *s, const uint8_t *buf, size_t n, struct se
         if (room <= 0) {
             if (nonblock) return done ? (long)done : -EAGAIN;
             if (done) return (long)done;               /* a partial write, as Linux returns it once blocked */
+            uint32_t ms = timeo(s->sndtimeo_ms);   /* recv-spin: SO_SNDTIMEO is for the whole wait */
+            if (ms) {
+                uint64_t gone = clock_ms() - t0;
+                if (gone >= ms) return -EAGAIN;
+                ms -= (uint32_t)gone;
+            }
             struct lnw lw;
             lnw_add(&lw, s);
-            int w = queue_room(r) > 0 ? 0 : ux_wait(&s->q, timeo(s->sndtimeo_ms));
+            int w = queue_room(r) > 0 ? 0 : ux_wait(&s->q, ms);
             lnw_del(&lw);
             if (w == -EINTR) return -EINTR;
             if (w == -ETIMEDOUT) return -EAGAIN;
@@ -639,6 +683,7 @@ static int wait_readable(struct usock *s, int nonblock)
 }
 static int wait_readable1(struct usock *s, int nonblock)
 {
+    uint64_t t0 = clock_ms();
     for (;;) {
         if (s->rq) return 0;
         if (s->err && (s->type == SOCK_DGRAM || !s->rq)) { int e = s->err; s->err = 0; return -e; }
@@ -649,7 +694,13 @@ static int wait_readable1(struct usock *s, int nonblock)
             if (s->state == ST_CLOSED) return 1;
         }
         if (nonblock) return -EAGAIN;
-        int w = ux_wait(&s->q, timeo(s->rcvtimeo_ms));
+        uint32_t ms = timeo(s->rcvtimeo_ms);       /* recv-spin: SO_RCVTIMEO is for the whole wait; each wake-up */
+        if (ms) {                                  /* (a write or read of the other end) began it anew */
+            uint64_t gone = clock_ms() - t0;
+            if (gone >= ms) return -EAGAIN;
+            ms -= (uint32_t)gone;
+        }
+        int w = ux_wait(&s->q, ms);
         if (w == -EINTR) return -EINTR;
         if (w == -ETIMEDOUT || w == -EAGAIN) return -EAGAIN;
     }
@@ -658,7 +709,7 @@ static int wait_readable1(struct usock *s, int nonblock)
 static long stream_recv(struct usock *s, uint8_t *buf, size_t n, int flags, int nonblock, struct recvinfo *ri)
 {
     size_t copied = 0;
-    int got_cred = 0, ccpid = 0;
+    int got_cred = 0, ccpid = 0, other = 0;
     for (;;) {
         int w = wait_readable(s, nonblock || (copied && !(flags & MSG_WAITALL)));
         if (w < 0) return copied ? (long)copied : w;
@@ -674,7 +725,7 @@ static long stream_recv(struct usock *s, uint8_t *buf, size_t n, int flags, int 
         int room0 = queue_room(s), room_half = (int)(cap0 / 2);
         while (m && copied < n) {
             if (s->passcred) {
-                if (got_cred && m->has_cred && m->cpid != ccpid) break;   /* never glue different writers */
+                if (got_cred && m->has_cred && m->cpid != ccpid) { other = 1; break; }   /* never glue different writers */
                 if (!got_cred) {
                     got_cred = 1;
                     ccpid = m->has_cred ? m->cpid : 0;
@@ -727,6 +778,7 @@ static long stream_recv(struct usock *s, uint8_t *buf, size_t n, int flags, int 
         }
         if (copied >= n || !(flags & MSG_WAITALL) || (flags & MSG_PEEK)) break;
         if (ri && ri->nfds) break;
+        if (other) break;                       /* recv-spin: MSG_WAITALL went round and round without waiting (the next writer's data stood first) */
     }
     return (long)copied;
 }
@@ -774,6 +826,9 @@ static int ns_open(struct usock *s)
     }
     s->ns = ns;
     s->ns_last = net_sock_poll(ns);
+    uint32_t mark = us_mark_of(s);                       /* windscribe: SO_MARK came first */
+    const struct netvpn_ops *v = mark ? vpn_ops() : 0;
+    if (v) v->sock_mark(ns, mark);
     return 0;
 }
 
@@ -832,7 +887,7 @@ static int net_wait(struct usock *s)
 /* a program that got less than it asked for waits for the next edge (EPOLLET: tokio, so Discord's updater).
  * net_watch only sees the socket now and then: data that came between the read and its next look was no edge, and the
  * download hung.  Forgetting the bit makes the next look count one if the socket is ready (again). */
-static void ns_rearm(struct usock *s, int bit) { s->ns_last &= ~bit; }
+static void ns_rearm(struct usock *s, int bit) { __atomic_and_fetch(&s->ns_last, ~bit, __ATOMIC_SEQ_CST); }   /* (a TCP lane clears bits too: ux_lane.c) */
 
 /* The same for a read that was cut: the caller had room for more than the kernel's buffer takes at once.  tokio takes a read that did not
  * fill its buffer for the last one and waits for the next edge; with the queue full nothing new comes, and the download stood still */
@@ -901,13 +956,18 @@ static int net_watch(void *arg)
     (void)arg;
     for (struct usock *s = all_socks; s; s = s->next_all) {
         if (s->ns < 0) continue;
-        int m = net_sock_poll(s->ns);
-        if (m != s->ns_last) {
+        uint32_t eats = __atomic_load_n(&ln_tcp_eats, __ATOMIC_ACQUIRE);     /* smp-net: a lane may clear a bit meanwhile */
+        int m = net_sock_poll(s->ns), changed = 0;
+        if (m == s->ns_last) continue;
+        ln_get();
+        if (ln_tcp_eats == eats) {                                           /* else the next round looks again */
             if ((m & NET_POLLIN) && !(s->ns_last & NET_POLLIN)) s->seq_in++;
             if ((m & NET_POLLOUT) && !(s->ns_last & NET_POLLOUT)) s->seq_out++;
             s->ns_last = m;
-            wake(s);
+            changed = 1;
         }
+        ln_put();
+        if (changed) wake(s);
     }
     return 0;
 }
@@ -1352,8 +1412,11 @@ static long so_send(struct usock *s, const uint8_t *buf, size_t n, int flags, in
     int r = inet_autobind(s, d.ip);
     if (r) return r;
     if (s->err && !to) { int e = s->err; s->err = 0; return -e; }
-    if (ip_local(d.ip)) {
-        struct usock *rcv = inet_find(&d, SOCK_DGRAM, 0);
+    struct usock *rcv = ip_local(d.ip) ? inet_find(&d, SOCK_DGRAM, 0) : 0;
+    /* self-screen: no socket here on an interface's own address: net.ko delivers it here (netp_udp_out), or drops it as this
+     * did */
+    int to_stack = !rcv && ip_mapped(d.ip) && ip_v4(d.ip) && ip_v4(d.ip) >> 24 != 127;
+    if (ip_local(d.ip) && !to_stack) {
         if (!rcv) {
             if (!to) { s->err = ECONNREFUSED; s->seq_in++; wake(s); }   /* "port unreachable" */
             return (long)n;
@@ -1920,7 +1983,10 @@ static long sys_setsockopt(struct uthread *t, int fd, int level, int opt, uint64
         case 18: s->rcvlowat = v; return 0;
         case 20: case 66: s->rcvtimeo_ms = (uint32_t)(tv[0] * 1000 + tv[1] / 1000); if (!s->rcvtimeo_ms && (tv[0] || tv[1])) s->rcvtimeo_ms = 1; return 0;
         case 21: case 67: s->sndtimeo_ms = (uint32_t)(tv[0] * 1000 + tv[1] / 1000); if (!s->sndtimeo_ms && (tv[0] || tv[1])) s->sndtimeo_ms = 1; return 0;
-        case 1: case 5: case 13: case 14: case 19: case 25: case 34: case 36: case 42: case 47: case 60: return 0;
+        case 36:                             /* windscribe: SO_MARK.  Behind the fence it means nothing: no way past the VPN */
+            if (!is_inet(s) || FENCED(t)) return 0;
+            return us_mark_set(s, (uint32_t)v);
+        case 1: case 5: case 13: case 14: case 19: case 25: case 34: case 42: case 47: case 60: return 0;
         }
         return -ENOPROTOOPT;
     }
@@ -1987,7 +2053,8 @@ static long sys_getsockopt(struct uthread *t, int fd, int level, int opt, uint64
             n = 16;
             break; }
         case 13: n = 8; break;               /* SO_LINGER: off */
-        case 1: case 5: case 25: case 36: break;
+        case 36: v = (int)us_mark_of(s); break;          /* windscribe: SO_MARK */
+        case 1: case 5: case 25: break;
         case 31: return -ENOPROTOOPT;
         case 59: return -ENODATA;
         default: return -ENOPROTOOPT;
@@ -2051,7 +2118,9 @@ static long ux_ifioctl(uint32_t req, uint64_t arg, struct uthread *t)
 long ux_sock_ioctl(int fd, uint32_t req, uint64_t arg, struct uthread *t)
 {
     void *o = 0;
-    if (proc_fd_ops(fd, &o) != &sock_ops) return -ENOSYS;
+    const struct kobj_ops *ko = proc_fd_ops(fd, &o);
+    if (ko == &nl_ops) return (req & 0xFF00) == 0x8900 ? ux_ifioctl(req, arg, t) : -ENOTTY;   /* windscribe: on a netlink socket too */
+    if (ko != &sock_ops) return -ENOSYS;
     struct usock *s = o;
     int v = 0;
     if ((req & 0xFF00) == 0x8900 && req != 0x8905) return ux_ifioctl(req, arg, t);
@@ -2093,12 +2162,35 @@ static long sys_mmsg(struct uthread *t, int fd, uint64_t uvec, uint32_t vlen, in
     return done;
 }
 
+static long sock_sys(struct uthread *t, long nr);
+/* recv-spin: the calls whose first argument is a socket's fd */
+static int sock_fd_call(long nr)
+{
+    return (nr >= 42 && nr <= 52) || nr == 54 || nr == 55 || nr == 288 || nr == 299 || nr == 307;
+}
+/* recv-spin: the open file a call is about stays open until the call is over, as on Linux (fence_pin does it for fenced
+ * apps, do_read for every read).  Without it, close() in another thread freed the socket under a thread that waited in
+ * recv: that one slept on a wait queue that was no longer there, so neither SIGKILL nor linux.ko's live update could
+ * wake it ("busy: 1 inside the Linux layer: ... system call 45": a server whose frame loop closes a socket while
+ * another thread waits in recv on it) */
 long ux_sys_sock(struct uthread *t, long nr)
+{
+    struct pfile *pin = sock_fd_call(nr) ? proc_fd_get((int)UARG0(t)) : 0;
+    long r = sock_sys(t, nr);
+    if (pin) proc_pfile_put(pin);
+    return r;
+}
+static long sock_sys(struct uthread *t, long nr)
 {
     uint64_t a0 = UARG0(t), a1 = UARG1(t), a2 = UARG2(t), a3 = UARG3(t), a4 = UARG4(t), a5 = UARG5(t);
     int fd = (int)a0;
+    if (nr != 41 && nr != 53) {                          /* windscribe: a netlink socket's calls */
+        long r = nl_sys(t, nr, fd, a1, a2, a3, a4, a5);
+        if (r != -ENOSYS) return r;
+    }
     switch (nr) {
-    case 41: return sys_socket((int)a0, (int)a1, (int)a2);
+    case 41: if ((int)a0 == 16) return nl_socket(t, (int)a1 & ~(SOCK_NONBLOCK | SOCK_CLOEXEC), (int)a2, (int)a1 & (SOCK_NONBLOCK | SOCK_CLOEXEC));
+             return sys_socket((int)a0, (int)a1, (int)a2);
     case 53: return sys_socketpair(t, (int)a0, (int)a1, (int)a2, a3);
     case 49: return sys_bind(t, fd, a1, (uint32_t)a2);
     case 42: return sys_connect(t, fd, a1, (uint32_t)a2);

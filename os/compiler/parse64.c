@@ -264,13 +264,17 @@ Node *asm_stmt(void)
             Node *e = expr();
             expect(TOK_RPAR, ")");
             if (perr) return n;
+            /* an "m" operand may be an array: the array's own memory, not decayed to a pointer */
+            const char *cs = o->name;
+            while (*cs == '=' || *cs == '+' || *cs == '&') cs++;
+            int mem_array = cs[0] == 'm' && !cs[1] && e->type && e->type->kind == T_array;
             if (part == 0) {
                 o->op = 1;
-                need_lvalue(e, t);
+                if (!mem_array) need_lvalue(e, t);
                 if (o->name[0] != '=' && o->name[0] != '+') { err_tok(t, "asm output constraint must start with '=' or '+'", 0, 0); return n; }
                 o->a = e;
             } else {
-                e = rv(e);
+                if (!mem_array) e = rv(e);
                 long long v;
                 if (cc64_is_int(e->type) && e->kind != N_intlit && ceval(e, &v)) e = new_intlit(v, e->type, t);
                 o->a = e;

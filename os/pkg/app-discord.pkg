@@ -1,5 +1,5 @@
-# pkg/app-discord.pkg -- Discord's own Linux app.  Debian's glibc and the libraries Discord needs come with lib-debian.  Nothing of Discord's is in here:
-# dv-discord fetches its installer from Discord at the first start.
+# pkg/app-discord.pkg -- Discord's own Linux app (docs/discord.md).  Debian's glibc and the libraries Discord needs come with lib-debian (docs/discord-files.md,
+# tools/discord/mkpkg.py).  Nothing of Discord's is in here: dv-discord fetches its installer from Discord at the first start.
 name     = app-discord
 kind     = app
 summary  = Discord: the real app from Discord itself, for chat, voice and calls
@@ -11,5 +11,6 @@ app      = discord
 exec     = /usr/bin/dv-discord
 files    = /usr/bin/dv-discord=build/apps/dv-discord \
            /usr/lib/discord/xdg-open=build/discord/xdg-open \
+           /usr/lib/discord/lib/libpipewire-0.3.so.0=build/discord/libpipewire-0.3.so.0 \
            /usr/lib/discord/alsa.conf=data/usr/lib/discord/alsa.conf \
            /usr/share/applications/discord.desktop=data/usr/share/applications/discord.desktop

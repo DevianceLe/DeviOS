@@ -1,0 +1,11 @@
+--- a/uvm_mem.c
++++ b/uvm_mem.c
+@@ -515,7 +515,7 @@
+ 
+     order = get_order(mem->chunk_size);
+     for (i = 0; i < mem->chunks_count; ++i) {
+-        mem->sysmem.pages[i] = alloc_pages(gfp_flags, order);
++        mem->sysmem.pages[i] = lx_alloc_pages(gfp_flags, order, i, mem->chunks_count); /* DeviOS: in a row, for vmap */
+         if (!mem->sysmem.pages[i])
+             return NV_ERR_NO_MEMORY;
+     }

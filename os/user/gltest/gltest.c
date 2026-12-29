@@ -2,7 +2,7 @@
  * command line.
  *
  * It says who draws 3D programs now, the Radeon or the processor, with a switch between the two
- * (gpuinfo gl auto | software); runs glspin's checks and then its bench, and tells
+ * (gpuinfo gl auto | software, docs/opengl.md); runs glspin's checks and then its bench, and tells
  * the result in plain words.  glspin is a program of its own with its own windows: this one reads its lines.
  *
  * Markers: "gltest: open (<radeon | software | no radeon>)", "gltest: start", "gltest: radeon on|off: <status>",

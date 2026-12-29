@@ -381,7 +381,7 @@ int gui_top(int y)                                           /* the bar: the tit
     struct tbtn bt[4];
     int nb = p && proj_os() ? os_buttons(bt) : p && p->build ? app_buttons(bt, p) : 0, bbw = nb ? buttons_w(bt, nb) + 12 : 0, room = 170;
     const char *mo = model_name();                           /* the model: a drop-down */
-    if (!mo || !*mo) mo = "No model named";
+    if (!mo || !*mo) mo = "Model not reached yet";          /* none named, and the server has not said which it runs (model_name) */
     int mw = KMIN(ui_text_width(sm, mo, -1), 200), bw = mw + 26 + 26;
     int inbar = r - bbw >= x + room, model = inbar ? r - bbw - bw - 10 >= x + room : r - bw > x + 140;
     model_r.w = 0;

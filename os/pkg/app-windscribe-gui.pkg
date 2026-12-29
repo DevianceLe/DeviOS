@@ -1,0 +1,44 @@
+# pkg/app-windscribe-gui.pkg -- Windscribe's own Linux app (docs/vpn.md, "Windscribe's own Linux app"): its window, its helper, WireGuard and
+# OpenVPN as Windscribe ships them.  Only where it is offered (section "On request": /etc/devios/offers), never a default package.  Nothing of Windscribe's is
+# in here: dv-windscribe-gui fetches Windscribe's Linux package from Windscribe's own GitHub release at the first start (its size and SHA-256 are built in) and
+# puts its programs in /opt/windscribe; a newer Windscribe is a new version of this
+# package.  In here: the starter and the helper's keeper (the boot job), Debian's libraries the window and Windscribe's OpenVPN need that
+# lib-debian has not (from Debian's signed archive, the release tool's store; docs/vpn.md lists them), and DeviOS's libnftables.so.1, which turns the
+# helper's firewall into net.ko's kill switch (user/wsgui/nftstub.c, made with the PC's gcc).  lib-debian's /etc/devios/loaders gives
+# /opt/windscribe/ Debian's loader; iproute2 from Alpine is the helper's `ip` (net-tools hands over to it).
+name     = app-windscribe-gui
+kind     = app
+summary  = Windscribe: Windscribe's own app, fetched from Windscribe and run as on Linux (WireGuard, OpenVPN, kill switch); you sign in yourself
+section  = On request
+required = 0
+default  = 0
+depends  = core sys-linux mod-net net-tools pkg-session pkg-compositor lib-debian base-shell apk:iproute2-minimal
+app      = windscribe-gui
+exec     = /usr/bin/dv-windscribe-gui
+files    = /usr/bin/dv-windscribe-gui=build/apps/dv-windscribe-gui \
+           /usr/share/applications/windscribe-gui.desktop=user/wsgui/windscribe-gui.desktop \
+           /usr/share/devios/boot-jobs.d/windscribe-gui=user/wsgui/boot-job \
+           /opt/windscribe/lib/libacl.so.1=@deployer \
+           /opt/windscribe/lib/libcap-ng.so.0=@deployer \
+           /opt/windscribe/lib/libEGL.so.1=@deployer \
+           /opt/windscribe/lib/libGLdispatch.so.0=@deployer \
+           /opt/windscribe/lib/libGL.so.1=@deployer \
+           /opt/windscribe/lib/libGLX.so.0=@deployer \
+           /opt/windscribe/lib/libgthread-2.0.so.0=@deployer \
+           /opt/windscribe/lib/libnl-3.so.200=@deployer \
+           /opt/windscribe/lib/libnl-genl-3.so.200=@deployer \
+           /opt/windscribe/lib/libxcb-cursor.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-glx.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-icccm.so.4=@deployer \
+           /opt/windscribe/lib/libxcb-image.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-keysyms.so.1=@deployer \
+           /opt/windscribe/lib/libxcb-randr.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-render-util.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-shape.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-sync.so.1=@deployer \
+           /opt/windscribe/lib/libxcb-util.so.1=@deployer \
+           /opt/windscribe/lib/libxcb-xfixes.so.0=@deployer \
+           /opt/windscribe/lib/libxcb-xkb.so.1=@deployer \
+           /opt/windscribe/lib/libxkbcommon-x11.so.0=@deployer \
+           /opt/windscribe/lib/libzstd.so.1=@deployer \
+           $(if $(wildcard user/wsgui/libnftables.so.1),/opt/windscribe/lib/libnftables.so.1=user/wsgui/libnftables.so.1)

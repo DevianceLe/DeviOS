@@ -1,0 +1,12 @@
+# Raphael's 1002:164e). Today it only looks: it reads the chip's block table and the PSP's state into the log and
+# /proc/amdigpu, for the display and copy steps after it, and changes nothing on the chip. Off with /etc/devios/amdigpu.off
+# (docs/amdigpu.md).
+name     = mod-amdigpu
+kind     = module
+summary  = AMD Ryzen 7000/9000 graphics: a look at the chip (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core
+module   = amdigpu
+files    = /lib/modules/$(KABI_HASH)/amdigpu.ko=kernel/mod/amdigpu.ko

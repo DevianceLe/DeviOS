@@ -556,8 +556,22 @@ static void do_op(struct duc *c, uint32_t op, const uint8_t *p, size_t n)
         const char *id = str_at(p, n, 0);
         int nwl = id && !strcmp(id, "dvcomp") ? devwm_wl_clients() : 0;
         if (nwl > 0) {
-            klog(KLOG_NOTICE, "update: dv-compositor %s -> %s waits for the restart (%d Wayland program%s open)",
-                 str_at(p, n, 1) ? str_at(p, n, 1) : "", str_at(p, n, 2) ? str_at(p, n, 2) : "", nwl, nwl == 1 ? "" : "s");
+            /* this line once a second): said once, then when the number
+             * of open programs or the versions change, else every 10 minutes */
+            static char said_ver[64];
+            static int said_n;
+            static uint64_t said_ms;
+            char ver[64];
+            uint64_t now = clock_ms();
+            const char *from = str_at(p, n, 1) ? str_at(p, n, 1) : "", *to = str_at(p, n, 2) ? str_at(p, n, 2) : "";
+            ksnprintf(ver, sizeof ver, "%s>%s", from, to);
+            if (nwl != said_n || strcmp(ver, said_ver) || !said_ms || now - said_ms >= 600000) {
+                klog(KLOG_NOTICE, "update: dv-compositor %s -> %s waits for the restart (%d Wayland program%s open)",
+                     from, to, nwl, nwl == 1 ? "" : "s");
+                said_n = nwl;
+                strlcpy(said_ver, ver, sizeof said_ver);
+                said_ms = now ? now : 1;
+            }
             rc = -EBUSY;
             break;
         }

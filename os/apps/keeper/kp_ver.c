@@ -211,7 +211,7 @@ static void begin_try(void)                                  /* the window has e
     klog(KLOG_INFO, TAG ": version %d goes on trial", n);
 }
 
-/* The way back.  Its talks are kept beside, those from before the trial come back. */
+/* The way back.  The talks go on as they are; copies of them from before the trial and from its end are kept beside. */
 void ver_give_up(const char *why)
 {
     struct which w;
@@ -221,9 +221,9 @@ void ver_give_up(const char *why)
     if (!n) return;
     talks_at(n, "-given-up", b, sizeof b);
     talks(KP_TALKS, b, 1);
-    talks_at(n, "", a, sizeof a);
-    struct vfs_stat st;
-    if (!vfs_stat(a, &st) && !talks(a, KP_TALKS, 1)) talks_gone(n);
+    (void)a;                                                 /* the talks stay as they are ("DeviBuilder isn't remembering our convos"): what
+                                                              * was said while the changed one was tried is the owner's talk too.  The copy from before the
+                                                              * trial stays in talks-N, the trial's in talks-N-given-up */
     w.trying = 0;
     which_write(&w);
     ksnprintf(ver_say, sizeof ver_say, "The DeviBuilder from before is back: %s The changed one is kept as number %d and can be tried again.", why, n);

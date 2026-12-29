@@ -1,4 +1,4 @@
-/* simple.h -- an account's own desktop settings, among them the Simple desktop.
+/* simple.h -- an account's own desktop settings, among them the Simple desktop (docs/accounts.md, "Simple desktop").
  * Shared by dv-shell (Home, the taskbar, the Start menu, the title bars), dv-compositor (the corner text, the lock, the
  * pointer), dv-session (the browser for web links), Settings (Accounts, and the short list of settings in Simple mode).
  *
@@ -8,7 +8,8 @@
  *     pointer=PCT         the pointer's size, 100..300 per cent; 0 or not there: 200 in the Simple desktop, else the
  *                         kernel's pointer as always
  *     browser=ID,ID       the program for web links and web tiles: the first of these apps that is installed ("chrome"
- *                         is any app whose id has chrome in it); not there: links as always, tiles chrome,firefox,browser
+ *                         is any app whose id has chrome in it), then Chrome, Firefox (sd_browser).  Settings > Programs >
+ *                         Default browser writes it (sd_browser_choose)
  *     assistant=chat      DeviBuilder is hidden for this account (its button beside Start, its Start-menu entries); the
  *                         Help chat (dv-builder --chat) stands there instead.  Not there: DeviBuilder as always
  *     tile=LABEL|KIND|TARGET[|ARG]
@@ -58,4 +59,9 @@ int  sd_pointer_pct(const struct sd_conf *c);                 /* 100 (the kernel
 int  sd_tile_parse(const char *v, struct sd_tile *t);         /* "LABEL|KIND|TARGET[|ARG]": 0, or -EINVAL */
 void sd_tile_text(const struct sd_tile *t, char *out, size_t cap);   /* the other way round */
 const char *sd_kind_word(int kind);                           /* "app", "web", "help" */
+/* the account's web browser: the first app of browser= that is installed, then Chrome ("chrome": any app whose id has chrome
+ * in it), Firefox, DeviOS's own Browser (only the web edition has it).  there(id, out, cap): 1 when an app of this id is
+ * installed, its id in out (for "chrome" the first app with chrome in its id).  1 and out, or 0: none is installed */
+int  sd_browser(const struct sd_conf *c, int (*there)(const char *id, char *out, size_t cap), char *out, size_t cap);
+void sd_browser_choose(struct sd_conf *c, const char *id);    /* browser=: id first, then the others it had, once each */
 #endif

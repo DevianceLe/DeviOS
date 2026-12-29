@@ -1,5 +1,5 @@
 /* login_auth.c -- the accounts' passwords: scrypt (RFC 7914), their files, the wrong tries, the sign-in settings
- * (login_auth.h). */
+ * (login_auth.h, docs/accounts.md). */
 #include "login_auth.h"
 #include "accounts.h"
 #include "klib.h"

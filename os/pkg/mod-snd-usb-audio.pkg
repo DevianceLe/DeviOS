@@ -1,0 +1,13 @@
+# pkg/mod-snd-usb-audio.pkg -- usbfix: USB headsets and speakers (kernel/addons/sound/uac.c, USB Audio Class 1 and 2: every playback interface an output, the
+# microphones on /dev/snd/dvcap1). The USB
+# autoload loads it for an Audio interface; it plays beside the HDA card through sound.ko's device list (snddev.h), so it needs a
+# mod-sound with sound_attach_ex (else it waits, silent, until one is loaded).
+name     = mod-snd-usb-audio
+kind     = module
+summary  = USB headsets and speakers (module)
+section  = Drivers
+required = 0
+default  = 1
+depends  = core mod-usbcore mod-sound
+module   = snd-usb-audio
+files    = /lib/modules/$(KABI_HASH)/snd-usb-audio.ko=kernel/mod/snd-usb-audio.ko

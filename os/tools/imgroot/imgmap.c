@@ -4,6 +4,7 @@
  *   imgmap check MAP [--start] [--disk DEV]  is the map still true?  (--start: Windows' log has to be clean, as at a start)
  *   imgmap show MAP                          what the map says
  *   imgmap fiemap MAP FILE                   does the file system's own answer (FIEMAP) for FILE match the map?  (no root needed)
+ *   imgmap log FILE                          the kernel's log that DeviOS left in its image file (imgmap.h, IMGLOG_LBA)
  *   imgmap make --disk DEV --part-lba N --record R OUT.map    the same from a drive or an image of one (tests: no mount)
  *
  * Making a map reads the drive itself (O_DIRECT, read only) with the very code devios.efi and nvme.ko check it with, and
@@ -22,6 +23,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 #include "imgmap.h"
@@ -133,9 +135,13 @@ static void show(const void *map, uint64_t len)
     for (int i = 0; i < m->name_len && i < 64; i++) name[i] = m->name[i] < 128 ? (char)m->name[i] : '?';
     name[m->name_len < 64 ? m->name_len : 64] = 0;
     printf("map of %s: %llu MiB in %u pieces (%llu bytes of map)\n", name, (unsigned long long)(m->sectors / 2048), m->nruns, (unsigned long long)len);
-    printf("  NTFS partition at sector %llu, %llu sectors, serial %016llx, clusters of %u bytes; MFT record %llu (sequence %u)\n",
-           (unsigned long long)m->part_lba, (unsigned long long)m->part_sectors, (unsigned long long)m->ntfs_serial, m->cluster_bytes,
-           (unsigned long long)m->mft_record, m->mft_seq);
+    if (m->fs == IMGMAP_FS_EXT4)
+        printf("  ext4 partition at sector %llu, %llu sectors, blocks of %u bytes; inode %llu (generation %u)\n", (unsigned long long)m->part_lba,
+               (unsigned long long)m->part_sectors, m->cluster_bytes, (unsigned long long)m->mft_record, m->generation);
+    else
+        printf("  NTFS partition at sector %llu, %llu sectors, serial %016llx, clusters of %u bytes; MFT record %llu (sequence %u)\n",
+               (unsigned long long)m->part_lba, (unsigned long long)m->part_sectors, (unsigned long long)m->ntfs_serial, m->cluster_bytes,
+               (unsigned long long)m->mft_record, m->mft_seq);
     printf("  the device in DeviOS: model \"%s\", serial img-", IMGMAP_MODEL);
     for (int i = 0; i < 8; i++) printf("%02x", m->uuid[i]);
     printf("\n  first piece at sector %llu, %llu sectors\n", (unsigned long long)imgmap_runs(map)[0].lba, (unsigned long long)imgmap_runs(map)[0].sectors);
@@ -187,6 +193,18 @@ int main(int argc, char **argv)
         show(m, len);
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "log")) {
+        struct imglog_head h;
+        int f = open(argv[2], O_RDONLY | O_CLOEXEC);
+        if (f < 0 || pread(f, &h, sizeof h, IMGLOG_LBA * 512) != (ssize_t)sizeof h) die("cannot read %s", argv[2]);
+        if (memcmp(h.magic, IMGLOG_MAGIC, 8) || h.len > IMGLOG_TEXT) { printf("no DeviOS log in %s\n", argv[2]); return 1; }
+        char *t = malloc(h.len + 1);
+        ssize_t n = pread(f, t, h.len, (IMGLOG_LBA + 1) * 512);
+        h.note[sizeof h.note - 1] = 0;
+        printf("DeviOS's log in %s: write %u of that start, %llu s after it began: %s\n", argv[2], h.seq, (unsigned long long)(h.up_ms / 1000), h.note);
+        if (n > 0) fwrite(t, 1, (size_t)n, stdout);
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "fiemap")) {
         uint64_t len, part;
         struct stat st;
@@ -214,12 +232,16 @@ int main(int argc, char **argv)
         if ((fd = open_disk(disk)) < 0) die("cannot open %s (root?)", disk);
         w = imgmap_check(m, rd, 0, buf, start, &seen);
         if (w) { printf("NOT TRUE on %s: %s\n", disk, w); return 1; }
-        printf("true on %s: %u pieces in NTFS%s; C: %s; Windows' log %s\n", disk, seen.pieces, seen.list ? " (in several MFT records)" : "",
-               seen.dirty ? "carries the dirty mark" : "is not marked dirty", seen.log == 2 ? "not looked at" : seen.log ? "NOT CLEAN" : "clean");
+        if (((struct imgmap_head *)m)->fs == IMGMAP_FS_EXT4)
+            printf("true on %s: %u extents in ext4; %s; its journal %s\n", disk, seen.pieces, seen.dirty ? "it once had errors" : "no errors noted",
+                   seen.log ? "NEEDS RECOVERY" : "is clean");
+        else
+            printf("true on %s: %u pieces in NTFS%s; C: %s; Windows' log %s\n", disk, seen.pieces, seen.list ? " (in several MFT records)" : "",
+                   seen.dirty ? "carries the dirty mark" : "is not marked dirty", seen.log == 2 ? "not looked at" : seen.log ? "NOT CLEAN" : "clean");
         return 0;
     }
     if (argc < 4 || strcmp(argv[1], "make")) {
-        fprintf(stderr, "usage: imgmap make FILE OUT.map | make --disk DEV --part-lba N --record R OUT.map | check MAP [--start] [--disk DEV] | show MAP | fiemap MAP FILE\n");
+        fprintf(stderr, "usage: imgmap make FILE OUT.map | make --disk DEV --part-lba N --record R OUT.map | check MAP [--start] [--disk DEV] | show MAP | fiemap MAP FILE | log FILE\n");
         return 2;
     }
     static uint8_t map[IMGMAP_MAX_BYTES];
@@ -229,11 +251,13 @@ int main(int argc, char **argv)
     uint64_t part = 0, rec = 0, len = 0, fsize = 0;
     const char *base = 0;
     int file = -1;
+    int ext4 = 0;
     if (!strcmp(argv[2], "--disk")) {
         if (argc != 9 || strcmp(argv[4], "--part-lba") || strcmp(argv[6], "--record")) die("make --disk DEV --part-lba N --record R OUT.map%s", "");
         snprintf(disk, sizeof disk, "%s", argv[3]);
         part = strtoull(argv[5], 0, 0);
         rec = strtoull(argv[7], 0, 0);
+        base = "devios.img";
     } else {
         struct stat st;
         if (argc != 4) die("make FILE OUT.map%s", "");
@@ -241,31 +265,52 @@ int main(int argc, char **argv)
         if (!S_ISREG(st.st_mode)) die("%s is not a file", argv[2]);
         if (fsync(file) || syncfs(file)) die("cannot flush the file system of %s", argv[2]);
         if ((uint64_t)st.st_blocks * 512 < (uint64_t)st.st_size) die("%s has holes (sparse): it has to be written whole (prepare.sh)", argv[2]);
+        struct statfs sf;
+        if (fstatfs(file, &sf)) die("cannot ask the file system of %s", argv[2]);
+        ext4 = sf.f_type == 0xEF53;
+        if (!ext4 && sf.f_type != 0x7366746e) die("%s is neither on NTFS (ntfs3) nor on ext4", argv[2]);
         where(argv[2], &st, disk, sizeof disk, &part);
-        rec = (uint64_t)st.st_ino;                           /* ntfs3: the inode number is the MFT record's */
+        rec = (uint64_t)st.st_ino;                           /* ntfs3: the inode number is the MFT record's; ext4: the inode's */
         fsize = (uint64_t)st.st_size;
         base = strrchr(argv[2], '/') ? strrchr(argv[2], '/') + 1 : argv[2];
     }
     if ((fd = open_disk(disk)) < 0) die("cannot open %s (as root?)", disk);
-    if (getrandom(m->uuid, 16, 0) != 16) die("no random numbers%s", "");
-    m->made = (uint64_t)time(0);
-    if ((w = imgmap_make(map, &len, part, rec, rd, 0, buf))) die("no map: %s", w);
-    if ((w = imgmap_check(map, rd, 0, buf, 0, &seen))) die("the new map does not check out: %s", w);
-    if (file >= 0) {                                         /* the record that was read is this very file: its name, its size, its extents */
-        int none, k = 0;
-        while (base[k] && k < m->name_len && m->name[k] == (unsigned char)base[k]) k++;
-        if (base[k] || k != m->name_len) die("MFT record %s is not the file (another name): nothing was written", argv[2]);
-        if (m->sectors * 512 != fsize) die("MFT record of %s has another size than the file: nothing was written", argv[2]);
-        w = fiemap_same(file, map, part, &none);
-        if (w) die(none ? "the file system gives no FIEMAP answer to compare with (%s): nothing was written" :
-                          "the file system's own answer (FIEMAP) differs: %s; nothing was written", w);
-        printf("FIEMAP says the same, piece by piece\n");
+    if (!ext4 && file < 0) {                                 /* --disk: what lies at the partition decides */
+        uint8_t sb[1024] __attribute__((aligned(4096)));
+        ext4 = !rd(0, part + 2, 2, sb) && sb[56] == 0x53 && sb[57] == 0xEF;
     }
+    for (int tries = 0;; tries++) {
+        memset(map, 0, sizeof map);
+        if (getrandom(m->uuid, 16, 0) != 16) die("no random numbers%s", "");
+        m->made = (uint64_t)time(0);
+        w = ext4 ? imgmap_make_ext4(map, &len, part, rec, base, rd, 0, buf) : imgmap_make(map, &len, part, rec, rd, 0, buf);
+        if (!w) w = imgmap_check(map, rd, 0, buf, 0, &seen);
+        if (!w && file >= 0) {                               /* the record that was read is this very file: its name, its size, its extents */
+            int none, k = 0;
+            while (base[k] && k < m->name_len && m->name[k] == (unsigned char)base[k]) k++;
+            if (base[k] || k != m->name_len) die("MFT record %s is not the file (another name): nothing was written", argv[2]);
+            if (m->sectors * 512 != fsize) die("the record of %s has another size than the file: nothing was written", argv[2]);
+            if (ext4) {
+                int gen = 0;
+                if (ioctl(file, FS_IOC_GETVERSION, &gen) || (uint32_t)gen != m->generation) die("the inode of %s has another generation than the file: nothing was written", argv[2]);
+            }
+            w = fiemap_same(file, map, part, &none);
+            if (w && none) die("the file system gives no FIEMAP answer to compare with (%s): nothing was written", w);
+        }
+        if (!w) break;
+        /* ext4 keeps new extent records in its journal before it writes them in their place: freeze and thaw it once (that writes
+         * them out), then read again */
+        if (!ext4 || file < 0 || tries) die("no map: %s; nothing was written", w);
+        fprintf(stderr, "imgmap: the drive's records do not show the file yet (%s): the file system is frozen for a moment, then read again\n", w);
+        if (ioctl(file, FIFREEZE, 0) == 0) ioctl(file, FITHAW, 0);
+        else fprintf(stderr, "imgmap: it cannot be frozen (%s)\n", strerror(errno));
+        sync();
+    }
+    if (file >= 0) printf("FIEMAP says the same, piece by piece\n");
     snprintf(tmp, sizeof tmp, "%s.new", out);
     int o = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (o < 0 || write(o, map, len) != (ssize_t)len || fsync(o) || close(o) || rename(tmp, out)) die("cannot write %s", out);
     show(map, len);
-    printf("written: %s (%u pieces in NTFS%s; C: %s)\n", out, seen.pieces, seen.list ? ", in several MFT records" : "",
-           seen.dirty ? "carries the dirty mark, as while Linux has it mounted" : "is not marked dirty");
+    printf("written: %s (%u pieces in %s%s)\n", out, seen.pieces, ext4 ? "ext4" : "NTFS", seen.list ? ", in several MFT records" : "");
     return 0;
 }

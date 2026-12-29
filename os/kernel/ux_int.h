@@ -18,6 +18,9 @@ struct kpset;
 int  ux_poll_sleep_set(struct uthread *t, uint32_t gen, uint64_t deadline_ms, int slow, const struct kpset *ks);
 int  ux_temp_sigmask(struct uthread *t, uint64_t umask, uint64_t size);
 extern const struct kobj_ops epoll_ops, eventfd_ops, timerfd_ops, signalfd_ops;
+struct pfile;
+const void *ux_pfile_kobj(struct pfile *f);   /* ux_event.c: what a wait on f names; an inotify its own object, else proc_pfile_kobj */
+const void *ux_fd_kobj(int fd);
 
 /* ux_memfd.c */
 extern const struct kobj_ops memfd_ops;

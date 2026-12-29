@@ -1,4 +1,5 @@
 # pkg/mod-uvcvideo.pkg -- the webcam driver module (usb_uvc.c, uvc_parse.c, uvc_v4l2.c): /dev/video for dv-camera and other programs.
+# Also /dev/netcam (uvc_net.c): app-netcam's camera of another computer becomes a /dev/video here.
 name     = mod-uvcvideo
 kind     = module
 summary  = USB webcams, /dev/video (module)

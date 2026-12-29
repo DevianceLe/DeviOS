@@ -1,4 +1,4 @@
-/* comp_sess.h -- the sessions of the accounts signed in at once, in dv-compositor (comp_sess.c).
+/* comp_sess.h -- the sessions of the accounts signed in at once, in dv-compositor (comp_sess.c; docs/accounts.md).
  * Each window belongs to the session that was on the screen when its program connected (Wayland) or when it was
  * opened (the kernel's and dv-session's windows).  The windows of a session that is not on the screen are hidden: not
  * composed, never under the pointer, never focused, hidden in the taskbar's list. */

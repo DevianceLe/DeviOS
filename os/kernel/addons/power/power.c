@@ -3,10 +3,11 @@
  * part of the module acpi (acpi_mod.c).  The core (devhook.c) has
  * the reset itself, power_request's front and a plain shutdown without us.
  *
- * Power off without an AML interpreter, the usual way: the FADT gives the
- * PM1a/PM1b control ports, the DSDT's \_S5_ package gives the SLP_TYP
- * values, and writing SLP_TYP | SLP_EN puts the machine in S5.  Before that
- * the NIC is armed for wake-on-LAN, so the PC can wake it again. */
+ * Power off: the FADT gives the PM1a/PM1b control ports, the DSDT's \_S5_
+ * package gives the SLP_TYP values, and writing SLP_TYP | SLP_EN puts the
+ * machine in S5.  Before that, as Linux: the AML's _TTS(5) and _PTS(5) and the
+ * network cards' _PRW (s5prep.c, with the interpreter aml.c), and the NIC is
+ * armed for wake-on-LAN, so the PC can wake it again. */
 #include <stdint.h>
 #include "io.h"
 #include "net.h"
@@ -81,8 +82,9 @@ static const volatile uint8_t *find_table(const char *sig)
 }
 
 /* Intel's PCH: the BIOS's _PTS (its SPTS) clears SLP_SMI_STS and sets SLP_SMI_EN (SMI_EN at the PM1 event block + 0x30,
- * bit 4) before every sleep, so that its own SMI handler carries out the transition.  DeviOS runs no AML: without it
- * a B360M desktop stayed on after SLP_EN, black; Linux goes through _PTS and powers off. */
+ * bit 4) before every sleep, so that its own SMI handler carries out the transition.  A B360M board stayed on after
+ * SLP_EN with that handler, black; pw_off's try 1 there is the chipset alone (after _PTS, which sets SLP_SMI_EN
+ * again: the try clears it).  Dell's boards try the handler first (s5prep.c). */
 static int cpu_intel(void)
 {
     uint32_t a = 0, b, c, d;
@@ -113,6 +115,43 @@ static void pw_state_log(const volatile uint8_t *facp, const char *when)
     klog(KLOG_NOTICE, "power: %s: PM1 status %04x enable %04x, GPE0 enable bytes on %d of %d%s, SMI_EN %08x SMI_STS %08x, GEN_PMCON_A %08x B %08x",
          when, inw((uint16_t)evt), inw((uint16_t)(evt + facp[88] / 2)), gon, glen, intel ? "" : " (not Intel)", smi_en, smi_sts, pa, pb);
 }
+
+/* The chipset's own network port (Intel's 100 to 400 series: 00:1f.6, the I219) wakes the computer through the PME_B0
+ * event, GPE 0x6D (bit 13 of GPE0_EN[127:96]).  All GPEs go off before S5 (below), as in Linux, and Linux does not turn
+ * this one on again for S5 (the port's _PRW says S4 at most).  Under Linux and Windows the BIOS does it: its own sleep
+ * handler (try 2, SLP_SMI_EN) turns PME_B0 on when wake-on-LAN is on in its setup, as Intel's reference code does, or it
+ * set WOL_EN_OVRD at start, which wakes on LAN without PME_B0_EN.  Which of the two the test PC's BIOS does is not known
+ * (its PMC is hidden: GEN_PMCON_B reads 0).  Try 1 does not call that handler, so PME_B0 stays on here when the port's
+ * driver armed it (net_arm_wol: i219.ko sets PME_En in the port's power management register).  The GPE, or -1 */
+static int lan_wake_gpe(int gpe0_n)
+{
+    if (!cpu_intel() || gpe0_n != 16) return -1;                    /* the 128-bit GPE0 block of those chipsets */
+    for (int i = 0; pci_get(i); i++) {
+        const struct pci_dev *d = pci_get(i);
+        if (d->bus || d->dev != 31 || d->vendor != 0x8086 || d->class_code != 2) continue;
+        int pm = pci_find_cap(d, PCI_CAP_PM);
+        if (pm && pci_read16(d, (uint16_t)(pm + 4)) & 0x100) return 0x6D;
+    }
+    return -1;
+}
+
+#include "s5prep.c"                 /* _TTS, _PTS, the cards' _PRW before S5; the BIOS handler's turn */
+
+/* GPE n on in its block's enable register (GPE0 from 0, GPE1 from the FADT's GPE1_BASE) */
+static void gpe_on(int n, uint32_t gpe0, int gpe0_n, uint32_t gpe1, int gpe1_n, int gpe1_base)
+{
+    if (n < 0) return;
+    if (gpe0 && n < gpe0_n * 8) {
+        uint16_t r = (uint16_t)(gpe0 + (uint32_t)gpe0_n + (uint32_t)n / 8);
+        outb(r, (uint8_t)(inb(r) | 1u << (n & 7)));
+    } else if (gpe1 && gpe1 <= 0xFFFF && n >= gpe1_base && n < gpe1_base + gpe1_n * 8) {
+        int m = n - gpe1_base;
+        uint16_t r = (uint16_t)(gpe1 + (uint32_t)gpe1_n + (uint32_t)m / 8);
+        outb(r, (uint8_t)(inb(r) | 1u << (m & 7)));
+    }
+}
+
+static struct s5plan pw_plan;       /* static: no allocation while the machine goes off */
 
 static int pw_off(void)
 {
@@ -150,12 +189,18 @@ static int pw_off(void)
         for (int t = 0; t < 300 && !(inw((uint16_t)pm1a) & 1); t++) delay_us(1000);
     }
 
+    /* the AML, as Linux before S5 (s5prep.c): _TTS(5), the cards' _PRW (and for S5 their _DSW and GPE), _PTS(5), _SST;
+     * a failure there is logged and the power-off goes on as it did without the interpreter */
+    struct s5plan *plan = &pw_plan;
+    s5_prepare(facp, plan);
+    klog(KLOG_INFO, "%s", plan->line);
+
     /* As Linux (acpi_hw_legacy_sleep): the status bits cleared first, then SLP_TYP alone, then SLP_EN with it, each time
      * into what the control register holds, so SCI_EN and the BIOS's own bits stay.  Writing SLP_TYP | SLP_EN alone
      * cleared SCI_EN: a Dell OptiPlex 7060 and a Dell laptop went off all the same, a B360M desktop stayed on, black and
      * with no programs.  What the register held goes to the log first. */
     uint32_t pm1a_evt = rd32(facp + 56), pm1b_evt = rd32(facp + 60), gpe0 = rd32(facp + 80), gpe1 = rd32(facp + 84);
-    int gpe0_n = facp[92] / 2, gpe1_n = facp[93] / 2;
+    int gpe0_n = facp[92] / 2, gpe1_n = facp[93] / 2, gpe1_base = facp[94];
     if (gpe0 > 0xFFFF) gpe0_n = 0;
     if (gpe1 > 0xFFFF) gpe1_n = 0;
     char g[2 * 16 + 1];
@@ -167,26 +212,35 @@ static int pw_off(void)
     }
     g[gn] = 0;
     uint16_t smi = cpu_intel() && pm1a_evt && pm1a_evt <= 0xFF00 && !(pm1a_evt & 0x7F) ? (uint16_t)(pm1a_evt + 0x30) : 0;
-    klog(KLOG_NOTICE, "power: ACPI S5: SLP_TYP %d/%d, PM1a control %04x at %x, status %04x, PM1b %x, GPE0 %d bytes pending %s, SMI_EN %08x%s",
+    klog(KLOG_NOTICE, "power: ACPI S5: SLP_TYP %d/%d, PM1a control %04x at %x, status %04x, PM1b %x, GPE0 %d bytes pending %s, SMI_EN %08x%s%s%s%s",
          typa, typb, inw((uint16_t)pm1a), pm1a, pm1a_evt ? inw((uint16_t)pm1a_evt) : 0, pm1b, gpe0_n, gn ? g : "-",
-         smi ? inl(smi) : 0, smi ? " (try 1 the chipset alone, try 2 the BIOS's sleep handler, then a restart)" : "");
+         smi ? inl(smi) : 0, !smi ? "" : plan->bios_first ? " (try 1 the BIOS's sleep handler, try 2 the chipset alone, then a restart"
+                                                          : " (try 1 the chipset alone, try 2 the BIOS's sleep handler, then a restart",
+         smi && plan->order_why ? "; " : "", smi && plan->order_why ? plan->order_why : "", smi ? ")" : "");
     pw_state_log(facp, "before S5");
     net_arm_wol();
+    int lan_gpe = gpe0 ? lan_wake_gpe(gpe0_n) : -1;
+    if (lan_gpe >= 0) klog(KLOG_INFO, "power: the built-in network port may wake the computer: GPE %02x (PME_B0) stays on through S5", lan_gpe);
     /* As Linux's acpi_power_off: interrupts off; all GPEs off and their status cleared (acpi_hw_disable_all_gpes,
-     * acpi_hw_clear_acpi_status); SLP_TYP, the caches written back (ACPI_FLUSH_CPU_CACHE), SLP_EN.  Try 1 is the chipset
-     * alone (SLP_SMI_EN off, so the BIOS's sleep handler is not called), try 2 the BIOS's handler as it set it at start
-     * (SLP_SMI_EN on, as under Linux).  A B360M desktop stayed on, cold and with no restart, three times with the
-     * BIOS's handler first.  If the machine still runs after both, it restarts instead of hanging black. */
+     * acpi_hw_clear_acpi_status), the wake GPEs on again (acpi_hw_enable_all_wakeup_gpes: those a _PRW keeps for S5,
+     * and lan_wake_gpe's); SLP_TYP, the caches written back (ACPI_FLUSH_CPU_CACHE), SLP_EN.  One try is the chipset
+     * alone (SLP_SMI_EN off, so the BIOS's sleep handler is not called), the other the BIOS's handler (SLP_SMI_EN on,
+     * as under Linux).  Try 1 is the chipset alone: a B360M desktop stayed on, cold and with no restart, three
+     * times with the BIOS's handler first.  On Dell's boards with a card in a slot the handler goes first (s5prep.c's
+     * s5_bios_first).  If the machine still runs after both, it restarts instead of hanging black. */
     __asm__ volatile ("cli" ::: "memory");
     for (int round = 0; round < (smi ? 2 : 1); round++) {
         if (smi) {
+            int bios = plan->bios_first ? round == 0 : round == 1;
             outl(smi + 4, 1u << 4);                                     /* SLP_SMI_STS cleared */
-            outl(smi, round ? inl(smi) | 1u << 4 : inl(smi) & ~(1u << 4));     /* try 1: SLP_SMI_EN off; try 2: on */
+            outl(smi, bios ? inl(smi) | 1u << 4 : inl(smi) & ~(1u << 4));      /* SLP_SMI_EN: the BIOS's handler or not */
         }
         for (int i = 0; i < gpe0_n; i++) outb((uint16_t)(gpe0 + gpe0_n + i), 0);
         for (int i = 0; i < gpe1_n && gpe1 && gpe1 <= 0xFFFF; i++) outb((uint16_t)(gpe1 + gpe1_n + i), 0);
         for (int i = 0; i < gpe0_n; i++) outb((uint16_t)(gpe0 + i), 0xFF);
         for (int i = 0; i < gpe1_n && gpe1 && gpe1 <= 0xFFFF; i++) outb((uint16_t)(gpe1 + i), 0xFF);
+        for (int k = 0; k < plan->nkeep; k++) gpe_on(plan->keep[k], gpe0, gpe0_n, gpe1, gpe1_n, gpe1_base);  /* a _PRW's, for S5 */
+        gpe_on(lan_gpe, gpe0, gpe0_n, gpe1, gpe1_n, gpe1_base);     /* lan_wake_gpe */
         if (pm1a_evt) outw((uint16_t)pm1a_evt, 0xCF31);             /* WAK, PCIEXP_WAKE, PWRBTNOR, RTC, buttons, GBL, BM, TMR */
         if (pm1b_evt) outw((uint16_t)pm1b_evt, 0xCF31);
         for (int en = 0; en < 2; en++) {
@@ -243,6 +297,8 @@ static int pw_off(void)
  * comes when the sound has ended AND the disks are clean.  With no sound
  * (muted, no sound card) the plan is SD_QUIET_MS.  The backstop timer (power
  * off anyway SD_SLACK_MS past the planned black) starts only after step e.
+ * The monitors on nvidia-heads.ko's other heads fade with it, at the same
+ * brightness (sd_heads); they would keep the last desktop otherwise.
  * The panic reboot (panic.c) does not come here.
  *
  * The session (desktop.ko), the updater and the boot slots (update.ko) are
@@ -271,6 +327,10 @@ int  intro_shutdown_show(int reboot);           /* intro.c: 0, or -1 (no screen)
 /* intro.ko (machine-color): a frame of the animated shutdown, found with mod_symbol; 0, or -1 (the still goes on) */
 typedef int (*sd_anim_fn)(uint32_t t, uint32_t total, int level, int reboot);
 static sd_anim_fn sd_anim;
+/* nvidia-heads.ko (docs/multi-monitor.md): the monitors on its other heads fade with the screen (the same brightness at each
+ * frame; -1: the power-off did not happen), found with mod_symbol; without it the kernel's screen is the only one */
+typedef void (*sd_heads_fn)(int level);
+static sd_heads_fn sd_heads;
 void intro_shutdown_level(int k);               /* brightness 0..4096 */
 void intro_shutdown_end(void);
 int  upd_enter(void);                           /* updhook.c: the updater's one-operation lock */
@@ -398,6 +458,8 @@ static void power_fade_task(void *arg)
             intro_shutdown_level(c);
             frames++;
         }
+        if (sd_heads)
+            sd_heads(c);                        /* the other monitors with it */
         k = c;
         if (k == 0)
             break;
@@ -668,6 +730,9 @@ static int pw_run(int reboot)
     sd_steps_done = sd_black = 0;
     int shown = intro_shutdown_show(reboot) == 0;
     sd_anim = shown ? (sd_anim_fn)(uintptr_t)mod_symbol("intro_sd_frame") : 0;
+    sd_heads = shown ? (sd_heads_fn)(uintptr_t)mod_symbol("nvheads_shutdown_level") : 0;
+    if (sd_heads)
+        sd_heads(4096);                         /* the desktop stops on the other monitors too, as on this one */
     uint32_t total = sound_start_shutdown();
     sd_t0 = clock_ms();
     int heard = total > 0;
@@ -685,6 +750,12 @@ static int pw_run(int reboot)
     sd_disk_root = sd_root_on_disk();
     sd_step_a();
     sd_step_b(reboot);
+    {   /* nvidia-heads (docs/multi-monitor.md): its "the last start did not last" mark is for a start that hung; a stop in order
+         * while its heads are up (/dev/nvheads there) is not one, so stage 2 comes back on the next start by itself */
+        struct vfs_stat hs;
+        if (!vfs_stat("/dev/nvheads", &hs) && !vfs_unlink("/var/lib/devios/nvidia-heads.start"))
+            klog(KLOG_INFO, "power: the monitors' start mark cleared (a stop in order)");
+    }
     sd_step(0, SD_C_MS, "file systems synced");
     sd_step(1, SD_D_MS, "disk write caches flushed");
     sd_step(2, SD_E_MS, "file systems clean and read-only");
@@ -711,6 +782,9 @@ static int pw_run(int reboot)
     if (sd_upd_held)
         upd_leave();
     sd_upd_held = 0;
+    if (sd_heads)
+        sd_heads(-1);
+    sd_heads = 0;
     intro_shutdown_end();
     return 0;
 }

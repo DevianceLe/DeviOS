@@ -4,7 +4,7 @@ Names have their folders; files move now and then: when one is not where you thi
 What the owner sees:
 - Taskbar, Start menu, window frames, quick settings, volume: user/shell (sh_taskbar.c, sh_wm.c, sh_quick.c, sh_vol.c, sh_desktop.c). It only draws: the taskbar's data (clock text, date, network, battery) is struct sh_tray, filled by the add-on desktop in devshell.c.
 - Settings: user/settings, a page in each pg_*.c (pg_look.c is Appearance), the rows are made with set_form.c.
-- Software and updates: user/software. Terminal: term.c, term_vt.c; the shell in it: user/term. Editor: editor.c. Files: tracker.c. Browser: user/browser.
+- Software and updates: user/software. Terminal: term.c, term_vt.c; the shell in it: user/term. Editor: editor.c. Files: tracker.c. Web pages open in Chrome, else Firefox (dv-session's open in user/session, the web tiles in user/shell/sh_home.c).
 - Chat: apps/chat. DeviBuilder, that is you: apps/builder (builder.h says which file does what) with chat_view.c, chat_talk.c of apps/chat (the messages, the input line, Send). What you are told: bld_about.c, bld_aboutos.c; your tools: bld_spec.c.
 - Windows on the screen, the pointer, moving and drawing them: user/comp (wm.c, comp_main.c).
 

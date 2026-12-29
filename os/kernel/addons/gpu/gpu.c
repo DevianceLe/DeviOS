@@ -18,6 +18,7 @@
 #include "input.h"
 #include "vfs.h"
 #include "modcmd.h"
+#include "gpuheat.h"
 #include "r3apps.h"         /* settings_launch: the self-test shows the brightness slider */
 
 struct gpu_state g;
@@ -144,6 +145,32 @@ static int gpuinfo_main(int argc, char **argv)
 }
 
 MODCMD(gpuinfo, gpuinfo_main)          /* the program is ring 3: user/sys/addon.c */
+
+/* ------------------------------------------------------------ the chip's temperature for `sensors` (kernel/gpuheat.h)
+ * THM_TCON_CUR_TMP (THM block, register 0x16600: SMN 0x59800 seen through the GPU's registers), what Linux's amdgpu shows as
+ * the Raven's temperature (smu10_hwmgr.c, smu10_thermal_get_temperature; Raven's SMU has no metrics figure of its own for it).
+ * It is the APU's one die sensor: the same figure k10temp calls the CPU's Tctl, decoded the same way (k10temp.c): bits 31-21
+ * in 1/8 degree, minus 49 degrees in the -49 range (bit 19, or both TJ select bits 17-16).  A plain read; the chip has no fan. */
+#define THM_TCON_CUR_TMP 0x16600
+int amdgpu_heat(struct gpu_heat *h, int max, int ask)
+{
+    (void)ask;
+    if (max < 1 || !gpu_ok || !g.mmio || g.mmio_size < 0x80000) return 0;
+    uint32_t v = rr(THM_TCON_CUR_TMP);
+    if (v == 0xFFFFFFFFu || !v) return 0;
+    int mc = (int)(v >> 21) * 125;
+    if (v & (1u << 19) || (v & 0x30000u) == 0x30000u) mc -= 49000;
+    if (mc < -20000 || mc > 125000) return 0;
+    memset(h, 0, sizeof *h);
+    ksnprintf(h->name, sizeof h->name, "AMD Radeon Vega (%s)", g.chip ? g.chip : "Raven");
+    strlcpy(h->src, "amdgpu", sizeof h->src);
+    h->temp_mc = mc;
+    h->mem_mc = GPU_HEAT_NONE;
+    for (int i = 0; i < GPU_HEAT_FANS; i++) h->fan_rpm[i] = h->fan_pct[i] = -1;
+    strlcpy(h->note, "the APU's one sensor, also the CPU's Tctl", sizeof h->note);
+    return 1;
+}
+MOD_EXPORT(amdgpu_heat)
 
 /* ------------------------------------------------------------ brightness keys
  * KEY_BRIGHTNESSUP/DOWN (a keyboard that sends them) step the backlight by

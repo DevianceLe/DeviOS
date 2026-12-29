@@ -4,6 +4,8 @@
  *            volume and mute, the event sounds' queue, dv-sound's supervision
  *   uchr.c   /dev/uchr: devices served by a ring-3 program (dv-sound's ALSA
  *            card and /dev/snd/dvsnd)
+ * usbfix: up to SND_NDEV drivers attached at once (the HDA card, a USB headset), one of them playing; /dev/snd/dvdev
+ * says which and picks one (snddev.h).
  * The core's side is devhook.c.  Loaded before the card's driver (snd-hda),
  * which takes the DMA ring from here (module.c autoload).
  *
@@ -34,9 +36,11 @@ static int snd_init(struct module *self)
     if (!how) {                              /* fresh data: files open from another version are not for it */
         vfs_synth_remove(SNDHW_DEV);
         vfs_synth_remove(UCHR_DEV);
+        vfs_synth_remove(SNDDEV_DEV);
     }
     vfs_synth_node_mod(SNDHW_DEV, S_IFCHR | 0666, (116u << 8) | 201, &hw_ops, 0, self);
     vfs_synth_node_mod(UCHR_DEV, S_IFCHR | 0600, (10u << 8) | 203, &us_ops, 0, self);
+    vfs_synth_node_mod(SNDDEV_DEV, S_IFCHR | 0666, (116u << 8) | 205, &dev_ops, 0, self);   /* usbfix: which device plays */
     uchr_start(self);
     if (!how) sound_dma_ring();              /* else the ring and dv-sound go on */
     return 0;
@@ -56,6 +60,8 @@ MOD_EXPORT(sound_frames_played)
 MOD_EXPORT(sound_attached)
 MOD_EXPORT(sound_mixer_pid)
 MOD_EXPORT(sound_slot)
+/* usbfix: more than one device (snddev.h); drivers find it with mod_symbol */
+MOD_EXPORT(sound_attach_ex)
 
 #ifndef SOUNDKO_VERSION
 #define SOUNDKO_VERSION "1.0"            /* test builds: -DSOUNDKO_VERSION='"1.1"' */

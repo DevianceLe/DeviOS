@@ -264,6 +264,7 @@ static int start(void)
         for (int i = 0; i < 2; i++) { if (to[i] >= 0) dv_close(to[i]); if (from[i] >= 0) dv_close(from[i]); if (lg[i] >= 0) dv_close(lg[i]); }
         return -EMFILE;
     }
+    talks_in();                                              /* the account's talks (kp_talks.c) */
     int out = os_unfenced();
     int pid = (int)dv_syscall(57, 0, 0, 0, 0, 0, 0);
     if (!pid) dv_exit_group(child(prog, dir, tmp, to[0], from[1], lg[1], out));
@@ -332,6 +333,7 @@ static void ended(const char *why)
     klog(KLOG_INFO, TAG ": version %d ended after %d s (%d)%s%s", V.ver, (int)((clock_ms() - V.t0) / 1000), code, why ? ": " : "", odd ? odd : why ? why : "");
     odd = 0;
     for (int i = 0; i < 16 && logfd >= 0; i++) on_log(logfd, 0, 0);
+    talks_out(1);                                            /* what it saved last goes to the account's copy */
     if (logfd >= 0) { ui_unwatch_fd(logfd); dv_close(logfd); logfd = -1; }
     kp_close(&K);
     watch();
@@ -452,6 +454,7 @@ static void turn(void)
 {
     uint64_t now = clock_ms();
     struct kp_msg *m;
+    if (V.pid) talks_out(0);
     if (K.rfd >= 0) {
         kp_run(&K);
         for (uint64_t t = now; K.rfd >= 0 && clock_ms() - t < 40 && (m = kp_next(&K)); ) { message(m); kp_free(m); }

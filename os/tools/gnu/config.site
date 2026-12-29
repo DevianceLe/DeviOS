@@ -1,0 +1,11 @@
+# /usr/share/devios/config.site -- package dev-gnu (docs/devtools.md): every ./configure made by GNU autoconf reads it
+# (CONFIG_SITE, set by /usr/share/devios/gnu-env.sh and dv-gnu).
+# - DeviOS's uname says "DeviOS", which no config.guess knows ("cannot guess build type"): the build type is said here.
+# - config.status needs GNU sed; DeviOS's own sed (dvsh's) is too small for its scripts and leaves an empty Makefile.
+#   /usr/lib/devios-gnu/bin (GNU sed, and cc, c++, as, ld, ar as GNU's) comes first while configure runs.
+#   Not GNU grep: on DeviOS it fails when its output is /dev/null ("Function not implemented"), and configure does that.
+test -z "$build_alias" && build_alias=x86_64-pc-linux-musl
+case ":$PATH:" in
+*:/usr/lib/devios-gnu/bin:*) ;;
+*) PATH=/usr/lib/devios-gnu/bin:$PATH; export PATH ;;
+esac

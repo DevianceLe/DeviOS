@@ -780,7 +780,7 @@ PTok *pp_unit(const char *src)
         }
     } else
     pp_predef("__STDC_VERSION__", "201112L");
-    pp_predef("__STDC_HOSTED__", cc_cxx ? "1" : "0");
+    pp_predef("__STDC_HOSTED__", (cc_cxx || cc_hosted) ? "1" : "0");
     pp_predef("__DEVIOS_CC__", "1");
     pp_predef("__CHAR_BIT__", "8");
     pp_predef("__SIZEOF_SHORT__", "2");

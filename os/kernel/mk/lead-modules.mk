@@ -10,9 +10,13 @@ kernel/kabi.h: kernel/kexports.c $(filter-out kernel/kabi.h,$(wildcard kernel/*.
 	python3 tools/kabi.py kernel/kexports.c kernel/kabi.h
 
 # LM_SRC_<name>: the source; LM_DEPS_<name>: the files it includes.  Paths from kernel/, where they are compiled.
-LM_MODULES := snd-hda e1000 i219 aqc113 rtl81xx amdgpu sensors powerplan ath10k usb-hid usb-storage uvcvideo vfat nvme
+LM_MODULES := snd-hda e1000 i219 aqc113 rtl81xx amdgpu sensors powerplan ath10k rtw89 usb-hid usb-storage uvcvideo vfat nvme
 LM_SRC_snd-hda := addons/sound/hda.c
-LM_DEPS_snd-hda := addons/sound/hda_cap.c
+LM_DEPS_snd-hda := addons/sound/hda_cap.c addons/sound/snddev.h
+# USB headsets and speakers (USB Audio Class 1 and 2, playing): beside the HDA card through sound.ko's device list
+LM_MODULES += snd-usb-audio
+LM_SRC_snd-usb-audio := addons/sound/uac.c
+LM_DEPS_snd-usb-audio := addons/sound/uac_desc.c addons/sound/uac_cap.c sndcap.h addons/sound/snddev.h addons/usb/xhci_ctx.h
 LM_SRC_e1000 := addons/net/e1000.c
 LM_SRC_i219 := addons/net/i219.c
 LM_DEPS_i219 := addons/net/i219_hw.c
@@ -25,34 +29,52 @@ LM_SRC_rtl8127 := addons/net/rtl8127.c
 LM_DEPS_rtl8127 := addons/net/rtl8127_hw.c
 # the Radeon: display, VBIOS and engines, the GFX and compute rings, GPU memory, the Linux DRM interface (/dev/dri)
 LM_SRC_amdgpu := addons/gpu/amdgpu.c
-LM_DEPS_amdgpu := $(addprefix addons/gpu/,gfxaccel.c gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c)
-# Intel Gen9 graphics: page flips, cursor plane, blitter; /etc/devios/intel.off switches it off
+LM_DEPS_amdgpu := $(addprefix addons/gpu/,gfxaccel.c gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c) gpuheat.h
+# Radeon HD 6000 "Caicos": survey, the DMA engine's copies, a GART (docs/radeonhd.md)
+LM_MODULES += radeonhd
+LM_SRC_radeonhd := addons/gpu/radeonhd.c
+LM_DEPS_radeonhd := $(addprefix addons/gpu/,gfxaccel.c)
+# the graphics of AMD's Ryzen 7000/9000 (1002:13c0): a read-only look at its block table (docs/amdigpu.md)
+LM_MODULES += amdigpu
+LM_SRC_amdigpu := addons/gpu/amdigpu.c
+# Intel Gen9 graphics: page flips, cursor plane, blitter; off without /etc/devios/intel.on
 LM_MODULES += intelgfx
 LM_SRC_intelgfx := addons/gpu/intelgfx.c
-LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_fake.c)
+LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_head.c igfx_fake.c)
 LM_SRC_sensors := addons/power/sensors.c
-LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_nct.c addons/power/sensors_ite.c
+LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_nct.c addons/power/sensors_ite.c addons/power/sensors_asus.c addons/power/sensors_gpu.c addons/power/aml.c addons/power/aml.h gpuheat.h
 LM_SRC_powerplan := addons/power/powerplan.c
 # Wi-Fi (QCA9377)
 LM_SRC_ath10k := addons/wifi/ath10k.c
 LM_DEPS_ath10k := $(addprefix addons/wifi/,ath10k_fwfile.c wlan_scan.c ath10k_pci.c ath10k_wmi.c ath10k_data.c wlan_sta.c) wifictl.h
+# rtw89
+LM_SRC_rtw89 := addons/wifi/rtw89.c
+LM_DEPS_rtw89 := $(addprefix addons/wifi/,rtw89_pci.c rtw89_mac.c rtw89_phy.c rtw89_fw.c rtw89_8851b.c rtw89_8851b_rfk.c rtw89_glue.c wlan_scan.c)
 LM_SRC_usb-hid := addons/usb/usb_hid.c
 LM_SRC_usb-storage := addons/usb/usb_msc.c
 # webcams; the Camera app (user/camera) has uvc_parse.c too
 LM_SRC_uvcvideo := addons/usb/uvcvideo.c
 LM_DEPS_uvcvideo := addons/usb/usb_uvc.c uvc_parse.c addons/usb/uvc_v4l2.c
 LM_SRC_vfat := addons/disk/vfat.c
-# other computers' SMB2/3 shares, read only (the command netmount)
+# other computers' SMB2/3 shares, read only (docs/netmount.md; the command netmount)
 LM_MODULES += smbfs
 LM_SRC_smbfs := addons/net/smbfs.c
 LM_DEPS_smbfs := addons/net/smb2.c addons/net/smb2.h
-# NVMe drives; nvme_info.c is its command nvmeinfo (with the reading test)
+# NVMe drives; nvme_info.c is its command nvmeinfo (with the reading test); nvme_esp.c puts a release's devios.efi on the EFI partition
 LM_SRC_nvme := addons/disk/nvme.c
-LM_DEPS_nvme := addons/disk/nvme_info.c addons/disk/nvme_own.c addons/disk/nvme_img.c imgmap.h
+LM_DEPS_nvme := addons/disk/nvme_info.c addons/disk/nvme_own.c addons/disk/nvme_img.c addons/disk/nvme_esp.c imgmap.h klogmirror.h
 # Windows' NTFS volumes: read; written only where the owner allows it in Settings (ntfs_mod.c says the rules)
 LM_MODULES += ntfs
 LM_SRC_ntfs := addons/disk/ntfs_mod.c
 LM_DEPS_ntfs := $(addprefix addons/disk/,ntfs.c ntfs_write.c ntfs_int.h)
+
+# touchpads on I2C (asus-input; docs/i2c-touchpad.md): DesignWare I2C controllers, AMD's GPIO pins, HID over I2C (which
+# compiles acpi.ko's AML interpreter in for itself, to read the ACPI tables)
+LM_MODULES += i2c-dw gpio-amd i2c-hid
+LM_SRC_i2c-dw := addons/i2c/i2c_dw.c
+LM_SRC_gpio-amd := addons/i2c/gpio_amd.c
+LM_SRC_i2c-hid := addons/i2c/i2c_hid_mod.c
+LM_DEPS_i2c-hid := addons/i2c/acpi_res.c addons/i2c/hid_tp.c addons/power/aml.c addons/power/aml.h
 
 # BOOT_MODULES: what a start needs before the drive can be read.  The core's boot image carries them (mk/kernel.mk,
 # kernel/bootmods.asm lists the same names; bootmods.h says when each is loaded); they are not installed in /lib/modules
@@ -76,16 +98,20 @@ LM_DEPS_intro := addons/boot/universe.c introops.h
 # the USB core and the RTL8152 USB network adapter
 LM_MODULES += usbcore r8152
 LM_SRC_usbcore := addons/usb/usbcore.c
-LM_DEPS_usbcore := addons/usb/usb.c addons/usb/xhci.c
+LM_DEPS_usbcore := addons/usb/usb.c addons/usb/xhci.c addons/usb/xhci_ctx.h
 LM_SRC_r8152 := addons/net/r8152.c
-# USB network adapters that speak CDC-NCM or CDC-ECM; RTL8157, 5 Gbit/s).
+# Bluetooth controllers on USB (class E0/01/01): the HCI transport, /dev/hciN, for the Bluetooth daemon dvbt (user/bt).
+# docs/bluetooth.md
+LM_MODULES += btusb
+LM_SRC_btusb := addons/usb/btusb.c
+# USB network adapters that speak CDC-NCM or CDC-ECM; RTL8157, 5 Gbit/s).  docs/usb-net.md
 LM_MODULES += cdc-ncm
 LM_SRC_cdc-ncm := addons/net/cdc_ncm.c
-LM_DEPS_cdc-ncm := addons/net/cdc_ncm_fmt.c
+LM_DEPS_cdc-ncm := addons/net/cdc_ncm_fmt.c addons/net/cdc_switch.c
 # the network: IP, TCP, UDP, sockets, dv-netd's channel, network boot once
 LM_MODULES += net
 LM_SRC_net := addons/net/net_mod.c
-LM_DEPS_net := $(addprefix addons/net/,net_ip.c net_big.c net_sock.c net_if.c net_why.c net_switch.c net_bridge.c netd.c netonce.c)
+LM_DEPS_net := $(addprefix addons/net/,net_lock.c net_ip.c net_big.c net_sock.c net_if.c net_why.c net_switch.c net_bridge.c netd.c netonce.c net_vpn.c net_fast.c) netfast.h
 # the installer's kernel half (/dev/install); only install media load it
 LM_MODULES += install
 LM_SRC_install := addons/update/install_mod.c
@@ -108,17 +134,17 @@ LM_SRC_livepatch := addons/update/livepatch.c
 # ALSA's shared pages, fences, the settings channel (devctl.c), the services (svc.c)
 LM_MODULES += linux
 LM_SRC_linux := addons/linux/linux_mod.c
-LM_DEPS_linux := $(addprefix addons/linux/,linux.c ux_bigmap.c ux_trace.c ux_lane.h ux_lane.c linux_fs.c ux_lock.c elf.c ux_event.c ux_memfd.c ux_sock.c net_linux.c net_tun.c dvseat.c ux_pcm.c ux_itimer.c ux_cage.c ux_cage.h ux_fence.c \
-                 ux_fence.h devctl.c svc.c) ../user/include/fence.h
+LM_DEPS_linux := $(addprefix addons/linux/,linux.c ux_bigmap.c ux_trace.c ux_lane.h ux_lane.c ux_lane_poll.c linux_fs.c ux_lock.c elf.c ux_event.c ux_memfd.c ux_sock.c ux_netlink.c net_linux.c net_tun.c dvseat.c ux_pcm.c ux_itimer.c ux_cage.c ux_cage.h ux_fence.c \
+                 ux_fence.h devctl.c svc.c) ../user/include/fence.h netfast.h
 # devices and power; module.c's autoload loads them first, devhook.c is the core's side (devhook.h)
 LM_MODULES += hwfacts sound swap acpi
 LM_SRC_hwfacts := addons/power/hwfacts.c
 LM_SRC_sound := addons/sound/sound_mod.c
-LM_DEPS_sound := addons/sound/sound.c addons/sound/uchr.c
+LM_DEPS_sound := addons/sound/sound.c addons/sound/uchr.c addons/sound/snddev.h
 LM_SRC_swap := addons/disk/swap_mod.c
 LM_DEPS_swap := addons/disk/swap.c
 LM_SRC_acpi := addons/power/acpi_mod.c
-LM_DEPS_acpi := addons/power/power.c addons/power/powerd.c
+LM_DEPS_acpi := addons/power/power.c addons/power/powerd.c addons/power/aml.c addons/power/aml.h addons/power/s5prep.c
 # virtual machines at the processor's speed: /dev/kvm, Intel VT-x and AMD-V (kernel/addons/kvm/kvm_int.h)
 LM_MODULES += kvm
 LM_SRC_kvm := addons/kvm/kvm_mod.c
@@ -141,7 +167,7 @@ kernel/panic_art.c: tools/art/panic.png tools/art/mkpanicart.py
 	python3 tools/art/mkpanicart.py tools/art/panic.png $@
 
 # every core symbol these import must be in an export table: a missing one would show at the start only
-LM_CHECKED := $(BOOT_MODULES) net install update desktop livepatch linux hwfacts sound swap acpi kvm ntfs
+LM_CHECKED := $(BOOT_MODULES) net install update desktop livepatch linux hwfacts sound swap acpi kvm ntfs i2c-dw gpio-amd i2c-hid
 LM_IMPORTS := $(addprefix kernel/mod/,$(addsuffix .imports,$(LM_CHECKED)))
 $(LM_IMPORTS): kernel/mod/%.imports: kernel/mod/%.ko kernel/kexports.c kernel/kexports_add.c kernel/kexports_ux.c tools/lkimports.py
 	python3 tools/lkimports.py $< $@

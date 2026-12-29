@@ -1,0 +1,24 @@
+# pkg/pkg-bluetooth.pkg -- DeviOS's Bluetooth (user/bt, docs/bluetooth.md): dvbt, the daemon that holds the controller (/dev/hciN from
+# mod-btusb) -- Intel's firmware download, HCI, LE scanning and connections, L2CAP, the GATT client -- and its command line tool
+# (dvbt scan, services, read, write, listen); and bleak for Python (BleakClient, BleakScanner:  The boot job starts the daemon once
+# the desktop is up; a client starts it too when it is not running.  The bleak folder follows python3.pkg's version (3.15).
+name     = pkg-bluetooth
+kind     = program
+summary  = Bluetooth Low Energy: the dvbt daemon and tool, and bleak for Python programs
+section  = System
+required = 0
+default  = 0
+depends  = core mod-btusb
+files    = /usr/bin/dvbt=build/apps/dvbt \
+           /usr/share/devios/boot-jobs.d/bluetooth=data/usr/share/devios/boot-jobs.d/bluetooth \
+           /usr/lib/dvbt/python/bleak/__init__.py=user/bt/python/bleak/__init__.py \
+           /usr/lib/dvbt/python/bleak/exc.py=user/bt/python/bleak/exc.py \
+           /usr/lib/dvbt/python/bleak/uuids.py=user/bt/python/bleak/uuids.py \
+           /usr/lib/dvbt/python/bleak/backends/__init__.py=user/bt/python/bleak/backends/__init__.py \
+           /usr/lib/dvbt/python/bleak/backends/device.py=user/bt/python/bleak/backends/device.py \
+           /usr/lib/dvbt/python/bleak/backends/characteristic.py=user/bt/python/bleak/backends/characteristic.py \
+           /usr/lib/dvbt/python/bleak/backends/descriptor.py=user/bt/python/bleak/backends/descriptor.py \
+           /usr/lib/dvbt/python/bleak/backends/service.py=user/bt/python/bleak/backends/service.py \
+           /usr/lib/dvbt/python/bleak/backends/scanner.py=user/bt/python/bleak/backends/scanner.py \
+           /usr/lib/python3.14/site-packages/dvbt.pth=user/bt/python/dvbt-py314.pth \
+           /usr/lib/python3.15/site-packages/dvbt.pth=user/bt/python/dvbt.pth

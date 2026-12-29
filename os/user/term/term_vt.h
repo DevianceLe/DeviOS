@@ -71,6 +71,10 @@ struct vt {
     void (*reply)(void *ctx, const char *s, int n);   /* DSR/DA answers to the program */
     void (*bell)(void *ctx);
     void *ctx;
+    /* what OSC 10/11/12 queries are told (0xRRGGBB, the window's default
+     * foreground, background and cursor; vt_new sets light grey on black) */
+    uint32_t col_fg, col_bg, col_cursor;
+    int osc_bel;                  /* the OSC string being read ended with BEL (else ST) */
 };
 
 struct vt *vt_new(int rows, int cols, int scrollback);

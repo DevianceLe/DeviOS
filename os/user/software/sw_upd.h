@@ -19,6 +19,7 @@ int  sw_hold(char *why, size_t cap);
 /* the restart by itself: 0 none is near, else the seconds until it (the notice is on the screen; input calls it off) */
 int  sw_restart_in(void);
 int  sw_restart_auto(void);                    /* 1: it restarts by itself when nobody uses the computer; 0: only when told */
+void sw_restart_notice(const char *build);    /* restart-hold: "Restart to finish the update", once a build; never the window */
 
 /* 1: the core that runs is new and in its first minute (pkg.c): the next release waits until it has shown that it works */
 int  upd_core_trial(void);

@@ -6,7 +6,7 @@
 REC_ALL = $(addprefix user/recovery/,rec_main rec_ui rec_ops rec_pkg rec_drive rec_move rec_keeplog rec_stub rec_undo) \
           $(addprefix user/software/,sw_kapi sw_hist sw_live) \
           apps/keeper/own apps/keeper/own_rec apps/keeper/own_conf kernel/update kernel/update_notes lib/pkg/apk_want lib/pkg/apk_fmt \
-          lib/ui/ui_gfx kernel/ui_app kernel/font_data lib/ui/font_pack lib/ui/inflate kernel/klib kernel/clock $(FETCH_SRCS) \
+          lib/ui/ui_gfx kernel/ui_app kernel/font_data lib/ui/font_pack lib/ui/font_tt lib/ui/font_fb lib/ui/img_png lib/ui/inflate kernel/klib kernel/clock $(FETCH_SRCS) \
           user/libdvui/ui_ring3 $(DVSYS_SRCS) user/libdvsys/dvsys_net
 REC_CFLAGS = -DUI_BACKEND_WAYLAND -DDV_RING3 -DUPD_RING3 -Ikernel -Iuser/include -Iuser/software -Iuser/recovery -Iapps/keeper
 REC_HDRS = apps/keeper/own.h $(wildcard kernel/*.h user/include/*.h lib/*/*.h user/software/*.h user/recovery/*.h) user/recovery/rec_older.c

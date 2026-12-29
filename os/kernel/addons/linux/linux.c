@@ -293,6 +293,19 @@ static int pk_should_stop(struct uthread *t)
     return pend || t->up->exiting || t->dead;
 }
 
+/* bots-lost: a park returns UX_PARKED to the core's AP loop, which then still writes t->pending = -1
+ * (uentry.c, ap_run_thread: in sched_ap_run, DV_NOPATCH).  The thread may run on another CPU by then: if that one
+ * has just handed it to CPU 0 for a call (pending UV_SYSCALL), the late -1 erases it, CPU 0's K sees "nothing to
+ * finish" and lets the program go on past the syscall instruction with rax still the call's number.  recv "returned"
+ * 45 bytes it never wrote, sendmsg "sent" 46 it never sent:  Mended here, the core untouched:
+ *  - every park sets pending to -1 itself, under fw_lock before the thread is on the list (pk_hold), so a kick that
+ *    hands it to CPU 0 at once never finds the vector of the call that parked;
+ *  - a call an AP hands to CPU 0 is marked (ux_fast_syscall: restart_nr = nr while rax is nr; a real restart always
+ *    has rax -EINTR); ux_syscall_body takes the mark off when CPU 0 does the call, ux_check, which runs instead when
+ *    the vector was erased, finds it and puts rip back on the syscall instruction, so that the call runs (pk_lost) */
+static uint64_t pk_lost;                     /* /proc/lanes: calls CPU 0 would have skipped, run again */
+static int pk_hold(struct uthread *t) { int v = t->pending; t->pending = -1; return v; }
+
 static volatile uint64_t pk_soonest = ~0ull;   /* the earliest parked deadline (fw_lock; read without) */
 
 /* WAITS THAT END IN TIME.  CPU 0 ends them all, and it halts until an interrupt, at the latest the 1 kHz tick: a wait could end up to 1 ms late.  For a
@@ -470,6 +483,7 @@ static long futex_park(struct uthread *t, uint64_t uaddr, uint32_t val, uint64_t
     kspin_lock(&fw_lock);
     r = fx_read(mm, uaddr, &cur);
     if (r == 0 && cur == val) {
+        int pend = pk_hold(t);                  /* bots-lost */
         t->pk_mm = mm;
         t->pk_uaddr = uaddr;
         t->pk_bits = bits;
@@ -484,6 +498,7 @@ static long futex_park(struct uthread *t, uint64_t uaddr, uint32_t val, uint64_t
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (t->kick || pk_should_stop(t)) {
             pk_unlink_locked(t);
+            t->pending = pend;
             kspin_unlock(&fw_lock);
             return NEED;                        /* CPU 0 does the wait and sees it */
         }
@@ -514,6 +529,7 @@ static long sleep_park(struct uthread *t, uint64_t ureq, uint64_t urem, int abso
     if (!ns) return 0;
     fpu_save_here(t);
     kspin_lock(&fw_lock);
+    int pend = pk_hold(t);                      /* bots-lost */
     t->pk_mm = 0;
     t->pk_uaddr = 0;
     t->pk_bits = 0;
@@ -530,6 +546,7 @@ static long sleep_park(struct uthread *t, uint64_t ureq, uint64_t urem, int abso
         pk_unlink_locked(t);
         t->pk_sleep = 0;
         t->pk_rem_uaddr = 0;
+        t->pending = pend;
         kspin_unlock(&fw_lock);
         return NEED;
     }
@@ -1134,6 +1151,28 @@ static void ux_fatal(struct uthread *t, int sig)
 }
 
 #define FLOG_MAX 4
+/* telemetry the count of handled faults was kept for the last process only, so two that fault in turn (Firefox's content
+ * processes: its JIT's ud2 traps, which it handles) began again at 0 each time and were never quiet: 45 reports of one process in
+ * 10 minutes.  The count of the one before is kept here, by pid, and comes back when it faults again.  At file level with names of
+ * their own (a new static local renumbers linux.c's) */
+#define UX_FLOG_PIDS 32
+static struct { int pid, n; } ux_flog[UX_FLOG_PIDS];
+static unsigned ux_flog_next;
+static int ux_flog_swap(int was_pid, int was_n, int pid)
+{
+    int got = 0, same = -1, free_at = -1;
+    for (int i = 0; i < UX_FLOG_PIDS; i++) {
+        if (ux_flog[i].pid == pid) { got = ux_flog[i].n; ux_flog[i].pid = 0; }
+        if (was_pid > 0 && ux_flog[i].pid == was_pid) same = i;
+        if (!ux_flog[i].pid && free_at < 0) free_at = i;
+    }
+    if (was_pid > 0) {                                  /* its own slot, else a free one, else one in turn */
+        int i = same >= 0 ? same : free_at >= 0 ? free_at : (int)(ux_flog_next++ % UX_FLOG_PIDS);
+        ux_flog[i].pid = was_pid;
+        ux_flog[i].n = was_n;
+    }
+    return got;
+}
 /* a CPU fault in the program: its handler, or the end of the process */
 static void ux_fault(struct uthread *t, int sig, int code, uint64_t addr)
 {
@@ -1148,8 +1187,9 @@ static void ux_fault(struct uthread *t, int sig, int code, uint64_t addr)
     if (sa->handler > 1 && !(t->sigmask & SIGB(sig))) {
         static int fl_pid, fl_n;
         int pid = proc_pid(t->p);
-        if (fl_pid != pid) { fl_pid = pid; fl_n = 0; }
-        if (++fl_n > FLOG_MAX && sig_frame(t, sig, code, addr, 1) == 0) return;
+        if (fl_pid != pid) { fl_n = ux_flog_swap(fl_pid, fl_n, pid); fl_pid = pid; }
+        if (fl_n <= FLOG_MAX) fl_n++;
+        if (fl_n > FLOG_MAX && sig_frame(t, sig, code, addr, 1) == 0) return;
         if (fl_n == FLOG_MAX) klog(KLOG_INFO, "linux: pid %d handles its faults: later ones are not logged", pid);
     }
     klog(KLOG_WARN, "linux: pid %d tid %d (%s): %s (vector %llu) at rip %llx, address %llx",
@@ -1198,6 +1238,13 @@ deliver:
 static void ux_check(struct uthread *t)
 {
     t->kick = 0;
+    if (t->restart_nr >= 0 && (long)t->regs.rax == t->restart_nr) {    /* bots-lost: a call an AP handed over, its vector erased */
+        t->regs.rip -= 2;                                               /* back on the syscall instruction (rax is still its number) */
+        if (__atomic_add_fetch(&pk_lost, 1, __ATOMIC_RELAXED) == 1)
+            klog(KLOG_INFO, "linux: pid %d: call %ld from an AP was nearly skipped by CPU 0, it runs again (/proc/lanes counts them)",
+                 proc_pid(t->p), t->restart_nr);
+        t->restart_nr = -1;
+    }
     if (ln_mine(t) && pk_should_stop(t)) ln_intr(t);
     for (int round = 0; round < 8; round++) {
         if (t->up->exiting || t->dead) ux_thread_end(t);
@@ -1324,7 +1371,14 @@ static long sys_sigsuspend(struct uthread *t, uint64_t umask)
     for (;;) {
         if (pending_mask(t) & ~t->sigmask) break;
         if (t->up->exiting || t->dead) break;
-        proc_block(&q, 0);
+        if (proc_block(&q, 0) == -EINTR && ux_should_stop() && !t->up->exiting && !t->dead) {
+            /* a swap of linux.ko asks the thread to unwind: the gate runs the call again in the new code (with the caller's
+             * mask, so the old one comes back first).  Looping here instead spun on CPU 0 until the watchdog (the test PC,
+             * 298.28) */
+            t->sigmask = t->saved_mask;
+            t->has_saved_mask = 0;
+            return -EINTR;
+        }
     }
     return -EINTR;
 }
@@ -1735,17 +1789,27 @@ static uint64_t sm_sum(const void *p)
     return h;
 }
 /* the changed pages into the file; the caller holds a reference */
+/* sweep3: the file's size is asked for only when a page changed.  sm_poll flushes every shared mapping each second from the
+ * main loop, and the fstat waited for the file system's lock whenever a task held it: "the main loop waited 123 ms for a
+ * disk lock in ... */
 static int sm_flush(struct smap *m)
 {
     vfs_file *f = proc_pfile_vfs(m->pf);
     struct vfs_stat st;
-    uint8_t *b = f && !vfs_fstat(f, &st) ? kmalloc(PAGE_SIZE) : 0;
+    int have_st = 0;
+    uint8_t *b = f ? kmalloc(PAGE_SIZE) : 0;
     if (!b) return -EIO;
     int rc = 0;
-    for (uint64_t i = 0; i < m->npages && i * PAGE_SIZE < st.size; i++) {
+    for (uint64_t i = 0; i < m->npages; i++) {
         memcpy(b, (const void *)(uintptr_t)m->pages[i], PAGE_SIZE);
-        uint64_t h = sm_sum(b), was = m->sum[i], left = st.size - i * PAGE_SIZE;
+        uint64_t h = sm_sum(b), was = m->sum[i];
         if (h == was) continue;
+        if (!have_st) {
+            if (vfs_fstat(f, &st)) { rc = -EIO; break; }
+            have_st = 1;
+        }
+        if (i * PAGE_SIZE >= st.size) break;
+        uint64_t left = st.size - i * PAGE_SIZE;
         m->sum[i] = h;                              /* first: a second flush meanwhile need not write it too */
         size_t n = left < PAGE_SIZE ? (size_t)left : PAGE_SIZE;
         if (!fence_vouch(&m->vf)) { rc = -EIO; break; }     /* another file has its place by now */
@@ -2205,7 +2269,7 @@ static long sys_prlimit(struct uthread *t, int res, uint64_t newp, uint64_t oldp
     (void)newp;
     uint64_t lim[2] = { ~0ull, ~0ull };
     if (res == 3) lim[0] = STACK_SIZE;
-    else if (res == 7) lim[0] = lim[1] = PROC_FD_MAX;
+    else if (res == 7) { lim[0] = 1024; lim[1] = PROC_FD_LIMIT; }   /* jellyfin: Linux's soft 1024 (select's fd_set); the core allows the hard one */
     else if (res == 4) lim[0] = lim[1] = 0;
     else if (res < 0 || res > 15) return -EINVAL;
     if (oldp) {
@@ -2345,7 +2409,8 @@ static long sys_fast(struct uthread *t, long nr, int ap)
             if (r) return r == -EAGAIN ? NEED : -EFAULT;
         }
         return s; }
-    case 0: case 1: case 7: case 44: case 46: return ap ? ln_fast(t, nr) : NEED;           /* read, write, poll, sendto, sendmsg */
+    case 0: case 1: case 7: case 44: case 46: case 47: return ap ? ln_fast(t, nr) : NEED;  /* read, write, poll, sendto, sendmsg, recvmsg (smp-net) */
+    case 232: case 281: case 271: return ap ? ln_fast(t, nr) : NEED;                     /* smp-linux: epoll_wait, epoll_pwait, ppoll */
     case 45: {                                                                            /* recvfrom */
         long r = ap ? ln_fast(t, nr) : NEED;
         return r == NEED && ap && ask_same(t, (int)UARG0(t), (int)UARG3(t)) ? -EAGAIN : r; }
@@ -2406,6 +2471,7 @@ int ux_park_halt(struct uthread *t, uint64_t deadline, int (*ready)(void *), voi
 {
     fpu_save_here(t);
     kspin_lock(&fw_lock);
+    int pend = pk_hold(t);                      /* bots-lost */
     t->pk_mm = 0;
     t->pk_uaddr = 0;
     t->pk_bits = 0;
@@ -2421,6 +2487,7 @@ int ux_park_halt(struct uthread *t, uint64_t deadline, int (*ready)(void *), voi
     if (stop || go) {
         pk_unlink_locked(t);
         t->pk_sleep = 0;
+        t->pending = pend;
     }
     kspin_unlock(&fw_lock);
     return stop ? -1 : !go;
@@ -2446,7 +2513,15 @@ static int (*volatile ux_kvm_fn)(struct percpu *pc, struct uthread *t);
 void ux_set_kvm(int (*fn)(struct percpu *pc, struct uthread *t));
 void ux_set_kvm(int (*fn)(struct percpu *pc, struct uthread *t)) { ux_kvm_fn = fn; }
 
+static int ux_fast_call(struct percpu *pc, struct uthread *t);
 int ux_fast_syscall(struct percpu *pc, struct uthread *t)
+{
+    long nr = (long)t->regs.rax;
+    int r = ux_fast_call(pc, t);
+    if (r == 0 && nr >= 0 && (long)t->regs.rax == nr) t->restart_nr = nr;  /* bots-lost: CPU 0 does it; the mark (see pk_hold) */
+    return r;
+}
+static int ux_fast_call(struct percpu *pc, struct uthread *t)
 {
     if (FENCED(t) ? !fence_fast(t) : CAGED(t)) return 0;    /* before KVM's way, which would go round the cage */
     if (t->regs.rax == 16 && ((uint32_t)t->regs.rsi >> 8 & 0xFF) == 0xAE) {      /* ioctl, KVM's letter */
@@ -2709,6 +2784,7 @@ static long ux_execve(struct uthread *t, uint64_t upath, uint64_t uargv, uint64_
     char *path = buf, *full = buf + VFS_PATH_MAX, *interp = buf + 2 * VFS_PATH_MAX;
     char *iarg = interp + 256, *ifull = buf + 3 * VFS_PATH_MAX, *tmp = buf + 4 * VFS_PATH_MAX;
     char **argv = 0, **envp = 0, **av = 0;
+    struct { char in[256], arg[256]; } *lv = 0;           /* nested interpreters (below) */
     int e = ustr_in(mm, path, upath, VFS_PATH_MAX, 1);
     if (e < 0) { r = e; goto out; }
     if (!e) { r = -ENOENT; goto out; }
@@ -2727,18 +2803,29 @@ static long ux_execve(struct uthread *t, uint64_t upath, uint64_t uargv, uint64_
     if (kind < 0) { r = kind; goto out; }
     av = argv;
     if (kind == 1) {
-        char x1[8], x2[8];
-        if (FENCED(t) && (r = fence_exec(t, interp, 256))) goto out;
-        int k2 = proc_exec_kind(interp, ifull, VFS_PATH_MAX, x1, sizeof x1, x2, sizeof x2);
-        if (k2 < 0) { r = k2; goto out; }
-        if (k2 == 1) { r = -ENOEXEC; goto out; }
+        /* A script's interpreter may itself be a script, as on Linux (up to 4 levels, then -ELOOP): "#!/usr/bin/env node"
+         * with DeviOS's /usr/bin/env, a dvsh script, was refused before (npm, many Python scripts).  lv[0] is
+         * the script's interpreter, lv[1] that interpreter's own, ...; argv becomes "lv[n-1] ... lv[0] script args" */
+        if (!(lv = kmalloc(sizeof *lv * 5))) { r = -ENOMEM; goto out; }
+        strlcpy(lv[0].in, interp, sizeof lv[0].in);
+        strlcpy(lv[0].arg, iarg, sizeof lv[0].arg);
+        int n = 1, k2;
+        for (;;) {
+            if (FENCED(t) && (r = fence_exec(t, lv[n - 1].in, sizeof lv[n - 1].in))) goto out;
+            k2 = proc_exec_kind(lv[n - 1].in, ifull, VFS_PATH_MAX, lv[n].in, sizeof lv[n].in, lv[n].arg, sizeof lv[n].arg);
+            if (k2 < 0) { r = k2; goto out; }
+            if (k2 != 1) break;
+            if (++n > 4) { r = -ELOOP; goto out; }
+        }
         int argc = 0;
         while (argv[argc]) argc++;
-        av = kmalloc(sizeof(char *) * (size_t)(argc + 4));
+        av = kmalloc(sizeof(char *) * (size_t)(argc + 2 * n + 2));
         if (!av) { r = -ENOMEM; goto out; }
         int k = 0;
-        av[k++] = interp;
-        if (iarg[0]) av[k++] = iarg;
+        for (int i = n - 1; i >= 0; i--) {
+            av[k++] = lv[i].in;
+            if (lv[i].arg[0]) av[k++] = lv[i].arg;
+        }
         av[k++] = path;         /* the name given to execve, as Linux; not full, which becomes
                                  * the interpreter's path below (the script ran its own interpreter) */
         for (int i = 1; i < argc; i++) av[k++] = argv[i];
@@ -2761,6 +2848,7 @@ static long ux_execve(struct uthread *t, uint64_t upath, uint64_t uargv, uint64_
     }
 out:
     if (av && av != argv) kmfree(av);
+    if (lv) kmfree(lv);
     strv_free(argv);
     strv_free(envp);
     kmfree(buf);
@@ -3197,6 +3285,7 @@ static void ux_syscall(struct uthread *t)
     in->a2 = UARG2(t);
     in->t0 = clock_ms();
     in->nr = nr;
+    if (nr == 0 || nr == 1 || nr == 16) ln_kk[nr == 16 ? 2 : nr][ln_kk_kind((int)in->a0)]++;     /* smp-linux: which ones still take the lock */
     uint64_t c0 = task_cpu_self_us();
     int tr = trc_mine(t);
     uint64_t k = tr ? clock_ns() : 0, ka[3] = { in->a0, in->a1, in->a2 };
@@ -3227,7 +3316,7 @@ static void ux_syscall_body(struct uthread *t, long nr)
         }
     }
     ask_changed(t, nr, a1);
-    if ((nr < 2 || (nr >= 44 && nr <= 46)) && r != -EBADF) ln_note(t, a0);
+    if ((nr < 2 || (nr >= 44 && nr <= 47) || nr == 232 || nr == 281) && r != -EBADF) ln_note(t, a0);     /* smp-linux: epolls too; smp-net: recvmsg */
     if (pin) proc_pfile_put(pin);
     fence_used(t);
     if (nr == 15 || (nr == 59 && r == 0)) {
@@ -3240,9 +3329,30 @@ static void ux_syscall_body(struct uthread *t, long nr)
 }
 
 /* -------------------------------------------------------------- the K loop */
+/* sweep3: one call or page fault that took more than half a second of CPU 0's time (as task.c's "ran N ms without
+ * yielding").  the test PC: the call's number and its first three
+ * numbers (no text, no file names), at most every 10 s */
+static uint64_t slow_said_ms;                           /* at file level: lkcompat */
+static void slow_trap(struct uthread *t, int v, long nr, const uint64_t *a, uint64_t used)
+{
+    uint64_t now = clock_ms();
+    if (slow_said_ms && now - slow_said_ms < 10000) return;
+    slow_said_ms = now;
+    if (v == UV_SYSCALL)
+        klog(KLOG_WARN, "linux: pid %d (%s) tid %d: system call %ld (%llx %llx %llx) took %llu ms of CPU 0's time", proc_pid(t->p),
+             proc_name(t->p), t->tid, nr, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
+             (unsigned long long)(used / 1000));
+    else
+        klog(KLOG_WARN, "linux: pid %d (%s) tid %d: %s %llx took %llu ms of CPU 0's time", proc_pid(t->p), proc_name(t->p), t->tid,
+             v == 14 ? "a page fault at" : "trap", (unsigned long long)(v == 14 ? a[0] : (uint64_t)v), (unsigned long long)(used / 1000));
+}
+
 static void ux_trap(struct uthread *t, int v)
 {
     uint64_t t0 = task_cpu_self_us();                   /* the CPU's time, not the wait's (was clock_us) */
+    uint64_t w0 = clock_us();                           /* slow_trap: and the wait's, to tell a busy call from a long wait */
+    long snr = v == UV_SYSCALL ? (long)t->regs.rax : -1;                                      /* sweep3: slow_trap */
+    uint64_t sa[3] = { v == UV_SYSCALL ? UARG0(t) : t->cr2, v == UV_SYSCALL ? UARG1(t) : 0, v == UV_SYSCALL ? UARG2(t) : 0 };
     if (v == UV_SYSCALL) {
         ux_syscall(t);
     } else if (v == 14) {
@@ -3281,7 +3391,13 @@ static void ux_trap(struct uthread *t, int v)
     } else {
         ux_fault(t, SIGSEGV, 0x80, 0);
     }
-    t->sys_us += task_cpu_self_us() - t0;
+    uint64_t used = task_cpu_self_us() - t0;
+    t->sys_us += used;
+    /* sweep3; a call busy at least a quarter of the time it took.  A wait with no timeout that is woken now and then and looks
+     * again (sshd's ppoll on its listening socket: "took 587 ms of CPU 0's time" over an hour or more) costs a little at each
+     * wake, all of it said at once when the call returns: no warning */
+    uint64_t wall = clock_us() - w0;
+    if (t0 && used >= 500000 && used < 3600000000ull && used * 4 >= wall) slow_trap(t, v, snr, sa, used);
 }
 
 /* ux_thread_loop, each thread's K loop, is the core's
@@ -3411,6 +3527,16 @@ static int proc_path(const char *abs, struct uthread **ut, int *whole, const cha
 /* what a program has in RAM, by kind, in pages, from its page tables (mm->lock held meanwhile).
  * files_only: just the shared and the file mappings, all that statm needs (rss is counted as it goes) */
 struct muse { uint64_t anon, cow, fpriv, fshared, shm, dev, pss_b; };
+/* sweep3: a has no page table (pte_walk gave 0): where that empty stretch ends, 2 MiB, 1 GiB or 512 GiB (as vm.c's
+ * pt_hole_end).  Chromium's and V8's reservations of a TiB were gone over 2 MiB at a time for each look at statm */
+static uint64_t ux_hole_end(struct mm *mm, uint64_t a)
+{
+    uint64_t e = mm->pml4[(a >> 39) & 511];
+    if (!(e & PTE_P)) return (a | ((1ull << 39) - 1)) + 1;
+    e = ((const uint64_t *)(uintptr_t)(e & PTE_ADDR))[(a >> 30) & 511];
+    if (!(e & PTE_P)) return (a | ((1ull << 30) - 1)) + 1;
+    return (a | 0x1FFFFFull) + 1;
+}
 static void mm_use(struct mm *mm, struct muse *m, int files_only)
 {
     memset(m, 0, sizeof *m);
@@ -3420,7 +3546,7 @@ static void mm_use(struct mm *mm, struct muse *m, int files_only)
         int cache = v->file && v->file->ops == vm_vfile_clean;
         for (uint64_t a = v->start; a < v->end; a += PAGE_SIZE) {
             uint64_t *pte = pte_walk(mm, a, 0);
-            if (!pte) { a = (a | 0x1FFFFF) - (PAGE_SIZE - 1); continue; }   /* no table: the next 2 MiB */
+            if (!pte) { a = ux_hole_end(mm, a) - PAGE_SIZE; continue; }      /* no table: past the empty stretch */
             if (!(*pte & PTE_P)) continue;
             struct frame *f = pm_frame(*pte & PTE_ADDR);
             if (!f) { m->dev++; continue; }
@@ -3512,7 +3638,7 @@ static int tid_text(struct uthread *u, int whole, const char *what, char *b, siz
                      u->tid, comm, sc, ppid, pid, pid, (unsigned long long)(ut / 10000), (unsigned long long)(st / 10000),
                      nthr, (unsigned long long)(u->start_us / 10000), (unsigned long long)vsz, (unsigned long long)rss);
 }
-#define FD_LIST_MAX PROC_FD_MAX
+#define FD_LIST_MAX PROC_FD_LIMIT
 /* an open directory of ours: getdents64's records, made at the open; its path, for openat() from it */
 struct pdir { size_t n, pos; uint32_t links; char path[64]; uint8_t t[]; };
 static ssize_t pd_read(void *o, void *buf, size_t n, int ff) { (void)o; (void)buf; (void)n; (void)ff; return -EISDIR; }
@@ -3762,6 +3888,41 @@ static ssize_t cpu_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
     return (ssize_t)n;
 }
 static const struct vfs_node_ops cpu_ops = { .read = cpu_read };
+/* jellyfin: /sys/devices/system/node, one memory node with every CPU.  libnuma (x265, so Jellyfin's FFmpeg) counts the nodes there and
+ * which CPUs each has; with none it made no CPU mask and x265 encoded without its threads.  ctx: 0 online/possible/has_*, 1 node0/cpumap,
+ * 2 node0/cpulist, 3 node0/distance, 4 node0/meminfo */
+static ssize_t node_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+{
+    char b[160];
+    int k = (int)(uintptr_t)ctx, l, c = smp_cpus() > 64 ? 64 : smp_cpus();
+    uint64_t m = c >= 64 ? ~0ull : (1ull << c) - 1, tot, fr, used;
+    (void)f;
+    if (k == 1) l = c > 32 ? ksnprintf(b, sizeof b, "%08x,%08x\n", (unsigned)(m >> 32), (unsigned)m) : ksnprintf(b, sizeof b, "%x\n", (unsigned)m);
+    else if (k == 2) l = ksnprintf(b, sizeof b, c > 1 ? "0-%d\n" : "%d\n", c - 1);
+    else if (k == 3) l = ksnprintf(b, sizeof b, "10\n");
+    else if (k == 4) {
+        pm_stats(&tot, &fr, &used);
+        l = ksnprintf(b, sizeof b, "Node 0 MemTotal:       %8llu kB\nNode 0 MemFree:        %8llu kB\nNode 0 MemUsed:        %8llu kB\n",
+                      (unsigned long long)(tot * 4), (unsigned long long)(fr * 4), (unsigned long long)((tot - fr) * 4));
+    } else l = ksnprintf(b, sizeof b, "0\n");
+    if (off >= (uint64_t)l) return 0;
+    if (n > (size_t)l - (size_t)off) n = (size_t)l - (size_t)off;
+    memcpy(buf, b + off, n);
+    return (ssize_t)n;
+}
+static const struct vfs_node_ops node_ops = { .read = node_read };
+/* at file level with a name of its own (a static local would renumber the others, name.N, and lose their data in a live update) */
+static const struct { const char *path; uintptr_t k; } node_files[] = {
+        { "/sys/devices/system/node/online", 0 }, { "/sys/devices/system/node/possible", 0 }, { "/sys/devices/system/node/has_cpu", 0 },
+        { "/sys/devices/system/node/has_memory", 0 }, { "/sys/devices/system/node/has_normal_memory", 0 },
+        { "/sys/devices/system/node/node0/cpumap", 1 }, { "/sys/devices/system/node/node0/cpulist", 2 },
+        { "/sys/devices/system/node/node0/distance", 3 }, { "/sys/devices/system/node/node0/meminfo", 4 },
+};
+static void node_nodes(void)
+{
+    for (size_t i = 0; i < sizeof node_files / sizeof node_files[0]; i++)
+        vfs_synth_node(node_files[i].path, S_IFREG | 0444, 0, &node_ops, (void *)node_files[i].k);
+}
 /* /proc/sys limits that programs read (Chromium's file watcher, GLib): ctx is the number */
 static ssize_t limit_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
 {
@@ -3778,9 +3939,41 @@ static void limit_nodes(void)
 {
     static const struct { const char *path; uintptr_t v; } l[] = {
         { "/proc/sys/fs/inotify/max_user_watches", 65536 }, { "/proc/sys/fs/inotify/max_user_instances", 128 },
-        { "/proc/sys/fs/inotify/max_queued_events", 16384 }, { "/proc/sys/fs/nr_open", PROC_FD_MAX },
+        { "/proc/sys/fs/inotify/max_queued_events", 16384 }, { "/proc/sys/fs/nr_open", PROC_FD_LIMIT },
     };
     for (size_t i = 0; i < sizeof l / sizeof l[0]; i++) vfs_synth_node(l[i].path, S_IFREG | 0444, 0, &limit_ops, (void *)l[i].v);
+}
+/* the network switches that VPN programs set with sysctl (wg-quick and Windscribe's helper:
+ * net.ipv4.conf.all.src_valid_mark=1; rp_filter).  DeviOS's routing has no reverse-path filter, so they change nothing: a write is kept and
+ * read back.  ctx: the switch's number in net_sysctl_val; file-level variables with names of their own (a live update keeps them) */
+static uint32_t net_sysctl_val[4] = { 0, 0, 0, 0 };
+static const char *const net_sysctl_paths[4] = { "/proc/sys/net/ipv4/conf/all/src_valid_mark", "/proc/sys/net/ipv4/conf/default/src_valid_mark",
+                                                 "/proc/sys/net/ipv4/conf/all/rp_filter", "/proc/sys/net/ipv4/conf/default/rp_filter" };
+static ssize_t net_sysctl_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+{
+    char b[16];
+    int l = ksnprintf(b, sizeof b, "%u\n", net_sysctl_val[(uintptr_t)ctx & 3]);
+    (void)f;
+    if (off >= (uint64_t)l) return 0;
+    if (n > (size_t)l - (size_t)off) n = (size_t)l - (size_t)off;
+    memcpy(buf, b + off, n);
+    return (ssize_t)n;
+}
+static ssize_t net_sysctl_write(void *ctx, const void *buf, size_t n, uint64_t off, int f)
+{
+    char b[16];
+    size_t k = n < sizeof b - 1 ? n : sizeof b - 1;
+    (void)off; (void)f;
+    memcpy(b, buf, k);
+    b[k] = 0;
+    if (b[0] < '0' || b[0] > '9') return -EINVAL;
+    net_sysctl_val[(uintptr_t)ctx & 3] = (uint32_t)kstrtol(b, 0, 10);
+    return (ssize_t)n;
+}
+static const struct vfs_node_ops net_sysctl_ops = { .read = net_sysctl_read, .write = net_sysctl_write };
+static void net_sysctl_nodes(void)
+{
+    for (uintptr_t i = 0; i < 4; i++) vfs_synth_node(net_sysctl_paths[i], S_IFREG | 0644, 0, &net_sysctl_ops, (void *)i);
 }
 static void cpu_nodes(void)
 {
@@ -3987,6 +4180,7 @@ int kloop_busy_text(char *b, size_t cap);
 extern uint64_t wm_idle_us;                 /* desktop.c: CPU 0's halted time */
 extern uint64_t ahci_cmds, ahci_wait_us, ahci_spin_us, ahci_sleep_us;    /* ahci.c */
 int task_bkl_text(char *b, size_t cap);     /* task.c */
+static int fence_perf_text(char *b, size_t cap);   /* ux_fence.c (discord-perf) */
 int task_io_text(char *b, size_t cap);      /* task.c */
 static ssize_t self_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
 {
@@ -4024,10 +4218,12 @@ static ssize_t self_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
         l += fc_text(b + l, 16384 - (size_t)l);
         l += big_text(b + l, 16384 - (size_t)l);
         l += ksnprintf(b + l, 16384 - (size_t)l, "asked again with nothing new: %llu\n", (unsigned long long)ask_again);
+        l += fence_perf_text(b + l, 16384 - (size_t)l);      /* discord-perf */
         l += ksnprintf(b + l, 16384 - (size_t)l, "without the lock%s: sent %llu received %llu empty %llu eventfd %llu polls %llu parked %llu woken %llu, not %llu\n",
                        ln_on ? "" : " (off)", (unsigned long long)ln_did[0], (unsigned long long)ln_did[1], (unsigned long long)ln_did[2],
                        (unsigned long long)ln_did[3], (unsigned long long)ln_did[4], (unsigned long long)ln_did[5],
                        (unsigned long long)ln_did[6], (unsigned long long)ln_did[7]);
+        l += ln_poll_text(b + l, 16384 - (size_t)l);     /* smp-linux */
         l += procs_text(b + l, 16384 - (size_t)l);
         l += ux_wstat_text(b + l, 16384 - (size_t)l);
         if (wl_stats_text) {
@@ -4160,7 +4356,9 @@ void ux_init(void)
     vfs_synth_node("/proc/self/maps", S_IFREG | 0444, 0, &self_ops, (void *)0);
     vfs_synth_node("/proc/self/status", S_IFREG | 0444, 0, &self_ops, (void *)1);
     cpu_nodes();
+    node_nodes();
     limit_nodes();
+    net_sysctl_nodes();                                  /* the VPN programs' sysctl switches */
     vfs_synth_node("/proc/cpustat", S_IFREG | 0444, 0, &self_ops, (void *)2);
     vfs_synth_node("/proc/dvsys", S_IFREG | 0444, 0, &self_ops, (void *)3);
     vfs_synth_node("/proc/calltrace", S_IFREG | 0600, 0, &trc_ops, 0);

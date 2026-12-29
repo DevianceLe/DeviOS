@@ -19,8 +19,7 @@
  *
  * Also, once the desktop is up: session.restore= (bring a record back), the
  * boot jobs (/usr/share/devios/boot-jobs.d/<name>: one command line each,
- * run once per boot, or when the package that brings it is installed) and browser.open=<url> (once the Wayland socket
- * listens).  The same program is the `app`, `dv-open` and `xdg-open`
+ * run once per boot, or when the package that brings it is installed).  The same program is the `app`, `dv-open` and `xdg-open`
  * commands ("#!/usr/bin/dv-session" stubs): they talk to the daemon on
  * /run/dv-session.sock.
  *
@@ -41,6 +40,7 @@
 #include "sessctl.h"
 #include "../login/accounts.h"     /* the account on the screen: HOME, USER, DV_SCALE */
 #include "../login/login_auth.h"   /* LA_WAIT */
+#include "lxlook.h"                 /* the desktop's dark for the Linux programs */
 
 /* as session.h / ui.h / ui_priv.h */
 #define SESS_INST_WINDOW 0
@@ -71,7 +71,7 @@
 #define STAT_MAX  32
 #define KEYS_MAX  16
 #define MAN_MAX   96
-#define SPW_MAX   16
+#define SPW_MAX   64
 #define CONN_MAX  8
 
 #define SESS_DIR      "/var/lib/devios/session"
@@ -79,6 +79,7 @@
 #define APPS_DIR      "/usr/share/applications"
 #define JOBS_DIR      "/usr/share/devios/boot-jobs.d"
 #define BOOT_MARK     "/tmp/.dv-session-boot"
+#include "settle.h"          /* bootsettle: the boot settles before the desktop (ST, st_*) */
 
 /* instance states */
 #define I_RUNNING   1
@@ -112,6 +113,7 @@ struct inst {
     int client;                   /* the kernel's client id, 0 */
     int mapped;                   /* opened (or claimed) a window */
     int nr_said;                  /* "not responding" said */
+    int spoke;                    /* it named itself with dv_session_v1 (DeviOS's toolkit): only such a program is said to have no window */
 };
 
 struct swin {
@@ -173,7 +175,7 @@ static uint64_t save_due;
 static uint32_t geo_hash;
 static int last_saved_apps = -1, last_saved_wins = -1;
 static int kfd = -1;
-static int desk_up, wl_up, desk_done, browser_done;
+static int desk_up, wl_up, desk_done;
 static uint64_t desk_t;
 static int pend_sent = -1;
 
@@ -536,7 +538,7 @@ static struct inst *inst_new(int pid, const char *id, int group)
             I->uid = 0;                                 /* spawned() gives it its account: a program an account opened */
             app_version(id, I->version, sizeof I->version);
             for (int k = 0; k < CLIENT_MAX; k++)       /* a client that came first */
-                if (clients[k].used && clients[k].pid == pid) { clients[k].inst = i; I->client = (int)clients[k].id; }
+                if (clients[k].used && clients[k].pid == pid) { clients[k].inst = i; I->client = (int)clients[k].id; I->spoke = 1; }
             return I;
         }
     return 0;
@@ -626,7 +628,7 @@ static int k_spawn(const char *id, char **argv, char **envp, const char *keys, i
     return 0;
 }
 
-/* ------------------------------------------------------------------ the accounts
+/* ------------------------------------------------------------------ the accounts (docs/accounts.md)
  * dv-compositor writes the account on the screen (/run/devios/account) and the ones signed in (/run/devios/sessions).
  * A program starts with its account's HOME, USER and DV_SCALE; when an account signs out, its programs end. */
 static struct acct sa;
@@ -715,6 +717,7 @@ static int spawn(const char *id, const char *arg, const char *keys, int group)
     envp[k++] = "XDG_RUNTIME_DIR=/run/user/0";
     envp[k++] = "DV_SESSION_DEV=/dev/dvsession";
     envp[k++] = "QT_WAYLAND_DISABLE_WINDOWDECORATION=1";   /* the DeviOS frame is the one title bar */
+    if (lx_look_dark()) envp[k++] = LX_GTK_DARK;          /* GTK in the desktop's dark: Firefox, Thunderbird (dv-chrome and the others set their own) */
     envp[k++] = e_id;
     if (keys && *keys) { ksnprintf(e_restore, sizeof e_restore, "DV_RESTORE=%s", keys); envp[k++] = e_restore; }
     envp[k] = 0;
@@ -733,6 +736,7 @@ static void spawned(uint32_t token, int pid)
     if (w->job) {
         if (pid < 0) klog(KLOG_WARN, "session: boot job %s did not start: %s", w->id, kstrerror(pid));
         else klog(KLOG_INFO, "session: boot job %s runs (pid %d)", w->id, pid);
+        st_spawned(w->id, pid, clock_ms());             /* bootsettle */
         return;
     }
     struct group *G = w->group >= 0 && groups[w->group].used ? &groups[w->group] : 0;
@@ -1300,6 +1304,44 @@ static int fenced_half(const char *id)                      /* DeviBuilder's win
     return 0;
 }
 
+/* notresp: a window of a program this instance started counts as its own (Help starts my-devibuilder behind the fence, and that one
+ * opens the window): is the process of a mapped instance below I's in /proc/procs ("pid ppid ..." a line)? */
+static int child_mapped(const struct inst *I)
+{
+    int any = 0;
+    for (int i = 0; i < INST_MAX && !any; i++) any = insts[i].used && &insts[i] != I && insts[i].mapped && insts[i].pid > 0;
+    if (!any) return 0;
+    void *d = 0;
+    size_t n = 0;
+    if (vfs_read_all("/proc/procs", &d, &n, 256 * 1024) || !d) return 0;
+    static int pp[2][512];                              /* pid, parent */
+    int np = 0;
+    for (char *l = d, *end = (char *)d + n; l < end && np < 512; ) {
+        char *e = l;
+        while (e < end && *e != '\n') e++;
+        int v[2] = { 0, 0 }, k = 0;
+        for (char *q = l; q < e && k < 2; k++) {
+            while (q < e && *q == ' ') q++;
+            while (q < e && *q >= '0' && *q <= '9') v[k] = v[k] * 10 + (*q++ - '0');
+        }
+        if (v[0] > 0) { pp[0][np] = v[0]; pp[1][np] = v[1]; np++; }
+        l = e + 1;
+    }
+    kmfree(d);
+    int found = 0;
+    for (int i = 0; i < INST_MAX && !found; i++) {
+        if (!insts[i].used || &insts[i] == I || !insts[i].mapped || insts[i].pid <= 0) continue;
+        int p = insts[i].pid;
+        for (int depth = 0; depth < 16 && p > 1 && !found; depth++) {
+            int up = 0;
+            for (int k = 0; k < np; k++) if (pp[0][k] == p) { up = pp[1][k]; break; }
+            if (up == I->pid) found = 1;
+            p = up;
+        }
+    }
+    return found;
+}
+
 static void poll_fn(void)
 {
     static uint64_t last_geo;
@@ -1319,6 +1361,12 @@ static void poll_fn(void)
             end_process(I, SIGKILL);
         } else if (I->state == I_RUNNING && !I->mapped && !I->nr_said && now - I->t_launch >= 10000 &&
                    I->group < 0 && !(man_of(I->id) && man_of(I->id)->nodisplay)) {   /* NoDisplay = no window */
+            /* notresp: only DeviOS's own programs tell this session that they have a window.  Firefox, Chrome, Discord or any other
+             * Wayland program never does (and behind the fence its windows come from another process than the one started here),
+             * so after 10 s every one of them was "Not responding" while it worked.  Such a program is never called that here:
+             * dv-compositor says it, when it does not answer the ping after a click or key (wl_tasks.h).  Nor is a program that a
+             * window of its own child stands for. */
+            if (!I->spoke || child_mapped(I)) { I->mapped = 1; continue; }
             I->nr_said = 1;
             klog(KLOG_INFO, "app: %s pid %d not responding (no window in 10 s)", I->id, I->pid);
             char b[96];
@@ -1356,7 +1404,7 @@ static void ev_client(const struct se_client *e)
         ii = I ? (int)(I - insts) : -1;
     }
     c->inst = ii;
-    if (ii >= 0) insts[ii].client = (int)c->id;
+    if (ii >= 0) { insts[ii].client = (int)c->id; insts[ii].spoke = 1; }
 }
 
 static void ev_clgone(int id)
@@ -1690,7 +1738,7 @@ static void end_all_local(void)
     for (int g = 0; g < GRP_MAX; g++) if (groups[g].used) group_free(g);
 }
 
-/* ------------------------------------------------------------------ desktop up: the record, boot jobs, browser.open */
+/* ------------------------------------------------------------------ desktop up: the record, boot jobs */
 static int mark_has(const char *what)
 {
     void *d;
@@ -1712,14 +1760,57 @@ static void mark_add(const char *what)
     vfs_write_all(BOOT_MARK, b, strlen(b));
 }
 
+/* A boot job of a package that is not installed: the installed release names its file, no installed package does. `pkg verify --strays` lists
+ * them).  Such a job is not started and keeps no turn: when its package is installed, the list of apps changes and it runs then.  A job that
+ * no release names (a computer's own) runs as before; so does every job without a package database. */
+#define JP_REL  "/var/lib/devios/installed.json"
+#define JP_INST "/var/lib/dvpkg/installed"
+struct jobpkg { char *rel; char *inst[160]; int n; };
+static void jobpkg_load(struct jobpkg *j)
+{
+    void *d;
+    size_t n;
+    int err;
+    memset(j, 0, sizeof *j);
+    if (vfs_read_all(JP_REL, &d, &n, 16u << 20)) return;
+    j->rel = d;
+    vfs_file *dir = vfs_open(JP_INST, O_RDONLY, 0, &err);
+    struct vfs_dirent de;
+    char path[200];
+    while (dir && j->n < (int)(sizeof j->inst / sizeof j->inst[0]) && vfs_readdir(dir, &de) > 0) {
+        size_t l = strlen(de.name);
+        if (l < 6 || strcmp(de.name + l - 5, ".json")) continue;
+        ksnprintf(path, sizeof path, "%s/%s", JP_INST, de.name);
+        if (!vfs_read_all(path, &d, &n, 8u << 20)) j->inst[j->n++] = d;
+    }
+    if (dir) vfs_close(dir);
+    if (!j->n) { kmfree(j->rel); j->rel = 0; }          /* no installed package at all: not a package-managed root */
+}
+static void jobpkg_free(struct jobpkg *j)
+{
+    kmfree(j->rel);
+    for (int i = 0; i < j->n; i++) kmfree(j->inst[i]);
+    memset(j, 0, sizeof *j);
+}
+static int jobpkg_stray(const struct jobpkg *j, const char *path)
+{
+    char q[200];
+    ksnprintf(q, sizeof q, "\"%s\"", path);
+    if (!j->rel || !strstr(j->rel, q)) return 0;
+    for (int i = 0; i < j->n; i++) if (strstr(j->inst[i], q)) return 0;
+    return 1;
+}
+
 /* the boot jobs: each runs once per boot, and the one of a package that is installed later runs then (the list of apps has changed: jobs_look again).
- * In the mark's file: "jobs;" they were looked at, ";NAME;" this one had its turn; it loses that when its package goes. */
-static void jobs_look(void)
+ * In the mark's file: "jobs;" they were looked at, ";NAME;" this one had its turn; it loses that when its package goes.
+ * bootsettle: pre 1, before the desktop: only the jobs marked before-desktop (their file's second line, settle.h) run, at once; they have their
+ * turn then, so the look once the desktop is up leaves them out. */
+static void jobs_look_ex(int pre)
 {
     int old = mark_has("jobs") && !mark_has("jobs;"), err;          /* an older dv-session ran those that are there now */
     vfs_file *d = vfs_open(JOBS_DIR, O_RDONLY, 0, &err);
     struct vfs_dirent de;
-    char path[160], line[256], key[160];
+    char path[160], line[1024], key[160];               /* line: a boot job's command (dv-session took 255 characters) */
     if (!mark_has("jobs;")) mark_add("jobs;");
     void *m = 0;
     size_t mn = 0;
@@ -1741,30 +1832,54 @@ static void jobs_look(void)
         if (k != mn) vfs_write_all(BOOT_MARK, keep, k);
         kmfree(m);
     }
+    struct jobpkg jp;
+    jobpkg_load(&jp);
     while (d && vfs_readdir(d, &de) > 0) {
         if (de.name[0] == '.' || strlen(de.name) > 90) continue;
         ksnprintf(key, sizeof key, ";%s;", de.name);
         if (mark_has(key)) continue;
-        mark_add(key);
-        if (old) continue;
         ksnprintf(path, sizeof path, "%s/%s", JOBS_DIR, de.name);
+        if (!old && jobpkg_stray(&jp, path)) {
+            static char said[1024];                       /* once a start for each job */
+            if (!strstr(said, key) && strlen(said) + strlen(key) < sizeof said) {
+                strlcat(said, key, sizeof said);
+                klog(KLOG_NOTICE, "session: boot job %s not started: it belongs to a package that is not installed here (pkg verify --strays)", de.name);
+            }
+            continue;
+        }
         void *data;
         size_t len;
-        if (vfs_read_all(path, &data, &len, sizeof line - 1)) continue;
-        memcpy(line, data, len);
-        line[len] = 0;
-        kmfree(data);
+        int rd = old ? -1 : vfs_read_all(path, &data, &len, sizeof line - 1);
+        if (!rd) {
+            memcpy(line, data, len);
+            line[len] = 0;
+            kmfree(data);
+        }
+        uint32_t cap = 0;
+        char ready[128];
+        if (pre && (rd || !st_job_mark(line, &cap, ready, sizeof ready) || ST.njobs >= ST_JOBS)) continue;
+        mark_add(key);
+        if (rd) continue;
         char *nl = strchr(line, '\n');
         if (nl) *nl = 0;
-        char buf[256], *argv[16];
-        if (exec_argv(line, 0, buf, sizeof buf, argv, 16) < 1) continue;
+        char buf[1536], *argv[32];                        /* the hub's screen bridge had 279 characters and 15 words: skipped without a word */
+        if (exec_argv(line, 0, buf, sizeof buf, argv, 32) < 1) {
+            klog(KLOG_WARN, "session: boot job %s: its line is empty or too long (%u characters, at most %u)", de.name, (unsigned)strlen(line),
+                 (unsigned)sizeof buf - 1);
+            continue;
+        }
         char id[48];
         ksnprintf(id, sizeof id, "boot-%s", de.name);
         char *envp[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/root", "USER=root", 0 };
-        k_spawn(id, argv, envp, 0, -1, 1);
+        struct st_job *sj = pre ? st_job_add(de.name, id, cap, ready) : 0;
+        int rc = k_spawn(id, argv, envp, 0, -1, 1);
+        if (rc < 0) klog(KLOG_WARN, "session: boot job %s did not start: %s", id, kstrerror(rc));
+        if (rc < 0 && sj) sj->state = STJ_NOSTART;
     }
+    jobpkg_free(&jp);
     if (d) vfs_close(d);
 }
+static void jobs_look(void) { jobs_look_ex(0); }
 
 /* the sign-in screen: nobody has signed in since the start, and what starts by itself waits (the boot jobs do not) */
 static int login_waits(void)
@@ -1801,21 +1916,6 @@ static void desktop_tick(uint64_t now)
             else { session_restore_record(data, len); kmfree(data); }
         }
     }
-    /* browser.open=<url>: dv-browser is a Wayland program; the manifest may come later still */
-    if (!browser_done && wl_up) {
-        const char *u = kcmdline_get("browser.open");
-        if (!u || mark_has("browser")) browser_done = 1;
-        else if (session_is_program("browser") || (scan_manifests(), session_is_program("browser"))) {
-            int e = session_launch("browser", u);
-            browser_done = 1;
-            mark_add("browser");
-            if (e && e != -EALREADY) klog(KLOG_WARN, "browser: can't start dv-browser for %s: %s", u, kstrerror(e));
-            else klog(KLOG_INFO, "browser: open %s (dv-browser)", u);
-        } else if (now - desk_t > 30000) {
-            browser_done = 1;
-            klog(KLOG_WARN, "browser: can't start dv-browser for %s", u);
-        }
-    }
 }
 
 /* ------------------------------------------------------------------ the kernel's events */
@@ -1844,6 +1944,7 @@ static void dispatch(uint32_t op, const uint8_t *p, uint32_t len)
         if (len >= sizeof(struct se_exit)) {
             struct se_exit e;
             memcpy(&e, p, sizeof e);
+            st_exit(e.pid, e.status, clock_ms());           /* bootsettle: a boot job the desktop waits for */
             int ii = inst_of_pid(e.pid);
             if (ii < 0) break;
             if (e.by_kernel) insts[ii].ended_by_us = 1;
@@ -1951,6 +2052,13 @@ struct conn {
 static struct conn conns[CONN_MAX];
 static int lfd = -1;
 
+/* telefix: a client that left before its answer (an `app` or `dv-open` call) made dv_write raise SIGPIPE:  send with MSG_NOSIGNAL: EPIPE
+ * only */
+static long c_send(int fd, const void *b, size_t n)
+{
+    return dv_syscall(44, fd, (long)b, (long)n, 0x4000 /* MSG_NOSIGNAL */, 0, 0);
+}
+
 static void c_out(struct conn *c, const char *fmt, ...)
 {
     char b[1024];
@@ -1959,12 +2067,12 @@ static void c_out(struct conn *c, const char *fmt, ...)
     int n = kvsnprintf(b, sizeof b, fmt, ap);
     __builtin_va_end(ap);
     if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
-    if (n > 0) dv_write(c->fd, b, (size_t)n);
+    if (n > 0) c_send(c->fd, b, (size_t)n);
 }
 static void c_write(struct conn *c, const char *s, size_t n)
 {
     while (n) {
-        long w = dv_write(c->fd, s, n);
+        long w = c_send(c->fd, s, n);
         if (w <= 0) return;
         s += w;
         n -= (size_t)w;
@@ -1974,7 +2082,7 @@ static void c_write(struct conn *c, const char *s, size_t n)
 static void c_done(struct conn *c, int status)
 {
     char b[2] = { 0, (char)('0' + status) };
-    dv_write(c->fd, b, 2);
+    c_send(c->fd, b, 2);
     dv_close(c->fd);
     kmfree(c->rec);
     memset(c, 0, sizeof *c);
@@ -2000,27 +2108,56 @@ static void cmd_list(struct conn *c)
         if (swins[k].used) c_out(c, "window %s %s ghost %d\n", swins[k].key, swins[k].app, swins[k].ghost);
 }
 
-/* the browser of the account on the screen (desktop.conf browser=ID,ID): the first installed one; "chrome"
- * is any app whose id has chrome in it.  0: the account names none (links go to Firefox, as before) */
-static int account_browser(char *out, size_t cap)
+/* the browser for web pages (docs/accounts.md): the account's list (desktop.conf browser=ID,ID; Settings > Programs > Default browser),
+ * then Chrome, Firefox and DeviOS's own Browser (only the web edition has it); "chrome" is any app whose id has chrome in it
+ * (sd_browser).  0: none of them is installed */
+static int browser_there(const char *id, char *out, size_t cap)
+{
+    if (session_is_program(id)) { strlcpy(out, id, cap); return 1; }
+    if (!strcmp(id, "chrome"))
+        for (int i = 0; i < MAN_MAX; i++)
+            if (mans[i].used && strstr(mans[i].id, "chrome") && session_is_program(mans[i].id)) { strlcpy(out, mans[i].id, cap); return 1; }
+    return 0;
+}
+static int web_browser(char *out, size_t cap)
 {
     struct sd_conf sc;
     sd_load_current(&sc, 0, 0);
-    if (!sc.browser[0]) return 0;
-    for (char *s = sc.browser; *s; ) {
-        char *e = s;
-        while (*e && *e != ',') e++;
-        char one[48];
-        size_t l = (size_t)(e - s) < sizeof one - 1 ? (size_t)(e - s) : sizeof one - 1;
-        memcpy(one, s, l);
-        one[l] = 0;
-        if (!man_of(one) && strcmp(one, "chrome")) scan_manifests();
-        if (session_is_program(one)) { strlcpy(out, one, cap); return 1; }
-        if (!strcmp(one, "chrome"))
-            for (int i = 0; i < MAN_MAX; i++)
-                if (mans[i].used && strstr(mans[i].id, "chrome") && session_is_program(mans[i].id)) { strlcpy(out, mans[i].id, cap); return 1; }
-        s = *e ? e + 1 : e;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) scan_manifests();                      /* one installed since the last look */
+        if (sd_browser(&sc, browser_there, out, cap)) return 1;
     }
+    return 0;
+}
+
+static int hexv(int c) { return c <= '9' ? c - '0' : (c | 32) - 'a' + 10; }
+
+/* a file for dv-open / xdg-open: the app Settings > Programs > Open files with chose for its kind (/etc/devios/openwith.conf ".html=ID",
+ * as the toolkit's open_with);  0: the
+ * kernel picks by the file's extension, as before */
+static int file_app(const char *path, char *out, size_t cap)
+{
+    struct vfs_stat st;
+    const char *b = strrchr(path, '/'), *dot = strrchr(b ? b : path, '.');
+    if (!dot || (!vfs_stat(path, &st) && S_ISDIR(st.mode))) return 0;
+    char id[48] = "";
+    void *d = 0;
+    size_t n = 0, dl = strlen(dot);
+    if (!vfs_read_all("/etc/devios/openwith.conf", &d, &n, 16384) && d) {
+        for (const char *l = d; *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : l + strlen(l)) {
+            size_t k = 0;
+            if (strncasecmp(l, dot, dl) || l[dl] != '=') continue;
+            for (const char *v = l + dl + 1; *v && *v != '\n' && *v != '\r' && k < sizeof id - 1; v++) id[k++] = *v;
+            id[k] = 0;
+        }
+        kmfree(d);
+    }
+    if (id[0] && strcmp(id, "web-browser")) {
+        if (strchr(id, '/') || !session_is_program(id)) return 0;
+        strlcpy(out, id, cap);
+        return 1;
+    }
+    if (id[0] || !strcasecmp(dot, ".html") || !strcasecmp(dot, ".htm")) return web_browser(out, cap);
     return 0;
 }
 
@@ -2029,15 +2166,43 @@ static void command(struct conn *c, int argc, char **argv)
     const char *cmd = argc > 0 ? argv[0] : "list";
     if (!strcmp(cmd, "open")) {                          /* dv-open / xdg-open: kind, then the text */
         if (argc < 3) { c_done(c, 2); return; }
-        /* web links go to Firefox when it is there: sign-in pages and most of today's pages need it.  It is
-         * started by dv-session, so it is a program of its own, whoever asked */
+        /* web pages go to the account's browser, else Chrome, else Firefox (web_browser).  It is started by dv-session, so it is a
+         * program of its own, whoever asked.  None installed: said plainly, status 3 */
         if (kstrtol(argv[1], 0, 10) == 1 && (!strncasecmp(argv[2], "https://", 8) || !strncasecmp(argv[2], "http://", 7))) {
             char id[48];
-            if (!man_of("firefox")) scan_manifests();
-            if (!account_browser(id, sizeof id)) strlcpy(id, "firefox", sizeof id);
-            if (session_is_program(id)) {
-                int e = session_launch(id, argv[2]);
+            if (!web_browser(id, sizeof id)) {
+                static const char no[] = "No web browser is installed: install Chrome or Firefox in Software.";
+                notify("No web browser", no, UI_ICON_WARNING);
+                klog(KLOG_NOTICE, "session: a web page was not opened: no web browser is installed");
+                c_out(c, "%s\n", no);
+                c_done(c, 3);
+                return;
+            }
+            int e = session_launch(id, argv[2]);
+            if (!e || e == -EALREADY) { c_done(c, 0); return; }
+            klog(KLOG_WARN, "session: %s did not start for a web page: %s", id, kstrerror(e));
+        }
+        char fp[512], id[48];
+        const char *f = kstrtol(argv[1], 0, 10) == 2 ? argv[2] : 0;
+        if (!f && !strncasecmp(argv[2], "file:", 5)) {    /* file:///x.html (Linux programs): the path, %XX decoded */
+            const char *u = argv[2] + 5;
+            size_t k = 0;
+            int nul = 0;
+            if (u[0] == '/' && u[1] == '/') u += 2;
+            for (; *u && *u != '?' && *u != '#' && k < sizeof fp - 1; u++) {
+                int h = u[0] == '%' && k_isxdigit((uint8_t)u[1]) && k_isxdigit((uint8_t)u[2]);
+                fp[k] = h ? (char)(hexv(u[1]) * 16 + hexv(u[2])) : *u;
+                nul |= !fp[k++];
+                if (h) u += 2;
+            }
+            fp[k] = 0;
+            f = fp[0] == '/' && !nul ? fp : 0;
+        }
+        if (f) {                                          /* a file: the app chosen for its kind; web pages the browser (file_app) */
+            if (file_app(f, id, sizeof id)) {
+                int e = session_launch(id, f);
                 if (!e || e == -EALREADY) { c_done(c, 0); return; }
+                klog(KLOG_WARN, "session: %s did not start for a file: %s", id, kstrerror(e));
             }
         }
         uint8_t b[4 + 512];
@@ -2239,7 +2404,8 @@ static int dvopen(int argc, char **argv)
             s = abs;
         }
         char *v[3] = { "open", kind, (char *)s };
-        if (client(3, v)) bad = 1;
+        int r = client(3, v);
+        if (r) bad = r;                                  /* 3: no web browser is installed */
     }
     return bad;
 }
@@ -2262,8 +2428,14 @@ static int daemon_main(void)
     scan_manifests();
     lfd = listen_sock();
     if (lfd < 0) klog(KLOG_WARN, "session: no command socket %s: %s (the app command will not work)", SESS_SOCK, kstrerror(lfd));
+    int settle = st_should(clock_ms(), mark_has("jobs"));
+    if (settle) st_hold();                              /* bootsettle (settle.h): BS_SETTLING before the hello: kdisp.c sees it with the hello */
     uint32_t proto = SESSCTL_PROTO;
     ksend(CQ_HELLO, &proto, 4);
+    if (settle) {                                       /* after the hello: the kernel's SE_SPAWNED and SE_EXIT of the jobs reach us */
+        jobs_look_ex(1);
+        st_begin(clock_ms());
+    }
     klog(KLOG_INFO, "session: dv-session ready (crash loop: %d in %d s)", crash_max, crash_window_ms / 1000);
     for (;;) {
         struct dv_pollfd pf[2 + CONN_MAX];
@@ -2275,7 +2447,7 @@ static int daemon_main(void)
             if (conns[i].used && conns[i].state == 0) { map[n - 2] = i; pf[n++] = (struct dv_pollfd){ conns[i].fd, DV_POLLIN, 0 }; }
         int waiting = 0;
         for (int i = 0; i < CONN_MAX; i++) if (conns[i].used && conns[i].state) waiting = 1;
-        int to = busy() || waiting || save_due || (desk_up && !browser_done) ? 20 : 500;
+        int to = busy() || waiting || save_due ? 20 : ST.on && !ST.desktop ? 50 : 500;   /* bootsettle: 50 while the desktop waits */
         int r = dv_poll(pf, n, to);
         if (r > 0 && (pf[0].revents & (DV_POLLIN | DV_POLLHUP | DV_POLLERR)) && read_kernel() < 0) {
             klog(KLOG_ERR, "session: dv-session lost %s", SESSCTL_PATH);
@@ -2295,6 +2467,7 @@ static int daemon_main(void)
         uint64_t now = clock_ms();
         for (int i = 0; i < CONN_MAX; i++) if (conns[i].used && conns[i].state) conn_tick(&conns[i], now);
         poll_fn();
+        st_tick(now);
         desktop_tick(now);
     }
 }

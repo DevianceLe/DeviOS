@@ -59,6 +59,14 @@ static const struct uv_pal pal_purple = {
     0x120A22, 0x2A1450, 0xB04ACF, 0x1A0B30, 0x0B0614, 0xF07AC8, 0xFFE6F6, 0xC25BEA, 0xE35FB8, 0xFFC4F0,
     0xA04AD8, 0x4A3AD8, 0xFFD2F4, 0xEBDCFF, 0 };
 
+/* the universal look ("Have a universal boot startup and shutdown not based on the appearance color"): the
+ * boot and the shutdown are these colours on every machine and for every account.  Deep-space blues, a teal sea of
+ * light, a gold sun, magenta and gold in the galaxy.  The desktop's picture (the same scene) is in each machine's own
+ * colour (uv_look, dv-compositor's comp_wallgen.c), and the hand-over's wave recolours the one into the other. */
+static const struct uv_pal pal_universal = {
+    0x040818, 0x0D1F56, 0x1FA6D8, 0x0A1840, 0x03060F, 0xFFD685, 0xFFF8E4, 0x2F9FE6, 0x2CC8E0, 0xD2F7FF,
+    0x22C0D8, 0xD84CC8, 0xFFE6B4, 0xEBDCFF, 0xF2B84A };
+
 /* ------------------------------------------------------------------ state */
 static int W, H;                        /* the screen */
 static int hy, ox, oy, R;               /* the final horizon row, the sun's centre and radius (px) */
@@ -83,7 +91,7 @@ static int cache_state, cache_key;      /* 0 none, 1 filled by the last frame, 2
 static int setup_done;
 
 /* the look that comes next: rooted() (intro_mod.c) sets it once; prepare() fades to it */
-static struct uv_pal pal_start;         /* teal with its extra tones (uv_more_colour): the colours until the look is known */
+static struct uv_pal pal_start;         /* the universal look: the intro's and the shutdown's colours (no uv_look in the kernel) */
 static struct uv_pal pal_want;
 static volatile int pal_gen;            /* 0: teal; > 0: pal_want is set (written before the generation) */
 static int pal_seen, pal_t0 = -1;
@@ -616,8 +624,7 @@ static int uv_setup(int w, int h)
         int ci = rndn(3) ? 1 : 2;
         d->ci = (uint8_t)(i % 4 == 1 ? 3 : ci);
     }
-    pal_start = pal_teal;
-    uv_more_colour(&pal_start, 0x14A3A0);
+    pal_start = pal_universal;
     P = pal_start;
     setup_done = 1;
     return 0;

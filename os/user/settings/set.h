@@ -3,7 +3,7 @@
  *   settings.c   the window: the pages at the side, the search, `dv-settings [PAGE]`, the "keep this?" bar
  *   set_form.c   the form a page is drawn with (one canvas: headings, switches, choices, sliders, buttons)
  *   set_lib.c    files, "key=value" settings, other programs, small dialogs
- *   pg_*.c       the pages; pg_ext.c the pages other packages bring (/usr/share/settings/<id>.page)
+ *   pg_*.c       the pages (pg_displays.c: several monitors, Settings > Displays); pg_ext.c the pages other packages bring (/usr/share/settings/<id>.page)
  *
  * A page is a function that says its rows (build), run again every second and after every change, so a row always
  * shows what the system has now, whoever changed it; and a function that gets what the user did (event).  Settings
@@ -38,7 +38,7 @@ enum { G_LOOK, G_SCREEN, G_SOUND, G_NET, G_POWER, G_INPUT, G_CLOCK, G_LOCK, G_PR
        G_RECOVER, G_DEV, G_INFO, G_USERS, G_EXT };
 void glyph(ui_gc *g, int icon, int x, int y, ui_color c);      /* 20 x 20 */
 
-extern const struct page pg_look, pg_display, pg_sound, pg_net, pg_power, pg_input, pg_time, pg_accounts, pg_programs, pg_updates, pg_storage,
+extern const struct page pg_look, pg_display, pg_displays, pg_sound, pg_net, pg_power, pg_input, pg_time, pg_accounts, pg_programs, pg_updates, pg_storage,
                          pg_devices, pg_recovery, pg_dev, pg_about;
 /* what the search finds beside the page's names: "page\0id\0what it is\0more words" */
 struct sfind { const char *page; int id; const char *text, *words; };
@@ -58,6 +58,10 @@ void f_pictures(int id, const char *const *names, const struct image *imgs, int 
 void f_item(int id, int arg, int icon, const char *name, const char *note, const char *right, const char *b1, const char *b2, int press);
 void f_pic(const struct image *img);                                            /* the last row: this round picture at its left (40 x 40) */
 void f_bar(const char *label, const char *note, int permille);                  /* how full something is */
+/* a drawing of the page's own, the whole width of a card, h high: paint gets its rectangle (canvas coordinates), mouse
+ * gets 0 down, 1 move (held), 2 up with the point; sig changes when the drawing does (the form paints it again) */
+struct f_drawn { void (*paint)(ui_gc *g, struct ui_rect a); void (*mouse)(int what, int x, int y, struct ui_rect a); };
+void f_draw(int id, int h, const struct f_drawn *d, int sig);
 void f_busy(int on);                                                            /* the last row: it is being worked on */
 void f_late(void);                                                              /* the last slider counts when it is let go */
 void f_off(int on);                                                             /* the last row can't be changed now */

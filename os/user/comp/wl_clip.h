@@ -8,8 +8,9 @@
  * DeviOS's own programs use it too (user/libdvui/ui_clip.c).
  *
  * ext_data_control_manager_v1, the same clipboard for a program that has no window here and so never the
- * focus: the chat panel (a kernel-made window).  It reads the clipboard at any time, so it is offered to dv-chat alone,
- * by the file the client runs (/proc/PID/exe), looked at once, when it connects.  Everything in DeviOS runs as root:
+ * focus.  It reads the clipboard at any time, so it is offered to one program alone, by the file the client runs
+ * (/proc/PID/exe), looked at once, when it connects: since screen-clip dv-rcclip, which shares the clipboard
+ * with the PC's screen viewer while one watches (user/rcclip/rcclip.c; the chat that had it is gone).  Everything in DeviOS runs as root:
  * this keeps ordinary programs from reading the clipboard by accident, it is no wall against a hostile one (a program that
  * may be hostile is fenced: wl_fence.h). */
 

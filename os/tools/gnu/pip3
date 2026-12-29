@@ -1,0 +1,8 @@
+#!/bin/sh
+# /usr/bin/pip3 and /usr/bin/pip -- package dev-gnu (docs/devtools.md): pip of Alpine's Python 3.14 (python3.14; DeviOS's own
+# python3 3.15 has no ssl and no pip).  Outside a virtual environment it installs into your own ~/.local (--user), never
+# into /usr, where Alpine's py3-* packages live; Alpine marks its Python "externally managed", which would refuse that.
+if [ -z "$VIRTUAL_ENV" ]; then
+    export PIP_USER="${PIP_USER:-1}" PIP_BREAK_SYSTEM_PACKAGES="${PIP_BREAK_SYSTEM_PACKAGES:-1}"
+fi
+exec /usr/bin/python3.14 -m pip "$@"

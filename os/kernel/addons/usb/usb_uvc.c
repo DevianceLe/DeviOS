@@ -9,6 +9,7 @@
  * which runs in the USB poller on CPU 0 and fills three frame buffers.
  * Bulk-streaming cameras are not handled (they are logged).
  *
+ *
  * Command line: uvc.dump=1 logs the whole configuration descriptor in hex
  * when the camera is found (fw_cfg command lines only: a disk's
  * /etc/devios/cmdline is read after USB is up; the self-test "camera"
@@ -49,9 +50,21 @@ struct uvc_cam {
     uint64_t fps_t0;
     uint32_t fps_n0, fps_x10;
     struct usb_iso_stats iso_last;
+    /* a camera without a USB device (d is 0); never set in this source */
+    int net;
+    char net_name[32];
+    uint32_t net_ids;
+    uint32_t net_gen;            /* what it wants now (NCR_WANT): each change a new number */
+    uint32_t net_seq;            /* the other computer's number of the picture being put together, or the last one */
+    uint32_t net_got, net_total; /* its bytes so far, all of them */
+    int net_asm, net_first;      /* a picture is being put together in fb[fill]; no picture since the start */
 };
 
 static struct uvc_cam *cams[UVC_MAX_CAMS];
+/* uvcvideo.c */
+static int  ncam_start(struct uvc_cam *c, int frame, uint32_t ival);
+static void ncam_stop(struct uvc_cam *c);
+static void ncam_free(struct uvc_cam *c);
 
 /* ------------------------------------------------------------ the list */
 int uvc_count(void)
@@ -68,14 +81,22 @@ struct uvc_cam *uvc_get(int k)
     return 0;
 }
 
-void uvc_hold(struct uvc_cam *c) { c->holds++; c->d->busy++; }
-void uvc_unhold(struct uvc_cam *c) { c->holds--; c->d->busy--; }
+void uvc_hold(struct uvc_cam *c) { c->holds++; if (c->d) c->d->busy++; }
+void uvc_unhold(struct uvc_cam *c)
+{
+    c->holds--;
+    if (c->d) c->d->busy--;
+    else if (c->gone && !c->holds) ncam_free(c);        /* pulled out: its last user lets go */
+}
 int  uvc_gone(struct uvc_cam *c) { return c->gone; }
 const struct uvc_desc *uvc_desc(struct uvc_cam *c) { return &c->desc; }
-const char *uvc_name(struct uvc_cam *c) { return c->d->product[0] ? c->d->product : "USB camera"; }
-const char *uvc_devname(struct uvc_cam *c) { return c->d->name; }
+const char *uvc_name(struct uvc_cam *c) { return c->net ? c->net_name : c->d->product[0] ? c->d->product : "USB camera"; }
+const char *uvc_devname(struct uvc_cam *c) { return c->net ? "netcam" : c->d->name; }
 int  uvc_streaming(struct uvc_cam *c) { return c->streaming; }
-uint32_t uvc_ids(struct uvc_cam *c) { return (uint32_t)get_le16(c->d->dd + 8) << 16 | get_le16(c->d->dd + 10); }
+uint32_t uvc_ids(struct uvc_cam *c)
+{
+    return c->net ? c->net_ids : (uint32_t)get_le16(c->d->dd + 8) << 16 | get_le16(c->d->dd + 10);
+}
 void uvc_set_sink(struct uvc_cam *c, uvc_sink_fn fn, void *ctx) { c->sink = fn; c->sink_ctx = ctx; }
 
 /* ---------------------------------------------------------------- probe */
@@ -123,6 +144,7 @@ static void dump_config(struct usb_dev *d)
 
 void uvc_log_config(struct uvc_cam *c)
 {
+    if (c->net) return;                     /* no descriptors: the sizes came over the network */
     dump_config(c->d);
     log_desc(c->d, &c->desc);
 }
@@ -305,6 +327,7 @@ static void stop_locked(struct uvc_cam *c);
 
 int uvc_start(struct uvc_cam *c, int frame, uint32_t ival)
 {
+    if (c->net) return ncam_start(c, frame, ival);
     if (task_in_main()) return -EAGAIN;
     op_lock(c);
     int r = start_locked(c, frame, ival);
@@ -314,6 +337,7 @@ int uvc_start(struct uvc_cam *c, int frame, uint32_t ival)
 
 void uvc_stop(struct uvc_cam *c)
 {
+    if (c->net) { ncam_stop(c); return; }
     if (task_in_main()) {
         if (c->streaming && !c->gone)
             klog(KLOG_WARN, "uvc: %s uvc_stop called on task 0: ignored (the stream keeps running)", c->d->name);

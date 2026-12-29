@@ -1,0 +1,18 @@
+# pkg/app-jellyfin.pkg -- a package of DeviOS (docs/packages.md): Jellyfin, the media server (docs/jellyfin.md).  Never a default package.
+# Jellyfin itself, its web page, its FFmpeg and .NET 10 are Alpine's: apk:jellyfin and apk:jellyfin-web bring them from the catalog once this is in
+# (about 150 MB the first time).  dv-jellyfin keeps it running from then on (dv-jellyfin off stops it); its state stays in /var/lib/jellyfin when the
+# package goes.
+name     = app-jellyfin
+kind     = app
+summary  = Jellyfin: your films and series for every screen in the house, served by this computer (web page on port 8096)
+section  = Apps
+required = 0
+default  = 0
+depends  = core sys-linux apk:jellyfin apk:jellyfin-web
+app      = jellyfin
+exec     = /usr/bin/dv-open http://127.0.0.1:8096/
+files    = /usr/bin/dv-jellyfin=build/apps/dv-jellyfin \
+           /usr/share/applications/jellyfin.desktop=data/usr/share/applications/jellyfin.desktop \
+           /usr/share/icons/hicolor/48x48/apps/jellyfin.png=data/usr/share/icons/hicolor/48x48/apps/jellyfin.png \
+           /usr/share/icons/hicolor/128x128/apps/jellyfin.png=data/usr/share/icons/hicolor/128x128/apps/jellyfin.png \
+           /usr/share/devios/boot-jobs.d/jellyfin=data/usr/share/devios/boot-jobs.d/jellyfin
