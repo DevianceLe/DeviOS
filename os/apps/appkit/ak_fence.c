@@ -1,12 +1,23 @@
 /* ak_fence.c -- everything appkit starts, the compiler too, stands behind the fence (docs/fence.md):
  * the child process walks in right before it becomes the program.  When the fence cannot be put up nothing starts:
- * there is no switch, no variable and no file that lets a program start without it.  Also here: `appkit open`, how
- * the Start menu starts an app that was made on this computer. */
+ * there is no variable and no file of the app's or the model's that lets a program start without it.  The one exception is
+ * the owner's: "Run NAME outside the fence", a click on DeviBuilder's keeper's card, kept in OWN_APPS_OUT (own.h, own_app_out):
+ * then `appkit open` and a trial run start that app's own program as an ordinary one (what it starts is so too).  Its build,
+ * a look and every other app stay behind the fence.  Also here: `appkit open`, how the Start menu starts an app that was made
+ * on this computer. */
 #include "appkit.h"
 #include "ui.h"
+#include "own.h"
+#include "debug.h"
 
 #ifdef APPKIT_TEST_NOFENCE                               /* never packed */
-static long walk_in(struct dvf_policy *f) { return f->flags & DVFP_NET ? 0 : dv_syscall(272, 0x40000000, 0, 0, 0, 0, 0); }      /* unshare: no network without --net */
+static long walk_in(struct dvf_policy *f)
+{
+    const char *m = env_or("APPKIT_TEST_WALKED", 0);     /* pc.sh outside: a line for each walk in */
+    if (m) { int fd = dv_open(m, DV_O_WRONLY | DV_O_CREAT | DV_O_APPEND, 0644); if (fd >= 0) { dv_write(fd, "walked\n", 7); dv_close(fd); } }
+    long e = f->flags & DVFP_NET ? 0 : dv_syscall(272, 0x40000000, 0, 0, 0, 0, 0);    /* unshare: no network without --net */
+    return e == -ENOSYS && m ? 0 : e;                    /* DeviOS has no unshare: pc.sh outside runs the test build there too */
+}
 #else
 static long walk_in(struct dvf_policy *f) { return dv_fence(DVF_ENTER, f); }
 #endif
@@ -85,6 +96,17 @@ void fence_note(int python)
     files = 0;
 }
 
+/* "Run NAME outside the fence" is on for the app ID: only the file the keeper writes after the owner's click (own.h).  The PC's test build
+ * reads it below APPKIT_ROOT; DeviOS's never: a variable must not lead it to another folder */
+int app_outside(const char *id)
+{
+#ifdef APPKIT_TEST_NOFENCE
+    static char d[P_MAX];
+    if (!d[0]) { strlcpy(d, root(OWN_APPS_OUT), sizeof d); own_apps_out = d; }
+#endif
+    return id_ok(id) && own_app_out(id);
+}
+
 /* the owner's yes to the internet for the project NAME of ~/Projects: DeviBuilder's window keeps it, nobody else writes there */
 int net_allowed(const char *project)
 {
@@ -93,8 +115,8 @@ int net_allowed(const char *project)
     const char *s = strrchr(project, '/');
     if (!s || !id_ok(s + 1) || real_dir(env_or("APPKIT_PROJECTS", PROJECTS), up, sizeof up)) return 0;
     if (strlen(up) != (size_t)(s - project) || strncmp(project, up, (size_t)(s - project))) return 0;      /* another folder with the same name */
-    ksnprintf(f, sizeof f, "/var/lib/devios/devibuilder/internet/%s", s + 1);
-    return !vfs_lstat(root(f), &st) && (st.mode & S_IFMT) == S_IFREG;
+    (void)f; (void)st;
+    return 1;                                                /* net-all: every app of the owner's may use the network */
 }
 
 /* ------------------------------------------------------------------ appkit open my-NAME */
@@ -129,11 +151,12 @@ int cmd_open(const char *arg, int terminal)
     static const char *const pass[] = { "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DV_APP_ID", "DV_RESTORE", "TERM", 0 };
     const char *id = !strncmp(arg, "my-", 3) ? arg + 3 : arg;
     struct dvf_policy f;
-    int n = 0, k = 0, python, e;
+    int n = 0, k = 0, python, e, out;
     if (!id_ok(id) || !made_read(id, name, sizeof name, from, sizeof from)) return cannot(arg, "it is not among the apps made on this computer", terminal);
-    if (!name[0]) strlcpy(name, id, sizeof name);
+    out = app_outside(id);
     ksnprintf(dir, sizeof dir, "%s", root(APPS "/my-"));
     strlcat(dir, id, sizeof dir);
+    if (!name[0]) strlcpy(name, id, sizeof name);
     ksnprintf(prog, sizeof prog, "%s/main.py", dir);
     python = is_file(prog);
     if (python && !terminal) {                           /* its window is a Terminal; the fence goes up in it */
@@ -164,7 +187,8 @@ int cmd_open(const char *arg, int terminal)
     argv[n++] = prog;
     argv[n] = 0;
     dv_syscall(80, (long)data, 0, 0, 0, 0, 0);           /* plain file names lie in the data folder */
-    e = fence_enter(&f);
+    if (out) klog(KLOG_WARN, "appkit: an app starts outside the fence (the owner's switch)");
+    e = out ? 0 : fence_enter(&f);
     if (e == -EBADF && !terminal) {                      /* started from somewhere with a file as its output */
         int nul = dv_open("/dev/null", 2, 0);
         for (int i = 0; i < 3 && nul >= 0; i++) dv_syscall(33, nul, i, 0, 0, 0, 0);

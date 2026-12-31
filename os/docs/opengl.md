@@ -7,15 +7,17 @@ to switch, and to check that it works. The kernel side is in [radeon-3d.md](rade
 | Graphics | OpenGL draws with |
 |---|---|
 | Radeon Vega 8 (Raven, Picasso) | the chip, through `/dev/dri` |
-| NVIDIA RTX 5060 Ti, RTX 4060 | the CPU. NVIDIA's own driver serves Vulkan only so far ([vulkan.md](vulkan.md)) |
-| Intel Gen9, Radeon HD 6000, any other | the CPU |
+| NVIDIA RTX 5060 Ti, RTX 4060 | the CPU. NVIDIA's own driver serves Vulkan only so far ([vulkan.md](vulkan.md)); zink on Mesa's NVK is written, not yet tried on a card ([nvidia-drm.md](nvidia-drm.md)) |
+| Intel Gen9 | the CPU; the chip through Mesa's iris when intel-drm is switched on (new, [intel-driver.md](intel-driver.md)) |
+| Radeon HD 6000, any other | the CPU |
 
 A program needs a 64-bit Linux build that speaks Wayland ([wayland.md](wayland.md)); there is no X server. Mesa comes with the package `alpine-base`
 ([packages-alpine.md](packages-alpine.md)).
 
 ## Which driver a program gets
 
-`/etc/devios/gl.conf` decides, or `gpuinfo gl software|auto|radeon`, which writes that file and applies it at once:
+`/etc/devios/gl.conf` decides, or `gpuinfo gl software|auto|radeon`, which writes that file and applies it at once. gl.conf is the switch for every card;
+`gpu` (and Settings > Display) is the command for all of them, and `driver = gpu`, `nvidia`, `intel` are words too ([gpu-unified.md](gpu-unified.md)):
 
 | `driver =` | What programs get |
 |---|---|

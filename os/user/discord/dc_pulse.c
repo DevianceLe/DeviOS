@@ -301,7 +301,15 @@ static void queue(struct cl *c, uint32_t ch, const uint8_t *p, uint32_t n)
     c->on += n;
 }
 static void w_end(struct cl *c) { if (w.full) c->bad = 1; else queue(c, NONE, w.b, w.n); }
-static void fail(struct cl *c, uint32_t tag, uint32_t why) { w_begin(C_ERROR, tag); w_u32(why); w_end(c); }
+/* what the server refuses, the streams it
+ * makes and the connections that end, in the app's log.  Numbers and the device's key only: no names Discord gives, no text */
+static uint32_t cur_cmd, n_said;
+#define SAY(...) do { if (n_said < 200) { n_said++; klog(KLOG_INFO, __VA_ARGS__); } } while (0)
+static void fail(struct cl *c, uint32_t tag, uint32_t why)
+{
+    SAY("discord: pulse: connection %d: command %u refused (error %u)", (int)(c - cls), cur_cmd, why);
+    w_begin(C_ERROR, tag); w_u32(why); w_end(c);
+}
 static void done(struct cl *c, uint32_t tag) { w_begin(C_REPLY, tag); w_end(c); }
 static void tell(struct st *s, uint32_t cmd, int more, uint32_t v) { w_begin(cmd, NONE); w_u32((uint32_t)(s - sts)); if (more) w_u32(v); w_end(s->c); }
 static void events(uint32_t ev, uint32_t idx)           /* to every connection that subscribed to that kind */
@@ -356,7 +364,15 @@ static void st_free(struct st *s)
     memset(s, 0, sizeof *s);
     s->pcm = -1;
 }
-static void st_kill(struct st *s) { tell(s, s->cap ? C_REC_KILLED : C_PLAY_KILLED, 0, 0); st_free(s); }
+/* discord-mic: said in the app's log (the stream's number and the card's error only): a stream that ends here right after it was made is a
+ * microphone or a call without sound, and WebRTC waits for READY without a time limit (a FAILED in between is never READY) */
+static void st_kill(struct st *s, long why)
+{
+    SAY("discord: pulse: connection %d: %s stream %u ended by the server: the card said %ld", (int)(s->c - cls), s->cap ? "recording" : "playing",
+        (uint32_t)(s - sts), why);
+    tell(s, s->cap ? C_REC_KILLED : C_PLAY_KILLED, 0, 0);
+    st_free(s);
+}
 
 /* discord-fix: how much it may write.  What it has here, what it was asked for and what the card still holds of it is kept at its tlength, but at least
  * the card's aim and AHEAD_MS more: Discord's library asks for 20 ms in all (WebRTC's PulseAudio part), Chromium for three of its buffers, and with only that a program that is
@@ -380,9 +396,9 @@ static void play(struct st *s)
     if (s->filling && !s->corked && s->len >= s->fsz && (s->len >= s->preb || s->draining)) { s->filling = 0; tell(s, C_STARTED, 0, 0); }
     if (s->draining && s->filling && s->len < s->fsz) { s->draining = 0; done(s->c, s->drain_tag); }
     if (s->corked || s->filling) { ask_more(s, 0); return; }
-    if (s->pcm < 0 && (s->pcm = pcm_open(0, sub_of(s))) < 0) { st_kill(s); return; }
+    if (s->pcm < 0 && (s->pcm = pcm_open(0, sub_of(s))) < 0) { st_kill(s, s->pcm); return; }
     long q = pcm_delay(s->pcm);
-    if (q < 0) { if (q != -EPIPE || pcm_again(s->pcm) < 0) { st_kill(s); return; } q = 0; }
+    if (q < 0) { if (q != -EPIPE || pcm_again(s->pcm) < 0) { st_kill(s, q); return; } q = 0; }
     uint64_t now = clock_ms();
     if (!q && s->played) {                              /* it ran dry: hold more from now on, once a dry */
         s->played = 0;
@@ -407,7 +423,7 @@ static void play(struct st *s)
     for (uint32_t at = 0; at < n; ) {
         long r = pcm_move(s->pcm, 0, o + 2 * at, n - at);
         if (r == -EPIPE && pcm_again(s->pcm) >= 0) continue;
-        if (r < 0) { st_kill(s); return; }
+        if (r < 0) { st_kill(s, r); return; }
         if (!r) break;
         at += (uint32_t)r;
         s->q += (uint32_t)r;
@@ -439,12 +455,12 @@ static void record(struct st *s)
 {
     static int16_t in[2 * 960];
     if (s->corked) return;
-    if (s->pcm < 0 && (s->pcm = pcm_open(1, sub_of(s))) < 0) { st_kill(s); return; }
+    if (s->pcm < 0 && (s->pcm = pcm_open(1, sub_of(s))) < 0) { st_kill(s, s->pcm); return; }
     uint32_t step = (uint32_t)(48000ull * 65536 / s->rate);
     for (int turn = 0; turn < 4; turn++) {
         long n = pcm_move(s->pcm, 1, in, 960);
         if (n == -EPIPE && pcm_again(s->pcm) >= 0) return;
-        if (n < 0) { st_kill(s); return; }
+        if (n < 0) { st_kill(s, n); return; }
         for (long i = 0; i < n; i++) {
             s->a[0] = s->b[0]; s->a[1] = s->b[1]; s->b[0] = in[2 * i]; s->b[1] = in[2 * i + 1];
             for (; s->frac < 65536; s->frac += step) { int16_t f[2] = { between(s->a[0], s->b[0], s->frac), between(s->a[1], s->b[1], s->frac) }; rec_put(s, f); }
@@ -513,6 +529,8 @@ static void st_new(struct cl *c, uint32_t tag, struct rd *r, int cap)
     w_spec(fmt, ch, rate); w_map(ch); w_u32(on ? on->idx : 0); w_str(on ? on->pa : cap ? IN_NAME : OUT_NAME); w_bool(0);
     w_64('U', 30000);
     w_end(c);
+    SAY("discord: pulse: connection %d: %s stream %u on %s, %u ch %u Hz%s", (int)(c - cls), cap ? "recording" : "playing", no,
+        s->dkey[0] ? s->dkey : "the default", ch, rate, corked ? ", corked" : "");
 }
 
 static void st_input(struct st *s)
@@ -556,6 +574,7 @@ static void message(struct cl *c)
     uint32_t cmd = rd_u32(&r), tag = rd_u32(&r), v, no;
     const char *nm;
     struct st *s = 0;
+    cur_cmd = cmd;
     if (r.bad || (!c->authed && cmd != C_AUTH)) { c->bad = 1; return; }
     switch (cmd) {                                      /* those about one stream: it has to be this connection's, and of the right kind */
     case C_PLAY_END: case C_REC_END: case C_DRAIN: case C_PLAY_LATENCY: case C_REC_LATENCY: case C_PLAY_CORK: case C_REC_CORK: case C_PLAY_FLUSH: case C_REC_FLUSH:
@@ -665,6 +684,8 @@ static void sound_in(struct cl *c, const uint8_t *p, uint32_t n)
 
 static void cl_end(struct cl *c)
 {
+    SAY("discord: pulse: connection %d ends: %s", (int)(c - cls), c->bad == 2 ? "it closed" : c->bad == 3 ? "a read failed" : c->bad == 4 ? "a write failed" :
+        "it sent what the server could not take, or did not read");
     for (int i = 0; i < NST; i++) if (sts[i].used && sts[i].c == c) st_free(&sts[i]);
     dv_close(c->fd);
     kmfree(c->pk);
@@ -694,7 +715,7 @@ static void cl_read(struct cl *c)
             }
         }
         if (n == -EAGAIN || n == -EINTR) return;
-        if (n <= 0) { c->bad = 1; return; }
+        if (n <= 0) { c->bad = n ? 3 : 2; return; }      /* 2: it closed; 3: the read failed */
         sum += (uint32_t)n;
     }
 }
@@ -703,7 +724,7 @@ static void cl_write(struct cl *c)
     while (c->op < c->on) {
         long n = dv_syscall(44, c->fd, (long)(c->out + c->op), c->on - c->op, 0x4000, 0, 0);        /* sendto, MSG_NOSIGNAL */
         if (n == -EAGAIN || n == -EINTR) return;
-        if (n <= 0) { c->bad = 1; return; }
+        if (n <= 0) { c->bad = 4; return; }             /* the write failed */
         c->op += (uint32_t)n;
     }
     c->on = c->op = 0;
@@ -762,6 +783,8 @@ void snd_step(int ms)                                   /* serves once, after wa
         memset(&cls[k], 0, sizeof cls[k]);
         cls[k].fd = fd; cls[k].pk = pk; cls[k].out = out;
     }
+    /* discord-mic: the answers go out now, before the card's turn. */
+    for (int i = 0; i < NCL; i++) if (cls[i].fd >= 0 && cls[i].on > cls[i].op && !cls[i].bad) cl_write(&cls[i]);
     now = clock_ms();
     int subs = 0;
     for (int i = 0; i < NCL; i++) subs |= cls[i].fd >= 0 && cls[i].authed && cls[i].sub;

@@ -1838,11 +1838,25 @@ void view_draw(ui_gc *g)
 
 int view_animating(void) { return talk_busy || copied != -1 || cmd_copied >= 0; }      /* the spinner goes round while it answers */
 void view_agent_toggle(void) { talk_agent = !talk_agent; talk_save(0); view_dirty = 1; }
-void view_bottom(void) { view_over(0, 0, 0); stick = 1; }
+int view_bg;                                                 /* the loaded talk is not the one shown (another session works): it moves nothing on the screen */
+void view_bottom(void) { if (view_bg) return; view_over(0, 0, 0); stick = 1; }
+void view_vars(void (*var)(void *p, size_t n)) { var(&in, sizeof in); var(&in_car, sizeof in_car); var(&in_sel, sizeof in_sel); }
+void view_switched(void)
+{
+    view_over(0, 0, 0);
+    stick = 1;
+    sel_msg = -1;
+    drag = 0;
+    in_top = 0;
+    pk_on = 0;
+    note[0] = 0;
+    view_dirty = 1;
+}
 void view_diff(const char *title, const struct sb *text) { view_over(title, text, 0); over_diff = 1; }
 void view_output(const char *title, const struct sb *text) { view_over(title, text, 0); over_diff = 2; }
 void view_over(const char *title, const struct sb *text, const struct image *pic)
 {
+    if (view_bg) return;
     over_diff = 0;
     strlcpy(over_title, title ? title : "", sizeof over_title);
     over_m.lay_w = 0;                                       /* another text of the same length must not keep the layout */
@@ -1853,7 +1867,7 @@ void view_over(const char *title, const struct sb *text, const struct image *pic
     view_dirty = 1;
 }
 const void *view_over_is(void) { return over_pic ? (const void *)over_pic : over_text; }
-void view_say(const char *t) { strlcpy(note, t, sizeof note); view_dirty = 1; }
+void view_say(const char *t) { if (view_bg) return; strlcpy(note, t, sizeof note); view_dirty = 1; }
 
 /* ------------------------------------------------------------ mouse and keys */
 static void copy_sel(void)

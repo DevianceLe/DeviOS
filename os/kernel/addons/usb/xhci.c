@@ -255,12 +255,69 @@ static int xhci_cmd(struct xhci *hc, uint64_t param, uint32_t ctrl, uint8_t *slo
 static int cmd_err(int r) { return r <= -1000 ? -EIO : r; }
 static const char *cmd_str(int r) { return r <= -1000 ? xhci_cc_name(-r - 1000) : kstrerror(r); }
 
+/* an endpoint takes
+ * USB_EP_MAXPEND transfers at once, no longer 4.  struct usb_ep keeps its pend[4]: its form is part of struct usb_dev,
+ * which the core's module.c and every USB add-on read, so a larger one would be a new core and every USB add-on at
+ * once.  An endpoint that goes past 4 gets a record here for the rest (a new variable, so no running data changes its
+ * form and this goes in as a live patch too); the record stays with the endpoint until its device is freed.  Only
+ * cdc-ncm goes past 4 so far: 2 adapters with 2 bulk endpoints each.
+ * The ring: usb_submit keeps the TRBs in flight within the ring's room less one transfer's worth (USB_XFER_MAXTRB), so
+ * that a transfer written from a completion's callback never lands on the TRBs of the one that just ended, which the
+ * controller may still name in a second event (a short packet's, then its last TRB's). */
+#define EP_DEEP_MAX 16
+struct ep_deep {
+    struct usb_ep *ep;
+    struct usb_xfer *x[USB_EP_MAXPEND - 4];
+};
+static struct ep_deep ep_deep[EP_DEEP_MAX];
+static int ep_deep_full_said;
+
+static struct ep_deep *deep_of(const struct usb_ep *ep)
+{
+    for (int i = 0; i < EP_DEEP_MAX; i++)
+        if (ep_deep[i].ep == ep) return &ep_deep[i];
+    return 0;
+}
+static struct ep_deep *deep_new(struct usb_ep *ep)
+{
+    for (int i = 0; i < EP_DEEP_MAX; i++)
+        if (!ep_deep[i].ep) {
+            memset(&ep_deep[i], 0, sizeof ep_deep[i]);
+            ep_deep[i].ep = ep;
+            return &ep_deep[i];
+        }
+    if (!ep_deep_full_said++)
+        klog(KLOG_WARN, "xhci: %d endpoints have more than 4 transfers on the way already: %s's endpoint %02x stays at 4",
+             EP_DEEP_MAX, ep->dev ? ep->dev->name : "?", ep->addr);
+    return 0;
+}
+/* slot k (< nslots) of ep's transfers in flight */
+static int nslots(const struct ep_deep *dp) { return dp ? USB_EP_MAXPEND : 4; }
+static struct usb_xfer **slot_at(struct usb_ep *ep, struct ep_deep *dp, int k)
+{
+    return k < 4 ? &ep->pend[k] : &dp->x[k - 4];
+}
+static void unslot(struct usb_ep *ep, struct usb_xfer *x)
+{
+    struct ep_deep *dp = deep_of(ep);
+    for (int k = 0; k < nslots(dp); k++) {
+        struct usb_xfer **s = slot_at(ep, dp, k);
+        if (*s == x) *s = 0;
+    }
+}
+
+int xhci_ep_inflight(struct usb_ep *ep)
+{
+    struct ep_deep *dp = deep_of(ep);
+    int n = 0;
+    for (int k = 0; k < nslots(dp); k++) n += *slot_at(ep, dp, k) != 0;
+    return n;
+}
+
 /* ---------------------------------------------------------------- events */
 static void finish(struct usb_xfer *x, int status, int cc)
 {
-    struct usb_ep *ep = x->ep;
-    for (int k = 0; k < 4; k++)
-        if (ep->pend[k] == x) ep->pend[k] = 0;
+    unslot(x->ep, x);
     x->status = status;
     x->cc = (uint8_t)cc;
     barrier();
@@ -279,8 +336,9 @@ static void ev_xfer(struct xhci *hc, struct xtrb *e)
     if (!d || dci < 1 || (e->control & 4)) return;
     struct usb_ep *ep = &d->ep[dci];
     if (ep->iso) { iso_event(hc, ep, e); return; }
-    for (int k = 0; k < 4; k++) {
-        struct usb_xfer *x = ep->pend[k];
+    struct ep_deep *dp = deep_of(ep);
+    for (int k = 0; k < nslots(dp); k++) {
+        struct usb_xfer *x = *slot_at(ep, dp, k);
         if (!x) continue;
         int i;
         for (i = 0; i < x->ntrb && x->trb[i] != e->param; i++) { }
@@ -376,9 +434,17 @@ int usb_submit(struct usb_xfer *x, struct usb_ep *ep, int has_setup, const uint8
     if (!ep->ring.trb) return -EINVAL;
     uint64_t bp = phys(buf);
     if (len && !hc->ac64 && bp + len > FOUR_G) return -EFAULT;
-    int k;
-    for (k = 0; k < 4 && ep->pend[k]; k++) { }
-    if (k == 4) return -EBUSY;
+    /* a free slot, and the TRBs the ring holds for the transfers on it */
+    struct ep_deep *dp = deep_of(ep);
+    int k = -1, used = 0;
+    for (int j = 0; j < nslots(dp); j++) {
+        struct usb_xfer *p = *slot_at(ep, dp, j);
+        if (!p) { if (k < 0) k = j; continue; }
+        if (p == x) return -EBUSY;                      /* on its way already */
+        used += p->ntrb;
+    }
+    if (k < 0 && !dp && (dp = deep_new(ep))) k = 4;
+    if (k < 0) return -EBUSY;
     /* how many data TRBs: split at every 64 KiB boundary */
     int ndata = 0;
     for (uint64_t a = bp, left = len; left; ndata++) {
@@ -388,6 +454,7 @@ int usb_submit(struct usb_xfer *x, struct usb_ep *ep, int has_setup, const uint8
     }
     if (!len && !has_setup) ndata = 1;
     if (ndata + (has_setup ? 2 : 0) > USB_XFER_MAXTRB) return -E2BIG;
+    if (used + ndata + (has_setup ? 2 : 0) > (int)ep->ring.n - 1 - USB_XFER_MAXTRB) return -EBUSY;   /* the ring is full */
 
     x->ep = ep;
     x->ntrb = 0;
@@ -432,7 +499,7 @@ int usb_submit(struct usb_xfer *x, struct usb_ep *ep, int has_setup, const uint8
         t = ring_put(r, 0, 0, TRB_STATUS << 10 | TRB_IOC | (len && in ? 0 : TRB_DIR_IN), 0);
         x->trb[x->ntrb] = phys(t); x->tlen[x->ntrb++] = 0;
     }
-    ep->pend[k] = x;
+    *slot_at(ep, dp, k) = x;
     barrier();
     first->control ^= TRB_C;
     mfence();
@@ -449,8 +516,11 @@ static int set_deq(struct usb_ep *ep)
 
 static void cancel_ep(struct usb_ep *ep, int err)
 {
-    for (int k = 0; k < 4; k++)
-        if (ep->pend[k]) finish(ep->pend[k], err, 0);
+    struct ep_deep *dp = deep_of(ep);
+    for (int k = 0; k < nslots(dp); k++) {
+        struct usb_xfer *x = *slot_at(ep, dp, k);
+        if (x) finish(x, err, 0);
+    }
 }
 
 /* A halted (stalled) endpoint: Reset Endpoint, then move the dequeue
@@ -473,8 +543,7 @@ void xhci_abort_xfer(struct usb_xfer *x)
     if (x->done) return;
     struct usb_ep *ep = x->ep;
     struct usb_dev *d = ep->dev;
-    for (int k = 0; k < 4; k++)
-        if (ep->pend[k] == x) ep->pend[k] = 0;
+    unslot(ep, x);
     x->status = -ETIMEDOUT;
     x->done = 1;
     if (d->gone || d->hc->dead) return;
@@ -489,6 +558,20 @@ void xhci_abort_xfer(struct usb_xfer *x)
 void xhci_cancel_dev(struct usb_dev *d, int err)
 {
     for (int i = 1; i < 32; i++) cancel_ep(&d->ep[i], err);
+}
+
+/* a driver went without letting go (usb.c's usb_mod_gone): none of its callbacks may run again */
+void xhci_ep_orphan(struct usb_ep *ep, int abort)
+{
+    struct ep_deep *dp = deep_of(ep);
+    struct usb_xfer *first = 0;
+    for (int k = 0; k < nslots(dp); k++) {
+        struct usb_xfer *x = *slot_at(ep, dp, k);
+        if (!x) continue;
+        x->cb = 0;
+        if (!first) first = x;
+    }
+    if (abort && first) xhci_abort_xfer(first);
 }
 
 /* -------------------------------------------------------------- contexts */
@@ -600,6 +683,8 @@ void xhci_dev_free(struct usb_dev *d)
         if (ep->iso) usb_iso_free(ep);
         if (ep->ring.trb) usb_dmafree(ep->ring.trb, ep->ring.n * sizeof(struct xtrb));
         ep->ring.trb = 0;
+        struct ep_deep *dp = deep_of(ep);
+        if (dp) memset(dp, 0, sizeof *dp);
     }
     if (d->out_ctx) usb_dmafree(d->out_ctx, 32 * (size_t)hc->csz);
     if (d->in_ctx) usb_dmafree(d->in_ctx, 33 * (size_t)hc->csz);

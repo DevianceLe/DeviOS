@@ -31,11 +31,15 @@ struct act_card {
     const char *undo;                               /* what can be taken back, and how */
     const char *yes;                                /* the button: "Install" */
     int strong;                                     /* 1: draw the card in the warning colour */
+    int ask;                                        /* 1: asked with a card in Full mode too */
+    int fenced;                                     /* 1: it runs behind the fence and changes nothing on the system: no card, act_free() */
 };
 
 const char *act_spec(void);                         /* the model's tools, comma separated, without the [ ] */
 extern int act_chat;                                /* 1: the Help chat's few actions only (the keeper's --chat) */
 extern int act_full;                                /* 1: Full mode.  Only the keeper sets it, from the file its own window has written (os_full) */
+extern char act_here[256];                          /* the open project's folder of the session that asks ("" none, Just talk): where run_command runs
+                                                       when no folder is named, and what a folder without its first / is in.  Only the keeper sets it */
 int  act_known(const char *name);                   /* 1: act_propose() answers for this name */
 int  plain_text(const char *p, int n, int lines);   /* 1: UTF-8, nothing invisible; lines: \n and \t may be in it */
 int  act_foreign(const char *path);                 /* 1: a full path that is not in one of the owner's own places nor a temporary one */

@@ -72,6 +72,7 @@ static int fence_ktimers;                         /* timerfds of fenced apps tha
 static struct fence_name *fence_names;
 static uint32_t fence_ram;                        /* st.dev of /tmp, ~0: it is a folder of the disk */
 #define FBIG(f) ((f)->flags & DVFP_BIG)           /* a large program with its own processes, sockets and shared memory */
+#define FGPU(f) (((f)->flags & (DVFP_BIG | DVFP_GPU)) == (DVFP_BIG | DVFP_GPU))   /* gpu-unified: it draws with a card's render node */
 #ifndef FENCE_BIG_BY
 #define FENCE_BIG_BY   "/usr/bin/dv-discord"      /* the programs that may set it */
 #define FENCE_BIG_BY2  "/usr/bin/dv-chrome"       /* chrome: Google Chrome (docs/chrome.md) */
@@ -454,6 +455,36 @@ static int fence_v4l(uint32_t nr)
     for (unsigned i = 0; i < sizeof may; i++) if (may[i] == nr) return 1;
     return 0;
 }
+/* gpu-unified: a card's render node, /dev/dri/renderD128..135 (kernel/gpudri.h), there or not; never cardN, which sets modes */
+static int fence_render(const char *p)
+{
+    if (strncmp(p, "/dev/dri/renderD", 16)) return 0;
+    for (int i = 16; i < 19; i++) if (p[i] < '0' || p[i] > '9') return 0;
+    int m = (p[16] - '0') * 100 + (p[17] - '0') * 10 + (p[18] - '0');
+    return !p[19] && m >= 128 && m < 136;
+}
+/* a card's dma-buf, syncobj or sync_file: an open of its hidden node DRI_SHARE ("/dev/dri/.share", "/dev/dri/.share1" ...) */
+static int fence_dri_share(const char *p)
+{
+    if (strncmp(p, "/dev/dri/.share", 15)) return 0;
+    for (p += 15; *p; p++) if (*p < '0' || *p > '9') return 0;
+    return 1;
+}
+/* DRM requests a program that draws may make on a render node, as Linux's DRM_RENDER_ALLOW: no GEM names (FLINK, OPEN: other programs'
+ * buffers by number), no mode setting, no master, not DeviOS's DEVIOS_SHOW (0x60, a window past the compositor).  The driver's own
+ * (0x40..0x9F) it judges itself: every open file has its own GPU memory space */
+static int fence_drm(uint32_t nr)
+{
+    if (nr == 0x60) return 0;
+    if (nr >= 0x40 && nr <= 0x9F) return 1;
+    switch (nr) {
+    case 0x00: case 0x01: case 0x09: case 0x0C: case 0x0D: case 0x2D: case 0x2E:                /* VERSION, GET_UNIQUE, GEM_CLOSE, GET_CAP, SET_CLIENT_CAP, PRIME */
+    case 0xBF: case 0xC0: case 0xC1: case 0xC2: case 0xC3: case 0xC4: case 0xC5:                /* SYNCOBJ_* */
+    case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCF:                                      /* timeline syncobjs, SYNCOBJ_EVENTFD */
+        return 1;
+    }
+    return 0;
+}
 static int fence_dev(struct fence *f, const char *p, int how)
 {
     const char *q = p + 4;
@@ -465,6 +496,11 @@ static int fence_dev(struct fence *f, const char *p, int how)
     if (!strcmp(q, "snd/dvsnd") && (f->flags & DVFP_SOUND)) return 0;
     if (FBIG(f) && (((f->flags & DVFP_SOUND) && fence_alsa(p)) || fence_cam(p))) return 0;
     if (!strcmp(q, "tty") && (f->flags & DVFP_TTY)) return 0;
+    if (FGPU(f)) {                                      /* gpu-unified: drawing with a card */
+        if (!strcmp(q, "dri")) return how <= HOW_READ ? 0 : -EACCES;           /* its list: libdrm's drmGetDevices2 */
+        if (fence_render(p)) return 0;                  /* opened read-write; one that is not there says so */
+        if (!strncmp(q, "dri/card", 8) && how == HOW_STAT) return 0;           /* looked at, never opened */
+    }
     return -EACCES;
 }
 
@@ -482,6 +518,10 @@ static int fence_judge(struct fence *f, const char *p, int how)
     }
     if (how > HOW_READ) return -EACCES;
     if (FBIG(f) && (fence_below(p, "/sys/class/video4linux") || (how == HOW_STAT && (!strcmp(p, "/sys") || !strcmp(p, "/sys/class"))))) return 0;      /* the webcams' names */
+    if (FGPU(f)) {                                      /* gpu-unified: what libdrm and Mesa read of the card: its PCI numbers, the bus is "pci" */
+        if (!strncmp(p, "/sys/dev/char/226:", 18)) return 0;
+        if (how == HOW_STAT && (!strcmp(p, "/sys/dev") || !strcmp(p, "/sys/dev/char") || !strcmp(p, "/sys/bus") || !strcmp(p, "/sys/bus/pci"))) return 0;
+    }
     for (int i = 0; fence_lib[i]; i++) if (fence_below(p, fence_lib[i])) return 0;
     for (int i = 0; fence_etc[i]; i++) if (fence_below(p, fence_etc[i])) return 0;
     if (!strcmp(p, "/etc/resolv.conf") && (f->flags & DVFP_NET)) return 0;
@@ -905,7 +945,10 @@ static long fence_truncate(struct uthread *t, struct fence *f, int fd, uint64_t 
         uint64_t more = !r && S_ISREG(st.mode) && len > st.size ? len - st.size : 0;
         if (more) r = fence_disk(f, more);
         if (!r && (r = a ? vfs_truncate(a, len) : vfs_ftruncate(vf, len))) fence_credit(f, more);
-        else if (!r && S_ISREG(st.mode) && len < st.size) fence_credit(f, st.size - len);
+        else if (!r && S_ISREG(st.mode) && len < st.size) {
+            fence_credit(f, st.size - len);
+            if (vf) sm_truncated(fd, vf, st.size, len);                 /* wine-files */
+        }
         f->turn = 0;
     }
     if (pin) proc_pfile_put(pin);
@@ -1440,6 +1483,11 @@ static long fence_ioctl(struct fence *f, int fd, uint32_t req)
         }
         return fence_no_nr(f, -EPERM, NO_DEVICE, req, 1);
     }
+    if (kind == 1 && FGPU(f) && !proc_fd_path(fd, b, sizeof b)) {         /* gpu-unified: a render node, a dma-buf */
+        uint32_t n = req & 0xFF, ty = req >> 8 & 0xFF;
+        if (fence_render(b)) return ty == 'd' && fence_drm(n) ? NEED : req == 0x5401 ? -ENOTTY : fence_no_nr(f, -EACCES, NO_DEVICE, req, 1);
+        if (fence_dri_share(b)) return (ty == 'b' && n <= 3) || (ty == '>' && (n == 3 || n == 4)) ? NEED : -ENOTTY;    /* DMA_BUF_IOCTL_*, SYNC_IOC_MERGE, _FILE_INFO */
+    }
     int alsa = kind == 1 && FBIG(f) && !proc_fd_path(fd, b, sizeof b) ? fence_alsa(b) : 0;
     uint32_t nr = req & 0xFF, type = req >> 8 & 0xFF;
     if (alsa == 1 && type == 'U') {                                     /* controls: looking only.  No lock, no value, no other card's power */
@@ -1554,11 +1602,15 @@ static int fence_addr(struct uthread *t, struct usock *s, const struct saddr *a,
     }
     if (bind) {
         if (a->kind == 3 && (ip_any(a->ip) || FBIG(f)) && !a->port) return 0;
+        if (a->kind == 3 && (f->flags & DVFP_NET)) return 0;     /* net-all: a program on the network may also listen on a port */
         ksnprintf(b, sizeof b, "port %u", a->port);
         return (int)fence_no(f, -EACCES, NO_LISTEN, b);
     }
     if (!a->kind) return 0;
     if (!ip_mapped(a->ip) && !ip_any(a->ip) && !ip_is_loop6(a->ip) && (a->ip[0] & 0xE0) == 0x20) return -ENETUNREACH;   /* no such network here */
+    /* net-all ("all my apps have to be allowed to use networking", "same deal with linux apps"):  Without DVFP_NET nothing changes: no
+     * network at all */
+    if (f->flags & DVFP_NET) return s->ns < 0 && fence_net_full() ? -ENOBUFS : 0;
     uint32_t v4 = ip_mapped(a->ip) ? ip_v4(a->ip) : 0;
     if ((f->flags & DVFP_NET) && v4 && (fence_public(v4) || (a->port == 53 && fence_resolver(v4))))
         return s->ns < 0 && fence_net_full() ? -ENOBUFS : 0;
@@ -1573,14 +1625,34 @@ static int fence_addr(struct uthread *t, struct usock *s, const struct saddr *a,
 /* two programs' sockets are about to be joined: 1 = no.  The other side asks DVF_ASK about the pid it finds in s.  That
  * is the one of the process that walked in: it lives as long as anybody does who can have this socket, so its number
  * cannot be another program's by then */
+static int fence_net_here(struct usock *l)                    /* net-all: the listener is a fenced program's that may use the network */
+{
+    for (struct fence *f = l->kernel ? fences : 0; f; f = f->next) if (f->pid == l->kernel) return (f->flags & DVFP_NET) != 0;
+    return 0;
+}
 static int fence_apart(struct usock *s, struct usock *l)
 {
     struct uthread *t = fences ? ux_cur() : 0;
+    if (is_inet(s) && (t && FENCED(t) ? (UFENCE(t->up)->flags & DVFP_NET) && (!l->kernel || fence_net_here(l)) : fence_net_here(l))) return 0;
+                                                                 /* net-all: over the network (TCP/UDP, also to this computer) a program on the network meets any
+                                                                  * program outside and any other one on the network; files' sockets (AF_UNIX) stay apart */
     if (!t || !FENCED(t)) return fences && l->kernel != 0;              /* nobody outside talks to a large program's own sockets */
-    if (s->family == AF_UNIX && FBIG(UFENCE(t->up)) && fence_kin(UFENCE(t->up), l->kernel)) return 0;
+    if (s->family == AF_UNIX && FWIDE(UFENCE(t->up)) && fence_kin(UFENCE(t->up), l->kernel)) return 0;      /* the name was judged by fence_addr */
     if (s->family != AF_UNIX || !(UFENCE(t->up)->flags & DVFP_WAYLAND) || !fence_watches(l->pid)) return 1;
     s->pid = UFENCE(t->up)->pid;
     return 0;
+}
+/* gpu-unified: an open file of the program that runs is a card's dma-buf (or sync_file) */
+static int fence_dri_file(struct pfile *f)
+{
+    char b[40];
+    int is = 0;
+    for (int i = 0; i < PROC_FD_LIMIT && !is; i++) {
+        struct pfile *g = proc_fd_get(i);
+        is = g == f && proc_pfile_kind(f) == 1 && !proc_fd_path(i, b, sizeof b) && fence_dri_share(b);
+        if (g) proc_pfile_put(g);
+    }
+    return is;
 }
 /* open files go to dv-compositor only (a window's memory, a clipboard pipe): in flight they are in no table */
 static int fence_may_pass(struct usock *s, struct pfile **fds, int n)
@@ -1591,7 +1663,8 @@ static int fence_may_pass(struct usock *s, struct pfile **fds, int n)
     int ok = s->peer && s->family == AF_UNIX && fence_watches(s->peer_pid);
     for (int i = 0; i < n && ok; i++) {                                 /* a socket in a socket in a socket: closing the first closes all, each inside the other */
         const struct kobj_ops *ops = proc_pfile_ops(fds[i], &o);
-        if (ops == &sock_ops || ops == &epoll_ops || proc_pfile_kind(fds[i]) == 1) ok = 0;     /* nor a file: who maps it there asks nobody */
+        if (ops == &sock_ops || ops == &epoll_ops) ok = 0;
+        else if (proc_pfile_kind(fds[i]) == 1 && !(FGPU(UFENCE(t->up)) && fence_dri_file(fds[i]))) ok = 0;   /* nor a file: who maps it there asks nobody.  A card's dma-buf, a window's picture (gpu-unified), may go */
     }
     if (ok) return 1;
     const char *what = "a file", *to = !s->peer ? "over a socket without a peer" : s->family != AF_UNIX ? "over a network socket" :
@@ -1801,7 +1874,8 @@ static long fence_fill(struct fence *f, const struct dvf_policy *p)
 {
     char *b;
     int r = 0;
-    if (p->size != sizeof *p || (p->flags & ~63u) || p->mem_mb > (1u << 20) || p->nproc > 4096 || p->disk_mb > (1u << 20)) return -EINVAL;
+    if (p->size != sizeof *p || (p->flags & ~127u) || p->mem_mb > (1u << 20) || p->nproc > 4096 || p->disk_mb > (1u << 20)) return -EINVAL;
+    if ((p->flags & DVFP_GPU) && !(p->flags & DVFP_BIG)) return -EPERM;           /* gpu-unified: the card for known makers' programs only */
     if (!memchr(p->project, 0, sizeof p->project) || !memchr(p->data, 0, sizeof p->data) || !memchr(p->tmp, 0, sizeof p->tmp)) return -EINVAL;
     if ((p->flags & DVFP_BIG) && !fence_asker(FENCE_BIG_BY) && !fence_asker(FENCE_BIG_BY2) && !fence_asker(FENCE_BIG_BY3) && !fence_asker(FENCE_BIG_BY4))
         return -EPERM;

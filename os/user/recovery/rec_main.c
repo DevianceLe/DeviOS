@@ -79,7 +79,7 @@ static int cmd_undo(int n, char **a)
     }
     rec_undo_words(&u, t, sizeof t);
     OUT("Undo all DeviBuilder changes to DeviOS\n\n%s", t);
-    OUT("summary parts=%d settings=%d core=%d window=%d restart=%d model=%d\n", u.nparts, u.conf.nfile, u.core, u.window, u.restart, u.model);
+    OUT("summary parts=%d settings=%d core=%d window=%d restart=%d model=%d others=%d\n", u.nparts, u.conf.nfile - u.conf.nother, u.core, u.window, u.restart, u.model, u.conf.nother);
     if (list) return 0;
     if (!yes) {
         OUT("\nUndo all of it now? Type yes and Enter: ");

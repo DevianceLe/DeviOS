@@ -1,0 +1,15 @@
+# pkg/mupdf-tools.pkg -- a package of DeviOS (docs/packages.md): MuPDF's command-line tool mutool (and muraster), from
+# Alpine's catalog (docs/packages-alpine.md).  No files of its own: apk:mupdf-tools goes into /etc/apk/world when this is
+# installed and the updater's daemon fetches it with what it needs (Alpine v3.25: mupdf-tools 1.28.5-r1, mupdf-libs,
+# mujs-libs, libcrypto3, harfbuzz, freetype, openjpeg, jbig2dec, gumbo-parser, libjpeg-turbo, brotli-libs and glib's
+# family; 22 packages, 11.7 MB to fetch, 25.6 MB on the drive where none of them is there yet; most are, wherever
+# Firefox or Chrome is).  The PDF Viewer (app-pdf) draws pages with it, the printing (package print) turns PDFs into
+# what a printer takes.  Plain x86-64 builds: no AVX needed.  Taking the package away leaves the
+# tool; `apk del mupdf-tools` removes it.
+name     = mupdf-tools
+kind     = meta
+summary  = MuPDF's mutool: draws, searches and converts PDF files (Alpine's mupdf-tools)
+section  = System
+required = 0
+default  = 0
+depends  = core sys-linux apk:mupdf-tools

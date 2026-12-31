@@ -9,7 +9,9 @@
  *    answer on the wire (an echo's reply, an ACK at the end of each round), and the kick to linux.ko, which lets a thread that
  *    waits in recv run (ux_lane.c).  Everything else (ARP, UDP, DHCP, a new connection, frames of a card
  *    with virtual machines on it ...) waits in nf_dq for the main loop, which takes it in the old way before its own frames.
- * 3. THE CALLS OF netfast.h: linux.ko's lanes send and receive on a connected TCP socket from the thread's own CPU.
+ * 3. THE CALLS OF netfast.h: linux.ko's lanes send and receive on a connected TCP socket from the thread's own CPU. Its lane
+ * answers "nothing yet" to a
+ *    recv that would not wait without any lock (nf_empty); its data, sends and polls take the old way, at once (nf_slow).
  * Off: `net.fast=0` on the command line, or `echo 0 > /proc/netfast` (the CPU goes back to the pool, every call of netfast.h
  * answers NF_BUSY, the main loop does all as before).  /proc/netfast says how it stands and counts. */
 #include "netfast.h"
@@ -36,6 +38,14 @@ static uint64_t nf_spawn_at;             /* when the CPU was last asked for */
  * rounds, ACKs sent at the end of a round, recv, send, calls that took the old way (busy), tries that found the lock taken */
 static uint64_t nf_n[12];
 enum { NF_RX, NF_RXTCP, NF_RXICMP, NF_DEFER, NF_DROP, NF_ROUNDS, NF_ACKS, NF_RECV, NF_SEND, NF_BUSYS, NF_LOCKED, NF_KICKS };
+/* connections of the first block whose route leaves through a card off the fast list: when a look under the lock last found
+ * it so (0: it did not).  For NF_SLOW_MS the calls of netfast.h on it take the old way without taking the lock; then a look
+ * again (a route can change).  nf_n2: such calls, and connections handed an id for nf_empty alone.  (New variables beside
+ * nf_n: a live swap adopts by name and size) */
+#define NF_SLOW_MS 1000
+static uint64_t nf_slow_at[NSOCK], nf_slow_id[NSOCK];
+static uint64_t nf_n2[2];
+enum { NF2_SLOW, NF2_EMPTYONLY };
 
 /* ---------------------------------------------------------- the lock, from a CPU without the kernel's lock */
 static int nf_lock_n(int spins, uint64_t us)           /* spins tries, or us microseconds (0: spins only) */
@@ -82,14 +92,41 @@ static int nf_out_ok(uint32_t to)
 }
 
 static uint64_t nf_id_of(const struct sock *s) { return (uint64_t)s->iss << 16 | s->lport | 1ull << 63; }
+static int nf_connected(const struct sock *s)
+{
+    return s->state == ESTAB || s->state == CLOSE_WAIT || s->state == FIN_WAIT1 || s->state == FIN_WAIT2;
+}
 /* ns as the connection id, with the lock held: 0 when it is not that connection any more, or not one for the fast way */
 static struct sock *nf_sock(int ns, uint64_t id)
 {
     struct sock *s = S(ns);
     if (!s || s->type != NET_TCP || (id && nf_id_of(s) != id)) return 0;
-    if (s->state != ESTAB && s->state != CLOSE_WAIT && s->state != FIN_WAIT1 && s->state != FIN_WAIT2) return 0;
+    if (!nf_connected(s)) return 0;
     if (*MARK(s) || !nf_out_ok(s->raddr)) return 0;
     return s;
+}
+/* nf_sock (under nf_plain), its answer noted for nf_slow: a connection that is still this one but not for the fast way */
+static struct sock *nf_sock_note(int ns, uint64_t id)
+{
+    struct sock *s = nf_plain() ? nf_sock(ns, id) : 0;
+    if (ns >= 0 && ns < NSOCK) {
+        const struct sock *o = &socks[ns];
+        if (s) __atomic_store_n(&nf_slow_at[ns], 0, __ATOMIC_RELAXED);
+        else if (o->used && o->type == NET_TCP && (!id || nf_id_of(o) == id)) {
+            __atomic_store_n(&nf_slow_id[ns], nf_id_of(o), __ATOMIC_RELAXED);
+            __atomic_store_n(&nf_slow_at[ns], clock_ms() | 1, __ATOMIC_RELEASE);
+        }
+    }
+    return s;
+}
+/* without the lock: a connection a look found not for the fast way, a short while ago.  The call takes the old way */
+static int nf_slow(int ns, uint64_t id)
+{
+    if (ns < 0 || ns >= NSOCK) return 0;
+    uint64_t at = __atomic_load_n(&nf_slow_at[ns], __ATOMIC_ACQUIRE);
+    if (!at || clock_ms() - at >= NF_SLOW_MS || __atomic_load_n(&nf_slow_id[ns], __ATOMIC_RELAXED) != id) return 0;
+    nf_n2[NF2_SLOW]++;
+    return 1;
 }
 
 /* a socket's data, room or state changed: linux.ko's threads that wait for it (the lock is held) */
@@ -259,7 +296,11 @@ static uint64_t nf_ident(int ns)
 {
     int h;
     if (nf_on != 1 || !(h = nf_hold())) return 0;
-    struct sock *s = nf_plain() ? nf_sock(ns, 0) : 0;
+    struct sock *s = nf_sock_note(ns, 0);
+    if (!s && ns >= 0 && ns < NSOCK && socks[ns].used && socks[ns].type == NET_TCP && nf_connected(&socks[ns])) {
+        s = &socks[ns];                                  /* through another card: an id for nf_empty, the rest the old way */
+        nf_n2[NF2_EMPTYONLY]++;
+    }
     uint64_t id = s ? nf_id_of(s) : 0;
     nf_release(h);
     return id;
@@ -267,9 +308,9 @@ static uint64_t nf_ident(int ns)
 static long nf_recv(int ns, uint64_t id, void *buf, size_t n, int all)
 {
     int h;
-    if (nf_on != 1 || !(h = nf_hold())) { nf_n[NF_BUSYS]++; return NF_BUSY; }
+    if (nf_on != 1 || nf_slow(ns, id) || !(h = nf_hold())) { nf_n[NF_BUSYS]++; return NF_BUSY; }
     long r = NF_BUSY;
-    struct sock *s = nf_plain() ? nf_sock(ns, id) : 0;
+    struct sock *s = nf_sock_note(ns, id);
     if (s && !s->err) {
         if (all && s->rx_len < n && !s->fin_rcvd) r = -EAGAIN;          /* MSG_WAITALL: the rest still to come */
         else if (s->rx_len) {
@@ -284,9 +325,9 @@ static long nf_recv(int ns, uint64_t id, void *buf, size_t n, int all)
 static long nf_send(int ns, uint64_t id, const void *buf, size_t n, int all)
 {
     int h;
-    if (nf_on != 1 || !(h = nf_hold())) { nf_n[NF_BUSYS]++; return NF_BUSY; }
+    if (nf_on != 1 || nf_slow(ns, id) || !(h = nf_hold())) { nf_n[NF_BUSYS]++; return NF_BUSY; }
     long r = NF_BUSY;
-    struct sock *s = nf_plain() ? nf_sock(ns, id) : 0;
+    struct sock *s = nf_sock_note(ns, id);
     if (s && !s->err && !s->fin_queued && (s->state == ESTAB || s->state == CLOSE_WAIT)) {
         uint32_t room = TXC(s) - s->tx_len;
         if (all && room < n) r = -EAGAIN;
@@ -301,8 +342,8 @@ static long nf_send(int ns, uint64_t id, const void *buf, size_t n, int all)
 static int nf_poll(int ns, uint64_t id)
 {
     int h;
-    if (nf_on != 1 || !(h = nf_hold())) return NF_BUSY;
-    struct sock *s = nf_plain() ? nf_sock(ns, id) : 0;
+    if (nf_on != 1 || nf_slow(ns, id) || !(h = nf_hold())) return NF_BUSY;
+    struct sock *s = nf_sock_note(ns, id);
     int m = s ? net_sock_poll(ns) : NF_BUSY;
     nf_release(h);
     return m;
@@ -320,7 +361,8 @@ static int nf_rx_now(void)
     nf_unlock();
     return got > 0;
 }
-/* a look without the lock at a socket of the first block (its memory is never given back, the directory of the others is) */
+/* a look without the lock at a socket of the first block (its memory is never given back, the directory of the others is).
+ * No driver is called: for a connection through any card (nf_ident hands every connected one of the first block an id) */
 static int nf_empty(int ns, uint64_t id)
 {
     if (nf_on != 1 || ns < 0 || ns >= NSOCK) return 0;
@@ -338,8 +380,8 @@ static void nf_mod_gone(struct module *m, int handover)
 static int nf_will(int ns, uint64_t id, size_t n)
 {
     int h;
-    if (nf_on != 1 || !(h = nf_hold())) return NF_BUSY;
-    struct sock *s = nf_plain() ? nf_sock(ns, id) : 0;
+    if (nf_on != 1 || nf_slow(ns, id) || !(h = nf_hold())) return NF_BUSY;
+    struct sock *s = nf_sock_note(ns, id);
     int r = !s ? NF_BUSY : s->err || s->fin_rcvd || s->rx_len >= n;
     nf_release(h);
     return r;
@@ -368,6 +410,8 @@ static void nf_text(struct ptext *t)
                  (unsigned long long)nf_n[NF_RECV], (unsigned long long)nf_n[NF_SEND], (unsigned long long)nf_n[NF_BUSYS],
                  (unsigned long long)nf_n[NF_LOCKED], (unsigned long long)nf_n[NF_KICKS], (unsigned long long)nl_takes,
                  (unsigned long long)nl_spins);
+    ptext_printf(t, "connections through other cards: %llu with an id (\"nothing yet\" answered without a lock), calls sent the "
+                 "old way without a look %llu\n", (unsigned long long)nf_n2[NF2_EMPTYONLY], (unsigned long long)nf_n2[NF2_SLOW]);
 }
 static int nf_cmd(struct ptext *t, char *s)
 {

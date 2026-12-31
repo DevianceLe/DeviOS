@@ -9,7 +9,9 @@
  *   k     the thread's kernel task starts on it with the kernel's lock held ("-": the CPU did it alone)
  *   out   the call is done
  * and "back": from out to the same thread's next call, which is the way back to user mode and the program's own time.
- * Page faults that need the kernel's task are there too (call "fault"; its first number is the address).
+ * Page faults that need the kernel's task are there too (call "fault"; its first number is the address). Its result is then
+ * -100001 (parked) and its "back" is the wait; the woken thread runs the call again (a second line, mostly with the answer at
+ * once).
  *
  * A thread that asks the same again and gets the same answer without the lock makes one line with a count.
  * No call's data is recorded, only its first three numbers: no text, no file names. */

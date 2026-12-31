@@ -2,7 +2,7 @@
 # libapp.a (the toolkit's objects of mk/lib.mk and the kit's own, made once), headers, the guide, the examples.
 # `make appkit` on the PC; build.dv's step `appkit` in the OS makes the same.
 # src_*: `appkit devios`, DeviOS's own source as a project (docs/self-kit.md): the build file is read by dvmake's own code; own.h says what protects
-APPKIT_SRCS = $(addprefix apps/appkit/,appkit ak_util ak_check ak_build ak_fence ak_run ak_look ak_start src_tree src_diff src_plan src_build src_find ctext) \
+APPKIT_SRCS = $(addprefix apps/appkit/,appkit ak_util ak_check ak_build ak_fence ak_run ak_look ak_start ak_icon ak_test src_tree src_diff src_plan src_obj src_build src_find ctext) \
               user/build/dvmake user/build/dvpatch apps/keeper/own_rec
 APPKIT_CFLAGS = -DUI_BACKEND_WAYLAND -Iapps/appkit -Iapps/keeper -Iuser/build -Ikernel -Iuser/include
 # the kit's own files in libapp.a: app_rt.c and app_kit.c have floating point (PCFLAGS without -mgeneral-regs-only);

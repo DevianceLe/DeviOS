@@ -95,7 +95,7 @@
 #define G_RESTART  6
 #define G_CORESWAP 7
 
-struct man { int used, instance, restore, nodisplay; char id[48], name[64], exec[256]; };
+struct man { int used, instance, restore, nodisplay, windowless, openvia; char id[48], name[64], exec[256]; };   /* windowless: X-DeviOS-Windowless, it may run with none; openvia: X-DeviOS-OpenVia=firefox (ff_launch) */
 
 struct inst {
     int used;
@@ -114,6 +114,7 @@ struct inst {
     int mapped;                   /* opened (or claimed) a window */
     int nr_said;                  /* "not responding" said */
     int spoke;                    /* it named itself with dv_session_v1 (DeviOS's toolkit): only such a program is said to have no window */
+    int nowin;                    /* restarted for an update when it had no window: none is waited for (DeviBuilder's keeper for the hub's tasks) */
 };
 
 struct swin {
@@ -307,6 +308,8 @@ static void mf_one(const char *id, const char *text)
         else if (!strcmp(p, "Name")) strlcpy(m.name, v, sizeof m.name);
         else if (!strcmp(p, "Exec")) strlcpy(m.exec, v, sizeof m.exec);
         else if (!strcmp(p, "NoDisplay")) m.nodisplay = mf_bool(v);
+        else if (!strcmp(p, "X-DeviOS-Windowless")) m.windowless = mf_bool(v);
+        else if (!strcmp(p, "X-DeviOS-OpenVia")) m.openvia = !strcmp(v, "firefox");
         else if (!strcmp(p, "Hidden")) hidden = mf_bool(v);
         else if (!strcmp(p, "X-DeviOS-Instance"))
             m.instance = !strcmp(v, "single") ? SESS_INST_SINGLE : !strcmp(v, "multi") ? SESS_INST_MULTI : SESS_INST_WINDOW;
@@ -535,6 +538,7 @@ static struct inst *inst_new(int pid, const char *id, int group)
             I->state = I_RUNNING;
             I->t_launch = I->t_state = clock_ms();
             I->group = group;
+            I->nowin = group >= 0 && group < GRP_MAX && groups[group].used && !groups[group].nwin;
             I->uid = 0;                                 /* spawned() gives it its account: a program an account opened */
             app_version(id, I->version, sizeof I->version);
             for (int k = 0; k < CLIENT_MAX; k++)       /* a client that came first */
@@ -768,6 +772,98 @@ static struct inst *live_inst(const char *id)
     return 0;
 }
 
+/* ------------------------------------------------------------------ one Firefox (firefox-one)
+ * Firefox 162 hands a second start's address to the running one only through D-Bus (nsDBusRemoteServer: it has no X11 or socket
+ * remote), and DeviOS has no session bus.  So every link a program opened, and every click on Firefox in the Start menu, started
+ * another Firefox on the same profile: two writers of cookies.sqlite (cookies lost), and with real file locks "Firefox is already
+ * running".  An app with X-DeviOS-OpenVia=firefox (firefox.desktop, X-DeviOS-Instance=single) is one per account instead: a click
+ * raises its window, and a web address goes to the add-on "DeviOS links" in that Firefox (browser/extensions/devios-open@devios.org)
+ * through its native messaging host dv-firefox-open (this program: ffopen_main), which listens on ff_sock_path's socket for as
+ * long as that Firefox runs.  docs/firefox-alpine.md, "One Firefox" */
+#define FF_URL_MAX 4000
+/* the socket of the Firefox of the account whose home is `home`: in /run/user/0 (XDG_RUNTIME_DIR of every app, where wayland-0
+ * is), named by a hash of the home, so dv-session and the host (which has the HOME dv-session gave Firefox) find the same one */
+static void ff_sock_path(const char *home, char *out, size_t cap)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char *q = home; *q; q++) h = (h ^ (uint8_t)*q) * 0x100000001b3ull;
+    ksnprintf(out, cap, "/run/user/0/devios-firefox-%08x%08x", (unsigned)(h >> 32), (unsigned)h);
+}
+/* the HOME spawn gives a program now */
+static void session_home(char *out, size_t cap)
+{
+    acct_look(1);
+    if (sa_ok) { strlcpy(out, sa.home, cap); return; }
+    struct acct all[ACCT_MAX];
+    if (acct_has_file() && acct_load(all, ACCT_MAX) > 0) strlcpy(out, all[0].home, cap);
+    else strlcpy(out, "/home/user", cap);
+}
+/* hand a web address to the running Firefox of the account with that home (its add-on opens a tab).  Never waits: a host that does
+ * not take the connection at once (none listens, or it is stuck) is "no".  1: handed over */
+static int ff_hand_home(const char *home, const char *url)
+{
+    size_t l = strlen(url);
+    if (l > FF_URL_MAX || (strncasecmp(url, "https://", 8) && strncasecmp(url, "http://", 7))) return 0;
+    for (size_t i = 0; i < l; i++) if ((uint8_t)url[i] < 0x20 || url[i] == 0x7f) return 0;
+    struct dv_sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.family = DV_AF_UNIX;
+    ff_sock_path(home, a.path, sizeof a.path);
+    int fd = dv_socket(DV_AF_UNIX, DV_SOCK_STREAM | DV_SOCK_CLOEXEC | DV_SOCK_NONBLOCK, 0);
+    if (fd < 0) return 0;
+    char b[FF_URL_MAX + 2];
+    memcpy(b, url, l);
+    b[l] = '\n';
+    int ok = dv_connect(fd, &a, sizeof a) == 0 && dv_write(fd, b, l + 1) == (long)(l + 1);
+    dv_close(fd);
+    return ok;
+}
+/* the account's running Firefox: its own, else one of no known account (started by Firefox itself, e.g. its restart for an update) */
+static struct inst *ff_inst(const char *id)
+{
+    struct inst *any = 0;
+    int uid = acct_cur_uid();
+    for (int i = 0; i < INST_MAX; i++) {
+        struct inst *I = &insts[i];
+        if (!I->used || strcmp(I->id, id) || I->state != I_RUNNING) continue;
+        if (I->uid == uid) return I;
+        if (!I->uid && !any) any = I;
+    }
+    return any;
+}
+static void inst_raise(struct inst *I)
+{
+    for (int i = 0; i < SWIN_MAX; i++)
+        if (swins[i].used && swins[i].inst == (int)(I - insts) && w_exists(swins[i].win)) { win_focus(swins[i].win); break; }
+}
+/* session_launch for such an app: -EALREADY handled (the running one has the address, or was raised, or the owner was told);
+ * 1: none runs for this account, start it as before */
+static int ff_launch(const char *id, const char *arg)
+{
+    struct inst *F = ff_inst(id);
+    char home[ACCT_HOME + 8];
+    session_home(home, sizeof home);
+    int handed = arg && *arg && ff_hand_home(home, arg);
+    int starting = 0;
+    for (int i = 0; i < SPW_MAX; i++) if (spws[i].used && !spws[i].job && !strcmp(spws[i].id, id)) starting = 1;
+    if (!handed && !F && !starting) return 1;
+    if (F) inst_raise(F);
+    if (!handed && arg && *arg) {
+        char b[160];
+        int web = !strncasecmp(arg, "https://", 8) || !strncasecmp(arg, "http://", 7);
+        if ((starting && !F) || (F && clock_ms() - F->t_launch < 30000))     /* its add-on comes a few seconds after the window */
+            ksnprintf(b, sizeof b, "%s is starting: open the link again in a moment.", app_name(id));
+        else if (web) ksnprintf(b, sizeof b, "The link could not be handed to it. Close %s and open the link again: from then on links go to it.", app_name(id));
+        else ksnprintf(b, sizeof b, "Open the file from its menu (Open File).");
+        char t[64];
+        ksnprintf(t, sizeof t, "%s is already open", app_name(id));
+        notify(t, b, UI_ICON_INFO);
+    }
+    klog(KLOG_INFO, "app: %s runs%s: %s", id, F ? "" : " (not started by the session)",
+         handed ? "a link handed to it" : arg && *arg ? "a link NOT handed to it" : "its window raised");
+    return -EALREADY;
+}
+
 static int session_launch(const char *id, const char *arg)
 {
     const struct man *a = man_of(id);
@@ -784,10 +880,14 @@ static int session_launch(const char *id, const char *arg)
         session_offer_choice(g, 0);
         return -EALREADY;
     }
+    if (a->openvia) {                                     /* firefox-one: one Firefox per account, links handed to it */
+        int r = ff_launch(id, arg);
+        if (r != 1) return r;
+    }
     for (int i = 0; i < SPW_MAX; i++)                     /* asked already, the kernel is starting it */
         if (spws[i].used && !spws[i].job && !strcmp(spws[i].id, id) && a->instance != SESS_INST_MULTI) return -EALREADY;
     struct inst *I = live_inst(id);
-    if (I && a->instance != SESS_INST_MULTI) {
+    if (I && a->instance != SESS_INST_MULTI && !a->openvia) {     /* firefox-one: another account's Firefox is not this one's */
         if (a->instance == SESS_INST_SINGLE) {               /* raise its window */
             for (int i = 0; i < SWIN_MAX; i++)
                 if (swins[i].used && swins[i].inst == (int)(I - insts) && w_exists(swins[i].win)) {
@@ -1359,8 +1459,8 @@ static void poll_fn(void)
             I->nr_said = 1;
             klog(KLOG_INFO, "app: %s pid %d still there 2 s after SIGTERM: SIGKILL", I->id, I->pid);
             end_process(I, SIGKILL);
-        } else if (I->state == I_RUNNING && !I->mapped && !I->nr_said && now - I->t_launch >= 10000 &&
-                   I->group < 0 && !(man_of(I->id) && man_of(I->id)->nodisplay)) {   /* NoDisplay = no window */
+        } else if (I->state == I_RUNNING && !I->mapped && !I->nr_said && !I->nowin && now - I->t_launch >= 10000 &&
+                   I->group < 0 && !(man_of(I->id) && (man_of(I->id)->nodisplay || man_of(I->id)->windowless))) {   /* NoDisplay = no window; X-DeviOS-Windowless: may have none */
             /* notresp: only DeviOS's own programs tell this session that they have a window.  Firefox, Chrome, Discord or any other
              * Wayland program never does (and behind the fence its windows come from another process than the one started here),
              * so after 10 s every one of them was "Not responding" while it worked.  Such a program is never called that here:
@@ -2476,7 +2576,90 @@ static int is_cmd(const char *path)
 {
     const char *b = strrchr(path, '/');
     b = b ? b + 1 : path;
-    return !strcmp(b, "app") || !strcmp(b, "dv-open") || !strcmp(b, "xdg-open");
+    return !strcmp(b, "app") || !strcmp(b, "dv-open") || !strcmp(b, "xdg-open") || !strcmp(b, "dv-firefox-open");
+}
+
+/* one address from dv-session ("URL\n", 300 ms at most) to the add-on: u32 length, then {"url":"..."} */
+static void ff_serve(int c)
+{
+    static char u[FF_URL_MAX + 2], j[2 * FF_URL_MAX + 16];
+    size_t n = 0;
+    while (n < sizeof u - 1 && !memchr(u, '\n', n)) {
+        struct dv_pollfd p = { c, DV_POLLIN, 0 };
+        if (dv_poll(&p, 1, 300) <= 0) break;
+        long r = dv_read(c, u + n, sizeof u - 1 - n);
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    char *nl = memchr(u, '\n', n);
+    if (!nl) return;                                      /* cut off, or too long */
+    *nl = 0;
+    size_t l = (size_t)(nl - u), o = 4;
+    if (strncasecmp(u, "https://", 8) && strncasecmp(u, "http://", 7)) return;
+    o += (size_t)ksnprintf(j + o, sizeof j - o, "{\"url\":\"");
+    for (size_t i = 0; i < l; i++) {
+        uint8_t ch = (uint8_t)u[i];
+        if (ch < 0x20 || ch == 0x7f) return;
+        if (ch == '"' || ch == '\\') j[o++] = '\\';
+        j[o++] = (char)ch;
+    }
+    j[o++] = '"';
+    j[o++] = '}';
+    wr32((uint8_t *)j, (uint32_t)(o - 4));
+    for (size_t w = 0; w < o; ) {                         /* the add-on reads it whole; a full pipe waits for Firefox */
+        long r = dv_write(1, j + w, o - w);
+        if (r <= 0) return;
+        w += (size_t)r;
+    }
+    const char m[] = "dv-firefox-open: a link passed to the add-on\n";     /* Firefox's log; never the address */
+    dv_write(2, m, sizeof m - 1);
+}
+
+/* dv-firefox-open (firefox-one, see ff_launch): the native messaging host of the add-on "DeviOS links" in Firefox (manifest
+ * /usr/lib/mozilla/native-messaging-hosts/devios_open.json).  Firefox starts it when the add-on starts and closes its stdin when
+ * Firefox ends; meanwhile it listens on ff_sock_path(HOME) and passes each web address dv-session writes there to the add-on, which
+ * opens a tab.  `dv-firefox-open --send URL`: what dv-session does, from a command line */
+static int ffopen_main(int argc, char **argv)
+{
+    const char *home = dv_getenv("HOME");
+    if (!home || !*home) home = "/home/user";
+    if (argc >= 3 && !strcmp(argv[1], "--send")) return ff_hand_home(home, argv[2]) ? 0 : 1;
+    struct dv_sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.family = DV_AF_UNIX;
+    ff_sock_path(home, a.path, sizeof a.path);
+    int ls = dv_socket(DV_AF_UNIX, DV_SOCK_STREAM | DV_SOCK_CLOEXEC | DV_SOCK_NONBLOCK, 0);
+    if (ls < 0) return 1;
+    dv_unlink(a.path);                                    /* a host before this one that was killed */
+    long r = dv_syscall(49, ls, (long)&a, sizeof a, 0, 0, 0);          /* bind */
+    if (r >= 0) r = dv_syscall(90, (long)a.path, 0600, 0, 0, 0, 0);   /* chmod: the account's and dv-session's (root) */
+    if (r >= 0) r = dv_syscall(50, ls, 8, 0, 0, 0, 0);                 /* listen */
+    if (r < 0) {
+        const char m[] = "dv-firefox-open: no socket for the links\n";
+        dv_write(2, m, sizeof m - 1);
+        return 1;
+    }
+    char in[512];
+    for (;;) {
+        struct dv_pollfd p[2] = { { 0, DV_POLLIN, 0 }, { ls, DV_POLLIN, 0 } };
+        int n = dv_poll(p, 2, -1);
+        if (n < 0 && n != -4) break;                      /* -EINTR: again */
+        if (n <= 0) continue;
+        if (p[0].revents) {                               /* the add-on's answers ({"ok":true}); end of file: Firefox ended */
+            long k = dv_read(0, in, sizeof in);
+            if (k <= 0) break;
+            int ok = 0;
+            for (long i = 0; i + 4 <= k && !ok; i++) ok = !memcmp(in + i, "true", 4);
+            const char *m = ok ? "dv-firefox-open: Firefox opened a link\n" : "dv-firefox-open: Firefox did not open a link\n";
+            dv_write(2, m, strlen(m));
+        }
+        if (p[1].revents & DV_POLLIN) {
+            int c = (int)dv_syscall(288, ls, 0, 0, DV_SOCK_CLOEXEC, 0, 0);   /* accept4 */
+            if (c >= 0) { ff_serve(c); dv_close(c); }
+        }
+    }
+    dv_unlink(a.path);
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -2492,6 +2675,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "--daemon")) return daemon_main();
     if (!strcmp(base, "dv-open") || !strcmp(base, "xdg-open")) return dvopen(argc, argv);
     if (!strcmp(base, "app")) return client(argc - 1, argv + 1);
+    if (!strcmp(base, "dv-firefox-open")) return ffopen_main(argc, argv);
     const char m[] = "usage: dv-session --daemon (the kernel starts it); app, dv-open and xdg-open are its commands\n";
     dv_write(2, m, sizeof m - 1);
     return 2;

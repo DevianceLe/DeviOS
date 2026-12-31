@@ -9,7 +9,9 @@
  *      XY_SRC_COPY_BLT), through the hook's copy op, so the CPU no longer copies them;
  *   3. with no monitor (igfx_head.c: no pipe lit, the screen is devios.efi's stand-in in RAM) the
  *      GT side alone: the blitter copies each frame into the stand-in, and the CPU does not wait for it.
- * Docs: docs/intel-driver.md (switches, what each step logs).
+ *   4. programs draw with this GPU (igfx_rcs.c, igfx_drm.c): Linux's i915 interface at /dev/dri for
+ *      Alpine's Mesa (iris, anv), the render engine in execlist mode (off until intel.drm=1).
+ * Docs: docs/intel-driver.md (switches, what each step logs, programs drawing with this GPU).
  *
  * Borrowed: register offsets, bit layouts and command encodings from Linux's i915 driver
  * (drivers/gpu/drm/i915, v6.12; MIT licence, Copyright Intel Corporation).  No i915 code was copied: the files here are our own.
@@ -27,10 +29,13 @@
  * One C source per module (module.h): the igfx_*.c files are part of this unit. */
 #include "igfx.h"
 #include "gfxaccel.c"        /* /dev/gfxaccel (kernel/gfxaccel.h); igfx_blt.c's blitter is its engine */
+#include "gpudri.c"          /* gpu-unified: /dev/dri, its /sys files, gl.conf and /proc/gpu/N alike for every card (kernel/gpudri.h) */
 #include "igfx_core.c"
 #include "igfx_disp.c"
 #include "igfx_blt.c"
 #include "igfx_head.c"       /* no monitor, the screen is devios.efi's stand-in */
+#include "igfx_rcs.c"        /* intel-drm: the render engine in execlist mode */
+#include "igfx_drm.c"        /* intel-drm: Linux's i915 interface at /dev/dri for Mesa's iris and anv */
 #include "igfx_fake.c"
 
 /* ------------------------------------------------------------ self-test "intel"
@@ -229,7 +234,7 @@ static void intelgfx_exit(struct module *self, int handover)
     info_len = 0;
 }
 
-MOD_INFO_BEGIN("intelgfx", "0.2", "Intel Gen9 graphics: flips, cursor plane, blitter; headless")
+MOD_INFO_BEGIN("intelgfx", "0.3", "Intel Gen9: flips, cursor, blitter, headless, i915 DRM for Mesa")
     .depends = "",
     .npci = 1, .pci = { { 0x8086, MOD_ANY_ID, 0x03, MOD_ANY_CLASS, 0 } },
     .init = intelgfx_init, .exit = intelgfx_exit, .probe = intelgfx_probe, .remove = intelgfx_remove,

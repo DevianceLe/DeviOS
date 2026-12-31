@@ -145,6 +145,10 @@ static const struct kexport kx_add[] = {
     KXA(ap_stack_lo) KXA(ap_stack_hi) KXA(__stack_top) KXA(mod_core_id) KXA(pkg_state_core)
     /* update.ko and livepatch.ko ask it with mod_symbol: a file of the signed list, or of the owner's own one */
     KXA(upd_module_trusted)
+    /* p1-ipc: pipes without the kernel's lock (linux.ko's lane asks with mod_symbol) */
+    KXA(proc_pipe_lane) KXA(proc_pipe_wake)
+    /* wine-files: where write(fd) puts its next byte (linux.ko's sm_place) */
+    KXA(vfs_seek)
     { 0, 0 }
 };
 

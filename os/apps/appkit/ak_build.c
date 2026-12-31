@@ -327,6 +327,8 @@ int cmd_build(struct project *p)
         int v = (int)kstrtol(bl[i], 0, 10);
         if (v > 0 && v <= no - KEEP_BUILDS) { ksnprintf(b, sizeof b, "%s/.builds/%d", p->dir, v); rm_tree(b); }
     }
+    icon_check(p->dir);                                  /* a line of icon.txt that cannot be drawn: a warning, the build stands */
+    tests_after_build(p);                                /* tests.txt: each test said, a failed one does not take the build back */
     struct vfs_stat st = { 0 };
     proj_prog(p, no, b, sizeof b);
     vfs_stat(b, &st);

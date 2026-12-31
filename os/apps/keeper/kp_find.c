@@ -164,7 +164,7 @@ int find_start(struct sb *why, int largest, const char *w, void (*fn)(struct sb 
         char *av[] = { (char *)"/usr/bin/dv-builder", (char *)"--largest", real, 0 };
         fj.line = size_line;
         fj.end = size_end;
-        if (secret_path(dir)) { sb_put(why, "This folder may hold passwords, keys or private data, so DeviBuilder does not look into it.", -1); return -EACCES; }
+        if (*dir == '/' && secret_path(dir)) { sb_put(why, "This folder may hold passwords, keys or private data, so DeviBuilder does not look into it.", -1); return -EACCES; }
         if (*dir != '/' || path_real(dir, real, sizeof real) || secret_path(real) || vfs_stat(real, &st) || !S_ISDIR(st.mode)) {
             sb_put(why, "\"path\" is the full path of a folder; left out: the whole disk.", -1);
             return -EINVAL;

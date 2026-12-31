@@ -14,6 +14,7 @@ static int model_waits;                                      /* start_app waits 
 static int again;                                            /* start once more when it has ended */
 
 int app_runs(void) { return app && !strcmp(id, proj_open_id); }
+int run_any(void) { return app != 0; }                      /* an app of this session runs, whichever project is open now */
 static int waits(void) { return model_waits && talk_tool(); }
 
 static struct msg *said_line(const char *fmt)                /* a line in the talk; a click shows what the app said */
@@ -60,7 +61,8 @@ static void first_start(void)                                /* a new app: what 
     ksnprintf(f, sizeof f, "%s/started-%s", P.dir, id);
     vfs_write_all(f, "", 0);
     line_add(0, "%s runs for the first time. It is made of %s, at the left", name, t);
-    line_add(0, "A fence is around it: it has its window, sound and its own folder%s, nothing else of this computer", p && p->net ? ", the internet" : "");
+    if (p && p->out) line_add(0, "It runs outside the fence, as you chose: it can do whatever your account can");
+    else line_add(0, "A fence is around it: it has its window, sound and its own folder%s, nothing else of this computer", p && p->net ? ", the internet" : "");
 }
 
 static void line(struct answer *a, const char *l)
@@ -200,3 +202,5 @@ void run_tick(void)
     ksnprintf(l, sizeof l, "Started %s", name);
     start_over(l);
 }
+
+void run_vars(varfn v) { SV(app); SV(out); SV(id); SV(name); SV(wins); SV(hangs); SV(faulty); SV(fenced); SV(isnew); SV(crashed); SV(stopping); SV(t0); SV(twin); SV(tstop); SV(model_waits); SV(again); }                 /* what is each session's own (bld_sess.c) */

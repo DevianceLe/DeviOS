@@ -35,11 +35,11 @@ struct page {
     int (*raw)(const struct ui_event *ev);      /* a page of widgets made in enter() instead of the form: the window's events first; else 0 */
 };
 enum { G_LOOK, G_SCREEN, G_SOUND, G_NET, G_POWER, G_INPUT, G_CLOCK, G_LOCK, G_PROGS, G_UPDATE, G_DISK, G_CHIP, G_REMOTE,
-       G_RECOVER, G_DEV, G_INFO, G_USERS, G_EXT };
+       G_RECOVER, G_DEV, G_INFO, G_USERS, G_PRINT, G_EXT };
 void glyph(ui_gc *g, int icon, int x, int y, ui_color c);      /* 20 x 20 */
 
 extern const struct page pg_look, pg_display, pg_displays, pg_sound, pg_net, pg_power, pg_input, pg_time, pg_accounts, pg_programs, pg_updates, pg_storage,
-                         pg_devices, pg_recovery, pg_dev, pg_about;
+                         pg_devices, pg_printers, pg_recovery, pg_dev, pg_about;
 /* what the search finds beside the page's names: "page\0id\0what it is\0more words" */
 struct sfind { const char *page; int id; const char *text, *words; };
 

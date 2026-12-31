@@ -35,6 +35,7 @@ struct comp_out {
     int stride;             /* pixels a row of px (0: w) */
     int dev;                /* OUT_DEV: the head's index in /dev/nvheads (-1: none, it stays dark) */
     int held;               /* OUT_DEV: the kernel has the head (NVH_HELD: a shutdown fades it): nothing is drawn there any more */
+    int tb;                 /* multimon-taskbar: the shell has a taskbar at its foot too (comp_shell.c finds it from its layers) */
     uint64_t frames, rects; /* what was presented on it */
     uint64_t frames_rects;  /* rects when the add-on was last told */
 };
@@ -61,7 +62,7 @@ int  comp_out_fb(void);                           /* the index of the /dev/fb ou
 int  comp_out_of_rect(int x, int y, int w, int h);
 /* a point into the nearest output (a pointer must never sit in a gap of the canvas) */
 void comp_out_clamp(int *x, int *y);
-/* the output's rectangle; work = 1: without the shell's taskbar (tb_h at the foot of the primary) */
+/* the output's rectangle; work = 1: without the shell's taskbar (tb_h at the foot of the primary, and of each output with tb) */
 void comp_out_rect(int i, int work, int tb_h, int *x, int *y, int *w, int *h);
 
 /* presenting: the part of (x, y, w, h) on output i, in canvas coordinates; 0 when they miss */

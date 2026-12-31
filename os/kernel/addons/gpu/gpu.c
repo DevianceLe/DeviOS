@@ -453,16 +453,19 @@ static const struct vga_blitter fk_blt = { "fake-sdma", fkb_copy, fkb_sync };
  * rectangle it was given, then fails: dv-compositor must draw them all again before the frame is shown. */
 static struct { struct gxa_surf d, s; int kind, dx, dy, sx, sy, w, h; uint32_t color; } fxa[GXA_OPS_MAX];
 static int nfxa;
-static void *fxa_pool;
+static void *fxa_pool, *fxa_scene;
 static uint32_t fxa_pool_bytes, fxa_batches, fxa_failat, fxa_ops;
 static uint32_t *fxa_px(const struct gxa_surf *s, uint32_t *pitch)
 {
+    if (s->mem == GXA_SCENE && fxa_scene) { *pitch = s->pitch; return (uint32_t *)fxa_scene; }   /* a canvas of several screens */
     if (s->mem == GXA_SCENE) { *pitch = (uint32_t)vga_w; return (uint32_t *)(uintptr_t)vga_backbuf(); }
     *pitch = s->pitch;
     return (uint32_t *)((uint8_t *)fxa_pool + s->off);
 }
 static int fxa_map(void *pool, uint32_t bytes) { fxa_pool = pool; fxa_pool_bytes = bytes; return 0; }
 static void fxa_unmap(void) { fxa_pool = 0; }
+static int fxa_map_scene(void *scene, uint32_t bytes) { (void)bytes; fxa_scene = scene; return 0; }
+static void fxa_unmap_scene(void) { fxa_scene = 0; }
 static int fxa_fill(const struct gxa_surf *d, int x, int y, int w, int h, uint32_t color)
 {
     if (nfxa >= GXA_OPS_MAX || (d->mem == GXA_POOL && !fxa_pool)) return -1;
@@ -499,7 +502,8 @@ static int fxa_wait(void)
     return 0;
 }
 static const struct gxa_engine fxa_engine = {
-    "fake-sdma", GXA_CAP_FILL | GXA_CAP_COPY | GXA_CAP_ASYNC, 24u << 20, fxa_map, fxa_unmap, fxa_fill, fxa_copy, fxa_kick, fxa_wait
+    "fake-sdma", GXA_CAP_FILL | GXA_CAP_COPY | GXA_CAP_ASYNC, 24u << 20, fxa_map, fxa_unmap, fxa_fill, fxa_copy, fxa_kick, fxa_wait,
+    fxa_map_scene, fxa_unmap_scene, 128u << 20
 };
 
 /* the module's poller (a task would hold the module: no reload): the first call attaches the fake driver

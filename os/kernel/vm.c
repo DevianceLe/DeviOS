@@ -181,12 +181,16 @@ static int pm_grow(uint64_t nch)
  * Whole free chunks in a row go back to the arenas: a run of want, else the longest of at least least, while the pool
  * keeps KEEP_WHOLE whole free chunks besides.  The records go onto the spare list: the caller may hold the heap's
  * lock.  The number given back, or 0. */
-static uint64_t give_back(uint64_t want, uint64_t least)
+/* give_back with `keep` whole chunks kept instead of KEEP_WHOLE.  The kernel's heap failing ends the desktop,
+ * reads and the journal; a frame the pool lacks only means reclaim or swap.  So when the kernel is into its own reserve,
+ * the pool keeps a few whole chunks only (give_check, vm_heap_room_keep) */
+#define KERNEL_SHORT_KEEP 4
+static uint64_t give_back_keep(uint64_t want, uint64_t least, uint64_t keep)
 {
     uint64_t have = 0;
-    for (struct chunk *c = cl_head[CL_WHOLE]; c && have < want + KEEP_WHOLE; c = c->next) have++;
-    if (have < least + KEEP_WHOLE) return 0;
-    uint64_t can = have - KEEP_WHOLE < want ? have - KEEP_WHOLE : want, run = 0, best = 0, bs = 0;
+    for (struct chunk *c = cl_head[CL_WHOLE]; c && have < want + keep; c = c->next) have++;
+    if (have < least + keep) return 0;
+    uint64_t can = have - keep < want ? have - keep : want, run = 0, best = 0, bs = 0;
     for (uint64_t s = 0; s < nslots && best < can; s++) {
         run = chunk_of[s] && ci[s].free == 512 && ci[s].list == CL_WHOLE ? run + 1 : 0;
         if (run > best) { best = run; bs = s + 1 - run; }
@@ -220,6 +224,10 @@ static uint64_t give_back(uint64_t want, uint64_t least)
     if (mem_arena_free() >= reserve + CHUNK_BYTES) pm_full = 0;   /* the pool may grow into it again */
     return n;
 }
+static uint64_t give_back(uint64_t want, uint64_t least)
+{
+    return give_back_keep(want, least, KEEP_WHOLE);
+}
 
 /* pm_lock held: a chunk just became wholly free.  When the kernel is short (the arenas under reserve + GIVE_LOW),
  * whole chunks go back until it is not, a heap chunk's worth at least; at most every 100 ms */
@@ -231,7 +239,7 @@ static void give_check(void)
     if (give_ms && now - give_ms < 100) return;
     give_ms = now;
     uint64_t want = (reserve + GIVE_LOW - af + CHUNK_BYTES - 1) / CHUNK_BYTES;
-    give_back(want < 16 ? 16 : want, 1);
+    give_back_keep(want < 16 ? 16 : want, 1, af < reserve ? KERNEL_SHORT_KEEP : KEEP_WHOLE);
     while (nspare > 64) {                                   /* the heap's lock is not ours here */
         struct chunk *c = spare;
         spare = c->next;
@@ -251,6 +259,20 @@ int vm_heap_room(uint64_t bytes)
     for (int i = 0; i < 4096 && !(got = kspin_trylock(&pm_lock)); i++) __asm__ volatile ("pause");
     if (!got) return 0;
     uint64_t g = give_back(n, n);
+    kspin_unlock(&pm_lock);
+    return g >= n;
+}
+
+/* vm_heap_room for the heap's smaller pieces (heap.c, grow_small): the pool keeps `keep` whole chunks only */
+int vm_heap_room_keep(uint64_t bytes, uint64_t keep)
+{
+    if (!chunk_of || !bytes || task_bkl_owner() != smp_cpu_index()) return 0;
+    uint64_t n = (bytes + CHUNK_BYTES - 1) / CHUNK_BYTES;
+    if (n > nslots) return 0;
+    int got = 0;
+    for (int i = 0; i < 4096 && !(got = kspin_trylock(&pm_lock)); i++) __asm__ volatile ("pause");
+    if (!got) return 0;
+    uint64_t g = give_back_keep(n, n, keep);
     kspin_unlock(&pm_lock);
     return g >= n;
 }

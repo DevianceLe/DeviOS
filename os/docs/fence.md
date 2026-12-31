@@ -85,7 +85,7 @@ The other calls: `DVF_WATCH` (a server such as the compositor says that it asks 
 | Sockets of this computer (the sound server, the updater, anything that listens) | it connects only to the socket of a process that called `DVF_WATCH`, and only with `DVFP_WAYLAND`; no socket of its own can listen |
 | Open files handed over a socket | to the desktop only; pipes and memory files only, no sockets, epolls, files of the disk or devices; a memory file that comes in can only be read |
 | A file that was deleted while it was open or mapped | the name must still lead to it (above) |
-| The network | none without `DVFP_NET`. With it: public addresses and the name servers of `/etc/resolv.conf`; never this computer, the home network (whatever numbers it has), a port of its own, raw packets, the network cards |
+| The network | none without `DVFP_NET`. With it: every address (the internet, the home network and this computer), TCP and UDP, listening on a port too; it meets programs outside the fence and other fenced programs over TCP/UDP, never over files' sockets (AF_UNIX). Every app of DeviBuilder has `DVFP_NET`, as Discord and Chrome always had. Never raw packets or the network cards |
 | Through the desktop: opening programs, files and addresses, posing as Settings, pictures of the screen, the clipboard | dv-compositor asks `DVF_ASK(pid)` and gives a fenced client what a window needs (`user/comp/wl_fence.h`). A server that never called `DVF_WATCH` cannot be reached at all |
 | `mount`, reboot, the clock, add-ons, `ptrace`, `bpf`, another process's memory, the fence again | refused |
 | Memory | a cap for all its processes together: all that is mapped and can be used, memory files, stacks, page tables. 8 GB of addresses and 8000 areas in each process; big `mprotect` and `madvise` calls go in pieces |
@@ -147,6 +147,15 @@ above are the second.
 This is not Chromium's own sandbox: that one also separates the program's processes from each other; the fence keeps all of the program together
 away from the rest of the computer. Whoever takes over the part that draws pages has what the program has: its sign-in, its messages, its folders.
 
+## The graphics card for drawing (`DVFP_GPU`)
+
+A large program (with `DVFP_BIG` only, else -EPERM) may draw with a card's render node, the way Mesa does on Linux: open `/dev/dri/renderD128..135`
+(never `cardM`), list `/dev/dri`, read `/sys/dev/char/226:*`, make Linux's render-safe DRM requests and the driver's own (0x40..0x9F but DeviOS's
+0x60), use and map its dma-bufs and sync_files (`/dev/dri/.share*`: DMA_BUF and sync_file requests) and pass them to the desktop. Refused: GEM_FLINK
+and GEM_OPEN (other programs' buffers by number), mode setting, leases, master. The driver judges its own requests: every open file has its own GPU
+memory space. An older linux.ko says -EINVAL to the flag; the starters then walk in without it and keep `--disable-gpu`. The whole list and the cards'
+half: [gpu-unified.md](gpu-unified.md).
+
 ## A new linux.ko under a running app
 
 The version that comes in may be one from before the fence, and any version finishes the calls that wait at its gate before it looks at a signal.
@@ -174,6 +183,8 @@ A version that knows the fence takes all of it back first thing in its init (`fe
   and a pipe each).
 - **An app can hold up a new linux.ko** for about 2 seconds, not longer.
 - **An app can be a nuisance:** 48 threads that compute, 32 full pipes in each of 48 processes.
-- **Large programs draw without the graphics card:** the fence has no `/dev/dri`, and the compositor takes no buffers of a card from a fenced
-  program.
+- **Discord and Chrome draw without the graphics card** until Debian's Mesa is installed (package lib-debian-gpu, [gpu-unified.md](gpu-unified.md)).
+  The fence's half is there: `DVFP_GPU`, above.
+- **An app you let out** ("Run NAME outside the fence", [keeper.md](keeper.md)): `appkit open` and its trial run do not walk in at all, so nothing
+  here holds for it or for what it starts. Only your click on the keeper's card decides it, per app.
 - **Never tried:** Firefox behind the fence (it is not meant for it), and more than one app at once for long.

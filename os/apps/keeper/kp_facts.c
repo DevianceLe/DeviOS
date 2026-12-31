@@ -296,11 +296,14 @@ void redact(struct sb *o, const char *p, int n, int keys)
 }
 
 /* ------------------------------------------------------------ files */
+/* kp_ask.c makes a path in the open project whole before it comes here (fact_path); what is still not whole is only that, never private */
+#define NOT_FULL "That is no full path. Give it from the start, like /home/user/Projects/devios/user/shell; with a project open, a path in it like user/shell is enough."
 int file_open_read(const char *path, struct sb *b, int max, char *why, int cap)
 {
     char real[1024];
     struct vfs_stat st;
     int r = path_real(path, real, sizeof real), fd;
+    if (*path != '/') { strlcpy(why, NOT_FULL, (size_t)cap); return -EINVAL; }      /* never called private: it is only not whole */
     if (secret_name(path) || (!r && secret_name(real))) {
         strlcpy(why, "This may hold passwords, keys or private data, so DeviBuilder does not read it.", (size_t)cap);
         return -EACCES;
@@ -368,7 +371,7 @@ int file_attach(struct att *a, const char *path, char *why, int cap)
 /* ------------------------------------------------------------ the log */
 /* the newest `lines` lines; word: only those with it; bad_only: warnings and errors, the same one once */
 /* the marks windows write for tests ("app editor: ui: widget ..."): no use to the model, and file names stand in them */
-static int window_mark(const char *t, const char *e)
+int window_mark(const char *t, const char *e)
 {
     if (e - t > 4 && !memcmp(t, "app ", 4)) { while (t < e && *t != ':') t++; t += 2; }
     if (e - t < 4) return 0;
@@ -676,6 +679,7 @@ int facts_folder(struct sb *o, const char *path)
     char p[1400];
     struct vfs_dirent de;
     int err = 0, n = 0, hidden = 0;
+    if (*path != '/') { sb_put(o, NOT_FULL, -1); return -EINVAL; }
     if (secret_path(path)) { sb_put(o, "This folder may hold passwords, keys or private data, so DeviBuilder does not look into it.", -1); return -EACCES; }
     vfs_file *f = vfs_open(path, 0200000, 0, &err);          /* O_DIRECTORY */
     if (!f) { sb_fmt(o, "This folder can't be opened (%s).", kstrerror(err < 0 ? -err : err)); return -ENOENT; }

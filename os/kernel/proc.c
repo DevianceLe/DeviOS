@@ -27,6 +27,8 @@
 #include "module.h"
 #include "kobj.h"            /* sockets, epoll, eventfd, memfd behind fds */
 #include "uxmod.h"           /* uxc_file_gone, uxc_kick_obj (the objects are linux.ko's) */
+#include "kexports_add.h"    /* p1-ipc: proc_pipe_lane, proc_pipe_wake */
+#include "livepatch.h"       /* p1-ipc: DV_ATPATCH, DV_INUSE_OK */
 #include <stdarg.h>
 
 #define PIPE_SZ 65536
@@ -553,15 +555,56 @@ int p_pipe(int fds[2])
     fds[1] = b;
     return 0;
 }
+/* p1-ipc: pipes without the kernel's lock.  linux.ko's lane (ux_lane.c, ln_pipe) moves the bytes of a read or
+ * a write on the thread's own CPU, in proc_pipe_lane below, with pipe_lk held; the old way takes pipe_lk around the ring's
+ * indices and bytes too (struct pipe keeps its form: the lock is one for all pipes).  A kernel task that is about to wait
+ * for a pipe says so first (pipe_kw, with pipe_lk, before it lets go of it), so the lane knows that only the old way can
+ * wake it: the lane does the call all the same and hands the wake-up to the next holder of the kernel's lock
+ * (proc_pipe_wake, from linux.ko's main-loop poller), or leaves the call to the old way.
+ * pipe_lane_ok: 1 in a core that started with this code.  A core that got it by a live patch may still have kernel tasks
+ * asleep in the pipe_read and pipe_write of before, which know nothing of pipe_lk: there the lane says "the old way" to
+ * every call until the restart (DV_ATPATCH sets it to 0 at the patch's stop).
+ * LOCK ORDER: the kernel's lock, linux.ko's ln_lock, pipe_lk.  Nothing waits, faults or frees with pipe_lk held (the old
+ * way copies to and from kernel buffers; the lane copies only what is there without a fault). */
+struct pipe_kw { struct pipe_kw *next; const struct pipe *pp; };
+static kspinlock pipe_lk = KSPINLOCK_INIT;
+static struct pipe_kw *pipe_kw_head;                    /* pipe_lk */
+static volatile int pipe_lane_ok = 1;
+DV_ATPATCH(pipe_lane_ok) { pipe_lane_ok = 0; }
+DV_INUSE_OK(pipe_read, "p1-ipc: pipe_lk around the ring; the lane stays off in a patched core, so old and new may run side by side");
+DV_INUSE_OK(pipe_write, "p1-ipc: pipe_lk around the ring; the lane stays off in a patched core, so old and new may run side by side");
+DV_INUSE_OK(p_read, "p1-ipc: only pipe_read inside it changed (pipe_lk); old and new may run side by side");
+DV_INUSE_OK(p_write, "p1-ipc: only pipe_write inside it changed (pipe_lk); old and new may run side by side");
+
+/* pipe_lk is held: k waits for pp from now on; pipe_kw_out takes it off again (with pipe_lk) */
+static void pipe_kw_in(struct pipe_kw *k, const struct pipe *pp) { k->pp = pp; k->next = pipe_kw_head; pipe_kw_head = k; }
+static void pipe_kw_out(struct pipe_kw *k)
+{
+    kspin_lock(&pipe_lk);
+    for (struct pipe_kw **q = &pipe_kw_head; *q; q = &(*q)->next)
+        if (*q == k) { *q = k->next; break; }
+    kspin_unlock(&pipe_lk);
+}
+static int pipe_kw_any(const struct pipe *pp)           /* pipe_lk is held */
+{
+    for (struct pipe_kw *k = pipe_kw_head; k; k = k->next) if (k->pp == pp) return 1;
+    return 0;
+}
 static ssize_t pipe_read(struct pfile *f, char *buf, size_t n)
 {
     struct pipe *pp = f->pipe;
     if (f->wend) return -EBADF;
+    kspin_lock(&pipe_lk);
     while (pp->w == pp->r) {
-        if (!pp->writers) return 0;
-        if (f->flags & O_NONBLOCK) return -EAGAIN;
+        if (!pp->writers) { kspin_unlock(&pipe_lk); return 0; }
+        if (f->flags & O_NONBLOCK) { kspin_unlock(&pipe_lk); return -EAGAIN; }
+        struct pipe_kw k;
+        pipe_kw_in(&k, pp);                     /* before the look is over: a lane's write now hands the wake-up on */
+        kspin_unlock(&pipe_lk);
         int r = pwait(&pp->rq, 0);
+        pipe_kw_out(&k);
         if (r == -EINTR || r == -EAGAIN) return r;
+        kspin_lock(&pipe_lk);
     }
     uint32_t avail = pp->w - pp->r;
     if (n > avail) n = avail;
@@ -573,6 +616,7 @@ static ssize_t pipe_read(struct pfile *f, char *buf, size_t n)
         pp->r += run;
         done += run;
     }
+    kspin_unlock(&pipe_lk);
     waitq_wake_all(&pp->wq);
     uxc_kick_obj(pp);
     return (ssize_t)done;
@@ -588,11 +632,17 @@ static ssize_t pipe_write(struct proc *p, struct pfile *f, const char *buf, size
             if (p) sig_poll(p, 0);
             return done ? (ssize_t)done : -EPIPE;
         }
+        kspin_lock(&pipe_lk);
         uint32_t space = PIPE_SZ - (pp->w - pp->r);
         if (!space) {
-            if (f->flags & O_NONBLOCK) return done ? (ssize_t)done : -EAGAIN;
+            if (f->flags & O_NONBLOCK) { kspin_unlock(&pipe_lk); return done ? (ssize_t)done : -EAGAIN; }
+            struct pipe_kw k;
+            pipe_kw_in(&k, pp);                 /* a lane's read now hands the wake-up on */
+            kspin_unlock(&pipe_lk);
             waitq_wake_all(&pp->rq);
+            if (done) uxc_kick_obj(pp);         /* what is in already: pollers and parked lanes hear of it */
             int r = pwait(&pp->wq, 0);
+            pipe_kw_out(&k);
             if (r == -EINTR || r == -EAGAIN) return done ? (ssize_t)done : r;
             continue;
         }
@@ -602,10 +652,72 @@ static ssize_t pipe_write(struct proc *p, struct pfile *f, const char *buf, size
         memcpy(pp->buf + off, buf + done, run);
         pp->w += run;
         done += run;
+        kspin_unlock(&pipe_lk);
     }
     waitq_wake_all(&pp->rq);
     uxc_kick_obj(pp);
     return (ssize_t)done;
+}
+/* the lane's half (linux.ko, ux_lane.c: without the kernel's lock, with its own ln_lock held, which keeps f and its pipe:
+ * the last close of f drops f's lanes with ln_lock before it frees anything).  wr: a write of n bytes (all: all of them or
+ * none, else what fits), else a read of up to n.  copy(ctx, p, c, off) moves c bytes between the ring at p and the call's
+ * buffer at off without waiting: 0, or -1 when it cannot (nothing moved).  kw_ok: the caller can hand a wake-up on, and
+ * *kw says whether it must (a kernel task waits for this pipe: proc_pipe_wake with the kernel's lock).
+ * Returns the bytes moved; 0 the end (a read, no writer left); -EAGAIN it would have to wait; -ENOSYS the old way must do
+ * it (no reader left: SIGPIPE; a kernel task waits and kw_ok is 0; nothing could be copied; a patched core) */
+long proc_pipe_lane(struct pfile *f, int wr, size_t n, int all, int (*copy)(void *ctx, char *p, size_t c, size_t off), void *ctx,
+                    int kw_ok, int *kw)
+{
+    *kw = 0;
+    if (!pipe_lane_ok || !f || f->kind != PF_PIPE || !n || !f->wend != !wr) return -ENOSYS;
+    struct pipe *pp = f->pipe;
+    long res = 0;
+    kspin_lock(&pipe_lk);
+    int k = pipe_kw_any(pp);
+    uint32_t used = pp->w - pp->r;
+    if (k && !kw_ok) res = -ENOSYS;
+    else if (wr) {
+        uint32_t space = PIPE_SZ - used;
+        if (!pp->readers) res = -ENOSYS;
+        else if (!space) res = -EAGAIN;
+        else if (all && n > space) res = -ENOSYS;      /* a part now and the rest later: the old way */
+        else {
+            if (n > space) n = space;
+            size_t done = 0;
+            while (done < n) {
+                uint32_t off = (pp->w + (uint32_t)done) % PIPE_SZ, run = PIPE_SZ - off;
+                if (run > n - done) run = (uint32_t)(n - done);
+                if (copy(ctx, pp->buf + off, run, done)) break;
+                done += run;
+            }
+            if (done < n) res = -ENOSYS;                    /* a page to fault in: nothing is in yet (the index did not move);
+                                                             * a part would break a small write's atomicity, the old way does all */
+            else { pp->w += (uint32_t)done; res = (long)done; }
+        }
+    } else if (!used) res = pp->writers ? -EAGAIN : 0;
+    else {
+        if (n > used) n = used;
+        size_t done = 0;
+        while (done < n) {
+            uint32_t off = (pp->r + (uint32_t)done) % PIPE_SZ, run = PIPE_SZ - off;
+            if (run > n - done) run = (uint32_t)(n - done);
+            if (copy(ctx, pp->buf + off, run, done)) break;
+            done += run;
+        }
+        if (!done) res = -ENOSYS;
+        else { pp->r += (uint32_t)done; res = (long)done; }
+    }
+    if (res > 0) *kw = k;
+    kspin_unlock(&pipe_lk);
+    return res;
+}
+/* the kernel's lock is held: what the old way does after it moved bytes (a lane handed it on; f is still open) */
+void proc_pipe_wake(struct pfile *f)
+{
+    if (!f || f->kind != PF_PIPE) return;
+    waitq_wake_all(&f->pipe->rq);
+    waitq_wake_all(&f->pipe->wq);
+    uxc_kick_obj(f->pipe);
 }
 ssize_t p_read(int fd, void *buf, size_t n)
 {

@@ -29,8 +29,10 @@ long ux_memfd_create(struct uthread *t, uint64_t uname, uint32_t flags);
 long ux_memfd_fcntl(int fd, int cmd, uint64_t arg);          /* -ENOSYS: not F_ADD/GET_SEALS */
 long ux_memfd_truncate(int fd, uint64_t len);                /* -ENOSYS: not a memfd */
 long ux_memfd_fallocate(int fd, int mode, uint64_t off, uint64_t len);
+long ux_fallocate(int fd, int mode, uint64_t off, uint64_t len);         /* linux_fs.c */
 long ux_memfd_pio(int fd, uint64_t off, void *kbuf, size_t n, int write);   /* -ENOSYS: not a memfd */
 void ux_sock_cut(int fd);          /* a read of fd was cut at the kernel's buffer: a stream socket with more in it counts as readable anew */
+int ux_sock_whole(int fd);        /* fd is a socket of messages (datagram, seqpacket) */
 int  ux_shm_is(const char *abspath);
 long ux_shm_open(const char *abspath, int flags, uint32_t mode, int cloexec);
 long ux_fd_reopen(int fd, int flags, int cloexec);           /* open("/proc/self/fd/N") */

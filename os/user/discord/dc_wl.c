@@ -5,10 +5,15 @@ static int fd = -1;
 static uint8_t in[8192];
 static int nin;
 static uint32_t name;                                   /* dv_session_v1's number in the registry */
-#ifdef DC_SESSION_V2                                    /* version 2 when the desktop has it (activate_again) */
+#if defined(DC_SESSION_V3)                              /* discord-one, dv-discord: version 3 when the desktop has it (show_fence), else what it has */
+#define SESS_WANT 3u
+#elif defined(DC_SESSION_V2)                            /* version 2 when the desktop has it (activate_again) */
+#define SESS_WANT 2u
+#endif
+#ifdef SESS_WANT
 static uint32_t ver;
-#define SESS_VER (ver >= 2 ? 2u : 1u)
-#else                                                   /* dv-discord and dv-chrome: version 1, as before */
+#define SESS_VER (ver >= SESS_WANT ? SESS_WANT : ver >= 2 ? ver : 1u)
+#else                                                   /* dv-chrome: version 1, as before */
 #define SESS_VER 1u
 #endif
 enum { REG = 2, SYNC = 3, SESS = 4, SYNC2 = 5 };
@@ -91,7 +96,7 @@ static int wait_for(uint32_t sync)                      /* until the desktop has
         if (id == sync) return 0;
         if (id == REG && !op && n > 24 && !strncmp((char *)b + 8, "dv_session_v1", 14)) {
             memcpy(&name, b, 4);
-#ifdef DC_SESSION_V2
+#ifdef SESS_WANT
             if (n >= 28) memcpy(&ver, b + 24, 4);
 #endif
         }
@@ -105,7 +110,7 @@ int wl_join(void)
     if (fd >= 0) return fd;
     nin = 0;
     name = 0;
-#ifdef DC_SESSION_V2
+#ifdef SESS_WANT
     ver = 0;
 #endif
     ksnprintf(a.path, sizeof a.path, "%s/%s", dir ? dir : "/run/user/0", sock ? sock : "wayland-0");
@@ -114,8 +119,8 @@ int wl_join(void)
         say(REG, 0, "usuu", name, "dv_session_v1", SESS_VER, (uint32_t)SESS)) wl_leave();
     return fd;
 }
-#ifdef DC_SESSION_V2
-int wl_session_ver(void) { return fd >= 0 ? (int)SESS_VER : 0; }      /* 2: activate_again (6) is there */
+#ifdef SESS_WANT
+int wl_session_ver(void) { return fd >= 0 ? (int)SESS_VER : 0; }      /* 2: activate_again (6) is there; 3: show_fence (7) too */
 #endif
 void wl_leave(void)
 {

@@ -1,0 +1,13 @@
+# pkg/smb-share.pkg -- a package of DeviOS (docs/packages.md): dv-smbd, DeviOS's own SMB2/3 server (docs/smbd.md), this computer's folders
+# as network shares, read only, for guests (no passwords anywhere).  Only for a computer that asks for it (section "On request":
+# /etc/devios/offers), never a default package.  It serves nothing until /etc/devios/shares names a folder (no package brings or takes
+# away that file); its boot job (dv-smbd boot) keeps the server running while the file is there, and again after an end.
+name     = smb-share
+kind     = program
+summary  = Network shares: this computer's folders for the other computers, read only, as guest (SMB2/3, /etc/devios/shares)
+section  = On request
+required = 0
+default  = 0
+depends  = core mod-net
+files    = /usr/bin/dv-smbd=build/apps/dv-smbd \
+           /usr/share/devios/boot-jobs.d/smbd=data/usr/share/devios/boot-jobs.d/smbd

@@ -14,6 +14,7 @@
 #include "chrome.h"
 #include "debdata.h"
 #include "lxlook.h"
+#include "gpuuse.h"
 
 #define NR_dup2     33
 #define NR_fork     57
@@ -229,8 +230,8 @@ static int walk_in(const struct cr_home *h, const char *ver, char **urls, int nu
     int dark = lx_look_dark();                          /* the desktop's light or dark (lxlook.h): Chrome's Appearance > Mode "Device" */
     if (dark) env[ne++] = LX_GTK_DARK;
     env[ne] = 0;
-    /* --no-sandbox: Chrome's own sandbox needs namespaces and seccomp, which linux.ko does not have; the fence stands in its place.  --disable-gpu: the fence
-     * has no way to the graphics card; Chrome draws with the processor.  --disable-http-cache: a program has 256 open files at most (PROC_FD_MAX in the core),
+    /* --no-sandbox: Chrome's own sandbox needs namespaces and seccomp, which linux.ko does not have; the fence stands in its place.  --disable-gpu: unless a
+     * card offers its render node and lib-debian has Mesa (gpu-unified: gpu_wants, gpu_enter); then Chrome draws with the card, else with the processor.  --disable-http-cache: a program has 256 open files at most (PROC_FD_MAX in the core),
      * and Chromium's network process keeps one open for each file of its cache (docs/discord.md).  --password-store=basic: no keyring service in DeviOS */
     char *av[48] = { chrome, "--no-sandbox", "--ozone-platform=wayland", "--disable-gpu", "--disable-http-cache", "--password-store=basic",
                      "--no-default-browser-check", "--disable-features=MediaRouter", prof };
@@ -260,6 +261,8 @@ static int walk_in(const struct cr_home *h, const char *ver, char **urls, int nu
     if (nurl) av[ac++] = "--";
     for (int i = 0; i < nurl && ac < 46; i++) av[ac++] = urls[i];
     av[ac] = 0;
+    int gpu = gpu_wants("chrome", "chrome");
+    if (gpu) ne = gpu_debian_env(env, ne);                       /* lib-debian-gpu's Mesa (gpuuse.h) */
     memset(&p, 0, sizeof p);
     p.size = sizeof p;
     p.flags = DVFP_BIG | DVFP_NET | DVFP_WAYLAND | DVFP_SOUND;
@@ -277,7 +280,7 @@ static int walk_in(const struct cr_home *h, const char *ver, char **urls, int nu
     p.report_fd = dv_pipe2(rp, DV_O_CLOEXEC | DV_O_NONBLOCK) ? -1 : rp[1];
     dv_syscall(NR_setsid, 0, 0, 0, 0, 0, 0);
     quiet(0);
-    long e = dv_fence(DVF_ENTER, &p);
+    long e = gpu_enter(&p, gpu, av, &ac);
     if (rp[1] >= 0) dv_close(rp[1]);                    /* the fence has it now */
     if (e) return e > 0 ? -EIO : (int)e;
     if ((e = dv_syscall(NR_chdir, (long)h->prof, 0, 0, 0, 0, 0)) < 0) return (int)e;

@@ -52,3 +52,5 @@ int todo_load(const char *l, int n)
     strlcpy(d->text, l + 7, KMIN((size_t)(n - 7) + 1, sizeof d->text));
     return 1;
 }
+
+void todo_vars(varfn v) { SV(todos); SV(ntodo); }                 /* what is each session's own (bld_sess.c) */

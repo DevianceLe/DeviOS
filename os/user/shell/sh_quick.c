@@ -233,9 +233,11 @@ void qs_mute(void)
 /* ------------------------------------------------------------------ open, close */
 static struct ui_layer *open_bright(int btn_cx)
 {
-    int x = btn_cx - QW / 2, y = sh_work_h - 8 - QH;
-    if (x > sh_scr_w - 8 - QW) x = sh_scr_w - 8 - QW;
-    if (x < 8) x = 8;
+    struct sh_area a;                               /* multimon-taskbar: on the monitor of the taskbar pressed */
+    sh_pop_area(&a);
+    int x = btn_cx - QW / 2, y = a.foot - 8 - QH;
+    if (x > a.x + a.w - 8 - QW) x = a.x + a.w - 8 - QW;
+    if (x < a.x + 8) x = a.x + 8;
     L = wm_layer_new(LK_START, x, y, QW, QH, 0);
     if (!L) return 0;
     L->radius = UI_START_R;
@@ -326,11 +328,11 @@ int qs_mouse(const struct input_event *ev, int x, int y, uint32_t layer)
     if (!inside) {
         if (hot != -1) { hot = -1; paint(); }
         if (down) {
-            int on_tb = tb_layer && layer == sh_layer_id(tb_layer);
-            if (!(on_tb && tb_on_quick(x))) qs_close();
+            int on_tb = tb_is_layer(layer);
+            if (!(on_tb && tb_on_quick(layer, x))) qs_close();
             return !on_tb;                          /* the taskbar still gets its press */
         }
-        return tb_layer && layer == sh_layer_id(tb_layer) ? 0 : 1;
+        return tb_is_layer(layer) ? 0 : 1;
     }
     int h = -1;
     for (int i = 0; i < 2; i++) { struct ui_rect r = part_rect(i); if (ui_rect_hit(&r, lx, ly)) h = i; }

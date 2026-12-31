@@ -58,6 +58,7 @@ In `/etc/devios/cmdline`:
 | `sensors.sio=0` | leaves the board's Super I/O chip and an ASUS laptop's controller alone |
 | `sensors.itefan=0` | reads an ITE chip's fans, sets nothing |
 | `sensors.asusfan=0` | reads an ASUS laptop's fans, sets nothing |
+| `sensors.asuscurves=1` | an ASUS laptop: the custom fan curves (low and high) instead of the full-speed switch; they move the power limits on some models (below) |
 | `sensors.crit=N` | the core's failsafe temperature (default 95) |
 | `sensors.poweroff=N` | the core's power-off temperature (default 105) |
 
@@ -79,7 +80,7 @@ In `/etc/devios/cmdline`:
 | **Dell desktops and laptops** (Dell's SMM interface, as Linux's dell-smm-hwmon) | each fan, named by the BIOS ("Processor Fan", "Motherboard Fan" ...), else by its place; Dell's temperature sensors | low and high on each fan; no Dell fan is ever stopped | the BIOS's; on a Dell model whose BIOS never takes the fans back after a level was set, DeviOS's own curve until the next restart (low, high from 70 °C until under 60) |
 | **Boards with a Nuvoton NCT6791D to NCT6799D** Super I/O | fans 1 to 7 by the chip's inputs, the board's temperatures, the source each fan output follows | low (the board's own SmartFan IV curve with lowered duties, run by the chip itself) and high (full speed); nothing is stopped | the board's own settings, every byte as it was |
 | **Boards with an ITE IT8721F or IT8728F** | fans 1 to 5, the board's temperatures | low (40 %) and high (100 %) on each output the board runs automatically | the board's own curve, every byte as it was |
-| **Some ASUS laptops** (ASUS's WMI fan-curve interface, as Linux's asus-wmi; fan speeds from the embedded controller) | CPU, GPU and middle fans | custom fan curves: low (the firmware's duties × 3/4) and high (100 %); nothing is stopped | the controller's own curves; after a level, the firmware's default curve of the current mode is written back |
+| **Some ASUS laptops** (ASUS's WMI interface, as Linux's asus-wmi; fan speeds from the embedded controller) | CPU, GPU and middle fans | max: the fans' full-speed switch, nothing else (custom curves only with `sensors.asuscurves=1`, below); nothing is stopped | the controller's own curves (the switches off) |
 | **Graphics cards** | NVIDIA: chip and memory temperature, each cooler's rpm; Radeon Vega (Raven): the chip's temperature | nothing | the card's own firmware |
 
 Other computers: DeviOS shows the processor's temperature and leaves the fans to the BIOS. A Dell laptop's keyboard light is
@@ -138,7 +139,9 @@ and the taskbar shows nothing.
   `@cpu` and `@fanchip` (the source as Linux names the chip: `k10temp`, `coretemp`, `dell_smm`, `nct6791` ... `nct6799`,
   `it8721`, `asus`), `@fan MODE NOW HOT MANUAL DAEMON`, `@fanmodes`, `@fanlevels`, `@fanlevel 1=low 2=low` (each fan's own
   level), `@fanauto devios|board` (who runs them on auto when it is not the BIOS), `@gpu SRC TEMP MEM RPM/RPM WHO` and
-  `@gpuname NAME`.
+  `@gpuname NAME`; also `@temps CPU CORE...` (m°C: the CPU figure, -1 none, then each core's, up to 32), `@fanrpm N=RPM ...`
+  (the hwmon numbers, -1 no reading), `@fanname N NAME`, `@cpuw MILLIWATTS` (the package's power from RAPL: Intel from Sandy
+  Bridge, AMD Zen; `sensors_cpu.c`) and `@cpufacts CORES THREADS BASE_MHZ` (0: not known); the tooltip has "CPU power  23.4 W".
 - **The levels** are dv-power's: it writes `level off|low|high|bios MODE HOT` to `/proc/sensors` every 2 s, and the add-on
   sets that level on its chip. `sensors fan MODE` and the taskbar become events for dv-power.
 
@@ -199,7 +202,25 @@ are given back.
 ### ASUS laptops
 
 `../kernel/addons/power/sensors_asus.c`. The fan speeds come from the embedded controller's I/O window, whose ports the DSDT
-names. The curves go through ASUS's WMI method `WMNB` (device `PNP0C14`), run in the AML interpreter ([acpi-aml](acpi-aml.md))
+names.
+
+**The default: the full-speed switch.** On the ROG Strix G16 (G614) a custom curve moves the power limits: the firmware's DEVS for the
+curves sets ASUS's Manual mode and raises the processor's limit and the NVIDIA card's Dynamic Boost targets, and DeviOS changes no power
+limit. Its curves' mailbox also never answered here. So DeviOS does what Linux's asus-wmi does for `pwm1_enable` on these models
+(FAN_TYPE_SPEC83):
+
+| What | The firmware | DeviOS |
+|---|---|---|
+| switch | DEVS 0x00110013 (CPU), 0x00110014 (GPU), 0x00110031 (middle), argument 1 or 0: a command to the controller through ports 0x6C/0x68, its waits bounded | max: 1 on every fan; auto, a failure, unload, shutdown: 0 |
+| state | DSTS of the same ids: the speed / 100, bit 19 while the switch is on (the middle fan has no bit) | a start that finds a bit on, or a switch left on in `/var/lib/devios/asusfans.state`, turns every switch off |
+
+- Offered: modes auto and max (`@fanmodes auto max`, `@fanlevels high`); quiet, normal and manual are refused with "only max and auto on this
+  model", and the controller keeps its curves.
+- Each switch's DEVS is run dry at the start (writes kept, not done). Max that moves no slow fan within 20 s, or a fan at 0 rpm for 6 s: every
+  switch off, the level held.
+- `dmesg | grep 'ASUS fans'` says what was found; `sensors fan max` brings the three fans well up within half a minute, `sensors fan auto` back.
+
+**The custom curves** (only with `sensors.asuscurves=1`) go through ASUS's WMI method `WMNB` (device `PNP0C14`), run in the AML interpreter ([acpi-aml](acpi-aml.md))
 compiled into the add-on with EmbeddedControl regions:
 
 - DSTS 0x00110024 (CPU), 0x00110025 (GPU) and 0x00110032 (middle fan), with the mode as argument, give the firmware's

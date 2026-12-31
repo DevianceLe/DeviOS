@@ -1,0 +1,7 @@
+{
+  "name": "devios_open",
+  "description": "DeviOS: links of other programs into the running Firefox (dv-session)",
+  "path": "/usr/bin/dv-firefox-open",
+  "type": "stdio",
+  "allowed_extensions": ["devios-open@devios.org"]
+}

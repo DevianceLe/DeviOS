@@ -88,9 +88,35 @@ These are all generic Linux interfaces; nothing is special to Firefox:
   `statx`, `close_range`; `waitid` keeps `WNOWAIT` (Qt's forkfd peeks at a dead child that way; Telegram hung before its first window without it).
 - `mkdir` of an existing path returns `EEXIST`, so busybox's `mkdir -p` works.
 
+## One Firefox: links go to the running one
+
+On Linux a second `firefox URL` hands the address to the running Firefox through its "remote", which in Alpine's Firefox is D-Bus only
+(`org.mozilla.firefox.<profile>`); DeviOS has no session bus. So every link a program opened (dv-session's `open`, the shell's web tiles, the
+toolkit's `ui_open_url`, a fenced app's link) and every click on Firefox in the Start menu started another Firefox on the same profile, and the two
+wrote the same cookie database. (With real file locks, [locks.md](locks.md), the second would now say "Firefox is already running".) What DeviOS does:
+
+- Alpine's Firefox takes unsigned add-ons from its own folder (`MOZ_UNSIGNED_APP_SCOPE`, and vendor.js keeps that scope enabled). The add-on
+  **"DeviOS links"** (a folder in `/usr/lib/firefox/browser/extensions/` named by the add-on's id, `devios-open` at `devios.org`: manifest.json, background.js) starts its native messaging host
+  `devios_open` (`/usr/lib/mozilla/native-messaging-hosts/devios_open.json`), which is **dv-firefox-open**, a command of dv-session. It listens on
+  `/run/user/0/devios-firefox-<hash of HOME>` for as long as that Firefox runs.
+- dv-session, for an app with `X-DeviOS-OpenVia=firefox` (firefox.desktop):
+  - a web address (http, https; 4000 characters at most, no control characters) goes to that socket: the add-on opens a tab in the last window used (a
+    window if there is none) and dv-session raises Firefox's window. It never waits: a socket nobody takes at once is "no";
+  - Firefox runs for this account but took nothing: its window comes up and a notification says why ("is starting: open the link again in a
+    moment" in its first 30 s; else "close Firefox and open the link again": a Firefox started before the add-on came). A file (not a web
+    address): "Open the file from its menu";
+  - a click in the Start menu while it runs raises its window (`X-DeviOS-Instance=single`): never a second Firefox;
+  - nothing of the account runs: started as before, with the address.
+- `extensions.startupScanScopes` 4 (`browser/defaults/preferences/devios-open.js`) makes Firefox look at its own folder at every start: without it a
+  profile from before the add-on does not see it until Firefox itself is updated.
+- The add-on's files are in app-firefox, the host in pkg-session: a new firefox.desktop with an old dv-session would raise the window and drop the link.
+
+Not done: a link clicked while Firefox is still starting is not kept for it (click again); a Firefox started from a Terminal by hand is reached by
+links but its window is not raised; when Firefox ends by a signal the host's socket file stays in /run/user/0 (harmless: the next host replaces it).
+
 ## Limits and known problems
 
-- **Software rendering only.** Mesa in `alpine-base` draws with llvmpipe on the processor.
+- **Drawing:** Mesa in `alpine-base` draws with llvmpipe on the processor, unless a graphics card offers `/dev/dri` ([gpu-unified.md](gpu-unified.md)).
 - **Telegram** draws its own title bar inside DeviOS's frame. It has shown an occasional crash (an invalid-instruction trap in one thread) before its first
   window; starting it again helps.
 - **Flare**, an unofficial Signal client in Alpine, opens its window but stops with "Backend error": it needs a D-Bus session bus and a Secret Service,

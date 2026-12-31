@@ -78,6 +78,7 @@ static int super_alone;
 static struct { int cw, ch, x, y, max; } fs_was[WIN_MAX];   /* before: the content's size, the place, maximised */
 static int fs_cover;                            /* the focused window has the whole screen: no taskbar */
 static void fs_update(void);
+static int fs_hides(const struct ui_layer *l);
 
 /* ------------------------------------------------------------------ helpers */
 void ui_mk(const char *fmt, ...)
@@ -431,7 +432,7 @@ struct ui_layer *wm_layer_at(int x, int y)
     for (int i = nz - 1; i >= 0; i--) {
         struct ui_layer *l = zl[i];
         if (!l->visible || l->kind == LK_TIP) continue;
-        if (fs_cover && l->kind == LK_TASKBAR) continue;
+        if (fs_hides(l)) continue;
         if (l->kind == LK_WINDOW && l->owner && csess_hides(l->owner)) continue;   /* another account's */
         if (l->anim == AN_CLOSE || l->anim == AN_MIN || l->anim == AN_FADE_OUT) continue;
         if (x >= l->x && y >= l->y && x < l->x + l->w && y < l->y + l->h) {
@@ -496,7 +497,7 @@ static void snap_take(void)
     for (int i = 0; i < nz; i++) {
         struct ui_layer *l = zl[i];
         if (!l->visible || l->da <= 0 || l->dr.w <= 0 || l->dr.h <= 0 || !l->px) continue;
-        if (fs_cover && l->kind == LK_TASKBAR) continue;
+        if (fs_hides(l)) continue;
         if (l->kind == LK_WINDOW && l->owner && csess_hides(l->owner)) continue;
         snap[nsnap++] = *l;
     }
@@ -969,7 +970,7 @@ void wm_clear_tick(void)
     memset(r, 0, sizeof r);
     for (int i = nz - 1; i >= 0 && w && zl[i] != w->L; i--) {
         struct ui_layer *l = zl[i];
-        if (!l->visible || (fs_cover && l->kind == LK_TASKBAR)) continue;
+        if (!l->visible || fs_hides(l)) continue;
         struct ui_rect *q = &r[l - layers];
         *q = (struct ui_rect){ l->x, l->y, l->w, l->h };
         if (l->anim) ui_rect_union(q, &l->dr);
@@ -1548,6 +1549,33 @@ static void fs_update(void)
     if (on == fs_cover) return;
     fs_cover = on;
     for (int i = 0; i < nz; i++) if (zl[i]->kind == LK_TASKBAR) wm_layer_damage(zl[i]);
+}
+
+/* multimon-taskbar: the fullscreen window hides the taskbar of its own monitor only (one monitor: the taskbar, as before) */
+static int fs_hides(const struct ui_layer *l)
+{
+    if (!fs_cover || l->kind != LK_TASKBAR) return 0;
+    struct ui_window *w = wm_focused();
+    if (!w || comp_nout < 2) return 1;
+    return comp_out_of_rect(l->x, l->y, l->w, l->h) == comp_out_of_rect(w->x, w->y, w->cw, wm_content_top(w) + w->ch);
+}
+
+/* multimon-taskbar: a monitor's work area changed (the shell's taskbar came to its foot or went): its maximised windows fill it again */
+void wm_refit_max(void)
+{
+    int n = 0;
+    for (int i = 0; i < WIN_MAX; i++) {
+        struct ui_window *w = &wins[i];
+        if (!w->used || w->closing || !w->L || !w->maximized || (w->flags & UI_WIN_FULLSCREEN)) continue;
+        struct ui_rect oa;
+        int top = wm_content_top(w);
+        out_area(w, 1, &oa);
+        if (w->x == oa.x && w->y == oa.y && w->cw == oa.w && top + w->ch == oa.h) continue;
+        win_geometry(w, oa.x, oa.y, oa.w, oa.h - top, 0);
+        w->frame_dirty = 1;
+        n++;
+    }
+    if (n) { klog(KLOG_INFO, "wm: %d maximised window%s fit the work area again", n, n == 1 ? "" : "s"); wm_damage_all(); }
 }
 
 void ui_window_maximize(ui_window *h, int on)

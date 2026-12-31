@@ -121,22 +121,90 @@ static int draw_icon(const struct project *p, int size, struct image *out)
     return e;
 }
 
-static int make_icon(const struct project *p, int size, const char *path)
+/* the icon of the sources in src: a picture of the owner's (icon.png ...), else icon.txt (ak_icon.c), else the letters */
+int icon_draw(const struct project *p, const char *src, int size, struct image *out)
 {
     static const char *const own[] = { "icon.png", "icon.bmp", "icon.jpg", 0 };
-    struct image a, b;
+    struct image a;
     char f[P_MAX];
     for (int i = 0; own[i]; i++) {
-        ksnprintf(f, sizeof f, "%s/.builds/%d/src/%s", p->dir, p->last, own[i]);
+        ksnprintf(f, sizeof f, "%s/%s", src, own[i]);
         if (!is_file(f) || image_load(f, &a)) continue;
-        int e = image_scale(&a, size, size, &b);
+        int e = image_scale(&a, size, size, out);
         image_free(&a);
-        if (!e) { e = png_write(path, &b); image_free(&b); }
         return e;
     }
-    int e = draw_icon(p, size, &b);
+    ksnprintf(f, sizeof f, "%s/icon.txt", src);
+    char *t = is_file(f) ? rd(f, 0) : 0;
+    int e = t ? icon_text(t, size, out, 0, 0) : draw_icon(p, size, out);
+    kmfree(t);
+    return e;
+}
+
+static int make_icon(const struct project *p, int size, const char *path)
+{
+    struct image b;
+    char src[P_MAX];
+    ksnprintf(src, sizeof src, "%s/.builds/%d/src", p->dir, p->last);
+    int e = icon_draw(p, src, size, &b);
     if (!e) { e = png_write(path, &b); image_free(&b); }
     return e;
+}
+
+/* appkit icon PROJECT: the icon of its sources as they are now, 128 pixels, in .builds/icon.png (look's step `icon` shows it too).
+ * appkit icon --from DIR --out FILE [--size N]: the same for a folder of an app's sources anywhere, for a build */
+int icon_file(const struct project *p, const char *src, int size, const char *out)
+{
+    struct image b;
+    int e = icon_draw(p, src, size, &b);
+    if (!e) { e = png_write(out, &b); image_free(&b); }
+    return e;
+}
+
+int icon_text_file(const char *txt, const char *out, int size)
+{
+    struct image b;
+    int bad = 0;
+    if (!size) size = 128;
+    if (size < 16 || size > 512) return fail("the size goes from 16 to 512");
+    char *t = is_file(txt) ? rd(txt, 0) : 0;
+    if (!t) return fail("there is no file %s", txt);
+    int e = icon_text(t, size, &b, 1, &bad);
+    kmfree(t);
+    if (!e) { e = png_write(out, &b); image_free(&b); }
+    if (e) return fail("%s could not be written: %s", out, kstrerror(e));
+    say("result ok icon=%s warnings=%d", out, bad);
+    return 0;
+}
+
+int cmd_icon(struct project *p, const char *from, const char *out, int size)
+{
+    char f[P_MAX], a[P_MAX];
+    int bad = 0;
+    if (!size) size = 128;
+    if (size < 16 || size > 512) return fail("the size goes from 16 to 512");
+    if (from) {
+        char cwd[P_MAX] = "";
+        if (from[0] != '/' && dv_syscall(79, (long)cwd, sizeof cwd, 0, 0, 0, 0) > 0) {     /* a build names it from the top of the source */
+            ksnprintf(f, sizeof f, "%s/%s", cwd, from);
+            from = f;
+        }
+        if (real_dir(from, a, sizeof a) || !is_dir(a)) return fail("there is no folder %s", from);
+        proj_conf(p, a);
+        from = a;
+    } else {
+        ksnprintf(f, sizeof f, "%s/.builds", p->dir);
+        vfs_mkdir_p(f, 0755);
+        ksnprintf(f, sizeof f, "%s/.builds/icon.png", p->dir);
+        out = f;
+        from = p->dir;
+    }
+    bad = icon_check(from);
+    int e = icon_file(p, from, size, out);
+    if (e) return fail("%s could not be written: %s", out, kstrerror(e));
+    if (!strcmp(out, f)) say("shot %s %dx%d", out, size, size);
+    say("result ok icon=%s warnings=%d", out, bad);
+    return 0;
 }
 
 /* ------------------------------------------------------------------ the Start menu */

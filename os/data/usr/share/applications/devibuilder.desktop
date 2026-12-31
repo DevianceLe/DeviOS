@@ -7,3 +7,4 @@ Icon=devibuilder
 Categories=Development;
 X-DeviOS-Instance=window
 X-DeviOS-Restore=state
+X-DeviOS-Windowless=true

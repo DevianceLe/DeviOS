@@ -35,7 +35,10 @@
  *   - `sensors curve` shows the firmware's curves; `sensors curve learn` (about a minute, loud) holds flat curves from 100% down to each fan's
  *     lowest running duty, each step until the speed settles (6 s at most), and writes /var/lib/devios/fancurves.json (fans-contract format);
  *     it stops with the curves back when the CPU reaches 80 C or a fan stops reading.
- * Log: "sensors: ASUS embedded controller ...", "sensors: ASUS fan curves through WMI ...", one line per level change (sensors.c). */
+ * The default since asusfans2: the fans' full-speed switch, not the custom curves (ac_sw_probe says why); the curves above
+ * only with sensors.asuscurves=1.
+ * Log: "sensors: ASUS embedded controller ...", "sensors: ASUS fans: ..." or "sensors: ASUS fan curves through WMI ...", one line per
+ * level change (sensors.c). */
 
 #define ASUS_NFAN 3
 static uint16_t asus_lo[ASUS_NFAN], asus_hi[ASUS_NFAN];  /* each fan's two ports; 0: this one is not named */
@@ -199,6 +202,8 @@ static int cpu_mc(void);
 #define AC_MARK "/var/lib/devios/asusfans.state"
 #define AC_LEARNED "/var/lib/devios/fancurves.json"
 static const uint32_t ac_dev[ASUS_NFAN] = { 0x00110024, 0x00110025, 0x00110032 };   /* asus-wmi: the CPU, GPU and MID fan curves */
+static const uint32_t ac_ctl[ASUS_NFAN] = { 0x00110013, 0x00110014, 0x00110031 };   /* asus-wmi: CPU_FAN_CTRL, GPU_FAN_CTRL, MID_FAN_CTRL */
+#define AW_FULL 0x00080000u                /* DSTS of a fan's switch: bit 19, full speed is on (asus-wmi's note on CPU_FAN_CTRL) */
 static const char *const ac_mode_nm[3] = { "balanced", "turbo", "silent" };          /* the throttle policy's 0, 1, 2 */
 static const uint32_t ac_mode_arg[3] = { 0, 2, 1 };       /* the curve's mode argument: turbo and silent swapped (asus-wmi) */
 static const char *const ac_short[ASUS_NFAN] = { "CPU", "GPU", "Mid" };
@@ -206,6 +211,7 @@ static const char *const ac_short[ASUS_NFAN] = { "CPU", "GPU", "Mid" };
 static int ac_state;                      /* 0 not looked at yet, 1 the curves are DeviOS's to set, -1 not here, -2 given up (ac_why) */
 static char ac_why[120];
 static int ac_has, ac_written, ac_mark_on, ac_mode, ac_mode_raw = -1, ac_judge, ac_down;
+static int ac_sw;                         /* 1: control is the fans' full-speed switch (the default), 0: custom curves (sensors.asuscurves=1) */
 static uint8_t ac_fw[3][ASUS_NFAN][16];    /* the firmware's default curves by throttle mode; [ac_mode] is the one in effect */
 static int ac_fwok[3];                     /* by mode: the fans whose curve read and is sane */
 static uint32_t ac_dsts = AW_DSTS;
@@ -217,6 +223,7 @@ static int ac_zero[ASUS_NFAN], ac_rpm_set[ASUS_NFAN];
 #define AC_JMAX 256
 struct ac_io {
     int dry, bad;                          /* bad: 1 a PCI configuration write asked, 2 the journal full */
+    int raw;                               /* a dry run whose reads stay the machine's own (a command port reads its status, not the write) */
     int nj;
     uint32_t nw[4];                        /* writes asked, by space (memory, I/O, PCI, EC) */
     uint16_t ec_data, ec_cmd;
@@ -327,7 +334,7 @@ static int ac_rd(void *h, int space, uint64_t addr, int bits, uint64_t *v)
         else if (n == 4) *v = pci_read32(&d, off);
         else return -1;
     } else return -1;
-    if (s->dry)                                                  /* what the dry run "wrote" */
+    if (s->dry && !s->raw)                                       /* what the dry run "wrote" */
         for (int i = 0; i < n; i++)
             for (int k = 0; k < s->nj; k++)
                 if (s->j[k].sp == space && s->j[k].a == addr + (uint64_t)i)
@@ -576,6 +583,18 @@ static int ac_curve_wr(struct ac_sess *S, int f, const uint8_t c[16])
     return 0;
 }
 
+/* DEVS of fan f's full-speed switch: 1 full speed, 0 the controller's own curves.  0, or -1 (ac_why) */
+static int ac_sw_wr(struct ac_sess *S, int f, int on)
+{
+    uint32_t arg[6] = { ac_ctl[f], on ? 1u : 0u, 0, 0, 0, 0 };
+    struct ac_val v;
+    int rc = ac_wmi(S, AW_DEVS, arg, &v);
+    if (S->io.bad) { ksnprintf(ac_why, sizeof ac_why, "DEVS %#x %s", (unsigned)ac_ctl[f], S->io.bad == 1 ? "writes PCI configuration space" : "writes too much"); return -1; }
+    if (rc <= 0) { ksnprintf(ac_why, sizeof ac_why, "DEVS %#x stopped: %s", (unsigned)ac_ctl[f], aml_why(S->a)); return -1; }
+    if (v.t != AV_INT || v.i != 1) { ksnprintf(ac_why, sizeof ac_why, "DEVS %#x answered %#x, not 1", (unsigned)ac_ctl[f], (unsigned)v.i); return -1; }
+    return 0;
+}
+
 /* ------------------------------------------------------------ the curves for a level */
 static int ac_floor(const uint8_t *fw)                          /* the firmware's lowest running duty (100 when it never runs the fan) */
 {
@@ -614,7 +633,10 @@ static int ac_rpm(int f)                                         /* fan f's spee
  * "fw MODE FAN t1 .. t8 d1 .. d8" for each): a start after a crash writes those back even if DSTS then gives what is in effect */
 static void ac_mark(void)
 {
-    if (ac_written && !ac_mark_on) {
+    if (ac_written && !ac_mark_on && ac_sw) {                   /* the switch: "asusfans 2", the start after it sets them back to 0 */
+        vfs_mkdir_p("/var/lib/devios", 0755);
+        ac_mark_on = !vfs_write_all(AC_MARK, "asusfans 2\n", 11);
+    } else if (ac_written && !ac_mark_on) {
         char b[1024];
         int n = cat(b, sizeof b, 0, "asusfans 1 %d\n", ac_mode);
         for (int m = 0; m < 3; m++)
@@ -641,9 +663,9 @@ static int ac_apply(int lvl, int duty)
     for (int f = 0; f < ASUS_NFAN && !bad; f++) {
         if (!(ac_has >> f & 1) || (lvl < 0 && !(ac_written >> f & 1))) continue;
         uint8_t c[16];
-        ac_build(f, lvl, duty, c);
+        if (!ac_sw) ac_build(f, lvl, duty, c);
         if (lvl >= 0) ac_written |= 1 << f;                      /* (a DEVS that fails may have written half) */
-        if (ac_curve_wr(S, f, c)) bad = -1;
+        if (ac_sw ? ac_sw_wr(S, f, lvl == 2) : ac_curve_wr(S, f, c)) bad = -1;
         else if (lvl < 0) ac_written &= ~(1 << f);
     }
     ac_close(S);
@@ -657,7 +679,8 @@ static void ac_restore(const char *why)
 {
     if (!ac_written) return;
     if (!ac_apply(-1, 0)) {
-        klog(KLOG_INFO, "sensors: fans back to the controller's own curves (%s; mode %s)", why, ac_mode_nm[ac_mode]);
+        if (ac_sw) klog(KLOG_INFO, "sensors: fans back to the controller's own curves (%s; full speed off)", why);
+        else klog(KLOG_INFO, "sensors: fans back to the controller's own curves (%s; mode %s)", why, ac_mode_nm[ac_mode]);
         return;
     }
     ac_state = -2;
@@ -696,6 +719,74 @@ static int ac_mark_load(const char *t, size_t n)
     return got;
 }
 
+/* The default (asusfans2). A custom curve (DEVS 0x110024/25/32, the firmware's DEFC) sets FANM 4, its Manual mode, and runs RCCT,
+ * which raises the processor's limit (ALIB 0x0C, 200 -> 300) and the NVIDIA card's Dynamic Boost targets (NPCF ATPP 45 -> 90): a power
+ * limit change, which the owner forbids; and the curves' read (DSFC) and write both wait in WCMR on the controller's mailbox at I/O
+ * 0xA7C, which never answered here (each start ran 9 reads into the 300 ms limit).  So DeviOS uses only the fans' full-speed switch,
+ * as asus-wmi's pwm1_enable for FAN_TYPE_SPEC83: DEVS 0x00110013 (CPU), 0x00110014 (GPU), 0x00110031 (Mid) with 1 full speed and 0
+ * the controller's own curves; the firmware's SECC sends the controller a command (0x3F, 0x4D, 0x3E) through ports 0x6C/0x68 with
+ * bounded waits; DSTS of the same ids has bit 19 while it is on (CFAN, GFAN).  It touches no power setting.  Levels: max (high) and
+ * auto, nothing else is offered.  Each switch's DEVS is tried dry first, its reads the ports' own (S->io.raw): the status port read
+ * back as the command written would hold WIBF in its loop.  A start that finds a switch on (a DeviOS before it crashed, or
+ * asusfans.state says "asusfans 2") turns it off. */
+static void ac_sw_probe(struct ac_sess *S, int present)
+{
+    ac_sw = 1;
+    int on = 0;
+    for (int f = 0; f < ASUS_NFAN; f++) {
+        if (!(present >> f & 1)) continue;
+        uint32_t arg[6] = { ac_ctl[f], 0, 0, 0, 0, 0 };
+        struct ac_val v;
+        if (ac_wmi(S, ac_dsts, arg, &v) > 0 && v.t == AV_INT && (uint32_t)v.i != AW_UNSUPPORTED && (v.i & AW_PRESENT)) {
+            ac_has |= 1 << f;
+            if (v.i & AW_FULL) on |= 1 << f;
+        }
+    }
+    ac_close(S);
+    if (!(ac_has & 1)) {
+        kmfree(S);
+        ksnprintf(ac_why, sizeof ac_why, "the firmware has no full-speed switch for the CPU fan (DSTS %#x)", (unsigned)ac_ctl[0]);
+        klog(KLOG_INFO, "sensors: ASUS fans: %s; the controller keeps its own curves", ac_why);
+        return;
+    }
+    char dl[160] = "";
+    int dn = 0;
+    for (int f = 0; f < ASUS_NFAN; f++) {                        /* each switch's DEVS dry: 0 (auto), nothing written */
+        if (!(ac_has >> f & 1)) continue;
+        int bad = ac_open(S);
+        if (!bad) {
+            S->io.dry = 1;
+            S->io.raw = 1;
+            bad = ac_sw_wr(S, f, 0);
+            unsigned w = S->io.nw[0] + S->io.nw[1] + S->io.nw[3];
+            if (!bad && !w) { bad = -1; ksnprintf(ac_why, sizeof ac_why, "DEVS %#x writes nothing", (unsigned)ac_ctl[f]); }
+            if (!bad) dn = cat(dl, sizeof dl, dn, "%s%s %u", dn ? ", " : "", ac_short[f], w);
+            ac_close(S);
+        }
+        if (bad) {
+            ac_has &= ~(1 << f);
+            klog(KLOG_INFO, "sensors: ASUS full-speed switch of the %s fan: the dry run of DEVS refused it (%s); that fan stays the controller's", ac_short[f], ac_why);
+        }
+    }
+    kmfree(S);
+    if (!(ac_has & 1)) { ksnprintf(ac_why, sizeof ac_why, "the CPU fan's switch did not pass its dry run"); klog(KLOG_INFO, "sensors: ASUS fans: %s; the controller keeps its own curves", ac_why); return; }
+    ac_state = 1;
+    ac_why[0] = 0;
+    fan_ctl = 1;
+    klog(KLOG_INFO, "sensors: ASUS fans: full speed through WMI (DEVS %#x/%#x/%#x; dry runs: %s writes, none done); levels max and auto (the "
+         "controller's own curves); custom curves off: they move the power limits on this firmware (sensors.asuscurves=1)",
+         (unsigned)ac_ctl[0], (unsigned)ac_ctl[1], (unsigned)ac_ctl[2], dl);
+    void *mt = 0;
+    size_t mn = 0;
+    int left = !vfs_read_all(AC_MARK, &mt, &mn, 4096);
+    if (mt) kmfree(mt);
+    if (left || (on & ac_has)) {
+        ac_mark_on = left;
+        ac_written = ac_has;
+        ac_restore(on & ac_has ? "full speed was on at the start" : "left by a DeviOS before");
+    }
+}
+
 /* once, on CPU 0, after the readings work: what the firmware offers, each fan's DEVS tried dry; control only when all is sane */
 static void ac_probe(void)
 {
@@ -710,6 +801,7 @@ static void ac_probe(void)
         klog(KLOG_INFO, "sensors: ASUS fan curves: %s; the controller keeps its own", ac_why);
         return;
     }
+    if (!kcmdline_has("sensors.asuscurves=1")) { ac_sw_probe(S, present); return; }
     uint32_t arg[6] = { AW_THROTTLE, 0, 0, 0, 0, 0 };
     struct ac_val v;
     ac_mode = 0;
@@ -796,11 +888,12 @@ static const char *asus_level(int want, int change, int t)
     static char why[140];
     if (ac_state != 1) return "the controller's curves are not DeviOS's to set";
     if (want == 0) want = 1;
+    if (ac_sw && want != 2) return "this model offers only max and the controller's own curves";
     uint64_t now = clock_ms();
     if (change) {
         int was = fan_lvl;
         if (ac_apply(want, 0)) {
-            ksnprintf(why, sizeof why, "the controller refused the curve: %s", ac_why);
+            ksnprintf(why, sizeof why, "the controller refused %s: %s", ac_sw ? "full speed" : "the curve", ac_why);
             klog(KLOG_WARN, "sensors: fan level %s: %s", want == 2 ? "high" : "low", why);
             return why;
         }
@@ -835,7 +928,7 @@ static const char *asus_level(int want, int change, int t)
         }
         if (judged && !moved) {
             ksnprintf(why, sizeof why, "level high moved no fan within 20 s");
-            klog(KLOG_WARN, "sensors: %s (the controller ignores the custom curves?): back to its own", why);
+            klog(KLOG_WARN, "sensors: %s (the controller ignores %s?): back to its own", why, ac_sw ? "the full-speed switch" : "the custom curves");
             return why;
         }
     }
@@ -874,7 +967,7 @@ static void al_set(void)
 static void al_start(void)
 {
     al_req = 0;
-    if (ac_state != 1) { ksnprintf(al_msg, sizeof al_msg, "not started: %s", ac_why[0] ? ac_why : "no fan curves here"); return; }
+    if (ac_state != 1 || ac_sw) { ksnprintf(al_msg, sizeof al_msg, "not started: %s", ac_sw ? "only full speed or the controller's own curves here" : ac_why[0] ? ac_why : "no fan curves here"); return; }
     int t = cpu_mc();
     if (t < 0 || t >= (AC_HOT - 10) * 1000) { ksnprintf(al_msg, sizeof al_msg, "not started: the CPU at %d" DEG "C (under %d needed)", t / 1000, AC_HOT - 10); return; }
     al_on = 1;
@@ -1004,13 +1097,21 @@ static int asus_ctl_pre(void)
 static int asus_curve_cmd(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[2], "learn")) {
-        if (ac_state != 1) { p_printf("sensors: no fan curves to learn here (%s)\n", ac_why[0] ? ac_why : "not looked at yet"); return 1; }
+        if (ac_state != 1 || ac_sw) { p_printf("sensors: no fan curves to learn here (%s)\n", ac_sw ? "only full speed or the controller's own curves" : ac_why[0] ? ac_why : "not looked at yet"); return 1; }
         if (al_on || al_req) { p_printf("sensors: already learning (%s)\n", al_msg); return 0; }
         al_req = 1;
         p_printf("sensors: learning the fan curves: about a minute, the fans get loud; `sensors curve` shows how far, the result goes to %s\n", AC_LEARNED);
         return 0;
     }
     if (argc != 2) { p_printf("usage: sensors curve [learn]\n"); return 2; }
+    if (ac_sw) {
+        p_printf("ASUS fans (WMI DEVS %#x/%#x/%#x): %s\n", (unsigned)ac_ctl[0], (unsigned)ac_ctl[1], (unsigned)ac_ctl[2],
+                 ac_state == 1 ? "full speed for max, the controller's own curves otherwise" : ac_why[0] ? ac_why : "not looked at yet");
+        for (int f = 0; f < ASUS_NFAN; f++)
+            if (ac_has >> f & 1) p_printf("  %s fan: %s\n", ac_short[f], ac_written >> f & 1 ? "full speed (DeviOS)" : "the controller's own curve");
+        p_printf("custom curves: off (on this firmware they switch its Manual mode, which moves the power limits; sensors.asuscurves=1)\n");
+        return 0;
+    }
     p_printf("ASUS fan curves (WMI %s): %s\n", ac_dsts == AW_DCTS ? "DCTS" : "DSTS",
              ac_state == 1 ? "DeviOS sets them for a fan level" : ac_why[0] ? ac_why : "not looked at yet");
     if (ac_state == 1 || ac_fwok[0] | ac_fwok[1] | ac_fwok[2])

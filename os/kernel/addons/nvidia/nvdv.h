@@ -13,6 +13,7 @@
  *   nvdv_start.c  steps 5 to 11, and back
  *   nvdv_dev.c    /dev/nvidiactl, /dev/nvidia0, /proc/driver/nvidia
  *   nvdv_link.c   the few things its NVLink part wants at every start
+ *   nvdv_acpi.c   the machine's ACPI for the core: notebook, power source, the firmware's _DSM (a laptop's power budget)
  *   nvdv_test.c   tests of the layer without a card (QEMU's edu device)
  *
  * What this card and this use never call is made by tools/nvidia/stubs.py: it answers "not supported" and says its name in

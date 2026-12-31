@@ -61,7 +61,7 @@ void path_in(char *o, const char *root, const char *name) { ksnprintf(o, P_MAX, 
 /* what may be written: a plain name in the tree, text, nothing that a build makes and nothing of ours */
 int src_name_ok(const char *name)
 {
-    static const char *const end[] = { ".c", ".h", ".cpp", ".asm", ".inc", ".mk", ".pkg", ".dv", ".ld", ".md", ".txt", ".conf", ".py", ".sh", 0 };
+    static const char *const end[] = { ".c", ".h", ".cpp", ".asm", ".inc", ".mk", ".pkg", ".dv", ".ld", ".md", ".txt", ".conf", ".py", ".sh", ".desktop", ".json", 0 };
     size_t n = strlen(name);
     if (!n || n > SRC_NAME - 20 || name[0] == '/' || name[n - 1] == '/' || strstr(name, "//")) return 0;
     for (const char *s = name; *s; s++) {
@@ -486,15 +486,15 @@ static int write_in(int no, const char *file, const char *old, size_t on, const 
     return 0;
 }
 
-static int cmd_write(const char *file, const char *from)
+/* the text t (n bytes) into file, in the open change (or the change whose clash it mends); 0, 2: the file has this text already, 1: it was said why not */
+static int text_write(const char *file, const char *t, size_t n, int *nop)
 {
-    size_t n = 0, on = 0;
+    size_t on = 0;
     int no = open_no(), e;
     if (!src_name_ok(file)) return fail("\"%s\" is not a file of the source: names have their folders, like user/shell/sh_taskbar.c", file);
     if (!no) return fail("no change is open: begin one with a name first");
     if (own_protected_source(file) && !protect_on())
         return fail("protected: %s belongs to the parts that protect this computer. DeviBuilder may change them only after the owner has allowed it in Settings", file);
-    char *t = is_file(from) ? rd(from, &n) : 0;
     if (!t || !n) return fail("there is nothing to write");
     if (n > 1024 * 1024 || strlen(t) != n) return fail("that is not a text of at most 1 MB");
     if ((e = ent_find(file)) >= 0 && ents[e].unit >= 0 && !ents[e].src) return fail("%s is made by the build", file);
@@ -510,8 +510,18 @@ static int cmd_write(const char *file, const char *from)
             if (here) { no = o.v[i]; break; }
         }
     }
-    if (old && on == n && !memcmp(old, t, n)) return fail("same: the file has exactly this text already");
-    if (write_in(no, file, old, on, t, n)) return 1;
+    if (old && on == n && !memcmp(old, t, n)) return 2;
+    if (nop) *nop = no;
+    return write_in(no, file, old, on, t, n);
+}
+static int cmd_write(const char *file, const char *from)
+{
+    size_t n = 0;
+    int no = 0;
+    char *t = is_file(from) ? rd(from, &n) : 0;
+    int r = text_write(file, t, n, &no);
+    if (r == 2) return fail("same: the file has exactly this text already");
+    if (r) return 1;
     int ln = 0;
     for (size_t i = 0; i < n; i++) ln += t[i] == '\n';
     say("result ok change=%d lines=%d", no, ln + (t[n - 1] != '\n'));
@@ -521,6 +531,86 @@ static int cmd_write(const char *file, const char *from)
 /* The owner may open a file of the source in the Editor.  That belongs to the open change as well (keeper.h), and it must not go unseen: an object
  * counts as DeviOS's because nobody changed its source.  Every file that was touched since the stamp is compared with what the changes say. */
 static void stamp_now(void) { src_put(SRC, ".kit/stamp", "\n", 1); }
+
+/* Files that came into the tree another way than `write`: DeviBuilder's write_file or a command, a copy, the Editor.  A new file changes the
+ * time of its folder: only folders newer than the stamp are read, every folder the first time (.kit/walked missing).  New folders are kept in
+ * .kit/dirs, so that a file put into one later is seen too.  What the build writes beside the source stays out: its objects have a key, and the
+ * few texts it makes are named here. */
+static const char *const made_here[] = { "kernel/kabi.h", "kernel/panic_art.c", "kernel/ksyms_data.c", 0 };
+static int below(const char *name, const char *top) { size_t l = strlen(top); return !strncmp(name, top, l) && (!name[l] || name[l] == '/'); }
+static int not_ours(const char *name) { return below(name, "build") || below(name, "selfbuild") || below(name, "ports") || below(name, "kernel/mod"); }
+static int new_name_ok(const char *name)
+{
+    int e = ent_find(name);
+    if (e >= 0 && (ents[e].src || ents[e].was || ents[e].dir || ents[e].key)) return 0;      /* known, or made by the build */
+    for (int i = 0; made_here[i]; i++) if (!strcmp(name, made_here[i])) return 0;
+    return !not_ours(name) && src_name_ok(name);
+}
+struct nlist { char **v; int n, cap; };
+static void nl_add(struct nlist *s, const char *name)
+{
+    if (s->n == s->cap) { char **m = krealloc(s->v, (size_t)(s->cap = s->cap * 2 + 16) * sizeof *m); if (!m) return; s->v = m; }
+    if ((s->v[s->n] = kstrdup(name))) s->n++;
+}
+static void nl_free(struct nlist *s) { for (int i = 0; i < s->n; i++) kmfree(s->v[i]); kmfree(s->v); memset(s, 0, sizeof *s); }
+static void new_in(const char *rel, int64_t since, int fresh, int depth, struct nlist *files, struct nlist *dirs)
+{
+    char p[P_MAX], name[SRC_NAME];
+    struct vfs_stat st;
+    struct vfs_dirent de;
+    int err;
+    if (*rel) path_in(p, SRC, rel); else strlcpy(p, SRC, sizeof p);
+    if (vfs_lstat(p, &st) || !S_ISDIR(st.mode) || (!fresh && st.mtime < since && st.ctime < since)) return;
+    vfs_file *d = vfs_open(p, O_RDONLY, 0, &err);
+    if (!d) return;
+    while (vfs_readdir(d, &de) > 0 && files->n < 4000) {
+        if (de.name[0] == '.' || ksnprintf(name, sizeof name, "%s%s%s", rel, *rel ? "/" : "", de.name) >= (int)sizeof name - 20) continue;
+        int t = de.type, e = ent_find(name);
+        if (t == VFS_DT_UNKNOWN) { path_in(p, SRC, name); t = vfs_lstat(p, &st) ? -1 : S_ISDIR(st.mode) ? VFS_DT_DIR : S_ISREG(st.mode) ? VFS_DT_REG : -1; }
+        if (t == VFS_DT_DIR) {
+            if ((e >= 0 && ents[e].dir) || not_ours(name) || depth >= 8) continue;      /* a known folder has a turn of its own */
+            nl_add(dirs, name);
+            new_in(name, since, 1, depth + 1, files, dirs);
+        } else if (t == VFS_DT_REG && new_name_ok(name)) nl_add(files, name);
+    }
+    vfs_close(d);
+}
+static void new_files(struct nlist *files, int keep)         /* keep: write down the new folders, and that all were read once */
+{
+    char f[P_MAX];
+    struct vfs_stat st;
+    struct nlist dirs = { 0 };
+    int64_t since = 0;
+    path_in(f, SRC, ".kit/walked");
+    int all = !is_file(f), n = nents;
+    path_in(f, SRC, ".kit/stamp");
+    if (!vfs_lstat(f, &st)) since = st.ctime;
+    new_in("", since, all, 0, files, &dirs);
+    for (int e = 0; e < n; e++) if (ents[e].dir && !not_ours(ents[e].name)) new_in(ents[e].name, since, all, 0, files, &dirs);
+    if (keep && dirs.n) {                                    /* the known ones (src_open read them) are not among them again */
+        char *t = names_read(".kit/dirs");
+        size_t n0 = t ? strlen(t) : 0, k = n0;
+        char *o = kmalloc(n0 + (size_t)dirs.n * (SRC_NAME + 1) + 1);
+        if (o) {
+            if (n0) memcpy(o, t, n0);
+            for (int i = 0; i < dirs.n; i++) k += (size_t)ksnprintf(o + k, SRC_NAME + 1, "%s\n", dirs.v[i]);
+            src_put(SRC, ".kit/dirs", o, k);
+            kmfree(o);
+        }
+        kmfree(t);
+    }
+    for (int i = 0; i < dirs.n; i++) { int e = ent_add(dirs.v[i]); if (e >= 0 && !ents[e].src && !ents[e].was) ents[e].dir = 1; }
+    nl_free(&dirs);
+    if (keep && all) src_put(SRC, ".kit/walked", "\n", 1);
+}
+static void new_seen(void)                                   /* find and outline: they see the new files, nothing is written */
+{
+    struct nlist nf = { 0 };
+    new_files(&nf, 0);
+    for (int i = 0; i < nf.n; i++) { int e = ent_add(nf.v[i]); if (e >= 0) { changed_one(e); ents[e].size = 0; } }
+    nl_free(&nf);
+}
+
 static int hand_scan(void)
 {
     char f[P_MAX];
@@ -558,6 +648,22 @@ static int hand_scan(void)
         kmfree(rec);
         kmfree(t);
     }
+    struct nlist nf = { 0 };
+    new_files(&nf, 1);
+    for (int i = 0; i < nf.n; i++) {                         /* a new file is a change by hand too, with nothing before it */
+        size_t tn = 0;
+        path_in(f, SRC, nf.v[i]);
+        char *t = is_file(f) ? rd(f, &tn) : 0;
+        if (t && tn && tn <= 1024 * 1024 && strlen(t) == tn) {
+            int no = open_no();
+            if (!no || order_at(&o, no) < 0) { no = change_new("Edited by hand"); order_read(&o); }
+            if (!no || write_in(no, nf.v[i], 0, 0, t, tn)) { kmfree(t); nl_free(&nf); return 1; }
+            say("note %s is new: that belongs to change %d", nf.v[i], no);
+            by_hand++;
+        }
+        kmfree(t);
+    }
+    nl_free(&nf);
     if (!by_hand && newest && clock_time() > newest + 1) stamp_now();        /* all of them are what they should be */
     return 0;
 }
@@ -863,6 +969,11 @@ int src_open(void)
     kmfree(t);
     changed_scan();
     keys_load();
+    if ((t = p = names_read(".kit/dirs"))) {                 /* folders that came by hand (new_files) */
+        char d[P_MAX];
+        while (line_next(&p, l, sizeof l)) { path_in(d, SRC, l); int x = ent_find(l) < 0 && is_dir(d) ? ent_add(l) : -1; if (x >= 0) ents[x].dir = 1; }
+        kmfree(t);
+    }
     return 0;
 }
 
@@ -927,6 +1038,7 @@ int cmd_devios(int argc, char **argv)
     ksnprintf(ORIG, sizeof ORIG, "%s/.orig", SRC);
     if (!*cmd || !strcmp(cmd, "help")) { dv_write(1, src_usage, strlen(src_usage)); return 2; }
     if (src_open() || (strcmp(cmd, "find") && strcmp(cmd, "outline") && hand_scan())) return 1;
+    if (!strcmp(cmd, "find") || !strcmp(cmd, "outline")) new_seen();
     if (!strcmp(cmd, "open")) return cmd_open_src();
     if (!strcmp(cmd, "changes")) return cmd_changes();
     if (!strcmp(cmd, "diff")) return cmd_diff(a);

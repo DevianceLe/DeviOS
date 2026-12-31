@@ -9,7 +9,7 @@
 #define PRE_BYTES   (5u * 4u)           /* SET_OBJECT (2), SET_SRC_PHYS_MODE + SET_DST_PHYS_MODE (3) */
 #define END_BYTES   (6u * 4u)           /* SET_SEMAPHORE_A..PAYLOAD (4), LAUNCH_DMA (2) */
 #define COPY_BYTES  (11u * 4u)          /* OFFSET_IN_UPPER..LINE_COUNT (9), LAUNCH_DMA (2) */
-#define FILL_BYTES  (13u * 4u)          /* REMAP_CONST_B + COMPONENTS (3), OFFSET_OUT (3), PITCH_OUT (2), LINE_LENGTH_IN + LINE_COUNT (3), LAUNCH_DMA (2) */
+#define FILL_BYTES  (14u * 4u)          /* REMAP_CONST_B + COMPONENTS (3), OFFSET_OUT (3), PITCH_IN + PITCH_OUT (3), LINE_LENGTH_IN + LINE_COUNT (3), LAUNCH_DMA (2) */
 #define FILL_LINE0  (5u * 4u)           /* one line a launch: REMAP (3), LINE_LENGTH_IN (2) */
 #define FILL_LINE   (5u * 4u)           /*   then a line: OFFSET_OUT (3), LAUNCH_DMA (2) */
 
@@ -70,7 +70,7 @@ int gxn_copy(struct gxn *g, uint64_t dst, uint32_t dpitch, uint64_t src, uint32_
     struct gxn_span r = { src, src + (uint64_t)(h - 1) * spitch + wbytes }, w = { dst, dst + (uint64_t)(h - 1) * dpitch + wbytes };
     if (overlap(&r, &w)) return refuse(g);         /* gfxaccel.c refuses these already; a copy onto itself is the CPU's */
     begin(g);
-    uint32_t l = order(g, &r, &w) | GXN_L_SRC_PITCH | GXN_L_DST_PITCH | GXN_L_MULTI_LINE | GXN_L_SRC_PHYS | GXN_L_DST_PHYS;
+    uint32_t l = order(g, &r, &w) | GXN_L_SRC_PITCH | GXN_L_DST_PITCH | GXN_L_MULTI_LINE | GXN_L_SRC_PHYS | GXN_L_DST_PHYS | g->plc;
     const uint32_t v[8] = { (uint32_t)(src >> 32), (uint32_t)src, (uint32_t)(dst >> 32), (uint32_t)dst, spitch, dpitch, wbytes, h };
     ce(g, GXN_OFFSET_IN_UPPER, 8, v);
     ce(g, GXN_LAUNCH_DMA, 1, &l);
@@ -91,11 +91,13 @@ int gxn_fill(struct gxn *g, uint64_t dst, uint32_t dpitch, uint32_t w, uint32_t 
     uint32_t type = order(g, 0, &s);
     const uint32_t rc[2] = { color, GXN_REMAP_FILL32 };
     ce(g, GXN_SET_REMAP_CONST_B, 2, rc);           /* SET_REMAP_CONST_B, SET_REMAP_COMPONENTS */
-    const uint32_t l0 = GXN_L_SRC_PITCH | GXN_L_DST_PITCH | GXN_L_REMAP | GXN_L_DST_PHYS;
+    const uint32_t l0 = GXN_L_SRC_PITCH | GXN_L_DST_PITCH | GXN_L_REMAP | GXN_L_DST_PHYS | g->plc;
     if (!g->fill_lines) {
         const uint32_t o[2] = { (uint32_t)(dst >> 32), (uint32_t)dst }, lc[2] = { w, h };
         ce(g, GXN_OFFSET_OUT_UPPER, 2, o);
-        ce(g, GXN_PITCH_OUT, 1, &dpitch);
+        /* PITCH_IN too: a 500-pixel fill after a copy whose source pitch was 320 bytes, Xid 71); UVM and RM fill one line a launch */
+        const uint32_t pp[2] = { dpitch, dpitch };
+        ce(g, GXN_PITCH_IN, 2, pp);
         ce(g, GXN_LINE_LENGTH_IN, 2, lc);              /* in pixels while remap is on */
         const uint32_t l = type | l0 | GXN_L_MULTI_LINE;
         ce(g, GXN_LAUNCH_DMA, 1, &l);
@@ -123,7 +125,7 @@ int gxn_kick(struct gxn *g)
     g->payload++;
     const uint32_t sm[3] = { (uint32_t)(g->sem_va >> 32), (uint32_t)g->sem_va, g->payload };
     ce(g, GXN_SET_SEMAPHORE_A, 3, sm);
-    const uint32_t l = GXN_L_NONE | GXN_L_FLUSH | GXN_L_SEM_RELEASE;
+    const uint32_t l = GXN_L_NONE | GXN_L_FLUSH | GXN_L_SEM_RELEASE | g->plc;       /* (UVM's semaphore release has it too) */
     ce(g, GXN_LAUNCH_DMA, 1, &l);
     if (g->ext_base && !g->ext_sent) {                 /* bits 56:40 of the push buffer's address, once for the channel */
         g->gpfifo[2u * g->gp] = GXN_GP0_EXT_BASE(g->pb_va >> 40);
@@ -137,17 +139,36 @@ int gxn_kick(struct gxn *g)
     g->wmb();
     g->userd[GXN_USERD_GPPUT] = g->gp;                 /* GP_PUT in USERD, then the doorbell (nvidia-push's DoorbellKickoff) */
     g->wmb();
+    /* a read through the same window first: the GPFIFO entry, the methods and GP_PUT were written to the card's memory through BAR1,
+     * and the doorbell must not reach the host before they are there (NVIDIA's kfifoUpdateUsermodeDoorbell: "flush using a BAR1 read
+     * before the doorbell") */
+    g->put_read = g->userd[GXN_USERD_GPPUT];
     *g->doorbell = g->token;
     g->kicks++;
     g->n = 0;
     return 0;
 }
 
+int gxn_ping(struct gxn *g)
+{
+    if (g->down || g->n || !room(g, 0)) return -1;
+    begin(g);
+    g->n = 1;                                          /* (no op: kick sends what begin wrote and the release) */
+    return gxn_kick(g);
+}
+
 int gxn_wait(struct gxn *g, uint32_t us)
 {
     if (g->down) return -1;
     uint64_t t0 = g->now_us(), until = t0 + us;
+    int rung = 0;
     while ((int32_t)(*g->sem - g->payload) < 0) {
+        if (!rung && g->now_us() > t0 + GXN_REKICK_US) {   /* nothing yet: the doorbell again (harmless when the host has it) */
+            rung = 1;
+            g->wmb();
+            *g->doorbell = g->token;
+            g->rerung++;
+        }
         if (g->now_us() > until) {
             g->down = 1;
             uint32_t s = *g->sem;
@@ -258,6 +279,22 @@ static void say(char *why, size_t n, const char *t, const uint32_t *v, int nv)
 int gxn_selftest(struct gxn *g, uint32_t *scratch, uint64_t phys, size_t bytes, char *why, size_t whylen)
 {
     if (bytes < (size_t)TEST_DWORDS * 4u || bytes < GXN_TEST_BYTES) { say(why, whylen, "the scratch is too small", 0, 0); return -1; }
+    /* steps 1-3, each its own batch: a channel the engine stops at its first fault, so the first step that fails says what it refused */
+    for (int step = 1; step <= 3; step++) {
+        int r = step == 1 ? gxn_ping(g)
+              : step == 2 ? gxn_copy(g, phys + 4ull * B0, BP * 4u, phys + 4ull * A0, AP * 4u, 16u * 4u, 4u)
+                          : gxn_fill(g, phys + 4ull * C0, CP * 4u, 16u, 4u, 0x00abcdefu);
+        if (step > 1 && !r) r = gxn_kick(g);
+        if (!r) r = gxn_wait(g, GXN_WAIT_US);
+        if (r) {
+            static const char *const what[4] = { "", "step 1 (a semaphore release alone): ", "step 2 (one copy): ", "step 3 (one fill): " };
+            size_t k = 0;
+            for (const char *t = what[step]; *t && k + 1 < whylen; ) why[k++] = *t++;
+            for (const char *t = g->down ? g->why : "the push buffer took no batch"; *t && k + 1 < whylen; ) why[k++] = *t++;
+            why[k] = 0;
+            return -1;
+        }
+    }
     for (int pass = 0; pass < 2; pass++) {
         uint32_t bad = 0, first = 0, got = 0, want = 0;
         int r = run_test(g, scratch, phys, &bad, &first, &got, &want);

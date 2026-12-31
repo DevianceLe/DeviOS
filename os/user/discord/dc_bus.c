@@ -35,6 +35,7 @@
 #define DRIVER        "org.freedesktop.DBus"
 #define PORTAL        "org.freedesktop.portal.Desktop"
 #define NOTIF         "org.freedesktop.Notifications"   /* dc_notify.c: the desktop's toasts */
+#define WATCHER       "org.kde.StatusNotifierWatcher"   /* dc_tray.c: Discord's icon in the taskbar's tray, while dv-compositor has one for it */
 
 struct bmsg { struct bmsg *next; uint8_t *b; uint32_t n, off; int fd; };
 struct bcl {
@@ -260,16 +261,16 @@ static void queue(struct bcl *c, const uint8_t *b, uint32_t n, int fd)
     cl_flush(c);
 }
 /* a message to client `to`: type 2 return, 3 error, 4 signal; fd: one to go with it (it is ours from here on), or -1 */
-static void post(struct bcl *c, int type, uint32_t reply, const char *sender, const char *path, const char *iface, const char *member,
-                 const char *err, const char *sig, const struct dbw *body, int fd)
+static uint32_t post(struct bcl *c, int type, uint32_t reply, const char *sender, const char *path, const char *iface, const char *member,
+                     const char *err, const char *sig, const struct dbw *body, int fd)
 {
     static struct dbw h;
     char me[24];
-    if (!c || c->bad) { if (fd >= 0) dv_close(fd); return; }
+    if (!c || c->bad) { if (fd >= 0) dv_close(fd); return 0; }
     if (fd >= 0 && !c->unix_fds) { dv_close(fd); fd = -1; type = 3; err = "org.freedesktop.DBus.Error.NotSupported"; sig = "s"; body = 0; }
     h.n = 0;
     h.bad = 0;
-    dbw_u8(&h, 'l'); dbw_u8(&h, (uint32_t)type); dbw_u8(&h, 1); dbw_u8(&h, 1);     /* little-endian, NO_REPLY_EXPECTED, version 1 */
+    dbw_u8(&h, 'l'); dbw_u8(&h, (uint32_t)type); dbw_u8(&h, type == 1 ? 0 : 1); dbw_u8(&h, 1);   /* little-endian, NO_REPLY_EXPECTED (a call: 0), version 1 */
     dbw_u32(&h, body && sig && sig[0] ? body->n : 0);
     dbw_u32(&h, ++c->serial ? c->serial : ++c->serial);
     uint32_t at = dbw_arr(&h, '(');
@@ -288,8 +289,10 @@ static void post(struct bcl *c, int type, uint32_t reply, const char *sender, co
         if (h.n + body->n > sizeof h.b) h.bad = 1;
         else { memcpy(h.b + h.n, body->b, body->n); h.n += body->n; }
     }
-    if (h.bad || (body && body->bad)) { klog(KLOG_WARN, "discord bus: a message too long, not sent"); if (fd >= 0) dv_close(fd); return; }
+    if (h.bad || (body && body->bad)) { klog(KLOG_WARN, "discord bus: a message too long, not sent"); if (fd >= 0) dv_close(fd); return 0; }
+    uint32_t serial = c->serial;
     queue(c, h.b, h.n, fd);
+    return c->bad ? 0 : serial;
 }
 static const char *answerer(const struct dbm *m) { return m->dest && !strcmp(m->dest, DRIVER) ? DRIVER : ":1.0"; }
 void bus_return(const struct dbm *m, const char *sig, const struct dbw *body, int fd)
@@ -310,12 +313,18 @@ void bus_signal(uint32_t to, const char *path, const char *iface, const char *me
 {
     post(by_id(to), 4, 0, ":1.0", path, iface, member, 0, sig, body, -1);
 }
+/* dc_tray.c: a call of ours to a client's object (Discord's StatusNotifierItem and its menu): its serial, which its answer names; 0: not sent */
+uint32_t bus_call(uint32_t to, const char *path, const char *iface, const char *member, const char *sig, const struct dbw *body)
+{
+    return post(by_id(to), 1, 0, ":1.0", path, iface, member, 0, sig, body, -1);
+}
 
 /* ------------------------------------------------------------ the driver */
 static int has_owner(const char *n, uint32_t *id)
 {
     *id = 0;
     if (!strcmp(n, DRIVER) || !strcmp(n, PORTAL) || !strcmp(n, NOTIF) || !strcmp(n, ":1.0")) return 1;
+    if (!strcmp(n, WATCHER)) return tray_there();       /* no tray to show it in: Discord keeps its window (no "minimize to tray" without a way back) */
     if (strncmp(n, ":1.", 3)) return 0;
     uint32_t v = 0;
     const char *p = n + 3;
@@ -367,6 +376,7 @@ static void driver(struct bcl *c, const struct dbm *m, struct dbr *r)
         if (mb[4] == 'N') {
             dbw_str(&b, PORTAL);
             dbw_str(&b, NOTIF);
+            if (tray_there()) dbw_str(&b, WATCHER);
             dbw_str(&b, ":1.0");
             for (int i = 0; i < BUS_CL; i++) if (bcl[i].fd >= 0 && bcl[i].run) dbw_str(&b, bus_name(bcl[i].id, nm, sizeof nm));
         }
@@ -374,6 +384,7 @@ static void driver(struct bcl *c, const struct dbm *m, struct dbr *r)
         bus_return(m, "as", &b, -1);
         return;
     }
+    if (!strcmp(mb, "ReleaseName")) { const char *n = dbr_str(r); if (!r->bad) tray_released(c->id, n); }     /* an item's name: its icon goes */
     if (!strcmp(mb, "RequestName") || !strcmp(mb, "ReleaseName")) { dbw_u32(&b, 1); bus_return(m, "u", &b, -1); return; }   /* yes: nobody else asks */
     if (!strcmp(mb, "GetId")) { dbw_str(&b, guid); bus_return(m, "s", &b, -1); return; }
     bus_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "the bus does not have that");
@@ -423,9 +434,11 @@ static void deliver(struct bcl *c, const uint8_t *p, uint32_t n)
     if (parse(p, n, &m, &body)) { c->bad = 1; return; }
     m.from = c->id;
     if (!c->hello && !(m.type == 1 && m.dest && !strcmp(m.dest, DRIVER) && !strcmp(m.member, "Hello"))) { c->bad = 1; return; }   /* Hello first */
-    if (m.type != 1) return;                            /* returns, errors and signals: there is nobody to take them */
+    if (m.type == 2 || m.type == 3) { tray_reply(&m, &body); return; }    /* answers: only the tray calls clients (dc_tray.c) */
+    if (m.type == 4) { tray_signal(&m, &body); return; }                   /* signals: the tray hears its items' (NewIcon ...); else nobody */
     if (!m.dest) { bus_error(&m, "org.freedesktop.DBus.Error.ServiceUnknown", "a call needs a destination"); return; }
     if (!strcmp(m.dest, DRIVER)) driver(c, &m, &body);
+    else if (!strcmp(m.dest, WATCHER) || (!strcmp(m.dest, ":1.0") && m.path && !strcmp(m.path, "/StatusNotifierWatcher"))) tray_call(&m, &body);
     else if (!strcmp(m.dest, NOTIF) || (!strcmp(m.dest, ":1.0") && m.iface && !strcmp(m.iface, NOTIF))) notif_call(&m, &body);
     else if (!strcmp(m.dest, PORTAL) || !strcmp(m.dest, ":1.0")) portal_call(&m, &body);
     else bus_error(&m, "org.freedesktop.DBus.Error.ServiceUnknown", "nobody on this bus has that name");
@@ -452,7 +465,7 @@ static void auth_line(struct bcl *c, char *l)
 }
 static void cl_end(struct bcl *c)
 {
-    if (c->run) { portal_gone(c->id); notif_gone(c->id); }
+    if (c->run) { portal_gone(c->id); notif_gone(c->id); tray_gone(c->id); }
     while (c->out) { struct bmsg *m = c->out; c->out = m->next; if (m->fd >= 0) dv_close(m->fd); kmfree(m->b); kmfree(m); }
     while (c->nfds) dv_close(c->fds[--c->nfds]);
     kmfree(c->in);
@@ -561,16 +574,19 @@ int bus_open(const char *path)
     lfd = fd;
     return 0;
 }
+static int nportal;                                     /* of bus_fds' fds: the portal's, then the tray's */
 int bus_fds(struct dv_pollfd *q, int cap)
 {
     int n = 0;
     nwho = 0;
+    nportal = 0;
     if (lfd < 0) return 0;
     notif_tick();
     if (n < cap) { q[n].fd = lfd; q[n].events = DV_POLLIN; q[n].revents = 0; who[nwho++] = -1; n++; }
     for (int i = 0; i < BUS_CL && n < cap; i++) if (bcl[i].fd >= 0) {
         q[n].fd = bcl[i].fd; q[n].events = (short)(DV_POLLIN | (bcl[i].out ? DV_POLLOUT : 0)); q[n].revents = 0; who[nwho++] = i; n++; }
-    return n + portal_fds(q + n, cap - n);
+    nportal = portal_fds(q + n, cap - n);
+    return n + nportal + tray_fds(q + n + nportal, cap - n - nportal);
 }
 void bus_ready(const struct dv_pollfd *q, int n)
 {
@@ -599,6 +615,7 @@ void bus_ready(const struct dv_pollfd *q, int n)
         bcl[s].tail = &bcl[s].out;
         bcl[s].id = next_id++;
     }
-    if (n > nwho) portal_ready(q + nwho, n - nwho);
+    if (n > nwho) portal_ready(q + nwho, nportal < n - nwho ? nportal : n - nwho);
+    if (n > nwho + nportal) tray_ready(q + nwho + nportal, n - nwho - nportal);
     for (int i = 0; i < BUS_CL; i++) if (bcl[i].fd >= 0) { cl_flush(&bcl[i]); if (bcl[i].bad) cl_end(&bcl[i]); }
 }

@@ -6,5 +6,6 @@ Exec=/usr/lib/firefox/firefox %u
 Icon=firefox
 StartupWMClass=firefox
 Categories=Network;WebBrowser;
-X-DeviOS-Instance=multi
+X-DeviOS-Instance=single
+X-DeviOS-OpenVia=firefox
 X-DeviOS-Restore=relaunch

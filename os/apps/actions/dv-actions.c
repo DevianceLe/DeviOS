@@ -8,7 +8,7 @@
  *   shell COMMAND..       one line each: "ok" or why not
  *   path PATH..           one line each: what read and write say
  *   attack                forged, repeated, late, early and changed approvals, straight at act_yes()
- * ACT_FULL=1: as in Full mode.  ACT_DIR=/some/where instead of /var/lib/devios/devibuilder. */
+ * ACT_FULL=1: as in Full mode.  ACT_DIR=/some/where instead of /var/lib/devios/devibuilder.  ACT_HERE=FOLDER: the open project's folder. */
 #include "act_int.h"
 #include "act_click.h"
 #ifdef ACT_BUILDER
@@ -135,6 +135,7 @@ int main(int argc, char **argv)
     struct sb o = { 0 };
     if (d && *d) strlcpy(act_dir, d, sizeof act_dir);
     act_full = dv_getenv("ACT_FULL") != 0;
+    if (dv_getenv("ACT_HERE")) strlcpy(act_here, dv_getenv("ACT_HERE"), sizeof act_here);      /* as the keeper sets it for a session with a project */
     if (!strcmp(m, "spec")) { outs("["); outs(act_spec()); outs("]\n"); return 0; }
     if (!strcmp(m, "attack")) return attack();
     if (!strcmp(m, "init")) { act_init(); return 0; }
@@ -167,11 +168,24 @@ int main(int argc, char **argv)
     if (id <= 0) { outs("REFUSED "); outs(o.p ? o.p : ""); outs("\n"); return 3; }
     show(id);
     if (!strcmp(m, "card")) return 0;
+    struct act_card k;
+    if (act_full && !act_card(id, &k) && k.ask) {           /* Full mode: the keeper's act_go(), which leaves this card to the owner */
+        int e = act_go(id);
+        outs(e == -EPERM ? "ASKED: in Full mode too this card waits for the owner's click\n" : "RAN without a card: wrong\n");
+        return e == -EPERM ? 0 : 1;
+    }
     struct act_ticket t;
     act_early_ms = 0;
-    act_show(id, &t);
-    if (dv_getenv("ACT_WAIT")) { outs("(waiting)\n"); dv_sleep_ms((uint32_t)kstrtol(dv_getenv("ACT_WAIT"), 0, 10)); }
-    act_yes(&t);
+    if (!act_card(id, &k) && k.fenced) {                    /* try_program: the keeper's act_free(), no card in any mode */
+        int e = act_free(id);
+        outs(e ? "NOT RUN\n" : "(behind the fence: no card)\n");
+        if (e) return 1;
+    } else {
+        if (act_free(id) != -EPERM) { outs("act_free() ran a card that is not behind the fence: wrong\n"); return 1; }
+        act_show(id, &t);
+        if (dv_getenv("ACT_WAIT")) { outs("(waiting)\n"); dv_sleep_ms((uint32_t)kstrtol(dv_getenv("ACT_WAIT"), 0, 10)); }
+        act_yes(&t);
+    }
     uint64_t t0 = clock_ms();
     while (act_state(id) == ACT_RUN) {
         act_tick();

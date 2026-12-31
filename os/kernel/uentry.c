@@ -532,6 +532,13 @@ int sched_idle_ap(void)
     return pick_idle_ap();          /* discord-perf: see there */
 }
 
+/* p1-cpu0: an AP that waits for the kernel's lock for a task CPU 0 offered it: has a program thread been queued for it
+ * meanwhile (wake_idle_ap took it for one)?  Then it goes back to its threads (task.c's bkl_lock_ap) */
+int sched_ap_wanted(int cpu)
+{
+    return cpu > 0 && cpu < SMP_MAX_CPUS && percpu[cpu].sched && !percpu[cpu].idle;
+}
+
 static void rq_add(struct uthread *t, int lo)      /* lo: its slice is used up, or it was made to leave */
 {
     t->where = T_AP;

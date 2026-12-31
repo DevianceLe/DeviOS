@@ -103,6 +103,14 @@ void core_text(struct ptext *t);
 int nvdv_ready(void);                   /* nvdv_kapi.c: 1 while the card is at step 11 */
 int nvdv_rmapi(void *ops);              /* a request from the kernel's own side */
 int nv_power(const char *v);            /* nvdv_power.c: the power limit, watts or "max" */
+/* nvdv_acpi.c: notebook, power source, the firmware's _DSM for the card (NVIDIA's nv_acpi_* hooks) */
+extern int nv_acpi_on;                  /* nvidia.acpi=0: the hooks answer as the stubs did */
+void nv_acpi_end(void);                 /* the namespace goes (unload) */
+void nv_acpi_text(struct ptext *t);
+extern int nv_dnotify_on;               /* nvidia.dnotify=0: no D-notifier given at the start */
+void nv_dnotify_start(nvidia_stack_t *sp);  /* inside the start's call into the core: D1 on a notebook on mains (the firmware's own) */
+int nv_dnotify(const char *v);          /* `dnotify N` in /proc/driver/nvidia/devios: Dn (1-5) by hand */
+extern int nv_ctgp_on;                  /* nvidia.ctgp=0: a notebook's configurable TGP (its NVPCF) not offered in GPS */
 void nv_heat_end(void);                 /* nvdv_heat.c: the card's temperatures and fans; before the core stops */
 void nv_heat_text(struct ptext *t);
 /* nvdv_fake.c: a card made of memory, in guests; the config space of either */

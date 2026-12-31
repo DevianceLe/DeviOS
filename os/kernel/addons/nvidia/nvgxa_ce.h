@@ -52,6 +52,7 @@
 #define GXN_L_REMAP            (1u << 10)
 #define GXN_L_SRC_PHYS         (1u << 12)    /* SRC_TYPE PHYSICAL */
 #define GXN_L_DST_PHYS         (1u << 13)
+#define GXN_L_DISABLE_PLC      (1u << 26)    /* Turing and later (c5b5 on): no post-L2 compression, as UVM (plc_mode) and RM's memset launch */
 
 /* SET_REMAP_COMPONENTS: DST_X 2:0 = CONST_B, COMPONENT_SIZE 17:16 = FOUR, NUM_DST_COMPONENTS 25:24 = ONE */
 #define GXN_REMAP_DST_X_CONST_B 5u

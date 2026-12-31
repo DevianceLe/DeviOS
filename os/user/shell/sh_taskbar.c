@@ -10,7 +10,11 @@
  * Screens: while another computer watches this screen (dv-screend writes /run/devios/screens-watch,
  * "shown NAME" / "used NAME" a line), a teal monitor in the tray says so; its tip names the computer, and a click asks
  * "Stop sharing?", which writes on=0 into /etc/devios/screend.conf (dv-screend cuts the viewer off within 2 s).  The names
- * are only drawn, never logged: menus log their words, so the question does not name the computer. */
+ * are only drawn, never logged: menus log their words, so the question does not name the computer.
+ * Several monitors (multimon-taskbar): a taskbar on every monitor once dv-compositor keeps room for one there (SH_OUTS_TASKBARS in
+ * SHE_OUTPUTS), each with Start, the tray, the clock and the buttons of the windows on its monitor (TB_CONF "windows=all": every
+ * window on each).  The Start menu, the clock's list, the tray's menus and popups open on the monitor whose taskbar was pressed;
+ * the primary's taskbar is bars[0], exactly the one taskbar of one monitor.  Monitors that come and go make and take theirs. */
 #include "sh.h"
 #include "vfs.h"
 #include "../login/accounts.h"     /* the account on the screen: its name in the footer */
@@ -33,16 +37,32 @@ struct ui_layer *tb_layer, *sm_layer;
 struct tbtn {
     int kind;                    /* 1 start, 3 window, 4 network, 5 volume, 6 clock, 7 updates,
                                     8 sensors, 9 power plan, 10 widget, 11 brightness, 12 microphone, 13 DeviBuilder,
-                                    14 Home (the Simple desktop), 15 Screens (another computer watches) */
+                                    14 Home (the Simple desktop), 15 Screens (another computer watches),
+                                    16 a program's tray icon (app: its index in at_items; dvtray.h) */
     int x, w;
     int app;                     /* widget index (kind 10) */
     int win;                     /* index in sh_wins (kind 3), -1 none */
     int active;
 };
-static struct tbtn btns[BTN_MAX];
-static int nbtn, hot = -1, pressed = -1;
+#define TB_MAX 8
+struct tbar {
+    struct ui_layer *l;
+    int x, y, w, h, top;         /* its monitor (logical) and the bar's top, the foot of the monitor's work area */
+    int mon;                     /* its monitor in sh_tile.c's list (0 the primary) */
+    struct tbtn btns[BTN_MAX];
+    int nbtn, hot, pressed;
+    struct ui_rect piece[3];
+    char said[BTN_MAX][160];     /* sweep3: its buttons as last logged */
+    int nsaid;
+};
+static struct tbar bars[TB_MAX] = { { .hot = -1, .pressed = -1 } };
+static int nbars = 1, act, hov;  /* act: the bar last pressed (its popups, sh_pop_area); hov: the one the pointer was over */
+static int sm_bar;               /* the bar whose Start menu is open: its Start button is lit */
+static struct tbar *T = &bars[0];   /* the bar being laid out, painted or used */
 static int dirty = 1;
-static struct ui_rect tb_piece[3];
+#define TB_CONF "/etc/devios/taskbar.conf"   /* Settings > Appearance: windows=all, every taskbar shows every window */
+const char *tb_conf_path = TB_CONF;
+static int tb_all;
 static struct ui_layer *date_tip, *sens_tip_l, *mic_tip_l, *db_tip_l, *scr_tip_l;
 static char clock_was[16];
 
@@ -50,6 +70,157 @@ static const uint32_t TB_TEXT = 0xFFE6FAF9u;
 static ui_color lilac(int a) { return UI_TINT_A(UI_T_LIGHT, a); }    /* appearance: from the accent */
 
 void tb_dirty(void) { dirty = 1; }
+
+/* ------------------------------------------------------------------ programs' tray icons (user/include/dvtray.h)
+ * Discord's (its StatusNotifierItem, user/discord/dc_tray.c), from dv-compositor (SHE_APPTRAY, one item each time): its picture (or its
+ * package's), its tooltip on hover, a dot while it wants attention.  A left click and a middle click go back to it (SHQ_WOP, SH_WOP_TRAY);
+ * a right click shows its menu as ours and says so to it, a choice goes back.  Their words are never logged (ui_mk in dv_shell.c leaves a
+ * tray menu's out; btn_name says "Tray icon"). */
+struct apptray {
+    uint32_t id, state;
+    int w, h;
+    char tip[DVT_TIP_MAX], app[48];
+    uint32_t px[DVT_ICON_MAX * DVT_ICON_MAX];
+    struct ui_menu_item mi[DVT_MENU_ITEMS];
+    char lab[DVT_MENU_ITEMS][64];
+    int nmi;
+};
+static struct apptray at_items[DVT_ITEMS];
+static int at_n;
+static struct ui_layer *at_tip_l;
+static int at_tip_i = -1;
+
+static void at_tip(int i, int bx);
+static struct ui_layer *tip_new(int x, int w, int h);
+static int tip_x(int bx, int w)                          /* a tip over a button at bx of the bar T: on its monitor */
+{
+    int x = T->x + bx, r = T->x + T->w - 8;
+    return x + w > r ? r - w : x;
+}
+void tb_apptray(const uint8_t *p, uint32_t len)          /* SHE_APPTRAY */
+{
+    uint32_t id, st, w, h, nm;
+    if (len < SHE_APPTRAY_HEAD) return;
+    memcpy(&id, p, 4); memcpy(&st, p + 4, 4); memcpy(&w, p + 8, 4); memcpy(&h, p + 12, 4); memcpy(&nm, p + 128, 4);
+    if (w > DVT_ICON_MAX || h > DVT_ICON_MAX || !w != !h || nm > DVT_MENU_MAX || (nm & 3) || len != SHE_APPTRAY_HEAD + nm + w * h * 4) return;
+    int i = 0;
+    while (i < at_n && at_items[i].id != id) i++;
+    if (at_tip_l) at_tip(-1, 0);                         /* its words may have changed: made again while hovered */
+    dirty = 1;
+    if (!st) {                                           /* gone */
+        if (i < at_n) { memmove(&at_items[i], &at_items[i + 1], (size_t)(at_n - i - 1) * sizeof at_items[0]); at_n--; }
+        for (int k = 0; k < at_n; k++) for (int j = 0; j < at_items[k].nmi; j++)        /* their labels moved with them */
+            if (at_items[k].mi[j].label) at_items[k].mi[j].label = at_items[k].lab[j];
+        return;
+    }
+    if (i == at_n) { if (at_n == DVT_ITEMS) return; at_n++; }
+    struct apptray *a = &at_items[i];
+    a->id = id;
+    a->state = st;
+    a->w = (int)w;
+    a->h = (int)h;
+    memcpy(a->tip, p + 16, sizeof a->tip); a->tip[sizeof a->tip - 1] = 0;
+    memcpy(a->app, p + 80, sizeof a->app); a->app[sizeof a->app - 1] = 0;
+    memcpy(a->px, p + SHE_APPTRAY_HEAD + nm, w * h * 4);
+    a->nmi = 0;
+    for (uint32_t at = 0; at + 12 <= nm && a->nmi < DVT_MENU_ITEMS; ) {
+        uint32_t cmd, fl, l;
+        const uint8_t *e = p + SHE_APPTRAY_HEAD + at;
+        memcpy(&cmd, e, 4); memcpy(&fl, e + 4, 4); memcpy(&l, e + 8, 4);
+        if (l > 64 || 12 + ((l + 3) & ~3u) > nm - at) break;
+        struct ui_menu_item *m = &a->mi[a->nmi];
+        memset(m, 0, sizeof *m);
+        if (!(fl & DVT_MI_SEP)) {
+            if (!l) break;
+            memcpy(a->lab[a->nmi], e + 12, l);
+            a->lab[a->nmi][l - 1] = 0;
+            m->label = a->lab[a->nmi];
+            m->command = (int)cmd;
+            m->flags = (fl & DVT_MI_DISABLED ? UI_MI_DISABLED : 0) | (fl & DVT_MI_CHECKED ? UI_MI_CHECKED : 0);
+        }
+        a->nmi++;
+        at += 12 + ((l + 3) & ~3u);
+    }
+}
+static int at_shown(void)
+{
+    int n = 0;
+    for (int i = 0; i < at_n; i++) n += (at_items[i].state & DVT_ST_SHOWN) != 0;
+    return n;
+}
+static int at_add(int x, int bw)                         /* its buttons from x on: the new x */
+{
+    for (int i = 0; i < at_n && T->nbtn < BTN_MAX - 1; i++)
+        if (at_items[i].state & DVT_ST_SHOWN) { T->btns[T->nbtn++] = (struct tbtn){ 16, x, bw, i, -1, 0 }; x += bw; }
+    return x;
+}
+static void at_send(int i, int how, uint32_t cmd, int x)
+{
+    uint8_t b[24];
+    uint32_t v[6] = { at_items[i].id, SH_WOP_TRAY, (uint32_t)how, cmd, (uint32_t)gfx_px(x ? T->x + x : 0), (uint32_t)gfx_px(T->top + sh_tb_h / 2) };
+    memcpy(b, v, sizeof b);
+    sh_request(SHQ_WOP, b, sizeof b);
+}
+static void at_chosen(void *arg, int command, int index)
+{
+    (void)index;
+    uint32_t id = (uint32_t)(uintptr_t)arg;
+    for (int i = 0; i < at_n; i++) if (at_items[i].id == id) at_send(i, DVT_CL_PICK, (uint32_t)command, 0);
+}
+static void at_menu(const struct tbtn *b)
+{
+    int i = b->app;
+    if (i < 0 || i >= at_n) return;
+    at_tip(-1, 0);
+    if (at_items[i].nmi) {
+        qs_close();
+        sm_close();
+        sh_menu_popup(T->x + b->x, T->top, at_items[i].mi, at_items[i].nmi, SH_TRAY_MENU, at_chosen, (void *)(uintptr_t)at_items[i].id, 200);
+    }
+    at_send(i, DVT_CL_CONTEXT, 0, b->x + b->w / 2);       /* it may make its menu fresh for the next time, or show its own */
+}
+static void at_click(const struct tbtn *b, int how)
+{
+    if (b->app < 0 || b->app >= at_n) return;
+    if (how == DVT_CL_ACTIVATE && (at_items[b->app].state & DVT_ST_MENU)) { at_menu(b); return; }
+    at_send(b->app, how, 0, b->x + b->w / 2);
+}
+static void at_paint(ui_gc *g, const struct tbtn *b, int y, int h)
+{
+    if (b->app < 0 || b->app >= at_n) return;
+    const struct apptray *a = &at_items[b->app];
+    int ix = b->x + (b->w - 24) / 2, iy = y + (h - 24) / 2;
+    if (a->w) {
+        struct image im = { a->w, a->h, a->w, (uint32_t *)a->px, 1 };
+        ui_image_scaled(g, ix, iy, 24, 24, &im);
+    } else {
+        int k = -1;
+        for (int j = 0; j < sh_napps && k < 0; j++) if (a->app[0] && !strcmp(sh_apps[j].id, a->app)) k = j;
+        if (k >= 0) sh_app_icon(g, &sh_apps[k], 24, ix, iy);
+        else ui_fill_round(g, ix + 2, iy + 2, 20, 20, 6, TB_TEXT);
+    }
+    if (a->state & DVT_ST_ATTENTION) ui_fill_round(g, b->x + b->w - 13, y + 5, 7, 7, 3, UI_HEX(0xF0506E));
+}
+static void at_tip(int i, int bx)
+{
+    if (at_tip_l && i == at_tip_i) return;
+    if (at_tip_l) { wm_layer_free(at_tip_l); at_tip_l = 0; }
+    at_tip_i = -1;
+    if (i < 0 || i >= at_n) return;
+    char b[DVT_TIP_MAX];
+    strlcpy(b, at_items[i].tip, sizeof b);
+    for (int j = 0; !b[0] && j < sh_napps; j++) if (at_items[i].app[0] && !strcmp(sh_apps[j].id, at_items[i].app)) strlcpy(b, sh_apps[j].name, sizeof b);
+    if (!b[0]) return;
+    const struct font *f = ui_font(UI_FONT_SMALL);
+    int w = ui_text_width(f, b, -1) + 24, h = f->line_h + 14, x = tip_x(bx, w);
+    if (!(at_tip_l = tip_new(x, w, h))) return;
+    at_tip_i = i;
+    ui_gc g;
+    wm_layer_gc(at_tip_l, &g);
+    ui_text(&g, f, 12, 7, b, -1, TB_TEXT);
+    at_tip_l->visible = 1;
+    wm_layer_damage(at_tip_l);
+}
 
 /* ------------------------------------------------------------------ Screens: another computer watches */
 #define SCR_WATCH "/run/devios/screens-watch"
@@ -148,7 +319,7 @@ static void scr_menu(int bx)
         { "Stop sharing", 1, 0, 0, 0, 0, 0 },
         { "Keep sharing", 2, 0, 0, 0, 0, 0 },
     };
-    sh_menu_popup(bx, sh_work_h, it, 5, "Stop sharing?", scr_chosen, 0, 300);
+    sh_menu_popup(T->x + bx, T->top, it, 5, "Stop sharing?", scr_chosen, 0, 300);
 }
 
 /* the teal monitor: the screen, its foot, and a dot that says it is watched; a pointer in it when it is used too */
@@ -175,7 +346,7 @@ static void scr_tip(int on, int bx)
     char b[120];
     scr_text(b, sizeof b);
     const struct font *f = ui_font(UI_FONT_SMALL);
-    int w = ui_text_width(f, b, -1) + 24, h = f->line_h + 14, x = bx + w > sh_scr_w - 8 ? sh_scr_w - 8 - w : bx;
+    int w = ui_text_width(f, b, -1) + 24, h = f->line_h + 14, x = tip_x(bx, w);
     if (!(scr_tip_l = tip_new(x, w, h))) return;
     ui_gc g;
     wm_layer_gc(scr_tip_l, &g);
@@ -192,6 +363,7 @@ static uint64_t sens_next;
 static struct ui_menu_item sens_items[16];
 static void sens_tip(int on, int bx);
 
+const char *tb_sensors_path = "/proc/sensors";
 static int sensors_shown(void)           /* Settings > Appearance writes it in the kernel; read it each time */
 {
     void *d = 0;
@@ -212,7 +384,7 @@ static void sens_poll(uint64_t now)
     char t[sizeof sens_txt] = "", dt[sizeof sens_detail] = "";
     void *d = 0;
     size_t n = 0;
-    if (sensors_shown() && vfs_read_all("/proc/sensors", &d, &n, 2048) == 0) {
+    if (sensors_shown() && vfs_read_all(tb_sensors_path, &d, &n, 2048) == 0) {
         const char *s = d, *e = strchr(s, '\n');
         size_t k = e ? (size_t)(e - s) : strlen(s);
         if (k >= sizeof t) k = sizeof t - 1;
@@ -316,7 +488,7 @@ static void pp_menu(int bx)
         it[i].command = i + 1;
         it[i].flags = i == pp_plan ? UI_MI_CHECKED : 0;
     }
-    sh_menu_popup(bx, sh_work_h, it, 3, "Power plan", pp_chosen, 0, 190);
+    sh_menu_popup(T->x + bx, T->top, it, 3, "Power plan", pp_chosen, 0, 190);
 }
 
 static void pp_paint(ui_gc *g, int x, int y, int w, int h)
@@ -383,13 +555,13 @@ static void sens_menu(int x)
     }
     if (!n) return;
     sens_tip(0, 0);
-    sh_menu_popup(x, sh_work_h, sens_items, n, sens_txt, sens_menu_cb, 0, 220);
+    sh_menu_popup(T->x + x, T->top, sens_items, n, sens_txt, sens_menu_cb, 0, 220);
 }
 
 /* ------------------------------------------------------------------ tooltips */
 static struct ui_layer *tip_new(int x, int w, int h)
 {
-    struct ui_layer *l = wm_layer_new(LK_TIP, x, sh_work_h - h - 8, w, h, 0);
+    struct ui_layer *l = wm_layer_new(LK_TIP, x, T->top - h - 8, w, h, 0);
     if (!l) return 0;
     ui_gc g;
     wm_layer_gc(l, &g);
@@ -405,7 +577,7 @@ static void tip(int on)
     if (date_tip || !sh_tray.date[0]) return;
     const struct font *f = ui_font(UI_FONT_SMALL);
     int w = ui_text_width(f, sh_tray.date, -1) + 24, h = f->line_h + 14;
-    date_tip = tip_new(sh_scr_w - w - 8, w, h);
+    date_tip = tip_new(T->x + T->w - w - 8, w, h);
     if (!date_tip) return;
     ui_gc g;
     wm_layer_gc(date_tip, &g);
@@ -428,7 +600,7 @@ static void sens_tip(int on, int bx)
         s += k + (e ? 1 : 0);
     }
     w += 24;
-    int h = lines * f->line_h + 14, x = bx + w > sh_scr_w - 8 ? sh_scr_w - 8 - w : bx;
+    int h = lines * f->line_h + 14, x = tip_x(bx, w);
     sens_tip_l = tip_new(x, w, h);
     if (!sens_tip_l) return;
     ui_gc g;
@@ -451,6 +623,16 @@ static int on_taskbar(const struct sh_win *w)
     return !(w->flags & (UI_WIN_NO_TASKBAR | UI_WIN_DIALOG)) && !(w->state & SH_WIN_HIDDEN);
 }
 
+/* multimon-taskbar: a window's button is on the taskbar of its monitor (a monitor without one: the primary's), or on every one */
+static int here(const struct sh_win *w)
+{
+    if (!on_taskbar(w)) return 0;
+    if (nbars < 2 || tb_all) return 1;
+    int m = tile_monitor_of(w), k = 0;
+    for (int i = 1; i < nbars; i++) if (bars[i].mon == m) k = i;
+    return T == &bars[k];
+}
+
 /* who records, over the tray's microphone */
 static void mic_tip(int on, int bx)
 {
@@ -460,7 +642,7 @@ static void mic_tip(int on, int bx)
     vp_recorders(who, sizeof who);
     ksnprintf(b, sizeof b, "Microphone in use by %s", who[0] ? who : "a program");
     const struct font *f = ui_font(UI_FONT_SMALL);
-    int w = ui_text_width(f, b, -1) + 24, h = f->line_h + 14, x = bx + w > sh_scr_w - 8 ? sh_scr_w - 8 - w : bx;
+    int w = ui_text_width(f, b, -1) + 24, h = f->line_h + 14, x = tip_x(bx, w);
     if (!(mic_tip_l = tip_new(x, w, h))) return;
     ui_gc g;
     wm_layer_gc(mic_tip_l, &g);
@@ -473,6 +655,7 @@ static void mic_tip(int on, int bx)
  * the keeper's cards are dialogs) has no button of its own then; a click pops it out above the button, brings it to the front, or minimises it. */
 static uint64_t db_place;                                    /* a click started it: the window that comes is put above the button */
 static uint32_t db_placed;
+static int db_bar;                                           /* the taskbar of that click */
 /* An account with assistant=chat in its desktop.conf (simple.h) has the Help chat there instead, a button with its words: DeviBuilder's own is hidden. */
 #define HC_W 150                                             /* the Help chat's button: a bubble and the words */
 static int db_chat(void) { return sh_sd.assistant == SDA_CHAT; }
@@ -498,7 +681,7 @@ static void db_tip(int on, int bx)
     if (db_tip_l) return;
     const struct font *f = ui_font(UI_FONT_SMALL);
     int w = ui_text_width(f, db_name(), -1) + 24, h = f->line_h + 14;
-    if (!(db_tip_l = tip_new(bx, w, h))) return;
+    if (!(db_tip_l = tip_new(T->x + bx, w, h))) return;
     ui_gc g;
     wm_layer_gc(db_tip_l, &g);
     ui_text(&g, f, 12, 7, db_name(), -1, TB_TEXT);
@@ -508,7 +691,7 @@ static void db_tip(int on, int bx)
 static void db_click(void)
 {
     int i = db_win();
-    if (i < 0) { db_place = wm_now(); db_placed = 0; sh_launch(db_chat() ? "helpchat" : "devibuilder", 0); return; }     /* it starts, or its keeper shows the window again */
+    if (i < 0) { db_place = wm_now(); db_placed = 0; db_bar = (int)(T - bars); sh_launch(db_chat() ? "helpchat" : "devibuilder", 0); return; }     /* it starts, or its keeper shows the window again */
     sh_activate(sh_wins[i].id, 0);                           /* minimised or behind: to the front; in front: minimised */
 }
 static void db_tick(void)                                    /* the window a click started: above the button, once */
@@ -520,7 +703,8 @@ static void db_tick(void)                                    /* the window a cli
     const struct sh_win *w = &sh_wins[i];
     db_placed = w->id;
     db_place = 0;
-    sh_win_move(w->id, 8, KMAX(sh_work_h - (w->top + w->ch) - 8, 0));
+    const struct tbar *b = db_bar < nbars ? &bars[db_bar] : &bars[0];
+    sh_win_move(w->id, b->x + 8, KMAX(b->top - (w->top + w->ch) - 8, b->y));
 }
 
 /* The Help chat's question (the keeper's window "Help chat asks", apps/keeper/kp_card.c): once, in the middle of the chat (else of the screen),
@@ -564,98 +748,101 @@ static void simple_clock(char *b, size_t cap)
 
 static void layout_simple(void)
 {
-    int W = sh_scr_w;
-    nbtn = 0;
+    int W = T->w;
+    T->nbtn = 0;
     const struct font *fb = ui_font(UI_FONT_BOLD);
     int hca = db_chat() ? db_app() : -1, hcw = hca >= 0 ? db_win() : -1;          /* the Help chat after Home (assistant=chat) */
-    tb_piece[0] = (struct ui_rect){ 8, TB_PY, 4 + SB_START_W + TB_PAD + SB_HOME_W + 4 + 4 + (hca >= 0 ? HC_W + TB_PAD : 0), TB_PH };
-    btns[nbtn++] = (struct tbtn){ 1, 12, SB_START_W, -1, -1, sm_layer != 0 };
-    btns[nbtn++] = (struct tbtn){ 14, 12 + SB_START_W + TB_PAD, SB_HOME_W, -1, -1, 0 };
-    if (hca >= 0) btns[nbtn++] = (struct tbtn){ 13, 12 + SB_START_W + TB_PAD + SB_HOME_W + TB_PAD, HC_W, hca, hcw,
+    T->piece[0] = (struct ui_rect){ 8, TB_PY, 4 + SB_START_W + TB_PAD + SB_HOME_W + 4 + 4 + (hca >= 0 ? HC_W + TB_PAD : 0), TB_PH };
+    T->btns[T->nbtn++] = (struct tbtn){ 1, 12, SB_START_W, -1, -1, sm_layer != 0 && T == &bars[sm_bar] };
+    T->btns[T->nbtn++] = (struct tbtn){ 14, 12 + SB_START_W + TB_PAD, SB_HOME_W, -1, -1, 0 };
+    if (hca >= 0) T->btns[T->nbtn++] = (struct tbtn){ 13, 12 + SB_START_W + TB_PAD + SB_HOME_W + TB_PAD, HC_W, hca, hcw,
                                                 hcw >= 0 && (sh_wins[hcw].state & (SH_WIN_FOCUSED | SH_WIN_MIN)) == SH_WIN_FOCUSED };
     char ck[48];
     simple_clock(ck, sizeof ck);
     int cw = ui_text_width(fb, ck, -1) + 28;
-    int bri = qs_has_bright() ? 44 : 0, mic = vp_recording() ? 44 : 0, scr = scr_w.n ? 44 : 0;
-    int rw = scr + mic + 44 + bri + cw + 8, rx = W - 8 - rw, x = rx + 4;
-    tb_piece[2] = (struct ui_rect){ rx, TB_PY, rw, TB_PH };
-    if (scr) { btns[nbtn++] = (struct tbtn){ 15, x, 44, -1, -1, 0 }; x += 44; }
-    if (mic) { btns[nbtn++] = (struct tbtn){ 12, x, 44, -1, -1, 0 }; x += 44; }
-    btns[nbtn++] = (struct tbtn){ 5, x, 44, -1, -1, 0 }; x += 44;
-    if (bri) { btns[nbtn++] = (struct tbtn){ 11, x, bri, -1, -1, 0 }; x += bri; }
-    btns[nbtn++] = (struct tbtn){ 6, x, cw, -1, -1, 0 };
-    int c0 = nbtn, avail = rx - 12 - (8 + tb_piece[0].w + 12), tw = 8;
-    for (int i = 0; i < sh_nwins && nbtn < BTN_MAX - 1; i++) {
+    int bri = qs_has_bright() ? 44 : 0, mic = vp_recording() ? 44 : 0, scr = scr_w.n ? 44 : 0, apps = at_shown() * 44;
+    int rw = apps + scr + mic + 44 + bri + cw + 8, rx = W - 8 - rw, x = rx + 4;
+    T->piece[2] = (struct ui_rect){ rx, TB_PY, rw, TB_PH };
+    x = at_add(x, 44);                              /* programs' icons first (Discord's) */
+    if (scr) { T->btns[T->nbtn++] = (struct tbtn){ 15, x, 44, -1, -1, 0 }; x += 44; }
+    if (mic) { T->btns[T->nbtn++] = (struct tbtn){ 12, x, 44, -1, -1, 0 }; x += 44; }
+    T->btns[T->nbtn++] = (struct tbtn){ 5, x, 44, -1, -1, 0 }; x += 44;
+    if (bri) { T->btns[T->nbtn++] = (struct tbtn){ 11, x, bri, -1, -1, 0 }; x += bri; }
+    T->btns[T->nbtn++] = (struct tbtn){ 6, x, cw, -1, -1, 0 };
+    int c0 = T->nbtn, avail = rx - 12 - (8 + T->piece[0].w + 12), tw = 8;
+    for (int i = 0; i < sh_nwins && T->nbtn < BTN_MAX - 1; i++) {
         const struct sh_win *w = &sh_wins[i];
-        if (!on_taskbar(w) || (hca >= 0 && i == hcw)) continue;        /* the Help chat: its button is beside Home */
+        if (!here(w) || (hca >= 0 && i == hcw)) continue;              /* the Help chat: its button is beside Home */
         int bw = SB_WIN_W;
         if (tw + bw > avail) {                      /* many windows: narrower, but every one has its button */
             int left = 0;
-            for (int k = i; k < sh_nwins; k++) left += on_taskbar(&sh_wins[k]);
+            for (int k = i; k < sh_nwins; k++) left += here(&sh_wins[k]);
             bw = (avail - tw) / (left ? left : 1) - TB_PAD;
             if (bw < 120) break;
         }
-        btns[nbtn++] = (struct tbtn){ 3, 0, bw, -1, i, (w->state & SH_WIN_FOCUSED) != 0 };
+        T->btns[T->nbtn++] = (struct tbtn){ 3, 0, bw, -1, i, (w->state & SH_WIN_FOCUSED) != 0 };
         tw += bw + TB_PAD;
     }
-    tb_piece[1].w = 0;
-    if (nbtn > c0) {
+    T->piece[1].w = 0;
+    if (T->nbtn > c0) {
         tw += 8 - TB_PAD;
-        int cx = 8 + tb_piece[0].w + 12;             /* beside Home, where the eye is */
-        tb_piece[1] = (struct ui_rect){ cx, TB_PY, tw, TB_PH };
+        int cx = 8 + T->piece[0].w + 12;             /* beside Home, where the eye is */
+        T->piece[1] = (struct ui_rect){ cx, TB_PY, tw, TB_PH };
         x = cx + 8;
-        for (int i = c0; i < nbtn; i++) { btns[i].x = x; x += btns[i].w + TB_PAD; }
+        for (int i = c0; i < T->nbtn; i++) { T->btns[i].x = x; x += T->btns[i].w + TB_PAD; }
     }
 }
 
 static void layout(void)
 {
-    int W = sh_scr_w;
+    int W = T->w;
     if (sh_simple_on) { layout_simple(); return; }
-    nbtn = 0;
+    T->nbtn = 0;
     int dba = db_app(), dbw = dba >= 0 ? db_win() : -1, dbb = db_chat() ? HC_W : TB_BTN_W;
     int lw = TB_BTN_W + 8 + sh_nwidgets * (TB_BTN_W + TB_PAD) + (dba >= 0 ? dbb + TB_PAD : 0);
-    tb_piece[0] = (struct ui_rect){ 8, TB_PY, lw, TB_PH };
-    btns[nbtn++] = (struct tbtn){ 1, 12, TB_BTN_W, -1, -1, sm_layer != 0 };
+    T->piece[0] = (struct ui_rect){ 8, TB_PY, lw, TB_PH };
+    T->btns[T->nbtn++] = (struct tbtn){ 1, 12, TB_BTN_W, -1, -1, sm_layer != 0 && T == &bars[sm_bar] };
     int wx = 12 + TB_BTN_W + TB_PAD;
     if (dba >= 0) {
-        btns[nbtn++] = (struct tbtn){ 13, wx, dbb, dba, dbw, dbw >= 0 && (sh_wins[dbw].state & (SH_WIN_FOCUSED | SH_WIN_MIN)) == SH_WIN_FOCUSED };
+        T->btns[T->nbtn++] = (struct tbtn){ 13, wx, dbb, dba, dbw, dbw >= 0 && (sh_wins[dbw].state & (SH_WIN_FOCUSED | SH_WIN_MIN)) == SH_WIN_FOCUSED };
         wx += dbb + TB_PAD;
     }
     for (int i = 0; i < sh_nwidgets; i++)
-        btns[nbtn++] = (struct tbtn){ 10, wx + i * (TB_BTN_W + TB_PAD), TB_BTN_W, i, -1, 0 };
+        T->btns[T->nbtn++] = (struct tbtn){ 10, wx + i * (TB_BTN_W + TB_PAD), TB_BTN_W, i, -1, 0 };
     int sw = sens_txt[0] ? ui_text_width(ui_font(UI_FONT_BODY), sens_txt, -1) + 20 : 0;
     int pw = pp_plan >= 0 ? 40 : 0;
     int upd = sh_tray.upd_badge;
     int bri = qs_has_bright() ? 40 : 0;             /* no backlight, no button */
     int mic = vp_recording() ? 40 : 0;              /* only while a program records */
     int scr = scr_w.n ? 40 : 0;                     /* Screens: only while another computer watches */
-    int rw = scr + (upd ? 40 : 0) + mic + 40 + 40 + bri + pw + sw + 80 + 8, rx = W - 8 - rw, x = rx + 4;
-    tb_piece[2] = (struct ui_rect){ rx, TB_PY, rw, TB_PH };
-    if (scr) { btns[nbtn++] = (struct tbtn){ 15, x, 40, -1, -1, 0 }; x += 40; }
-    if (upd) { btns[nbtn++] = (struct tbtn){ 7, x, 40, -1, -1, 0 }; x += 40; }
-    if (mic) { btns[nbtn++] = (struct tbtn){ 12, x, 40, -1, -1, 0 }; x += 40; }
-    btns[nbtn++] = (struct tbtn){ 4, x, 40, -1, -1, 0 };
-    btns[nbtn++] = (struct tbtn){ 5, x + 40, 40, -1, -1, 0 };
-    if (bri) { btns[nbtn++] = (struct tbtn){ 11, x + 80, bri, -1, -1, 0 }; x += bri; }
-    if (pw) btns[nbtn++] = (struct tbtn){ 9, x + 80, pw, -1, -1, 0 };
-    if (sw) btns[nbtn++] = (struct tbtn){ 8, x + 80 + pw, sw, -1, -1, 0 };
-    btns[nbtn++] = (struct tbtn){ 6, x + 80 + pw + sw, 80, -1, -1, 0 };
-    int c0 = nbtn, avail = rx - 12 - (8 + tb_piece[0].w + 12), tw = 8;
-    for (int i = 0; i < sh_nwins && nbtn < BTN_MAX - 1; i++) {       /* a button with its title for every window */
+    int apps = at_shown() * 40;                     /* programs' own icons (Discord's), first in the tray */
+    int rw = apps + scr + (upd ? 40 : 0) + mic + 40 + 40 + bri + pw + sw + 80 + 8, rx = W - 8 - rw, x = rx + 4;
+    T->piece[2] = (struct ui_rect){ rx, TB_PY, rw, TB_PH };
+    x = at_add(x, 40);
+    if (scr) { T->btns[T->nbtn++] = (struct tbtn){ 15, x, 40, -1, -1, 0 }; x += 40; }
+    if (upd) { T->btns[T->nbtn++] = (struct tbtn){ 7, x, 40, -1, -1, 0 }; x += 40; }
+    if (mic) { T->btns[T->nbtn++] = (struct tbtn){ 12, x, 40, -1, -1, 0 }; x += 40; }
+    T->btns[T->nbtn++] = (struct tbtn){ 4, x, 40, -1, -1, 0 };
+    T->btns[T->nbtn++] = (struct tbtn){ 5, x + 40, 40, -1, -1, 0 };
+    if (bri) { T->btns[T->nbtn++] = (struct tbtn){ 11, x + 80, bri, -1, -1, 0 }; x += bri; }
+    if (pw) T->btns[T->nbtn++] = (struct tbtn){ 9, x + 80, pw, -1, -1, 0 };
+    if (sw) T->btns[T->nbtn++] = (struct tbtn){ 8, x + 80 + pw, sw, -1, -1, 0 };
+    T->btns[T->nbtn++] = (struct tbtn){ 6, x + 80 + pw + sw, 80, -1, -1, 0 };
+    int c0 = T->nbtn, avail = rx - 12 - (8 + T->piece[0].w + 12), tw = 8;
+    for (int i = 0; i < sh_nwins && T->nbtn < BTN_MAX - 1; i++) {       /* a button with its title for every window */
         const struct sh_win *w = &sh_wins[i];
-        if (!on_taskbar(w) || (dba >= 0 && i == dbw)) continue;        /* DeviBuilder's: its button is beside Start */
+        if (!here(w) || (dba >= 0 && i == dbw)) continue;              /* DeviBuilder's: its button is beside Start */
         if (tw + TB_WIN_W > avail) break;
-        btns[nbtn++] = (struct tbtn){ 3, 0, TB_WIN_W, -1, i, (w->state & SH_WIN_FOCUSED) != 0 };
+        T->btns[T->nbtn++] = (struct tbtn){ 3, 0, TB_WIN_W, -1, i, (w->state & SH_WIN_FOCUSED) != 0 };
         tw += TB_WIN_W + TB_PAD;
     }
-    tb_piece[1].w = 0;
-    if (nbtn > c0) {
+    T->piece[1].w = 0;
+    if (T->nbtn > c0) {
         tw += 8 - TB_PAD;
         int cx = (W - tw) / 2;
-        tb_piece[1] = (struct ui_rect){ cx, TB_PY, tw, TB_PH };
+        T->piece[1] = (struct ui_rect){ cx, TB_PY, tw, TB_PH };
         x = cx + 8;
-        for (int i = c0; i < nbtn; i++) { btns[i].x = x; x += btns[i].w + TB_PAD; }
+        for (int i = c0; i < T->nbtn; i++) { T->btns[i].x = x; x += T->btns[i].w + TB_PAD; }
     }
 }
 
@@ -672,6 +859,7 @@ static const char *btn_name(const struct tbtn *b)         /* for the log */
     case 13: return db_name();
     case 14: return "Home";
     case 15: return "Screens";                          /* never the computer's name: this is logged */
+    case 16: return "Tray icon";                        /* never its tooltip: a program's words */
     case 8: return "Sensors";
     case 9: return "Power plan";
     case 10: return sh_widgets[b->app].label[0] ? sh_widgets[b->app].label : "Widget";
@@ -683,30 +871,40 @@ static const char *btn_name(const struct tbtn *b)         /* for the log */
  * others moved), only the buttons whose line changed are logged: every such title logged all of them (97,000 lines in a
  * night on the test PC).  When the buttons themselves change (one comes or goes) all of them are logged as before:
  * The last marker of a name is the one that counts */
-static char said[BTN_MAX][160], said_new[BTN_MAX][160];
-static int nsaid;
+static char said_new[BTN_MAX][160];
 
-static void report(int log, int full)
+/* the bar T's buttons in the log: the primary's "taskbar: button ...", another monitor's "taskbar N: button ..." (N its number) */
+static void report(int full)
 {
-    struct sh_btnrec r[BTN_MAX];
-    int n = 0;
-    for (int i = 0; i < nbtn; i++) {
-        const struct tbtn *b = &btns[i];
-        if (log) {
-            char *m = said_new[i];
-            ksnprintf(m, sizeof said_new[i], "taskbar: button \"%s\" %d,%d,%d,%d", btn_name(b), b->x, sh_work_h + TB_BY, b->w, TB_BH);
-            int j = 0;
-            while (!full && j < nsaid && strcmp(said[j], m)) j++;
-            if (full || j == nsaid) ui_mk("%s", m);
-        }
-        if (b->kind > 3 && b->kind != 13) continue;
-        uint32_t kind = b->kind == 13 ? (b->win >= 0 ? 3 : 2) : (uint32_t)b->kind;            /* DeviBuilder's window minimises into its button */
-        uint32_t key = kind == 3 ? sh_wins[b->win].id : b->kind == 13 ? (uint32_t)b->app : 0;
-        r[n++] = (struct sh_btnrec){ kind, key, b->x, sh_work_h + TB_BY, b->w, TB_BH };
+    int k = (int)(T - bars);
+    for (int i = 0; i < T->nbtn; i++) {
+        const struct tbtn *b = &T->btns[i];
+        char *m = said_new[i];
+        if (k) ksnprintf(m, sizeof said_new[i], "taskbar %d: button \"%s\" %d,%d,%d,%d", k + 1, btn_name(b), T->x + b->x, T->top + TB_BY, b->w, TB_BH);
+        else ksnprintf(m, sizeof said_new[i], "taskbar: button \"%s\" %d,%d,%d,%d", btn_name(b), b->x, sh_work_h + TB_BY, b->w, TB_BH);
+        int j = 0;
+        while (!full && j < T->nsaid && strcmp(T->said[j], m)) j++;
+        if (full || j == T->nsaid) ui_mk("%s", m);
     }
-    if (log) {                                                  /* sweep3: what is said now: the buttons there are */
-        memcpy(said, said_new, sizeof said[0] * (size_t)nbtn);
-        nsaid = nbtn;
+    memcpy(T->said, said_new, sizeof T->said[0] * (size_t)T->nbtn);   /* sweep3: what is said now: the buttons there are */
+    T->nsaid = T->nbtn;
+}
+
+/* every taskbar's buttons to dv-compositor (where a window minimises to, Start's place): the primary's first, of the others only
+ * their windows' */
+static void send_buttons(void)
+{
+    struct sh_btnrec r[48];
+    int n = 0;
+    for (int k = 0; k < nbars; k++) {
+        const struct tbar *t = &bars[k];
+        for (int i = 0; i < t->nbtn && n < 48; i++) {
+            const struct tbtn *b = &t->btns[i];
+            if ((b->kind > 3 && b->kind != 13) || (k && b->kind != 3)) continue;
+            uint32_t kind = b->kind == 13 ? (b->win >= 0 ? 3 : 2) : (uint32_t)b->kind;            /* DeviBuilder's window minimises into its button */
+            uint32_t key = kind == 3 ? sh_wins[b->win].id : b->kind == 13 ? (uint32_t)b->app : 0;
+            r[n++] = (struct sh_btnrec){ kind, key, t->x + b->x, t->top + TB_BY, b->w, TB_BH };
+        }
     }
     sh_buttons(r, n);
 }
@@ -736,13 +934,13 @@ static int tb_am = -1;
 static void arrive_fade(void)
 {
     int ka = tb_am >= 300 ? 256 : tb_am * 256 / 300, kt = tb_am < 300 ? 0 : tb_am >= 650 ? 256 : (tb_am - 300) * 256 / 350;
-    int tx0 = gfx_px(tb_piece[2].x), tx1 = gfx_px(tb_piece[2].x + tb_piece[2].w);
-    for (int y = 0; y < tb_layer->ph; y++) {
-        uint32_t *row = tb_layer->px + (size_t)y * (size_t)tb_layer->pw;
-        for (int x = 0; x < tb_layer->pw; x++) {
+    int tx0 = gfx_px(T->piece[2].x), tx1 = gfx_px(T->piece[2].x + T->piece[2].w);
+    for (int y = 0; y < T->l->ph; y++) {
+        uint32_t *row = T->l->px + (size_t)y * (size_t)T->l->pw;
+        for (int x = 0; x < T->l->pw; x++) {
             uint32_t a = row[x] >> 24;
             if (!a) continue;
-            int k = tb_piece[2].w && x >= tx0 && x < tx1 ? ka * kt >> 8 : ka;
+            int k = T->piece[2].w && x >= tx0 && x < tx1 ? ka * kt >> 8 : ka;
             row[x] = (row[x] & 0xFFFFFFu) | (a * (uint32_t)k >> 8) << 24;
         }
     }
@@ -750,23 +948,23 @@ static void arrive_fade(void)
 
 static void paint(void)
 {
-    if (!tb_layer) return;
+    if (!T->l) return;
     ui_gc g;
-    wm_layer_gc(tb_layer, &g);
-    int W = tb_layer->w, H = sh_tb_h;
+    wm_layer_gc(T->l, &g);
+    int W = T->l->w, H = sh_tb_h;
     gfx_clear(&g, 0, 0, W, H, 0);
     for (int i = 0; i < 3; i++) {
-        struct ui_rect *p = &tb_piece[i];
+        struct ui_rect *p = &T->piece[i];
         if (!p->w) continue;
         ui_fill_round(&g, p->x, p->y, p->w, p->h, 14, UI_TINT_A(UI_T_BAR, 224));
         ui_frame_round(&g, p->x, p->y, p->w, p->h, 14, 1, UI_ARGB(46, 255, 255, 255));
     }
     H = TB_BY + TB_BH + 4;
     const struct font *f = ui_font(UI_FONT_BODY);
-    for (int i = 0; i < nbtn; i++) {
-        struct tbtn *b = &btns[i];
+    for (int i = 0; i < T->nbtn; i++) {
+        struct tbtn *b = &T->btns[i];
         int x = b->x, y = TB_BY, w = b->w, h = TB_BH;
-        int hv = i == hot, pr = i == pressed && hv;
+        int hv = i == T->hot, pr = i == T->pressed && hv;
         if (b->active) ui_fill_round(&g, x, y, w, h, 10, UI_ARGB(48, 255, 255, 255));
         else if (hv) ui_fill_round(&g, x, y, w, h, 10, UI_ARGB(pr ? 40 : 26, 255, 255, 255));
         switch (b->kind) {
@@ -835,6 +1033,7 @@ static void paint(void)
         }
         case 7: update_paint(&g, x, y, w, h, sh_tray.upd_badge); break;
         case 15: scr_paint(&g, x, y, w, h); break;
+        case 16: at_paint(&g, b, y, h); break;
         case 10: {                          /* an addon widget: a chat bubble */
             int bx = x + 12, bw = w - 24, by = y + (h - 20) / 2, bh = 18;
             ui_fill_round(&g, bx, by, bw, bh, 6, TB_TEXT);
@@ -874,33 +1073,132 @@ static void paint(void)
         }
     }
     if (tb_am >= 0) arrive_fade();
-    wm_layer_damage(tb_layer);
+    wm_layer_damage(T->l);
 }
 
 void tb_arrive(int ms)
 {
-    if (!tb_layer) return;
+    if (!bars[0].l) return;
     int off = 0;
     tb_am = ms;
     if (ms >= 0) {                                   /* ease-out from below the screen's edge */
         int u = 1024 - (ms >= 460 ? 1024 : ms * 1024 / 460);
         off = (int)((int64_t)(sh_tb_h + 8) * u / 1024 * u / 1024 * u / 1024);
     }
-    if (!tb_layer->visible) tb_layer->visible = 1;
-    wm_layer_move(tb_layer, 0, sh_work_h + off);
+    for (int k = 0; k < nbars; k++) {                /* the other monitors' fade in where they are: below them may be another monitor */
+        struct tbar *b = &bars[k];
+        if (!b->l) continue;
+        if (!b->l->visible) b->l->visible = 1;
+        wm_layer_move(b->l, b->x, b->top + (k ? 0 : off));
+    }
     if (dirty) tb_tick();                            /* a new window list: the buttons laid out for it first (they index sh_wins) */
-    else paint();
+    else for (int k = 0; k < nbars; k++) { T = &bars[k]; paint(); }
+    T = &bars[act];
 }
 
 void tb_repaint(void) { dirty = 1; tb_tick(); }
 
+/* ------------------------------------------------------------------ several monitors */
+static void bar0_geom(void)                          /* the primary's: the shell's own screen, as it always was */
+{
+    struct tbar *b = &bars[0];
+    b->x = b->y = 0;
+    b->w = sh_scr_w;
+    b->h = sh_scr_h;
+    b->top = sh_work_h;
+    b->mon = 0;
+}
+
+void sh_pop_area(struct sh_area *a)
+{
+    if (act <= 0 || act >= nbars) { a->x = a->y = 0; a->w = sh_scr_w; a->foot = sh_work_h; return; }
+    a->x = bars[act].x; a->y = bars[act].y; a->w = bars[act].w; a->foot = bars[act].top;
+}
+
+void tb_use_primary(void) { act = 0; }
+
+static void tips_free(void)
+{
+    struct ui_layer **tips[5] = { &date_tip, &sens_tip_l, &mic_tip_l, &db_tip_l, &scr_tip_l };
+    for (int i = 0; i < 5; i++) if (*tips[i]) { wm_layer_free(*tips[i]); *tips[i] = 0; }
+    at_tip(-1, 0);
+}
+
+/* Settings > Appearance: "windows=all" in TB_CONF, every taskbar shows every window; read every 2 s while there are several */
+static uint64_t conf_next;
+static void conf_poll(uint64_t now)
+{
+    if (now < conf_next || (nbars < 2 && !tb_all)) return;
+    conf_next = now + 2000;
+    void *d = 0;
+    size_t n = 0;
+    int all = 0;
+    if (vfs_read_all(tb_conf_path, &d, &n, 512) == 0 && d) {
+        const char *w = strstr((const char *)d, "windows=");
+        all = w && !strncmp(w + 8, "all", 3);
+    }
+    kmfree(d);
+    if (all == tb_all) return;
+    tb_all = all;
+    dirty = 1;
+    ui_mk("taskbar: windows %s", all ? "all on every taskbar" : "on the taskbar of their monitor");
+}
+void tb_conf_reread(void) { conf_next = 0; conf_poll(wm_now()); }
+
+/* the monitors as sh_tile.c has them from dv-compositor: a taskbar for each one but the primary when dv-compositor keeps room for
+ * one there; made again when they change (a monitor unplugged or plugged in, another layout), with no shell restart */
+static uint32_t bars_gen;
+static void bars_sync(void)
+{
+    uint32_t g = tile_outs_gen();
+    if (g == bars_gen) return;
+    bars_gen = g;
+    int want = tile_taskbars_ok() ? tile_monitors() : 1;
+    if (want > TB_MAX) want = TB_MAX;
+    struct ui_rect r[TB_MAX];
+    int top[TB_MAX], same = want == nbars;
+    for (int k = 1; k < want; k++) {
+        tile_monitor(k, &r[k], &top[k]);
+        same = same && bars[k].x == r[k].x && bars[k].y == r[k].y && bars[k].w == r[k].w && bars[k].h == r[k].h && bars[k].top == top[k];
+    }
+    if (same) return;
+    if (act) { sm_close(); qs_close(); nh_close(); ui_menu_close_all(); }   /* their bar goes */
+    tips_free();
+    for (int k = 1; k < nbars; k++) {
+        if (bars[k].l) wm_layer_free(bars[k].l);
+        memset(&bars[k], 0, sizeof bars[k]);
+    }
+    nbars = 1;
+    act = hov = 0;
+    T = &bars[0];
+    for (int k = 1; k < want; k++) {
+        struct tbar *b = &bars[k];
+        b->x = r[k].x; b->y = r[k].y; b->w = r[k].w; b->h = r[k].h; b->top = top[k];
+        b->mon = k;
+        b->hot = b->pressed = -1;
+        if (b->w < 320 || b->top <= b->y || !(b->l = wm_layer_new(LK_TASKBAR, b->x, b->top, b->w, sh_tb_h, 1))) {
+            klog(KLOG_WARN, "dv-shell: no taskbar for monitor %d (%dx%d)", k + 1, b->w, b->h);
+            memset(b, 0, sizeof *b);
+            break;
+        }
+        b->l->visible = !arrive_waiting();
+        nbars++;
+    }
+    ui_mk("shell: taskbars %d (monitors %d)", nbars, tile_monitors());
+    conf_next = 0;
+    dirty = 1;
+}
+
 void tb_tick(void)
 {
-    if (!tb_layer) return;
+    if (!bars[0].l) return;
     uint64_t now = wm_now();
+    bar0_geom();
     sens_poll(now);
     pp_poll(now);
     scr_poll(now);
+    bars_sync();
+    conf_poll(now);
     db_tick();
     hc_tick();
     if (strcmp(clock_was, sh_tray.clock)) {
@@ -915,24 +1213,35 @@ void tb_tick(void)
         if (ghosts) { spin = now; dirty = 1; }
     }
     if (!dirty) return;
-    struct tbtn old[BTN_MAX];
-    int on = nbtn;
-    memcpy(old, btns, sizeof btns);
     dirty = 0;
-    layout();
-    int changed = on != nbtn, moved = 0;
-    for (int i = 0; i < nbtn && !changed; i++) {
-        changed = old[i].kind != btns[i].kind || old[i].win != btns[i].win || old[i].app != btns[i].app
-                  || ((btns[i].kind == 3 || btns[i].kind == 13) && old[i].win >= 0 && btns[i].win >= 0 && sh_wins[old[i].win].id != sh_wins[btns[i].win].id);
-        moved |= old[i].x != btns[i].x;
+    int send = 0;
+    for (int k = 0; k < nbars; k++) {
+        T = &bars[k];
+        if (!T->l) continue;
+        struct tbtn old[BTN_MAX];
+        int on = T->nbtn;
+        memcpy(old, T->btns, sizeof T->btns);
+        layout();
+        int changed = on != T->nbtn, moved = 0;
+        for (int i = 0; i < T->nbtn && !changed; i++) {
+            changed = old[i].kind != T->btns[i].kind || old[i].win != T->btns[i].win || old[i].app != T->btns[i].app
+                      || ((T->btns[i].kind == 3 || T->btns[i].kind == 13) && old[i].win >= 0 && T->btns[i].win >= 0 && sh_wins[old[i].win].id != sh_wins[T->btns[i].win].id);
+            moved |= old[i].x != T->btns[i].x;
+        }
+        if (changed || moved) { report(changed); send = 1; }   /* sweep3: only moved: the lines that changed */
+        paint();
     }
-    if (changed || moved) report(1, changed);           /* sweep3: only moved: the lines that changed */
-    paint();
+    T = &bars[act];
+    if (send) send_buttons();
 }
 
 void tb_init(void)
 {
-    tb_layer = wm_layer_new(LK_TASKBAR, 0, sh_work_h, sh_scr_w, sh_tb_h, 1);
+    bar0_geom();
+    T = &bars[0];
+    act = hov = 0;
+    bars[0].hot = bars[0].pressed = -1;
+    tb_layer = bars[0].l = wm_layer_new(LK_TASKBAR, 0, sh_work_h, sh_scr_w, sh_tb_h, 1);
     if (!tb_layer) { klog(KLOG_ERR, "dv-shell: no taskbar layer"); return; }
     tb_layer->visible = !arrive_waiting();           /* machine-color: it slides up when the desktop arrives */
     sens_poll(wm_now());
@@ -940,15 +1249,28 @@ void tb_init(void)
     strlcpy(clock_was, sh_tray.clock, sizeof clock_was);
     ui_mk("taskbar: clock \"%s\"", clock_was);
     layout();
-    report(1, 1);
+    report(1);
+    send_buttons();
     paint();
     dirty = 0;
+    if (tile_outs_gen() != bars_gen) tb_tick();      /* the other monitors' (a new size, a new scale) */
 }
 
 /* ------------------------------------------------------------------ mouse */
-int tb_on_quick(int x)
+static int bar_of(uint32_t layer)
 {
-    for (int i = 0; i < nbtn; i++) if ((btns[i].kind == 5 || btns[i].kind == 11 || btns[i].kind == 12) && x >= btns[i].x && x < btns[i].x + btns[i].w) return 1;
+    for (int k = 0; layer && k < nbars; k++) if (bars[k].l && layer == sh_layer_id(bars[k].l)) return k;
+    return -1;
+}
+int tb_is_layer(uint32_t layer) { return bar_of(layer) >= 0; }
+
+int tb_on_quick(uint32_t layer, int x)
+{
+    int k = bar_of(layer);
+    if (k < 0) return 0;
+    const struct tbar *b = &bars[k];
+    x -= b->x;
+    for (int i = 0; i < b->nbtn; i++) if ((b->btns[i].kind == 5 || b->btns[i].kind == 11 || b->btns[i].kind == 12) && x >= b->btns[i].x && x < b->btns[i].x + b->btns[i].w) return 1;
     return 0;
 }
 
@@ -962,11 +1284,11 @@ static void click(struct tbtn *b)
     case 3: if (b->win >= 0) sh_activate(sh_wins[b->win].id, 0); break;
     case 4: sh_request(SHQ_SETTINGS, "network", 8); break;
     case 5:                                         /* the volume popup; an older kernel: mute */
-        if (sh_lv.known) qs_toggle(QS_VOLUME, b->x + b->w / 2);
+        if (sh_lv.known) qs_toggle(QS_VOLUME, T->x + b->x + b->w / 2);
         else sh_request(SHQ_MUTE, 0, 0);
         break;
-    case 11: qs_toggle(QS_BRIGHT, b->x + b->w / 2); break;
-    case 12: qs_toggle(QS_VOLUME, b->x + b->w / 2); break;
+    case 11: qs_toggle(QS_BRIGHT, T->x + b->x + b->w / 2); break;
+    case 12: qs_toggle(QS_VOLUME, T->x + b->x + b->w / 2); break;
     case 6: tip(0); nh_toggle(); break;                 /* the list of past notifications (sh_note.c) */
     case 9: pp_menu(b->x); break;
     case 8: if (sens_fan[0] || sens_kbd >= 0) sens_menu(b->x); else sens_tip(!sens_tip_l, b->x); break;
@@ -975,22 +1297,32 @@ static void click(struct tbtn *b)
     case 13: db_click(); break;
     case 14: sm_close(); home_show(); break;
     case 15: scr_tip(0, 0); scr_menu(b->x); break;
+    case 16: at_tip(-1, 0); at_click(b, DVT_CL_ACTIVATE); break;
     }
 }
 
 static void set_hot(int h)
 {
-    if (h == hot) return;
-    hot = h;
+    if (h == T->hot) return;
+    T->hot = h;
     dirty = 1;
-    tip(h >= 0 && btns[h].kind == 6 && !nh_is_open());
-    sens_tip(h >= 0 && btns[h].kind == 8, h >= 0 ? btns[h].x : 0);
-    mic_tip(h >= 0 && btns[h].kind == 12, h >= 0 ? btns[h].x : 0);
-    db_tip(h >= 0 && btns[h].kind == 13, h >= 0 ? btns[h].x : 0);
-    scr_tip(h >= 0 && btns[h].kind == 15, h >= 0 ? btns[h].x : 0);
+    tip(h >= 0 && T->btns[h].kind == 6 && !nh_is_open());
+    sens_tip(h >= 0 && T->btns[h].kind == 8, h >= 0 ? T->btns[h].x : 0);
+    mic_tip(h >= 0 && T->btns[h].kind == 12, h >= 0 ? T->btns[h].x : 0);
+    db_tip(h >= 0 && T->btns[h].kind == 13, h >= 0 ? T->btns[h].x : 0);
+    scr_tip(h >= 0 && T->btns[h].kind == 15, h >= 0 ? T->btns[h].x : 0);
+    at_tip(h >= 0 && T->btns[h].kind == 16 ? T->btns[h].app : -1, h >= 0 ? T->btns[h].x : 0);
 }
 
-void tb_leave(void) { pressed = -1; set_hot(-1); }
+void tb_leave(uint32_t layer)
+{
+    int k = bar_of(layer);
+    if (k < 0) return;
+    T = &bars[k];
+    T->pressed = -1;
+    set_hot(-1);
+    T = &bars[act];
+}
 
 /* a right click on the taskbar: the Task Manager (docs/task-manager.md) */
 static void tasks_chosen(void *arg, int command, int index)
@@ -1003,28 +1335,37 @@ static void tasks_menu(int x)
     static const struct ui_menu_item it[1] = { { "Task Manager", 1, 0, 0, 0, 0, 0 } };
     qs_close();
     sm_close();
-    sh_menu_popup(x, sh_work_h, it, 1, "Taskbar", tasks_chosen, 0, 180);
+    sh_menu_popup(x, T->top, it, 1, "Taskbar", tasks_chosen, 0, 180);
 }
 
-int tb_mouse(const struct input_event *ev, int x, int y)
+int tb_mouse(uint32_t layer, const struct input_event *ev, int x, int y)
 {
-    int h = -1;
-    if (y >= sh_work_h)
-        for (int i = 0; i < nbtn; i++) if (x >= btns[i].x && x < btns[i].x + btns[i].w) h = i;
+    int k = bar_of(layer);
+    if (k < 0) return 0;
+    if (k != hov && hov < nbars) { T = &bars[hov]; T->pressed = -1; set_hot(-1); }   /* it left that taskbar for this one */
+    hov = k;
+    T = &bars[k];
+    if (ev && (ev->mouse.changed & ev->mouse.buttons)) act = k;        /* a press: its popups open on this monitor */
+    int h = -1, lx = x - T->x;
+    if (y >= T->top)
+        for (int i = 0; i < T->nbtn; i++) if (lx >= T->btns[i].x && lx < T->btns[i].x + T->btns[i].w) h = i;
     set_hot(h);
-    if (!ev) return 0;
-    if (ev->mouse.wheel && h >= 0 && btns[h].kind == 5) qs_wheel_volume(ev->mouse.wheel);
-    if (ev->mouse.wheel && h >= 0 && btns[h].kind == 11) qs_wheel_bright(ev->mouse.wheel);
-    if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_MIDDLE) && h >= 0 && btns[h].kind == 5) qs_mute();
-    if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_RIGHT) && y >= sh_work_h && !sh_simple_on) tasks_menu(x);
+    if (!ev) { T = &bars[act]; return 0; }
+    if (ev->mouse.wheel && h >= 0 && T->btns[h].kind == 5) qs_wheel_volume(ev->mouse.wheel);
+    if (ev->mouse.wheel && h >= 0 && T->btns[h].kind == 11) qs_wheel_bright(ev->mouse.wheel);
+    if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_MIDDLE) && h >= 0 && T->btns[h].kind == 5) qs_mute();
+    if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_MIDDLE) && h >= 0 && T->btns[h].kind == 16) { ui_mk("taskbar: middle click \"Tray icon\""); at_click(&T->btns[h], DVT_CL_SECONDARY); }
+    if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_RIGHT) && h >= 0 && T->btns[h].kind == 16) { ui_mk("taskbar: right click \"Tray icon\""); at_menu(&T->btns[h]); }
+    else if ((ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_RIGHT) && y >= T->top && !sh_simple_on) tasks_menu(x);
     uint8_t down = ev->mouse.changed & ev->mouse.buttons & INPUT_BTN_LEFT, up = ev->mouse.changed & ~ev->mouse.buttons & INPUT_BTN_LEFT;
-    if (down) { pressed = h; dirty = 1; }
+    if (down) { T->pressed = h; dirty = 1; }
     if (up) {
-        int p = pressed;
-        pressed = -1;
+        int p = T->pressed;
+        T->pressed = -1;
         dirty = 1;
-        if (p >= 0 && p == h) click(&btns[p]);
+        if (p >= 0 && p == h) click(&T->btns[p]);
     }
+    T = &bars[act];
     return 1;
 }
 
@@ -1373,12 +1714,20 @@ static void sm_scroll_log(void)
 static struct ui_layer *sm_kept;
 static uint64_t sm_hide_at;
 
-static int sm_height(void) { return UI_START_H < sh_work_h - 16 ? UI_START_H : sh_work_h - 16; }     /* a low screen */
+static int sm_height(void)                               /* a low screen; the monitor of the taskbar pressed (multimon-taskbar) */
+{
+    struct sh_area a;
+    sh_pop_area(&a);
+    int wh = a.foot - a.y;
+    return UI_START_H < wh - 16 ? UI_START_H : wh - 16;
+}
 void sm_prepare(void)
 {
+    struct sh_area a;
+    sh_pop_area(&a);
     int H = sm_height();
     if (sm_kept && sm_kept->h != H) { wm_layer_free(sm_kept); sm_kept = 0; }
-    if (!sm_kept) sm_kept = wm_layer_new(LK_START, 8, sh_work_h - 8 - H, UI_START_W, H, 0);
+    if (!sm_kept) sm_kept = wm_layer_new(LK_START, a.x + 8, a.foot - 8 - H, UI_START_W, H, 0);
 }
 void sm_tick(void)
 {
@@ -1389,12 +1738,19 @@ void sm_tick(void)
 
 static void sm_open(void)
 {
+    struct sh_area a;
+    sh_pop_area(&a);
     int H = sm_height();
-    int x = 8, y = sh_work_h - 8 - H;
+    int x = a.x + 8, y = a.foot - 8 - H;
     sm_prepare();
     sm_layer = sm_kept;
     if (!sm_layer) return;
     sm_kept = 0;
+    sm_bar = act < nbars ? act : 0;
+    if (sm_layer->x != x || sm_layer->y != y) {           /* kept on another monitor: over there, still hidden */
+        sm_layer->visible = 0;
+        wm_layer_move(sm_layer, x, y);
+    }
     sm_hide_at = 0;
     sm_layer->radius = UI_START_R;
     sm_layer->shadow = GFX_SH_ACTIVE;
@@ -1592,12 +1948,16 @@ int sm_mouse(const struct input_event *ev, int x, int y)
  * menu are made again at their new real sizes */
 void tb_rescale(void)
 {
-    struct ui_layer **tips[5] = { &date_tip, &sens_tip_l, &mic_tip_l, &db_tip_l, &scr_tip_l };
-    for (int i = 0; i < 5; i++) if (*tips[i]) { wm_layer_free(*tips[i]); *tips[i] = 0; }
+    tips_free();
     if (sm_kept) { wm_layer_free(sm_kept); sm_kept = 0; }
     sm_hide_at = 0;
-    hot = pressed = -1;
-    if (tb_layer) { wm_layer_free(tb_layer); tb_layer = 0; }
+    for (int k = 0; k < nbars; k++) {                       /* every monitor's: made again at the new size */
+        if (bars[k].l) wm_layer_free(bars[k].l);
+        memset(&bars[k], 0, sizeof bars[k]);
+    }
+    nbars = 1;
+    bars_gen = tile_outs_gen() - 1;
+    tb_layer = 0;
     tb_init();
     sm_prepare();
 }

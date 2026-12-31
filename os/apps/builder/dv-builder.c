@@ -46,7 +46,7 @@ void win_keeper(struct kp_msg *m)
     struct kp_r r = kp_fields(m);
     if (m->type == K_ALIVE) link_say(W_ALIVE, 0);
     else if (m->type == K_HELLO) hello(m);
-    else if (m->type == K_BYE) { klog(KLOG_INFO, "dv-builder: ends (%.100s)", kp_gt(&r, 1000, 0)); talk_save(0); ending = 1; link_say(W_SAVED, 0); ui_quit(); }
+    else if (m->type == K_BYE) { klog(KLOG_INFO, "dv-builder: ends (%.100s)", kp_gt(&r, 1000, 0)); sess_save_all(); ending = 1; link_say(W_SAVED, 0); ui_quit(); }
     else if (m->type == K_HIDE) hide();
     else if (m->type == K_SHOW) { if (hidden) hidden = 0; else { hide(); hidden = 2; } }      /* started once more: a new window is on top */
     else if (m->type == K_SAY) view_say(kp_gt(&r, 4 * KP_KB, 0));
@@ -74,15 +74,15 @@ void win_after(void)
 {
     if (!link_run() && !ending) {                            /* without the keeper nothing here can do anything */
         klog(KLOG_WARN, "dv-builder: the keeper is gone");
-        talk_save(0);
+        sess_save_all();
         ending = 1;
         ui_quit();
     }
-    run_tick();
+    sess_tick();                                             /* each session's app; then the shown one is loaded again */
     if (FULL && os_wish_ready()) os_wish();                  /* nobody has to click "Change DeviOS" */
     link_watch();
     if (!W) return;
-    int want = view_animating() || card_on() || proj_loading() ? 200 : app_runs() ? 500 : 0;
+    int want = view_animating() || card_on() || proj_loading() || sess_working() ? 200 : app_runs() ? 500 : 0;
     if (want != tick) {
         ui_timer_stop(W, T_TICK);
         if (want) ui_timer_start(W, T_TICK, (uint32_t)want, 1);
@@ -100,7 +100,7 @@ const struct chatprog P = {
     .tag = "dv-builder", .dir = talk_dir, .about = about, .words = looks_words, .colour = looks_colour, .model = model_name, .net_why = model_why,
     .tools = tools_spec, .most = tools_most, .tools_run = tools_run, .tools_end = calls_end, .tools_fold = tools_fold, .tools_stop = tools_stop, .doing = tools_doing, .now = tools_now,
     .question = tools_question, .forget = attach_forget, .head = side_bar, .hello = ideas, .draw = tools_draw, .side = side_draw, .press = tools_press, .wheel = side_wheel,
-    .step = steps_look, .away = away, .cmds = cmds_list, .cmd = cmds_run, .enter = cmds_enter, .save = todo_save, .load = todo_load, .attach = attach_list,
+    .step = steps_look, .away = away, .cmds = cmds_list, .cmd = cmds_run, .enter = cmds_enter, .save = sess_state_save, .load = sess_state_load, .attach = attach_list,
     .plain = chat_draw, .plain_mouse = chat_mouse, .plain_wheel = chat_wheel, .sent = chat_sent,
 };
 
@@ -116,11 +116,14 @@ static void begin(void)                                      /* the first pictur
     if (win_chat) return;                                    /* the Help chat: no projects, nothing about DeviOS */
     about_load();
     proj_refresh(0);
+    sess_restore();                                          /* the other sessions that were open */
 }
 
 static int on_event(const struct ui_event *ev)
 {
     int r = 1;
+    sess_use(sess_shown);                                    /* the window's events and its picture are the shown session's */
+    view_bg = 0;
     switch (ev->type) {
     case UI_EV_PAINT:
         ui_window_size(W, &win_w, &win_h);
@@ -149,11 +152,11 @@ static int on_event(const struct ui_event *ev)
         break;
     case UI_EV_THEME: view_dirty = 1; break;
     case UI_EV_TIMER: break;
-    case UI_EV_SAVE_STATE: talk_save(0); return 1;           /* it is saved at every message too */
+    case UI_EV_SAVE_STATE: sess_save_all(); return 1;        /* it is saved at every message too */
     case UI_EV_RESTORE_STATE: return 1;
     case UI_EV_CLOSE:                                        /* the owner: what waits is not done; an action that runs goes on to its end, in the keeper */
         if (card_on()) card_drop();
-        talk_save(0);
+        sess_save_all();
         ending = 1;
         link_say(W_BYE, 0);
         return 0;
@@ -185,6 +188,7 @@ static int open_window(void)
 int main(int argc, char **argv)
 {
     struct kp_w w = { 0 };
+    sess_init();                                             /* before anything is loaded: how a new session begins */
     if (link_start()) {
         static const char t[] = "This is DeviBuilder's window. It is started by DeviBuilder: open that in Start.\n";
         dv_write(2, t, sizeof t - 1);
@@ -205,16 +209,18 @@ int main(int argc, char **argv)
     for (uint64_t t0 = clock_ms(); !greeted && link_run() && clock_ms() - t0 < 5000; ) link_wait(100);
     if (!win_chat) proj_start();
     for (;;) {
-        if (!open_window()) return 1;
-        win_after();
-        r = ui_run();
-        if (!hidden || ending || r) break;                   /* 1: the desktop went away */
-        if (hidden == 1) link_say(W_HIDDEN, 0);
-        else hidden = 0;
-        while (hidden && !ending && link_run()) { run_tick(); link_wait(200); }
+        if (!hidden) {
+            if (!open_window()) return 1;
+            win_after();
+            r = ui_run();
+            if (!hidden || ending || r) break;               /* 1: the desktop went away */
+            if (hidden == 1) link_say(W_HIDDEN, 0);
+            else hidden = 0;
+        }
+        while (hidden && !ending && link_run()) { sess_tick(); link_wait(200); }
         if (hidden) break;
     }
-    talk_save(0);
+    sess_save_all();
     for (uint64_t t0 = clock_ms(); link_run() && link_full() && clock_ms() - t0 < 1000; ) link_wait(50);        /* the last words go out */
     return ending ? 0 : 1;
 }

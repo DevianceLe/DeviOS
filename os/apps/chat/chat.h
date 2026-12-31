@@ -93,7 +93,7 @@ const char *js_at(const char *p, const char *e, int i);                /* an arr
 int  js_str(const char *p, const char *e, struct sb *out);             /* appends the string at p; 0, -1: not one */
 long js_int(const char *p, const char *e, long dflt);
 
-/* ------------------------------------------------------------- chat_net.c */
+/* ------------------------------------------------------------- chat_net.c (the keeper), bld_model.c (the window: one request of the session that is loaded) */
 enum { NE_NONE, NE_HOST, NE_NONET, NE_NOPC, NE_REFUSED, NE_HTTP, NE_LOST, NE_EMPTY, NE_SLOW, NE_MEM };
 /* path with a body: POST, else GET.  The body is taken over.  data: each SSE "data:" line, or the whole
  * answer when it is not a stream; done: once, at the end (never after net_stop). */
@@ -102,6 +102,12 @@ int  net_start(const char *host, int port, const char *path, struct sb *body,
 void net_stop(void);
 int  net_fd(short *events);                         /* what to poll, -1: nothing */
 void net_run(void);                                 /* after every poll */
+/* chat_net.c: several at once.  0 and *h its number, or NE_*; u goes to data and done.  net_end: not wanted any more, done is not called */
+#define NET_MAX 8
+int  net_go(const char *host, int port, const char *path, struct sb *body, void *u,
+            void (*data)(void *u, const char *p, int n), void (*done)(void *u, int err, int http), int *h);
+void net_end(int h);
+int  net_fds(struct dv_pollfd *p, int max);         /* what to poll: so many filled */
 
 /* ------------------------------------------------------------ chat_talk.c */
 enum { W_YOU, W_CHAT, W_NOTE, W_LOOK };             /* W_LOOK: something was looked up */
@@ -154,7 +160,7 @@ struct msg {
 #define MAXMSG 3000                                /* in memory; older ones go to <talk>.older on the disk, never away (chat_talk.c) */
 #define CODE_NONE (-100000)
 void att_free(struct att *a);
-extern struct msg msgs[MAXMSG];
+extern struct msg *msgs;                            /* MAXMSG of them: the loaded talk's (talk_vars) */
 extern int nmsg;
 extern int talk_busy;                               /* a question is being answered */
 extern int talk_sent;                               /* msgs[0 .. talk_sent - 1] went out with the last request; the owner's words after them wait */
@@ -195,6 +201,8 @@ extern struct sb talk_summary;                      /* what /compact left, in th
 extern char talk_model[96];                         /* the model the owner picked with /models, "" the server's first */
 void talk_save(int shown);
 int  talk_load(void);                               /* 1: the panel was up when the state was saved for an update */
+void talk_vars(void (*var)(void *p, size_t n));     /* names each variable that is the talk's own (several talks side by side: apps/builder/bld_sess.c) */
+void talk_close(void);                              /* its talk was saved: stop, and free it all */
 
 /* ------------------------------------------------------------ chat_view.c */
 enum { B_NONE, B_SEND, B_STOP, B_NEW, B_COPY, B_AGAIN, B_INPUT, B_MSGS, B_BAR,
@@ -216,6 +224,9 @@ void view_mouse(int kind, int x, int y, int button, int clicks, int mods);   /* 
 void view_wheel(int x, int y, int dy);
 void view_key(uint32_t code, uint32_t mods, uint32_t ch);
 void view_bottom(void);                             /* follow the newest message */
+void view_vars(void (*var)(void *p, size_t n));     /* the input is the talk's own: each session has its half-typed words */
+void view_switched(void);                           /* another talk is shown now: no selection, the newest messages */
+extern int view_bg;                                 /* the loaded talk is not the shown one: view_say, view_over, view_bottom do nothing */
 void view_theme(void);                              /* the theme file changed? */
 int  view_animating(void);
 void view_say(const char *text);                    /* a line above the buttons, until the next click; "" none */

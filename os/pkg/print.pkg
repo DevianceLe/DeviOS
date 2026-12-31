@@ -1,0 +1,16 @@
+# pkg/print.pkg -- a package of DeviOS (docs/packages.md): printing, DeviOS's own driverless printing (docs/printing.md).  No CUPS and no
+# printer drivers: dv-print finds IPP Everywhere printers on the network by mDNS (AirPrint and Mopria printers are IPP Everywhere too)
+# or takes one by its address, asks what it can, and sends a PDF as it is, or PWG raster that MuPDF's mutool draws (package mupdf-tools)
+# when the printer takes no PDF.  Text, JPEG, PNG, GIF and BMP files are made into pages first.  `dv-print --dialog FILE` is the window
+# other programs open to print (the PDF viewer's Print button; user/include/dvprint.h's ui_print_file()); Settings > Printers is
+# app-settings' page over this command.  The printers are the computer's: /etc/devios/printers.conf.  `dv-print --serve` (a boot job) answers
+# like CUPS on 127.0.0.1:631, so Firefox, Thunderbird and GTK's print dialog list these printers and print on them (no CUPS in it).
+name     = print
+kind     = program
+summary  = Printing: network printers found by themselves (IPP Everywhere, AirPrint), PDF, text and pictures, Settings > Printers
+section  = System
+required = 0
+default  = 1
+depends  = core sys-linux mupdf-tools
+files    = /usr/bin/dv-print=build/apps/dv-print \
+           /usr/share/devios/boot-jobs.d/print=data/usr/share/devios/boot-jobs.d/print

@@ -77,7 +77,8 @@ static void log_one(ui_widget *wd, const char *label, int x, int y, int w, int h
 }
 
 /* what the log may say of a text field or a list's row: a private one (ui_widget_set_private) shows "(hidden)" or the
- * row's number, a password never anything */
+ * row's number, a password never anything.  What is in a text field is never logged (the owner's rule: nothing typed,
+ * no names of files or networks reach the log, which goes to the PC): an empty one is "", any other "(hidden)". */
 static const char *log_text(ui_widget *wd, int row)
 {
     static char b[24];
@@ -86,7 +87,8 @@ static const char *log_text(ui_widget *wd, int row)
         ksnprintf(b, sizeof b, "row %d", row);
         return b;
     }
-    return wd->type == WT_TEXTFIELD && (wd->flags & (UI_TF_PASSWORD | UI_WF_PRIVATE)) ? "(hidden)" : wlabel(wd);
+    if (wd->type == WT_TEXTFIELD) return wd->tlen ? "(hidden)" : "";
+    return wlabel(wd);
 }
 void ui_widget_set_private(ui_widget *wd, int on)
 {

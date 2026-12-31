@@ -1,4 +1,4 @@
-# mk/devbuild.mk -- /usr/bin/dv-build (user/devbuild, package devtools): builds one source file or a
+# mk/devbuild.mk -- /usr/bin/dv-build (user/devbuild, package devtools, docs/compile-on-devios.md): builds one source file or a
 # folder (Makefile, CMake, Meson, configure, Cargo, Go, npm, Python) with the tools that work on this computer, says what it does in
 # plain words, and runs the result with --run.
 # `make devbuild` on the PC; build.dv's step `devbuild` in the OS.

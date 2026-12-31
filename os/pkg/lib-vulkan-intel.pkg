@@ -1,0 +1,14 @@
+# pkg/lib-vulkan-intel.pkg -- written by tools/alpine/vkpkg.py from Alpine v3.25 (a verified apk): Vulkan for one kind of card.
+# Mesa's anv, for Intel graphics of Gen9 and newer (UHD 630: the test PC-5): mesa-vulkan-intel 26.3.2-r0's driver and its ICD file, which alpine-base's
+# vulkan-loader finds; the libraries it needs are alpine-base's, and here the ones alpine-base lacks (none).  The files come from the release tool
+# (pkg/alpine-files.txt, vk/mesa-vulkan-intel), at Alpine's own paths. The card's add-on must offer /dev/dri (docs/gpu-unified.md); without it the driver finds
+# no device and Vulkan programs get lavapipe or nothing, as before.
+name     = lib-vulkan-intel
+kind     = lib
+summary  = Vulkan for Intel graphics cards: Mesa's anv 26.3.2-r0 from Alpine
+section  = System
+required = 0
+default  = 0
+depends  = core alpine-base lib-display-info
+files    = /usr/lib/libvulkan_intel.so=@deployer \
+           /usr/share/vulkan/icd.d/intel_icd.x86_64.json=@deployer

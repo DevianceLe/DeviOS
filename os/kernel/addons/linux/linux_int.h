@@ -26,4 +26,7 @@ void ux_thread_task(void *arg);
 
 int ux_wait(struct waitq *q, uint32_t ms);              /* linux.c: proc_block, and a signal for this one thread ends it too */
 int ux_sock_named(const char *abs);                     /* ux_sock.c (wg-laptop): a socket is bound to this path (stat: S_IFSOCK) */
+/* wine-files: the file bind() makes for a unix socket is an empty plain file with this bit (S_ISVTX) as well: stat says
+ * S_IFSOCK for such a file after its socket closed too, as Linux's socket node stays one (Wine: "... is not a socket") */
+#define UX_SOCK_MARK 01000
 #endif /* LINUX_INT_H */

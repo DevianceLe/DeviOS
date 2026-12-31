@@ -19,6 +19,7 @@
 #include "names.h"
 #include "drvmod.h"         /* file systems as modules (vfat) */
 #include "bootmods.h"       /* mod_holds */
+#include "livepatch.h"      /* p1-exec-vfs: DV_INUSE_OK */
 #include "trywd.h"          /* trywd_failed */
 #include "bootarea.h"       /* area_info: a drive shared with other systems */
 #include "modlive.h"        /* a live module's nodes outlast its versions */
@@ -257,14 +258,21 @@ static int is_dir_real(struct vfs_mnt *m, uint64_t ino)
 
 #define W_PARENT 1     /* fill the parent fields; the final node may be missing */
 #define W_NOFOLLOW 2   /* do not follow a final symlink */
+/* p1-exec-vfs: a step of the walk asked the file system three times for the attributes (is the node a
+ * directory: twice; is the next one a symlink) and once for the name: four calls, each with the file system's lock,
+ * ~3.7 us a step on the test PC's ext4.  The answer of the symlink check says whether the next node is a directory, and
+ * the second question is the first again: now one getattr and one lookup a step.  dir_known: is_dir_real of (r->m,
+ * r->ino), -1 not asked yet. */
+DV_INUSE_OK(walk, "p1-exec-vfs: fewer getattr calls; no new state, old and new walks side by side are fine");
 static int walk(const char *path, int fl, struct vres *r)
 {
     char *buf = kmalloc(VFS_PATH_MAX * 2);
     if (!buf) return -ENOMEM;
     char *tmp = buf + VFS_PATH_MAX;
-    int rc = normalise(path, buf), links = 0;
+    int rc = normalise(path, buf), links = 0, dir_known;
     if (rc) goto out;
 restart:
+    dir_known = -1;
     memset(r, 0, offsetof(struct vres, path));
     r->path[0] = '/'; r->path[1] = 0;
     r->m = root_mnt();
@@ -283,7 +291,8 @@ restart:
         while (*p == '/') p++;
         int last = !*p;
         if (r->s && r->s->ops) { rc = -ENOTDIR; goto out; }         /* a synthetic leaf */
-        if (r->m && !r->s && !is_dir_real(r->m, r->ino)) { rc = -ENOTDIR; goto out; }   /* r->s first (no disk) */
+        if (r->m && !r->s && dir_known < 0) dir_known = is_dir_real(r->m, r->ino);
+        if (r->m && !r->s && !dir_known) { rc = -ENOTDIR; goto out; }   /* r->s first (no disk) */
         if (last && (fl & W_PARENT)) {
             r->pm = r->m; r->pino = r->ino; r->ps = r->s;
         }
@@ -303,7 +312,8 @@ restart:
          * by the main loop no longer waits for the root's disk lock */
         int kern_only = sc && r->s == &synth_root && S_ISDIR(sc->mode) &&
                         (!strcmp(sc->name, "proc") || !strcmp(sc->name, "sys"));
-        if (r->m && !mm && !(sc && sc->ops) && !kern_only && is_dir_real(r->m, r->ino)) {
+        if (r->m && !mm && !(sc && sc->ops) && !kern_only && dir_known < 0) dir_known = is_dir_real(r->m, r->ino);
+        if (r->m && !mm && !(sc && sc->ops) && !kern_only && dir_known) {
             if (r->m->dead) { rc = -EIO; goto out; }
             if (r->m->ops->lookup(r->m, r->ino, c, l, &cino) == 0) cm = r->m;
         }
@@ -317,6 +327,7 @@ restart:
             rc = -ENOENT;
             goto out;
         }
+        int next_known = -1;                                         /* p1-exec-vfs: is_dir_real of (cm, cino) */
         if ((cm || (sc && S_ISLNK(sc->mode))) && (!last || !(fl & W_NOFOLLOW))) {
             struct vfs_stat st;
             ssize_t n = -EINVAL;
@@ -324,10 +335,12 @@ restart:
             if (sc && S_ISLNK(sc->mode)) {                           /* a synthetic link */
                 islnk = 1;
                 if (sc->ops && sc->ops->read) n = sc->ops->read(sc->ctx, tmp, VFS_PATH_MAX - 1, 0, 0);
-            } else if (cm->ops->getattr(cm, cino, &st) == 0 && S_ISLNK(st.mode)) {
-                islnk = 1;
-                n = cm->ops->readlink(cm, cino, tmp, VFS_PATH_MAX - 1);
-            }
+            } else if (cm->ops->getattr(cm, cino, &st) == 0) {
+                if (S_ISLNK(st.mode)) {
+                    islnk = 1;
+                    n = cm->ops->readlink(cm, cino, tmp, VFS_PATH_MAX - 1);
+                } else next_known = S_ISDIR(st.mode);
+            } else next_known = 0;                                   /* as is_dir_real says when getattr fails */
             if (islnk) {
                 if (++links > 8) { rc = -ELOOP; goto out; }
                 if (n < 0) { rc = (int)n; goto out; }
@@ -348,6 +361,7 @@ restart:
         r->m = cm;
         r->ino = cino;
         r->s = sc;
+        dir_known = cm && cm->ops ? next_known : -1;
     }
     rc = 0;
 out:

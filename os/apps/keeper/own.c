@@ -601,6 +601,7 @@ static int put_checks(struct own *o, struct own_set *s, char *why, size_t cap)
     if (!s->nfile && !o->now) { strlcpy(why, "there is nothing to put in", cap); return -EINVAL; }
     if (o->trial) { strlcpy(why, "another change is being tried", cap); return -EBUSY; }
     if (own_set_of(o, s->id) || s->id <= 0) return -EINVAL;
+    if (own_abi_lost(s, why, cap) > 0) return -EPERM;       /* a new core that would refuse an installed driver (the keeper says it before the card) */
     vfs_mkdir_p(OWN_ORIG, 0700);
     for (int i = 0; i < s->nfile; i++) {
         struct own_file *f = &s->file[i], *n;

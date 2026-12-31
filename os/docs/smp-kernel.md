@@ -157,6 +157,10 @@ linux.ko, which is updated without a restart:
 - **`write` and `pwrite` reach a `MAP_SHARED` mapping** of the same file: the bytes go into the shared pages before the file, and a store and a
   `pwrite` on one page no longer lose the `pwrite`. `ftruncate` to a shorter length zeroes the pages past the end. A private mapping of a file
   whose pages are shared already uses them (copied on its first write).
+- **A `MAP_SHARED` mapping that reaches past the pages read when the file was first mapped** (one made longer with `mremap`, as SQLite's
+  `PRAGMA mmap_size` does, or one made past the end of the file) no longer gives SIGBUS after the file grew: past its pages, the fill hook
+  (`sm_fill`, no lock held) reads the file's size, and inside it the missing pages are read and the fault is tried again; past the end it is
+  SIGBUS, as on Linux.
 - To keep this cheap, linux.ko remembers the paths that each file with shared pages was mapped by (`sm_names`, 64 rows); a write through another
   path costs one hash, no file system call.
 

@@ -29,6 +29,7 @@
 #include "klib.h"
 #include "debug.h"
 #include "mem.h"
+#include "clock.h"
 
 #define PAGE        4096u
 #define HDR         16u
@@ -132,13 +133,77 @@ static void runs_insert(uint64_t addr, uint32_t pages, int chunk)
     }
 }
 
-static int grow(uint64_t min_bytes)
+/* no
+ * 32 MiB in a row anywhere, so every kmalloc failed (reads, the desktop's /dev/wm, ext4's journal).  When the usual size
+ * cannot be had, a smaller piece will do, halving down to one 2 MiB chunk of the pool (or what the request needs); the
+ * pool may then give whole chunks down to HEAP_POOL_KEEP of its own (vm.c).  A piece that touches a chunk the heap holds
+ * extends it, so small pieces do not use up the MAX_CHUNKS places.  Heap lock held. */
+#define PIECE_MIN      (2ull << 20)
+#define HEAP_POOL_KEEP 2
+int vm_heap_room_keep(uint64_t bytes, uint64_t keep);  /* vm.c */
+/* a piece smaller than a chunk that touches none of the heap takes one of the MAX_CHUNKS places, and the
+ * heap rarely gives one back (slabs stay), so a long short spell could fill all 128 and the heap could never grow again,
+ * even with gigabytes free later.  Such pieces get at most half of the places; past that a piece only extends a chunk it
+ * touches (PIECE_MERGE), and no pool chunk is taken for it */
+#define SMALL_SLOTS (MAX_CHUNKS / 2)
+#define PIECE_MERGE (-2)
+static int small_slots(void)
+{
+    int k = 0;
+    for (int i = 0; i < nchunks; i++)
+        if (chunks[i].end && chunks[i].end - chunks[i].base < CHUNK_BYTES) k++;
+    return k;
+}
+
+/* the piece [a, a + bytes) joins the heap: extends a chunk it touches, else takes place c (or a new one; none when c is
+ * PIECE_MERGE).  0: no place */
+static int piece_add(uint64_t a, uint64_t bytes, int c)
+{
+    for (int i = 0; i < nchunks; i++) {
+        if (!chunks[i].end) continue;
+        if (chunks[i].end == a) chunks[i].end = a + bytes;
+        else if (a + bytes == chunks[i].base) chunks[i].base = a;
+        else continue;
+        st.total_bytes += bytes;
+        runs_insert(a, (uint32_t)(bytes / PAGE), i);
+        return 1;
+    }
+    if (c == PIECE_MERGE || (c < 0 && nchunks >= MAX_CHUNKS)) return 0;
+    if (c < 0) c = nchunks++;
+    chunks[c].base = a;
+    chunks[c].end = a + bytes;
+    st.total_bytes += bytes;
+    runs_insert(a, (uint32_t)(bytes / PAGE), c);
+    return 1;
+}
+
+static int grow_small(uint64_t min_bytes, int c)
+{
+    uint64_t least = (min_bytes + PAGE + PIECE_MIN - 1) & ~(PIECE_MIN - 1);
+    uint64_t b = least > CHUNK_BYTES ? least : CHUNK_BYTES;
+    int full = c < 0 && nchunks >= MAX_CHUNKS, few = small_slots() >= SMALL_SLOTS;
+    for (; b >= least && b >= PIECE_MIN; b = b > least && b / 2 < least ? least : b / 2) {
+        int merge = full || (few && b < CHUNK_BYTES);
+        void *p = kalloc_big(b);
+        if (!p && !merge && vm_heap_room_keep(b, HEAP_POOL_KEEP)) p = kalloc_big(b);
+        if (!p) {
+            if (b == least) break;
+            continue;
+        }
+        if (piece_add((uint64_t)(uintptr_t)p, b, merge ? PIECE_MERGE : c)) return 1;
+        mem_give_back((uint64_t)(uintptr_t)p, b);       /* no place, or it touches nothing: back to the arenas */
+        return 0;
+    }
+    return 0;
+}
+
+static int grow_once(uint64_t min_bytes)
 {
     int c = -1, live = 0;
     for (int i = 0; i < nchunks; i++)                     /* sweep3: a place that chunk_back emptied */
         if (chunks[i].end) live++;
         else if (c < 0) c = i;
-    if (c < 0 && nchunks >= MAX_CHUNKS) return 0;
+    if (c < 0 && nchunks >= MAX_CHUNKS) return grow_small(min_bytes, c);  /* a piece may still extend one */
     uint64_t need = CHUNK_BYTES, bytes;
     if (min_bytes + PAGE > need) need = (min_bytes + PAGE + 0x1FFFFF) & ~0x1FFFFFull;
     /* sweep3: the 128 places for chunks were 4 GiB of heap in all, and tmpfs (/tmp) keeps its files in the heap (the test
@@ -153,13 +218,28 @@ static int grow(uint64_t min_bytes)
         p = kalloc_big(bytes);
         if (!p && vm_heap_room(bytes)) p = kalloc_big(bytes);
     }
-    if (!p) return 0;
+    if (!p) return grow_small(min_bytes, c);
     if (c < 0) c = nchunks++;
     chunks[c].base = (uint64_t)(uintptr_t)p;
     chunks[c].end = chunks[c].base + bytes;
     st.total_bytes += bytes;
     runs_insert(chunks[c].base, (uint32_t)(bytes / PAGE), c);
     return 1;
+}
+
+/* a grow that failed is not tried again for GROW_REST_MS by one as big or bigger.  Every kmalloc that
+ * cannot be had (a read's optional 4 MiB buffer, a loop that tries again) ran the whole search again under the heap's
+ * lock, up to ten tries of the arenas and the frame pool each, while the other CPUs spun on that lock */
+#define GROW_REST_MS 20
+static uint64_t grow_failed_ms, grow_failed_bytes;
+static int grow(uint64_t min_bytes)
+{
+    uint64_t now = clock_ms();
+    if (grow_failed_ms && now - grow_failed_ms < GROW_REST_MS && min_bytes >= grow_failed_bytes) return 0;
+    if (grow_once(min_bytes)) { grow_failed_ms = 0; return 1; }
+    grow_failed_ms = now;                                 /* before the clock runs (0): no rest */
+    grow_failed_bytes = min_bytes;
+    return 0;
 }
 
 /* a run of n pages, or 0 */

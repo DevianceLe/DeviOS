@@ -4,6 +4,9 @@
 int out_broken, not_started, fence_waits;
 volatile int stop_asked;
 
+static int said_keep;
+static char *said_buf;
+static size_t said_n, said_cap;
 static void vsay(const char *pre, const char *fmt, va_list ap)
 {
     char b[2048];
@@ -12,8 +15,18 @@ static void vsay(const char *pre, const char *fmt, va_list ap)
     if (n > (int)sizeof b - 2) n = (int)sizeof b - 2;
     for (int i = 0; i < n; i++) if ((unsigned char)b[i] < 32 && b[i] != '\t') b[i] = ' ';
     b[n++] = '\n';
+    if (said_keep) {                                     /* a copy as well (said_copy) */
+        if (said_n + (size_t)n + 1 > said_cap) {
+            size_t c = (said_n + (size_t)n + 1) * 2;
+            char *m = krealloc(said_buf, c);
+            if (m) { said_buf = m; said_cap = c; }
+        }
+        if (said_n + (size_t)n + 1 <= said_cap) { memcpy(said_buf + said_n, b, (size_t)n); said_n += (size_t)n; said_buf[said_n] = 0; }
+    }
     if (!out_broken && dv_write(1, b, (size_t)n) < 0) out_broken = 1;
 }
+void said_copy(int on) { said_keep = on; if (on) { said_n = 0; if (said_buf) said_buf[0] = 0; } }
+const char *said_text(size_t *n) { if (n) *n = said_n; return said_buf ? said_buf : ""; }
 void say(const char *fmt, ...)
 {
     va_list ap;
@@ -191,8 +204,8 @@ int child_start(struct child *c, char *const argv[], char *const envp[], const c
         dv_syscall(33, p[1], 1, 0, 0, 0, 0);
         dv_syscall(33, p[1], 2, 0, 0, 0, 0);
         if (cwd) dv_syscall(80, (long)cwd, 0, 0, 0, 0, 0);
-        f->report_fd = r[1];
-        for (int i = 0; (why.e = fence_enter(f)) == -EAGAIN && fence_waits && i < FENCE_NEW_S && dv_syscall(110, 0, 0, 0, 0, 0, 0) == me; i++) {
+        if (f) f->report_fd = r[1];
+        for (int i = 0; f && (why.e = fence_enter(f)) == -EAGAIN && fence_waits && i < FENCE_NEW_S && dv_syscall(110, 0, 0, 0, 0, 0, 0) == me; i++) {
             why.fence = 2;
             if (!i) dv_write(s[1], &why, sizeof why);
             dv_sleep_ms(1000);

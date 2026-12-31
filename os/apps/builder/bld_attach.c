@@ -111,3 +111,5 @@ void attach_forget(void)                                     /* the picture was 
     if (front_title[0]) ask_keeper(W_FORGET, 0, nothing);
     front_title[0] = 0;
 }
+
+void attach_vars(varfn v) { SV(front_title); SV(shot); }                 /* what is each session's own (bld_sess.c) */

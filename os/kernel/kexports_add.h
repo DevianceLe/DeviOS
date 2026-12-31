@@ -69,4 +69,11 @@ int  thermal_throttled(void);
  * the USB driver modules (usb-hid, usb-storage, uvcvideo) and vfat: their usb.h, blk.h, input.h
  * and vfs.h functions are declared in those headers already */
 
+/* p1-ipc: pipes without the kernel's lock (proc.c; linux.ko's lane finds them with mod_symbol, so it still
+ * loads in a core without them and leaves pipes to the old way there) */
+struct pfile;
+long proc_pipe_lane(struct pfile *f, int wr, size_t n, int all, int (*copy)(void *ctx, char *p, size_t c, size_t off), void *ctx,
+                    int kw_ok, int *kw);
+void proc_pipe_wake(struct pfile *f);
+
 #endif /* KEXPORTS_ADD_H */

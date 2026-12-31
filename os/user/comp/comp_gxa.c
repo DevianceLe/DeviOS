@@ -10,6 +10,8 @@
  *    the rest meanwhile, gxa_sync waits; then the frame is presented.  Whatever the engine did not take,
  *    or a batch that failed, the CPU draws (wm.c), so every frame is the one the CPU would have drawn.
  *  - Start-up check: a fill and a copy inside the pool must read back right, else the engine is not used.
+ *  - Several screens: the canvas of all of them is the device's scene (GXA_IOC_SCENE, mapped), so the engine
+ *    composes into it as into the one screen's back buffer; a device or engine without one leaves that canvas to the CPU.
  *  - comp.gxa=0 turns it off; comp.gxa_check=1 composes every rectangle the engine drew again with the CPU
  *    and counts the pixels that differ ("gxa: check: ..."), comp.gxa_min=N the smallest rectangle (pixels)
  *    worth a trip to the engine (default 4096).
@@ -24,6 +26,8 @@ static struct gxa_info gx_in;
 static uint8_t *gx_pool;
 static uint32_t gx_bytes;
 static uint32_t gx_ticket, gx_done;
+static uint8_t *gx_scn;                           /* the device's scene, mapped: the canvas of several screens (GXA_IOC_SCENE) */
+static size_t gx_scn_bytes;
 static struct gxa_batch gx_b;
 int gxa_check_on, gxa_min_px = 4096;
 uint64_t gxa_frames, gxa_rects, gxa_px, gxa_cpu_rects, gxa_refused, gxa_fails;
@@ -104,10 +108,66 @@ static void gx_off(const char *why)
          (unsigned long long)gxa_frames, (unsigned long long)gxa_rects);
 }
 
-/* multimon: the canvas changed size; the engine draws into the kernel's scene, which is the canvas only with one screen */
+/* ------------------------------------------------------------ several screens: the canvas is the device's scene */
+static void *gx_scene_map(int w, int h)
+{
+    struct gxa_scene q = { w, h, 0, 0 };
+    if (gx_fd < 0 || gx_ioctl(GXA_IOC_SCENE, (long)&q) < 0 || (uint64_t)q.bytes < (uint64_t)w * (uint64_t)h * 4u) return 0;
+    void *p = dv_mmap(0, q.bytes, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_SHARED, gx_fd, (long)GXA_SCENE_MMAP);
+    if (p == DV_MAP_FAILED || ((long)p < 0 && (long)p > -4096)) {
+        struct gxa_scene z = { 0, 0, 0, 0 };
+        gx_ioctl(GXA_IOC_SCENE, (long)&z);
+        return 0;
+    }
+    gx_scn = p;
+    gx_scn_bytes = q.bytes;
+    klog(KLOG_INFO, "gxa: the canvas of several screens (%dx%d) is the device's scene: the engine composes into it", w, h);
+    return p;
+}
+
+/* comp_sys.c's outputs_setup: a canvas of several screens in the device's scene while the engine is on, else 0 (ordinary memory) */
+void *gxa_scene_canvas(int w, int h) { return gx_on && !gx_scn ? gx_scene_map(w, h) : 0; }
+
+/* the canvas p goes (outputs set up again): 1 when it was the device's scene, unmapped now, the device's scene the screen's again */
+int gxa_scene_release(void *p)
+{
+    if (!p || (uint8_t *)p != gx_scn) return 0;
+    dv_munmap(gx_scn, gx_scn_bytes);
+    gx_scn = 0;
+    gx_scn_bytes = 0;
+    struct gxa_scene z = { 0, 0, 0, 0 };
+    if (gx_fd >= 0) gx_ioctl(GXA_IOC_SCENE, (long)&z);
+    return 1;
+}
+
+/* the canvas of several screens moved into a new scene of the device's (the first start, a driver started again): 0 done */
+static int gx_scene_take(void)
+{
+    uint8_t *was = gx_scn;
+    size_t wasb = gx_scn_bytes;
+    gx_scn = 0;
+    void *p = gx_scene_map(vga_w, vga_h);
+    if (!p) { gx_scn = was; gx_scn_bytes = wasb; return -1; }
+    void *old = comp_canvas_move(p);
+    if (old == was) dv_munmap(was, wasb);        /* an earlier driver's scene: its memory stays that driver's */
+    else if (old) dv_munmap(old, ((size_t)vga_w * (size_t)vga_h * 4 + 4095) & ~(size_t)4095);
+    return 0;
+}
+
+/* the engine's scene is the canvas now: one screen (the core's back buffer), or several in the device's scene */
+static int gx_scene_ours(void) { return !comp_canvas_own() || (gx_scn && (uint8_t *)vga_backbuf_rw() == gx_scn); }
+
+/* multimon: the canvas was set up again (comp_relayout); the engine goes on when its scene is the new canvas */
 void gxa_relayout(void)
 {
-    if (gx_on && (gx_in.scene_w != vga_w || gx_in.scene_h != vga_h)) gx_off("the desktop is over several screens now");
+    if (!gx_on) return;
+    struct gxa_info in;
+    if (gx_scene_ours() && gx_ioctl(GXA_IOC_INFO, (long)&in) == 0 && in.scene_w == vga_w && in.scene_h == vga_h) {
+        gx_in.scene_w = in.scene_w;
+        gx_in.scene_h = in.scene_h;
+        return;
+    }
+    gx_off("the desktop is over several screens now, and the engine reaches no canvas of that size");
 }
 
 /* the start-up check: a fill and a copy inside the pool read back right */
@@ -147,6 +207,13 @@ static int gx_try(int quiet)
     if (gx_fd < 0) {
         if (!quiet) klog(KLOG_INFO, "gxa: no %s (%d) yet: no graphics engine; the CPU composes (asked again for 2 minutes)", GXA_DEV, gx_fd);
         return 0;
+    }
+    if (comp_canvas_own()) {                    /* several screens: the canvas into the device's scene (the pool is then made for its wallpaper too) */
+        struct gxa_info pk;
+        if (!gx_scene_ours() || gx_ioctl(GXA_IOC_INFO, (long)&pk) < 0 || pk.scene_w != vga_w || pk.scene_h != vga_h) gx_scene_take();
+    } else {                                    /* one screen: the core's back buffer (a scene that a compositor before us asked for goes) */
+        struct gxa_scene z = { 0, 0, 0, 0 };
+        gx_ioctl(GXA_IOC_SCENE, (long)&z);
     }
     memset(&gx_in, 0, sizeof gx_in);
     if (gx_ioctl(GXA_IOC_INFO, (long)&gx_in) < 0 || gx_in.version != GXA_VERSION || !gx_in.token ||
@@ -206,6 +273,8 @@ int gxa_tick(void)
             r = gx_ioctl(GXA_IOC_INFO, (long)&in);
         }
         if (r < 0) return 0;
+        if (gx_paused && in.token && (in.scene_w != vga_w || in.scene_h != vga_h) && comp_canvas_own() && gx_scene_take() == 0 &&
+            gx_ioctl(GXA_IOC_INFO, (long)&in) < 0) return 0;         /* several screens: a driver started again has no scene of ours yet */
         if (!gx_chk_cmdline && gxa_check_on != ((in.flags & GXA_INFO_CHECK) != 0)) {
             gxa_check_on = (in.flags & GXA_INFO_CHECK) != 0;
             klog(KLOG_INFO, "gxa: check %s", gxa_check_on ? "on: every rectangle the engine draws is drawn again by the CPU and compared" : "off");
@@ -254,7 +323,7 @@ void gxa_begin(void) { gx_b.n = 0; gx_done = 1; }
 /* one copy from the pool into the scene: 0 added, < 0 not (the caller composes it) */
 int gxa_add_copy(const uint32_t *src, int spitch, int sx, int sy, int dx, int dy, int w, int h)
 {
-    if (!gx_on || gx_b.n >= GXA_OPS_MAX || w <= 0 || h <= 0 || spitch <= 0) return -1;
+    if (!gx_on || gx_b.n >= GXA_OPS_MAX || w <= 0 || h <= 0 || spitch <= 0 || !gx_scene_ours()) return -1;
     long off = pool_off(src, (size_t)((sy + h - 1) * spitch + sx + w) * 4);
     if (off < 0) return -1;
     struct gxa_op *o = &gx_b.op[gx_b.n++];

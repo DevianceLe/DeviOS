@@ -11,11 +11,12 @@
 static const struct { const char *tool, *glyph; int ro; } tools[] = {
     { "read_source", RD, 1 }, { "read_text_file", RD, 1 }, { "list_folder", RD, 1 }, { "system_log", RD, 1 }, { "system_numbers", RD, 1 },
     { "running_programs", RD, 1 }, { "disk_use", RD, 1 }, { "installed_packages", RD, 1 }, { "what_changed", RD, 1 }, { "app_output", "%", 1 },
+    { "diagnose", RD, 1 }, { "watch_log", RD, 1 },
     { "search_source", "*", 1 }, { "find_program", "*", 1 }, { "largest_files", "*", 1 }, { "kit_lookup", "*", 1 },
     { "look_at_app", GO, 1 }, { "look_at_program", GO, 1 }, { "todo_write", "=", 1 },
     { "write_source", WR, 0 }, { "edit_source", WR, 0 }, { "build", "$", 0 }, { "go_back", "$", 0 }, { "start_app", GO, 0 }, { "stop_app", GO, 0 },
     { "new_project", "#", 0 }, { "change_devios", "#", 0 }, { "name_change", "#", 0 }, { "offer_change", "#", 0 }, { "take_back", "#", 0 },
-    { "bring_over", "#", 0 }, { "add_to_start", "?", 0 }, { "remove_from_start", "?", 0 }, { "ask_internet", "?", 0 },
+    { "bring_over", "#", 0 }, { "add_to_start", "?", 0 }, { "remove_from_start", "?", 0 }, { "ask_internet", "?", 0 }, { "ask_outside_fence", "?", 0 },
 };
 
 int steps_readonly(const char *tool)                         /* the administrative actions all change something: none of them */
@@ -186,7 +187,7 @@ static const char *kind_word(const struct msg *m)          /* what kind of step,
         { "run_command", "shell command" }, { "build", "build" }, { "go_back", "going back" }, { "start_app", "app start" }, { "stop_app", "app stop" },
         { "look_at_app", "look at an app" }, { "look_at_program", "look at a program" }, { "kit_lookup", "kit lookup" }, { "write_source", "file write" },
         { "edit_source", "file edit" }, { "new_project", "new project" }, { "add_to_start", "Start menu" }, { "remove_from_start", "Start menu" },
-        { "ask_internet", "internet" },
+        { "ask_internet", "internet" }, { "ask_outside_fence", "fence" },
     };
     const char *n = m->lk ? m->lk->name : "";
     for (int i = 0; i < (int)KARRAY_SIZE(k); i++) if (!strcmp(k[i].tool, n)) return k[i].w;
@@ -240,6 +241,7 @@ void steps_compose(struct msg *m)
         const struct proj *q = a.n && n[0] == 'r' ? proj_find(a.p) : p;
         sb_fmt(&o, "appkit %s %s", n[0] == 'a' ? "add" : "remove", q ? q->id : a.p ? a.p : "");
     } else if (!strcmp(n, "ask_internet")) sb_fmt(&o, "write a new file %s/internet/%s", KP_DIR, id);
+    else if (!strcmp(n, "ask_outside_fence")) sb_fmt(&o, "write a new file %s/%s", OWN_APPS_OUT, id);
     if (o.n) steps_cmd_text(m, o.p, o.n);
     sb_free(&o);
     sb_free(&a);

@@ -37,7 +37,9 @@ Discord (behind the fence)               dv-discord's waiting process (behind th
 | `buffers`, `frame(i)`, `ended` (events of the stream) | the pool (a memfd of 3 pictures, XRGB8888, which is PipeWire's BGRx); picture `i` is the client's until it sends `release(i)` |
 
 A grant's number works only in the fence that asked for it. The compositor copies the screen into a free picture after a frame that changed something.
-That costs about 8 MB a copy at 1920x1080. At most 4 shares and 4 streams exist at a time, for all programs together.
+That costs about 8 MB a copy at 1920x1080. At most 4 shares and 4 streams exist at a time, for all programs together. The copies are read from the
+compositor's canvas in ordinary memory, never from the screen's own picture: an NVIDIA head's picture is the card's memory, mapped write-combined, and
+reading it back took 100-180 ms a copy (the desktop fell to 2-8 frames a second during a share); from the canvas a copy takes about 0.3 ms.
 
 A fenced program cannot click the picker (no program makes input for another) or cover it: DeviOS's windows come to the front, the program's open behind.
 

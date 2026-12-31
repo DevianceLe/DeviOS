@@ -11,6 +11,7 @@
 #include "input.h"
 #include "image.h"
 #include "devshell.h"
+#include "dvtray.h"
 #include "dvsys.h"
 
 #define NLAYERS_SH 31          /* /dev/shell layer ids 1..31 */
@@ -61,6 +62,8 @@ void sh_buttons(const struct sh_btnrec *b, int n);
 typedef void (*sh_menu_cb)(void *arg, int command, int index);
 void sh_menu_popup(int x, int y, const struct ui_menu_item *items, int n, const char *title, sh_menu_cb cb, void *arg,
                    int min_w);
+#define SH_TRAY_MENU "Tray icon menu"                  /* a program's tray menu (sh_taskbar.c): ui_mk leaves its words out of the log */
+void tb_apptray(const uint8_t *p, uint32_t len);       /* SHE_APPTRAY: a program's tray icon (dvtray.h) */
 const struct sh_app *sh_app_get(int i);
 int  sh_app_listed(const struct sh_app *a);
 void sh_app_icon(ui_gc *g, const struct sh_app *a, int size, int x, int y);
@@ -76,8 +79,15 @@ void tb_init(void);
 void tb_tick(void);
 void tb_dirty(void);
 void tb_repaint(void);
-int  tb_mouse(const struct input_event *ev, int x, int y);
-void tb_leave(void);
+int  tb_mouse(uint32_t layer, const struct input_event *ev, int x, int y);
+void tb_leave(uint32_t layer);
+int  tb_is_layer(uint32_t layer);            /* multimon-taskbar: one of the taskbars (one a monitor) */
+void tb_use_primary(void);                   /* the next popup opens on the primary's taskbar (the Super key's Start menu) */
+void tb_conf_reread(void);                   /* TB_CONF read again now */
+/* multimon-taskbar: the monitor of the taskbar last pressed (logical: its left, top, width; foot: its taskbar's top).  The popups a
+ * taskbar opens (Start menu, volume, brightness, the clock's list, the tray's menus) open there; the primary's screen by default. */
+struct sh_area { int x, y, w, foot; };
+void sh_pop_area(struct sh_area *a);
 void tb_rescale(void);
 void sm_prepare(void);
 void sm_tick(void);
@@ -124,6 +134,11 @@ void tile_rescale(void);
 void tile_tick(void);                       /* sh_wm_tick: a drag held at an edge between monitors docks there */
 int  tile_timeout(int t);                   /* the main loop's wait while that is pending */
 void tile_work_at(int sx, int sy, struct ui_rect *r);   /* the work area of the monitor under a point */
+int  tile_monitors(void);                   /* multimon-taskbar: the monitors (1: only the shell's screen known) */
+int  tile_taskbars_ok(void);                /* several, and dv-compositor keeps room for a taskbar on each (SH_OUTS_TASKBARS) */
+uint32_t tile_outs_gen(void);               /* counts the changes of the list */
+void tile_monitor(int i, struct ui_rect *r, int *tb_top);   /* monitor i (0 the primary): its rectangle, its taskbar's top */
+int  tile_monitor_of(const struct sh_win *w);               /* the monitor most of a window is on */
 void wm_ev_hotkey(int key);
 void wm_ev_kmenu(const uint8_t *p, uint32_t len);
 void wm_ev_note(const uint8_t *p, uint32_t len);
@@ -181,7 +196,7 @@ int  vp_recording(void);              /* how many programs record */
 void vp_recorders(char *b, size_t cap);
 void qs_mic(ui_gc *g, int x, int y, ui_color c, int muted);
 void qs_tick(void);
-int  tb_on_quick(int x);              /* sh_taskbar.c: x is on the tray's Volume or Brightness button */
+int  tb_on_quick(uint32_t layer, int x);   /* sh_taskbar.c: x is on that taskbar's Volume or Brightness button */
 /* sh_desktop.c */
 void desk_init(void);
 void desk_wallpaper(void);

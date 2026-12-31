@@ -118,10 +118,12 @@ _Static_assert(GXN_DOORBELL_OFF == NVC361_NOTIFY_CHANNEL_PENDING, "doorbell");
 
 #define OFF_FILE  "/etc/devios/nvidia-gxa.off"
 #define ON_FILE   "/etc/devios/nvidia-gxa.on"     /* a laptop whose screen another chip shows: only with this */
+#define TRY_FILE  "/etc/devios/nvidia-gxa.try"    /* for tries on a card only: "plc=0" (no DISABLE_PLC), "lines" (a fill one line a launch) */
 #define MARK      "/var/lib/devios/nvidia-gxa.start"
 #define FAILED    "/var/lib/devios/nvidia-gxa.failed"
 #define LAST_S    60u
 #define POOL_MAX  (24u << 20)
+#define POOL_BIG  (128u << 20)          /* with a canvas of several screens (gfxaccel.c): its wallpaper fits too */
 
 #define CTL_SIZE    0x10000u            /* one block of card memory: */
 #define CTL_GPFIFO  0x1000u             /*   the GPFIFO (512 entries) */
@@ -129,7 +131,7 @@ _Static_assert(GXN_DOORBELL_OFF == NVC361_NOTIFY_CHANNEL_PENDING, "doorbell");
 #define CTL_PB      0x4000u             /*   the methods (48 KiB) */
 #define GP_ENTRIES  512u
 
-enum { H_DEV = 0x67786e01, H_SUB, H_VAS, H_CTL, H_CTL_VA, H_USERD, H_CHAN, H_CE, H_UM };
+enum { H_DEV = 0x67786e01, H_SUB, H_VAS, H_CTL, H_CTL_VA, H_USERD, H_CHAN, H_CE, H_UM, H_ERR };
 
 struct mem { NvHandle h; uint64_t size; void *cpu; };
 
@@ -141,12 +143,14 @@ static struct {
     const char *card;
     uint32_t chan_cls, ce_cls, um_cls, engine;
     int ce_idx, ext;
-    struct mem ctl, userd;
+    struct mem ctl, userd, err;         /* err: the channel's error notifier (RM writes what ended the channel there) */
     uint64_t va;
     volatile uint32_t *um;
     int up, registered, marked, failed_noted;
     uint64_t pool_pa;
     uint32_t pool_bytes;
+    uint64_t scn_pa;                   /* the device's scene (gfxaccel.c, several screens), 0: the core's back buffer */
+    uint32_t scn_bytes;
     uint64_t registered_at, test_us;
     char state[48], why[160];
 } N = { .state = "starting" };
@@ -199,7 +203,7 @@ static void rm_free(NvHandle parent, NvHandle obj)
     rmop(&o);
 }
 
-static NV_STATUS rm_map(NvHandle dev, NvHandle mem, uint64_t len, void **cpu)
+static NV_STATUS rm_map_fl(NvHandle dev, NvHandle mem, uint64_t len, void **cpu, NvU32 flags)
 {
     nvidia_kernel_rmapi_ops_t o;
     memset(&o, 0, sizeof o);
@@ -208,10 +212,12 @@ static NV_STATUS rm_map(NvHandle dev, NvHandle mem, uint64_t len, void **cpu)
     o.params.mapMemory.hDevice = dev;
     o.params.mapMemory.hMemory = mem;
     o.params.mapMemory.length = len;
+    o.params.mapMemory.flags = flags;
     if (rmop(&o)) return NV_ERR_OPERATING_SYSTEM;
     *cpu = NvP64_VALUE(o.params.mapMemory.pLinearAddress);
     return o.params.mapMemory.status;
 }
+static NV_STATUS rm_map(NvHandle dev, NvHandle mem, uint64_t len, void **cpu) { return rm_map_fl(dev, mem, len, cpu, 0); }
 
 static void rm_unmap(NvHandle dev, NvHandle mem, void *cpu)
 {
@@ -329,7 +335,8 @@ static int st_chan(void)
     NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS vs;            /* the client's address space (nvkms-rm.c AllocGpuVASpace) */
     memset(&vs, 0, sizeof vs);
     if ((s = rm_alloc(H_DEV, H_VAS, NV01_MEMORY_VIRTUAL, &vs, sizeof vs))) return failed("an address space: status 0x%x", s);
-    if (mem_card(&N.ctl, H_CTL, CTL_SIZE) || mem_card(&N.userd, H_USERD, 4096)) return failed("no card memory for the channel");
+    if (mem_card(&N.ctl, H_CTL, CTL_SIZE) || mem_card(&N.userd, H_USERD, 4096) || mem_card(&N.err, H_ERR, 4096))
+        return failed("no card memory for the channel");
     NV_MEMORY_ALLOCATION_PARAMS va;                    /* its addresses, naturally aligned: never across a 40-bit line */
     memset(&va, 0, sizeof va);
     va.owner = 0x67786e65;
@@ -354,20 +361,20 @@ static int st_chan(void)
     static NV_CHANNEL_ALLOC_PARAMS cp;
     memset(&cp, 0, sizeof cp);
     cp.hObjectBuffer = H_VAS;
+    cp.hObjectError = H_ERR;                           /* as UVM and nvidia-push: RM notes there why it ended the channel */
     cp.gpFifoOffset = N.va + CTL_GPFIFO;
     cp.gpFifoEntries = GP_ENTRIES;
     cp.hUserdMemory[0] = H_USERD;
     cp.userdOffset[0] = 0;
     cp.engineType = N.engine;
     if ((s = rm_alloc(H_DEV, H_CHAN, N.chan_cls, &cp, sizeof cp))) return failed("the channel %04x: status 0x%x", N.chan_cls, s);
+    /* the order of UVM's channels (nv_gpu_ops.c channelAllocate, engineAllocate), which run on these cards: bind, the engine's
+     * object, the doorbell and its token, and only then schedule. Bind, schedule,
+     * object; the self-test's batch never ran: GPGet 0.) */
     NVA06F_CTRL_BIND_PARAMS b;
     memset(&b, 0, sizeof b);
     b.engineType = N.engine;
     if ((s = rm_ctrl(H_CHAN, NVA06F_CTRL_CMD_BIND, &b, sizeof b))) return failed("the channel on copy engine %d: status 0x%x", N.ce_idx, s);
-    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sc;
-    memset(&sc, 0, sizeof sc);
-    sc.bEnable = NV_TRUE;
-    if ((s = rm_ctrl(H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sc, sizeof sc))) return failed("scheduling the channel: status 0x%x", s);
     NVB0B5_ALLOCATION_PARAMETERS ce;
     memset(&ce, 0, sizeof ce);
     ce.version = NVB0B5_ALLOCATION_PARAMETERS_VERSION_1;
@@ -382,12 +389,19 @@ static int st_chan(void)
     um.bBar1Mapping = NV_TRUE;
     if ((s = rm_alloc(H_SUB, H_UM, N.um_cls, N.um_cls == HOPPER_USERMODE_A ? &um : 0, N.um_cls == HOPPER_USERMODE_A ? sizeof um : 0)))
         return failed("the doorbell page %04x: status 0x%x", N.um_cls, s);
-    void *dp2 = 0;
-    if ((s = rm_map(H_SUB, H_UM, NVC361_NV_USERMODE__SIZE, &dp2)) || !dp2) return failed("mapping the doorbell page: status 0x%x", s);
+    void *dp2 = 0;                                     /* write-only, as UVM maps it (gpuDeviceMapUsermodeRegion) */
+    if ((s = rm_map_fl(H_SUB, H_UM, NVC361_NV_USERMODE__SIZE, &dp2, DRF_DEF(OS33, _FLAGS, _ACCESS, _WRITE_ONLY))) || !dp2)
+        return failed("mapping the doorbell page: status 0x%x", s);
     N.um = dp2;
     NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS tk;
     memset(&tk, 0, sizeof tk);
     if ((s = rm_ctrl(H_CHAN, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &tk, sizeof tk))) return failed("the doorbell token: status 0x%x", s);
+    NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS sc;
+    memset(&sc, 0, sizeof sc);
+    sc.bEnable = NV_TRUE;
+    if ((s = rm_ctrl(H_CHAN, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sc, sizeof sc))) return failed("scheduling the channel: status 0x%x", s);
+    DLOG(KLOG_INFO, "channel %04x on copy engine %d: doorbell token %08x, USERD and the error notifier in card memory", N.chan_cls, N.ce_idx,
+         tk.workSubmitToken);
 
     memset(&G, 0, sizeof G);
     G.pb = (volatile uint32_t *)((uint8_t *)N.ctl.cpu + CTL_PB);
@@ -402,6 +416,15 @@ static int st_chan(void)
     G.sem_va = N.va + CTL_SEM;
     G.set_obj = ci.classEngineID;
     G.ext_base = N.ext && (G.pb_va >> 40) != 0;
+    G.plc = N.ce_cls >= 0xc5b5u ? GXN_L_DISABLE_PLC : 0;             /* TURING_DMA_COPY_A on, as UVM's and RM's own launches */
+    char *t = 0;
+    size_t tn = 0;
+    if (!vfs_read_all(TRY_FILE, (void **)&t, &tn, 256) && t) {
+        if (strstr(t, "plc=0")) G.plc = 0;
+        if (strstr(t, "lines")) G.fill_lines = 1;
+        DLOG(KLOG_WARN, "%s: a try (plc %s, fills %s)", TRY_FILE, G.plc ? "off" : "on", G.fill_lines ? "one line a launch" : "multi-line");
+        kmfree(t);
+    }
     G.poll = poll_;
     G.now_us = now_;
     G.wmb = wmb_;
@@ -435,6 +458,7 @@ static void st_close(void)
         N.va = 0;
     }
     rm_free(H_DEV, H_CTL_VA);
+    mem_drop(&N.err);
     mem_drop(&N.userd);
     mem_drop(&N.ctl);
     rm_free(H_DEV, H_VAS);
@@ -447,13 +471,34 @@ static void st_close(void)
     N.cl = 0;
 }
 
+/* what RM wrote into the channel's error notifier (NvNotification: timestamp, info32, info16, status), and the doorbell's side:
+ * the line the next try needs.  NVIDIA's core also logs an "Xid" line of its own when it ends a channel. */
+static void err_note(void)
+{
+    if (!N.err.cpu) return;
+    const volatile uint32_t *e = (const volatile uint32_t *)N.err.cpu;
+    char t[200];
+    int n = 0;
+    for (int i = 0; i < 4 && n < (int)sizeof t - 40; i++) {
+        uint32_t info32 = e[i * 4 + 2], w3 = e[i * 4 + 3];
+        if (!info32 && !w3) continue;
+        n += ksnprintf(t + n, sizeof t - (size_t)n, " [%d] info32 %u info16 %u status %04x", i, info32, w3 & 0xffffu, w3 >> 16);
+    }
+    DLOG(KLOG_WARN, "the channel's error notifier:%s; GP_PUT read back %u, doorbell rung again %llu times; see also 'dmesg | grep Xid'",
+         n ? t : " empty (RM did not end the channel)", G.put_read, (unsigned long long)G.rerung);
+}
+
 /* ------------------------------------------------------------ the engine for gfxaccel.c */
 /* a rectangle of a surface as a physical address and a pitch in bytes; -1 when it is not inside its memory (gfxaccel.c checked
  * it already; this is the last look before the card writes there) */
 static int where(const struct gxa_surf *s, int x, int y, int w, int h, uint64_t *pa, uint32_t *pitch)
 {
     uint64_t base, size;
-    if (s->mem == GXA_SCENE) {
+    if (s->mem == GXA_SCENE && N.scn_pa) {      /* dv-compositor's canvas of several screens: s->pitch is its width */
+        base = N.scn_pa;
+        size = N.scn_bytes;
+        *pitch = s->pitch * 4u;
+    } else if (s->mem == GXA_SCENE) {
         base = (uint64_t)(uintptr_t)vga_backbuf();
         size = (uint64_t)vga_w * (uint64_t)vga_h * 4u;
         *pitch = (uint32_t)vga_w * 4u;
@@ -480,6 +525,17 @@ static int e_map_pool(void *pool, uint32_t bytes)
 
 static void e_unmap_pool(void) { N.pool_pa = 0; N.pool_bytes = 0; }
 
+static int e_map_scene(void *scene, uint32_t bytes)
+{
+    if (G.down || !N.up || ((uintptr_t)scene & 4095)) return -1;
+    N.scn_pa = (uint64_t)(uintptr_t)scene;             /* identity-mapped, contiguous; the engine addresses it physically */
+    N.scn_bytes = bytes;
+    if (N.fake) gxf_allow(N.scn_pa, bytes);
+    return 0;
+}
+
+static void e_unmap_scene(void) { N.scn_pa = 0; N.scn_bytes = 0; }
+
 static int e_fill(const struct gxa_surf *d, int x, int y, int w, int h, uint32_t color)
 {
     uint64_t a;
@@ -501,6 +557,7 @@ static int e_kick(void) { return gxn_kick(&G); }
 static int e_wait(void)
 {
     if (gxn_wait(&G, GXN_WAIT_US) == 0) return 0;
+    err_note();
     DLOG(KLOG_ERR, "a batch of the compositor's (kick %llu): %s; the CPU composes from now on", (unsigned long long)G.kicks, G.why);
     strlcpy(N.state, "failed in use", sizeof N.state);
     return -1;
@@ -512,6 +569,8 @@ static const struct gxa_engine nv_engine = {
     .pool_max = POOL_MAX,
     .map_pool = e_map_pool, .unmap_pool = e_unmap_pool,
     .fill = e_fill, .copy = e_copy, .kick = e_kick, .wait = e_wait,
+    .map_scene = e_map_scene, .unmap_scene = e_unmap_scene,
+    .pool_big = POOL_BIG,
 };
 
 #include "../gpu/gfxaccel.c"
@@ -547,6 +606,7 @@ static void up_task(void *arg)
     int r = gxn_selftest(&G, x, (uint64_t)(uintptr_t)x, GXN_TEST_BYTES, why, sizeof why);
     N.test_us = clock_us() - t0;
     if (r) {
+        err_note();
         failed("the self-test: %s", why);
         note_failed(N.why);
         if (G.down) DLOG(KLOG_WARN, "the self-test's batch may still run: its %u KiB stay the card's", GXN_TEST_BYTES >> 10);
@@ -597,12 +657,13 @@ static void n_text(struct ptext *t)
     ptext_printf(t, "card %s\n", N.card ? N.card : "-");
     ptext_printf(t, "classes channel %04x copy %04x doorbell %04x engine %d va %llx ext %d\n", N.chan_cls, N.ce_cls, N.um_cls,
                  N.engine ? N.ce_idx : -1, (unsigned long long)G.pb_va, G.ext_base);
-    ptext_printf(t, "selftest_us %llu fill %s\n", (unsigned long long)N.test_us, G.fill_lines ? "lines" : "multi-line");
+    ptext_printf(t, "selftest_us %llu fill %s plc %s\n", (unsigned long long)N.test_us, G.fill_lines ? "lines" : "multi-line",
+                 G.plc ? "disabled" : "the engine's");
     ptext_printf(t, "down %d kicks %llu ops %llu fills %llu copies %llu bytes %llu nonpipelined %llu refused %llu\n", G.down,
                  (unsigned long long)G.kicks, (unsigned long long)G.ops, (unsigned long long)G.fills, (unsigned long long)G.copies,
                  (unsigned long long)G.bytes, (unsigned long long)G.nonpipe, (unsigned long long)G.refused);
-    ptext_printf(t, "wait_max_us %llu wait_avg_us %llu\n", (unsigned long long)G.wait_max_us,
-                 (unsigned long long)(G.kicks ? G.wait_sum_us / G.kicks : 0));
+    ptext_printf(t, "wait_max_us %llu wait_avg_us %llu rerung %llu\n", (unsigned long long)G.wait_max_us,
+                 (unsigned long long)(G.kicks ? G.wait_sum_us / G.kicks : 0), (unsigned long long)G.rerung);
     if (G.down) ptext_printf(t, "failure %s\n", G.why);
     if (N.fake) gxf_text(t);
 }

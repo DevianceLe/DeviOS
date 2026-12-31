@@ -145,7 +145,9 @@ static int win_waiting(int bottom)                           /* the Window look:
     view_round(x, y, w, h, 12, (wc & 0xFFFFFF) | 0x1E000000u, (wc & 0xFFFFFF) | 0x90000000u);
     view_round(x + 14, y + 14, 28, 28, 8, (wc & 0xFFFFFF) | 0x38000000u, 0);
     view_icon(VI_SHIELD, x + 20, y + 20, 16, wc);
-    ui_text_box(&view_gc, b, (struct ui_rect){ tx, y + 12, tw, CH }, "Permission required", view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    char head[100];
+    ksnprintf(head, sizeof head, "Permission required%s%s", *sess_label(sess_now) ? ", " : "", sess_label(sess_now));      /* several sessions: which one asks */
+    ui_text_box(&view_gc, b, (struct ui_rect){ tx, y + 12, tw, CH }, head, view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     ui_text_box(&view_gc, f, (struct ui_rect){ tx, y + 12 + CH, tw, th }, card_title(), view_col(VC_MUTED), UI_TEXT_WRAP);
     int by = y + 12 + CH + th + 12, bx = tx;
     for (int i = 0; i < 3; i++) {
@@ -168,7 +170,9 @@ static int waiting(int bottom)
     int w = win_w - 2 * VIEW_PAD, h = 5 * CH, y = bottom - h, x = VIEW_PAD + 2 * CW, bx = x;
     ui_fill(&view_gc, VIEW_PAD, y, w, h, view_col(VC_ELEM));
     ui_fill(&view_gc, VIEW_PAD, y, 3, h, view_col(VC_WARN));
-    ui_text(&view_gc, b, x, y + CH / 2, "! Permission required", -1, view_col(VC_WARN));
+    char head[100];
+    ksnprintf(head, sizeof head, "! Permission required%s%s", *sess_label(sess_now) ? ", " : "", sess_label(sess_now));
+    ui_text(&view_gc, b, x, y + CH / 2, head, -1, view_col(VC_WARN));
     ui_text_box(&view_gc, f, (struct ui_rect){ x, y + CH * 3 / 2, w - 4 * CW, CH }, card_title(), view_col(VC_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     for (int i = 0; i < 3; i++) {
         if (i == 1 && !card_always()) continue;
@@ -193,6 +197,7 @@ int tools_draw(int bottom)
 /* ------------------------------------------------------------ the buttons */
 int tools_press(int id, int arg)
 {
+    if (sess_press(id, arg)) return 1;
     if (id == B_CARDNO) { if (talk_tool()) talk_stop(); else card_drop(); return 1; }
     if (side_press(id, arg)) return 1;
     if (id == B_NEW) { cmds_new(); return 1; }                 /* the talk goes into the list of sessions */

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PDF Viewer
+Comment=Reads PDF files: pages, zoom, find text, print
+Exec=/usr/bin/dv-pdf %U
+Icon=pdf-viewer
+MimeType=application/pdf;
+X-DeviOS-Extensions=.pdf
+Categories=Office;Accessories;
+X-DeviOS-Instance=multi
+X-DeviOS-Restore=state

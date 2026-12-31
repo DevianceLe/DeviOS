@@ -410,6 +410,8 @@ static void hl_attach(void);
 static void hl_detach(void);
 static void hl_stop(void);
 static void hpd_read(int log);
+static int igd_start(void);
+static void igd_stop(void);
 
 static void ig_stages(void *arg)
 {
@@ -440,12 +442,14 @@ static void ig_stages(void *arg)
     else
         ii("ready: display %s, cursor plane %s, blitter %s", g.flip_on ? "page flips" : "firmware framebuffer",
            g.cursor_on ? "on" : "off", g.blt_on ? (g.blt_flush ? "on (the CPU flushes the scene's lines first)" : "on") : "off");
+    igd_start();                                 /* intel-drm: /dev/dri for Mesa when switched on */
 }
 
 /* the add-on goes: the firmware's framebuffer back on screen, everything registered dropped */
 static void ig_remove(void)
 {
     if (!g.pd) return;
+    igd_stop();                                  /* intel-drm: no DRM file is open (each holds the add-on) */
     if (g.headless) hl_detach();                 /* the core copies into the stand-in again before the blitter stops */
     blt_stop();
     flip_stop();
@@ -485,6 +489,7 @@ static void ig_text(struct ptext *t)
 static int t_intel(void);
 static long ig_check(void);
 static int hl_monitors(void);
+static int igd_cmd(int argc, char **argv);
 
 /* the command intelinfo (dvsys, user/sys/addon.c; it runs here, in the caller's process, prints to its output):
  *   intelinfo           what /proc/intelgfx shows
@@ -515,6 +520,7 @@ static int intelinfo_main(int argc, char **argv)
         return bad ? 1 : 0;
     }
     if (!strcmp(argv[1], "monitors")) return hl_monitors();
+    if (!strcmp(argv[1], "drm")) return igd_cmd(argc - 1, argv + 1);
     if (!strcmp(argv[1], "fallback")) {
         if (!g.flip_on && !g.hl_on) { p_printf("no page flips to fail\n"); return 1; }
         g.fail_present = 1;
@@ -523,7 +529,7 @@ static int intelinfo_main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(argv[1], "test")) { int r = t_intel(); p_printf("self-test intel: %s (the log has its lines)\n", r ? "FAILED" : "passed"); return r; }
-    p_printf("Usage: intelinfo [check|fallback|test|monitors]\n");
+    p_printf("Usage: intelinfo [check|fallback|test|monitors|drm [on|check]]\n");
     return 2;
 }
 MODCMD(intelinfo, intelinfo_main)

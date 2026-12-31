@@ -32,6 +32,7 @@
  *                    bld_run.c       start_app, stop_app, app_output: the running app
  *                    bld_look.c      look_at_app: the steps, and what the model reads afterwards;  bld_letters.c  a picture as letters
  *                    bld_fence.c     what "the fence refused" means, in words
+ *   the sessions     bld_sess.c      several talks side by side: each one's variables, the row of tabs, who may write which file
  *   the projects     bld_proj.c      which there are, which one is open
  *                    bld_osbuild.c   building DeviOS's parts, and how far it is
  *                    bld_changes.c   the project DeviOS: the changes, offering one, taking one back, bringing them over after an update
@@ -42,6 +43,42 @@
 #define BUILDER_H
 #include "chat.h"
 #include "keeper.h"
+
+/* ------------------------------------------------------------ bld_sess.c: several sessions side by side, each with its own talk and project */
+#define SESS_OPEN 8
+typedef void (*varfn)(void *p, size_t n);
+#define SV(x) v(&(x), sizeof (x))                       /* in a file's X_vars(v): this variable is each session's own */
+extern int sess_now, sess_shown;                        /* the session whose variables are loaded; the one on the screen */
+void sess_init(void);                                   /* before anything else */
+void sess_use(int i);                                   /* its variables are loaded now */
+void sess_show(int i);
+int  sess_add(const char *id, const char *talk);        /* a new one for project id, shown; talk 0: a new talk file.  -1: eight are open */
+void sess_close(int i);
+int  sess_on(int i);
+int  sess_busy(int i);
+int  sess_count_open(void);
+int  sess_working(void);                                /* sessions that work or wait for a card */
+int  sess_with_talk(const char *talk);                  /* another open session that has this talk, -1 none */
+int  talk_proj(const char *talk, char id[40]);          /* "project-ID~2": ID; "main": "".  0: no talk file of ours */
+const char *sess_label(int i);                          /* "session 2: Egg Timer"; "" while only one is open */
+const char *sess_tip(int i);
+const char *sess_claim(const char *file);               /* 0: this session holds it now and may write; else who holds it */
+const char *sess_claims_of(int i);
+int  sess_first(char *talk, int cap);                   /* the start: the talk that was shown last (TALKS/tabs) */
+void sess_restore(void);                                /* ... and the others */
+void sess_save_all(void);
+void sess_tick(void);
+int  sess_tabs(int y);                                  /* the row of sessions over the talk; returns its bottom */
+int  sess_press(int id, int arg);
+void ask_vars(varfn v); void attach_vars(varfn v); void build_vars(varfn v); void calls_vars(varfn v); void files_vars(varfn v); void look_vars(varfn v);
+void model_vars(varfn v); void osbuild_vars(varfn v); void proj_vars(varfn v); void run_vars(varfn v); void todo_vars(varfn v); void undo_vars(varfn v);
+void changes_vars(varfn v);
+void sess_renew(int keep);                              /* the loaded session begins again as a new one: Just talk, empty; keep: its talk among the old ones */
+int  sess_proj_open_in(const char *id);                 /* another open session that has this project, -1 none */
+void sess_fork_mark(void);                              /* the loaded session is a fork (/fork) */
+void sess_state_save(struct sb *o);                     /* chatprog.save: the to-do, the fork's mark */
+int  sess_state_load(const char *l, int n);             /* chatprog.load */
+
 
 /* ------------------------------------------------------------ bld_self.c: this window looked at off screen, with a small keeper of its own */
 int  self_look(int *rfd, int *wfd);
@@ -66,6 +103,11 @@ struct answer {
     int card;                                   /* 0 no card, 1 it waits for the click, 2 the owner said yes */
     char title[100];                            /* the card's */
     int card_flags;                             /* KCF_*: it offers "Always"; it went without a card ("Always" before) */
+    int sess;                                   /* the session that asked: its answers are handled with it loaded */
+    int cardy;                                  /* it may bring a card: one session's at a time goes to the keeper */
+    int held;                                   /* ... and waits here until the card of another session has its answer (id 0 till then) */
+    int held_type;
+    struct kp_w held_w;
     /* the asker's own */
     long n;
     char name[200];
@@ -83,6 +125,8 @@ void link_wait(int ms);                         /* while there is no window */
 void link_hello(struct kp_w *w);                /* W_HELLO */
 int  link_full(void);                           /* 1: something has not gone out yet */
 int  link_say(int type, const char *t);         /* W_UP, W_BYE ...: no answer comes.  t: its one text, 0 none */
+int  link_held(int sess);                       /* 1: a question of this session waits for its turn to bring a card */
+void link_drop_session(int sess);               /* all that this session asked: it closes */
 #define TEXT(a, i) ((a)->text[i].p ? (a)->text[i].p : "")
 
 /* ------------------------------------------------------------ dv-builder.c */
@@ -96,6 +140,7 @@ void win_keeper(struct kp_msg *m);              /* a message that answers no que
 /* ------------------------------------------------------------ bld_model.c */
 const char *model_name(void);                   /* struct chatprog's model and net_why (apps/chat/chat.h) */
 const char *model_why(int err);
+int  model_queued(void);                        /* the question waits for its turn at the model (the keeper answers a few sessions at once) */
 
 /* ------------------------------------------------------------ bld_attach.c */
 void attach_ask(int button);                    /* B_SCREEN, B_FILE, B_COMPUTER, B_CLIP */
@@ -122,6 +167,7 @@ const char *tools_question(const struct att *a);
 /* ------------------------------------------------------------ bld_ask.c */
 int  ask_new(struct msg *m, const char *name, int python);       /* the model's: 1, it waits for the owner's click */
 int  ask_card(int kc, const char *id, const char *name, int model);      /* KC_ADD, KC_REMOVE, KC_NET */
+int  ask_out(const char *id, const char *name, int model, const char *why);      /* KC_OUT: the keeper's card "Run NAME outside the fence?" */
 int  ask_action(struct msg *m);                 /* the administrative actions (apps/actions) */
 void ask_change(struct answer *a, const char *title);               /* this answer has a card too (bld_changes.c) */
 void new_owner(void);                           /* "New app": the keeper asks for the name */
@@ -205,6 +251,7 @@ int  tool_output(struct msg *m);
 void start_owner(void);
 void stop_app(void);
 int  app_runs(void);                            /* the open project's */
+int  run_any(void);                             /* the session's, whichever project */
 void run_tick(void);
 void run_stop(void);                            /* Stop: the model does not wait for the start any more; the app stays */
 int  mend_ready(void);                          /* something can be mended */
@@ -229,8 +276,10 @@ void kit_lines(struct sb *o, const char *t);    /* the kit's lines as the model 
 int  cmds_list(struct pick *out, int max);      /* chatprog.cmds */
 void cmds_run(int id, int arg);                 /* chatprog.cmd, and what the lists it opens give back */
 int  cmds_enter(void);                          /* chatprog.enter */
-void cmds_new(void);                            /* /new and "+ new session": the talk goes into the list of sessions */
+void cmds_new(void);                            /* /new and "+ new session": a clean session, Just talk and empty (bld_sess.c) */
 void cmds_do(const char *key);                  /* the command /key, as if picked */
+void cmds_aside(void);                          /* the loaded talk goes into the list of old sessions */
+void cmds_put_aside(const char *talk);          /* TALK.state goes there, whatever is in it */
 int  sess_count(void);                          /* the sessions put aside of the talk that is open, newest first (the sidebar) */
 const char *sess_title(int i);
 const char *sess_when(int i);
@@ -268,7 +317,7 @@ void steps_end(struct msg *m);                                  /* it has its an
 
 /* ------------------------------------------------------------ bld_proj.c */
 #define DEVIOS KP_DEVIOS                        /* the project that is DeviOS's own source */
-struct proj { char id[40], name[64]; int python, build, start, net; };
+struct proj { char id[40], name[64]; int python, build, start, net, out; };      /* out: the owner let it out of the fence (keeper.h, KC_OUT) */
 extern struct proj proj[100];
 extern int nproj;
 extern char proj_open_id[40];                   /* "" none */
@@ -283,6 +332,9 @@ int  proj_id(const char *name, char id[40]);    /* "Egg Timer": egg-timer; 0: no
 void proj_refresh(void (*then)(void));          /* asks for the list and the files; then: when they are here (may be 0) */
 void proj_open(const char *id, int take);       /* take: this conversation goes along into it */
 void proj_start(void);                          /* at the start: the one that was open */
+void proj_remember(void);                       /* which is shown, for the next start */
+void proj_delete(const char *id);               /* the owner's: the keeper's card, then the project and its talks go to the trash */
+void proj_trash_sweep(void);                    /* talks of projects deleted more than 7 days ago go for good */
 const char *proj_loading(void);                 /* what it waits for, in words; 0 nothing */
 
 /* ------------------------------------------------------------ bld_side.c, bld_chview.c, bld_gui.c */
@@ -331,7 +383,8 @@ void os_said(struct kp_msg *m);                /* K_STATE */
 void os_back(int id);                          /* the owner's buttons; 0: all */
 void os_bring(int id);
 void os_offer(void);
-int  os_wish_ready(void);                      /* a wish about DeviOS was made in another talk: a button takes it over */
+int  os_wish_ready(void);                      /* a wish about DeviOS was made in this session's talk: a button takes it over */
+void os_wish_drop(void);
 void os_wish(void);
 int  tool_devios(struct msg *m);                /* the model's */
 int  tool_name_change(struct msg *m);
@@ -344,5 +397,8 @@ void os_now(struct sb *o);
 enum { B_PROJ = B_OWN, B_TALK, B_NEWAPP, B_START, B_STOPAPP, B_BUILD, B_BACKTO, B_ADD, B_REMOVE, B_NET, B_SRC, B_YES, B_NO, B_EXACT, B_MEND, B_HIST, B_IDEA,
        B_CARDNO, B_CHANGE, B_TAKEBACK, B_ALLBACK, B_BRING, B_BRINGALL, B_OFFER, B_VERSIONS, B_WHAT, B_WISH, B_FULL, B_FULLOFF, B_FENCE,
        B_ALLOW, B_ALWAYS,                       /* the inline question: its card on top (the click there is the yes) */
-       B_OLD, B_DIFF, B_SIDEBG };               /* the Window look: a session put aside, a changed file's diff, the ground of a sidebar */
+       B_OLD, B_DIFF, B_SIDEBG,                 /* the Window look: a session put aside, a changed file's diff, the ground of a sidebar */
+       B_TAB, B_TABX,                           /* an open session: shown; closed (bld_sess.c) */
+       B_OUT,                                   /* the app's fence: the keeper's card to let it out, or the fence back (bld_side.c) */
+       B_DELPROJ };                             /* "Delete this project": the keeper's card (bld_proj.c) */
 #endif

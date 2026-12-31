@@ -81,6 +81,9 @@ static void stat_of(struct proc *p)
     if (th > 0) p->threads = th;
 }
 
+/* smaps_rollup goes over every page a program has in RAM, with the kernel's lock:  A program with more than this in RAM
+ * shows its RSS (its pages are its own, mostly) */
+#define BIG_KB (2u << 20)
 static void procs(struct snap *s, struct snap *o, uint64_t ms, int slow)
 {
     char w[24], path[64];
@@ -125,6 +128,7 @@ static void procs(struct snap *s, struct snap *o, uint64_t ms, int slow)
         rd_file(path, c, sizeof c);
         if (strchr(c, '\n')) *strchr(c, '\n') = 0;
         strlcpy(p->role, strncmp(c, p->name, 15) ? c : "", sizeof p->role);
+        if (p->rss > BIG_KB) { p->mem = p->rss; continue; }   /* see BIG_KB */
         char sm[768];
         ksnprintf(path, sizeof path, "/proc/%d/smaps_rollup", p->pid);
         rd_file(path, sm, sizeof sm);

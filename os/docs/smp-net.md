@@ -22,8 +22,9 @@ What they say:
 - `/proc/netfast`: on or off and why, the network's CPU, frames taken in (TCP, echo requests), left to the main loop, dropped, rounds, ACKs sent,
   calls (recv, send, the old way, the lock found taken, kicks), and how often the main loop entered and waited for the lock.
 - `/proc/lanes`: the first line is the switch; the second counts the lanes of local sockets and eventfds; the third the TCP lanes (sent, received,
-  empty, parked, kicks, the old way); the last the calls that CPU 0 nearly skipped and ran again (anything but 0 means the race described below
-  happened and was mended).
+  empty, parked, kicks, the old way); then the calls that CPU 0 nearly skipped and ran again (anything but 0 means the race described below
+  happened and was mended); the sixth the TCP sends over 32 KB that went in pieces (part 4), the seventh the send marks (part 6), the eighth the
+  polls answered without a lock for sockets found empty (part 5).
 - At the start the log says `net: CPU N takes the frames of the fast cards in`.
 
 ## How it works
@@ -97,8 +98,8 @@ connection does not match). From then on, on the thread's own CPU and without th
   connection through any card (a USB adapter, a Realtek or Intel port ...), not only the fast list: such a connection gets its id too, and
   `empty` calls no driver. Its data, sends and polls go the old way, and for a second after a look under the lock found its route off the fast
   list, it is told so without the lock. `/proc/netfast`'s last line counts both.
-- **`send`, `write`, `sendmsg`** (up to 32 KB at once) go onto the wire from the sender's CPU under the network's lock, as long as the send ring has
-  room for all of it; a send that would have to wait for room goes the old way.
+- **`send`, `write`, `sendmsg`** (up to 32 KB at once; more in pieces, part 4) go onto the wire from the sender's CPU under the network's lock, as long
+  as the send ring has room for all of it; a send that would have to wait for room goes the old way.
 - **`poll` and `ppoll`** on lanes (up to 64 fds, of them up to 8 TCP, mixed with local sockets, eventfds and pipes): `net.ko`'s readiness for the
   TCP lanes is asked before `ln_lock` is taken, the thread parks for all of them and looks again after parking. `epoll_wait` turns TCP sockets away:
   they go the old way.
@@ -126,9 +127,63 @@ a call that an application processor hands to CPU 0 is marked (`restart_nr` is s
 `syscall` instruction so the call runs. The last line of `/proc/lanes` counts those calls; the first one logs
 `linux: pid N: call NR from an AP was nearly skipped by CPU 0, it runs again`.
 
+### 4. Sends over 32 KB
+
+Programs that send messages of 64 KB or more between computers sent each of them the old way under the kernel's lock (the lane's buffer is 32 KB,
+`LN_TBUF`). Now a send on a TCP lane of more than 32 KB goes through the lane in pieces, in `linux.ko` alone (`ln_tsend`, `ln_tc_*` in `ux_lane.c`):
+
+- **Pieces.** `send`, `write` and `sendmsg` (up to 8 pieces of memory, 1 GiB at most; more goes the old way) are cut into pieces of `LN_TPIECE`, 32120
+  bytes (22 segments of 1460: a piece ends on a full segment). Each piece is copied into the CPU's buffer and handed to `net.ko`'s `send` as one call
+  was before, in order; the network's lock is let go between pieces, so the network's CPU takes the ACKs in meanwhile. Up to 32 KB nothing changed.
+- **Blocking:** each piece whole or not at all. The first piece finds no room: the old way does the whole call. A later piece finds no room, or the
+  lock stays taken, a page is not in memory, the connection has an error: the lane has sent `done` bytes and **hands the rest to the old way**
+  (`ln_tc_put`: an entry of `ln_tcs`, 64, by thread), and the call goes to CPU 0, which sends the rest from `done` on with the old way's `so_send`
+  and answers `done` plus what went then. So a blocking send answers all of its bytes, or fewer only where Linux's would: a signal while it waits,
+  an error, a time limit.
+- **Non-blocking** (`O_NONBLOCK`, `MSG_DONTWAIT`): pieces until the ring is full; a part is answered with its count, `EAGAIN` only when nothing went,
+  POLLOUT's edge re-armed.
+- **Flags:** `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_MORE` as before; any other flag, a name, control data: the old way.
+- **Signals:** if a signal handler is to run before CPU 0 begins the handed-over call, the call ends with `done` (`ln_tc_sig`), as Linux's send ends
+  before the handler. A thread that ends drops its entry.
+- **Count:** `/proc/lanes`' sixth line: sends over 32 KB in pieces (calls, pieces, bytes), the rest by the old way, non-blocking ended short, and
+  ended short with no place to hand over (expected 0).
+
+### 5. Connections through other cards, and polls that do not wait
+
+A connection through a card off the fast list (a USB adapter such as `cdc-ncm`, a Realtek port) sends the old way, large or small: a send without
+the kernel's lock needs a card whose send may be called from any CPU under the network's lock alone, and `cdc-ncm`'s goes through usbcore's rings,
+which only the kernel's lock guards. Ways to change that (a lock of the driver's own, a lock in usbcore, or `net.ko` queueing the data for the main
+loop) are not done.
+
+The same holds for every connection while a VPN or the virtual machines' bridge is in use, and for a socket with `SO_MARK`. A program that spins on
+`poll(..., 0)` over such sockets with POLLIN only went the old way for each poll (about 26 us through the kernel's lock against 2.5 us on a lane). Now a
+poll with timeout 0 whose events for such a TCP lane are only POLLIN, POLLRDNORM, POLLRDHUP asks `empty` (no lock) when `net.ko` says `NF_BUSY`: nothing
+to read, no end, no error is an empty answer for that socket, and the poll is answered on the program's own CPU. Data, an end or an error, POLLOUT
+asked, or a poll that may wait: the old way. `/proc/lanes`' eighth line counts them.
+
+### 6. One send call at a time on a socket
+
+Two threads that send on one stream socket at once (TCP or local) get each send whole in the stream: the bytes of one call are never cut by another's.
+Linux itself promises less (a blocking send there lets go of the socket while it waits for room); here the whole call holds it.
+
+- **The mark:** a table in `linux.ko` (`ln_sos`, 256 entries, under `ln_lock`), keyed by the socket: which thread's send call is in the middle on it.
+  It is held for the whole call: the old way's write, writev, sendfile, sendto, sendmsg and sendmmsg on a stream socket take it and give it back after
+  the call; a TCP lane takes it with the lane and gives it back on every way out, except a hand-over (part 4), where it stays the thread's until the
+  old way's call ends the send; a local lane send only looks (its message goes in whole under `ln_lock`).
+- **Another's mark:** a lane send goes the old way. An old-way send that may wait waits for it in 1 ms looks with the kernel's lock free; it is woken
+  when the mark goes, which is passed on to it. A signal ends the wait with EINTR, SO_SNDTIMEO with EAGAIN, nothing sent. A non-blocking send gets
+  EAGAIN at once (POLLOUT's edge comes again when the mark goes).
+- **When it goes:** at the end of the call; when a signal ends a handed-over one; when the thread ends; when the socket is freed; and at the thread's
+  next call if `linux.ko` started again in the middle of one.
+- **Table full** (256 sends in the middle at once): the call goes on without a mark (counted).
+- **Local sockets also wait for all of it:** a blocking send on a local stream socket (and on 127.0.0.1, which goes through them) now waits until all
+  is in, as Linux; a part only when a signal or SO_SNDTIMEO ends the wait.
+- **Count:** `/proc/lanes`' seventh line.
+
 ## Lock order
 
 The kernel's lock, then the network's lock, then `linux.ko`'s `ln_lock`, then `fw_lock`, then the run queue's and the heap's locks.
+The send marks (part 6) are under `ln_lock`; whoever gives one back wakes the socket's waiters after letting go of it.
 
 - Nothing calls `net.ko` with `ln_lock` or `fw_lock` held: the lanes ask `net.ko` first, then take `ln_lock`, and look again after parking.
 - A holder of the network's lock without the kernel's never waits and never wakes a kernel task; it only wakes threads parked in lanes, allocates
@@ -165,5 +220,12 @@ back; the network's CPU of the crashed one stops within 2 seconds, and in those 
   drive in the main loop, the Wi-Fi signal's call); meanwhile the network's CPU and the lanes find the lock taken and go the old way. That costs
   latency, not correctness.
 - epoll still learns of TCP data from `net_watch` in the main loop.
+- **Sends in pieces (part 4)** hold a sending thread's CPU for up to a send ring's worth of pieces (512 KB, about 16 pieces) before it answers or
+  hands over: under a millisecond, and the lock is let go between pieces. Each piece but the last ends on a full 1460-byte segment, so a peer with
+  another MSS (a VPN's, jumbo frames) sees one short segment a piece. A rollback of `linux.ko` to a version without `ln_tcs` in the microseconds
+  between a hand-over and CPU 0's start of the call would send the lane's part twice.
+- **One send at a time (part 6):** a thread that sends on a socket another thread is in the middle of a send on waits for that whole call, also while
+  that one waits for room (Linux lets it in then). A non-blocking send meets EAGAIN where Linux would wait for the socket's lock for a moment.
+- Parts 4 and 6 are new and have not been tried between two computers yet.
 - Frames larger than 1500 bytes (another device's jumbo frames on the network) are dropped by `aqc113` and `rtl8127` and logged as information.
 - The fast way is new and has hardly been tried on real computers yet: expect rough edges.

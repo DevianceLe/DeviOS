@@ -2,10 +2,21 @@
  * net_start() as it does in Chat, and here that becomes one question W_MODEL.  The keeper knows where the model is; host and port count for nothing. */
 #include "builder.h"
 
-static struct answer *req;                                   /* one request at a time */
+static struct answer *req;                                   /* one request at a time in each session (bld_sess.c); the keeper lets a few go at once */
 static void (*on_data)(const char *p, int n);
 static void (*on_done)(int err, int http);
 static char why[500];                                        /* the keeper's sentence about the last failure */
+static int queued = -1;                                      /* the keeper's K_LINE "queued N": so many wait before it; -1 it is asked (or nothing waits) */
+
+int model_queued(void) { return req && queued >= 0; }
+void model_vars(varfn v) { SV(req); SV(on_data); SV(on_done); SV(why); SV(queued); }
+
+static void turn(struct answer *a, const char *l)            /* "queued N", "asking" */
+{
+    (void)a;
+    queued = !strncmp(l, "queued ", 7) ? (int)kstrtol(l + 7, 0, 10) : -1;
+    view_dirty = 1;
+}
 
 static void data_came(struct answer *a, struct kp_msg *m)
 {
@@ -40,7 +51,9 @@ int net_start(const char *host, int port, const char *path, struct sb *body, voi
     if (bad) return NE_MEM;
     if (!(req = ask_keeper(W_MODEL, &w, ended))) return NE_MEM;
     req->part = data_came;
+    req->line = turn;
     req->mine = &req;
+    queued = -1;
     on_data = data;
     on_done = done;
     return 0;

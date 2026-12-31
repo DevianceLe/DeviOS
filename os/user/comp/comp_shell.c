@@ -20,6 +20,7 @@
 #include "devwm.h"
 #include "input.h"
 #include "comp.h"
+#include "dvtray.h"
 #include "comp_out.h"
 
 #define NLAYER 32
@@ -48,6 +49,7 @@ static void ev_put(uint32_t op, const void *p, uint32_t len)
     wr32(h, op);
     comp_send2(WMQ_SHEV, h, 4, p, len);
 }
+void comp_shell_ev(uint32_t op, const void *p, uint32_t len) { if (state >= 1) ev_put(op, p, len); }
 
 int devshell_on(void) { return state >= 1; }
 int devshell_wm(void) { return state == 2 && proto >= 2; }
@@ -68,13 +70,16 @@ static struct shl *ly_of_layer(struct ui_layer *l)
 }
 int devshell_is_layer(struct ui_layer *l) { return l && state && ly_of_layer(l) != 0; }
 
+static void tb_marks(void);
 static void ly_free(struct shl *s)
 {
     if (!s || !s->used) return;
+    int tb = s->l && s->l->kind == LK_TASKBAR;
     if (s->l) wm_layer_free(s->l);
     comp_buf_unmap(s->px, s->bytes);
     if (hover_id == s->id) hover_id = 0;
     memset(s, 0, sizeof *s);
+    if (tb) tb_marks();
 }
 
 static void layers_free_all(void)
@@ -107,6 +112,7 @@ static void rq_layer(const uint8_t *p, uint32_t len)
     s->px = px;
     s->bytes = bytes;
     if (l->visible) wm_layer_damage(l);
+    if (l->kind == LK_TASKBAR) tb_marks();
 }
 
 static void anim_hide(struct ui_layer *l) { wm_layer_show(l, 0); }
@@ -304,6 +310,10 @@ void comp_shell_req(const uint8_t *m, uint32_t mlen)
         break;
     }
     case SHQ_WOP:
+        if (len >= 24 && rd32(p + 4) == SH_WOP_TRAY) {      /* a click on a program's tray icon (wl_tray.h) */
+            comp_tray_click(rd32(p), (int)rd32(p + 8), rd32(p + 12), (int)rd32(p + 16), (int)rd32(p + 20));
+            break;
+        }
         if (len >= 24)
             wm_shell_op((uint32_t)(uintptr_t)comp_int_handle(rd32(p)), (int)rd32(p + 4), (int)rd32(p + 8), (int)rd32(p + 12),
                         (int)rd32(p + 16), (int)rd32(p + 20));
@@ -315,6 +325,7 @@ void comp_shell_req(const uint8_t *m, uint32_t mlen)
 void comp_shell_state(uint32_t st, uint32_t pr)
 {
     if (st == 0 && state) {
+        state = 0;                             /* nothing more for it (tb_marks) */
         layers_free_all();
         decos_free_all();
         start_open = 0;
@@ -324,6 +335,7 @@ void comp_shell_state(uint32_t st, uint32_t pr)
     if (st == 1 && state == 0) { decos_free_all(); }
     state = (int)st;
     proto = pr;
+    comp_tray_shell(st >= 1);                  /* the programs' tray icons again for a new shell (wl_tray.h) */
     comp_wins_dirty();
     if (st == 1) comp_shell_screen();          /* after the kernel's own size, which the hello got */
 }
@@ -335,7 +347,7 @@ void comp_shell_state(uint32_t st, uint32_t pr)
  * monitor they are on.  An older shell leaves the event alone. */
 static void shell_outputs(void)
 {
-    uint8_t b[4 + COMP_OUT_MAX * 32];
+    uint8_t b[4 + COMP_OUT_MAX * 32 + 4];
     int n = 0, pri = comp_out_primary();
     for (int k = 0; k < comp_nout && n < COMP_OUT_MAX; k++) {
         int i = k == 0 ? pri : k == pri ? 0 : k;            /* the primary first */
@@ -347,12 +359,40 @@ static void shell_outputs(void)
         n++;
     }
     wr32(b, (uint32_t)n);
-    ev_put(SHE_OUTPUTS, b, 4 + (uint32_t)n * 32);
+    wr32(b + 4 + n * 32, SH_OUTS_TASKBARS);                /* multimon-taskbar: a taskbar on every monitor is welcome */
+    ev_put(SHE_OUTPUTS, b, 4 + (uint32_t)n * 32 + 4);
+}
+
+/* multimon-taskbar: an output has a taskbar of the shell when one of its taskbar layers stands in the lower half of it (a layer is
+ * made where it stays: the arrival only moves it, and that is not looked at).  The work area there leaves room for it (comp_out_rect):
+ * the shell hears the new work areas, maximised windows fit them again.  The primary keeps its room as before, with or without one. */
+static void tb_marks(void)
+{
+    int changed = 0;
+    for (int i = 0; i < comp_nout; i++) {
+        struct comp_out *o = &comp_outs[i];
+        int on = 0;
+        for (int k = 1; k < NLAYER && !on; k++) {
+            struct ui_layer *l = lys[k].used ? lys[k].l : 0;
+            if (!l || l->kind != LK_TASKBAR) continue;
+            int cx = l->x + l->w / 2;
+            on = cx >= o->x && cx < o->x + o->w && l->y >= o->y + o->h / 2 && l->y < o->y + o->h;
+        }
+        if (on != o->tb) { o->tb = on; changed = 1; }
+    }
+    if (!changed || comp_nout < 2) return;
+    int n = 0;
+    for (int i = 0; i < comp_nout; i++) n += comp_outs[i].tb;
+    klog(KLOG_INFO, "comp: taskbars on %d of %d outputs", n, comp_nout);
+    if (state) shell_outputs();
+    wm_refit_max();
 }
 
 void comp_shell_screen(void)
 {
     if (!state || comp_nout <= 0) return;
+    for (int i = 0; i < comp_nout; i++) comp_outs[i].tb = 0;     /* the outputs were set up again: found again from the layers */
+    tb_marks();
     shell_outputs();
     const struct comp_out *o = &comp_outs[comp_out_primary()];
     if (o->x || o->y || o->w < 320 || o->h < 200 || o->w > 4096 || o->h > 4096) return;

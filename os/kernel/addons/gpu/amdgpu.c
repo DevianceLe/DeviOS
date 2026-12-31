@@ -37,6 +37,7 @@ void vga_set_blitter(const struct vga_blitter *b, struct module *owner) { (void)
 const struct vga_blitter *vga_blitter(void) { return cur_blt; }
 
 #include "gfxaccel.c"        /* /dev/gfxaccel (kernel/gfxaccel.h); gpu_eng.c's SDMA is its engine */
+#include "gpudri.c"          /* gpu-unified: /dev/dri, its /sys files, gl.conf and /proc/gpu/N alike for every card (kernel/gpudri.h) */
 #include "gpu.c"
 #include "gpu_atom.c"
 #include "gpu_dcn.c"

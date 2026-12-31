@@ -7,6 +7,11 @@
  *   "Undo all DeviBuilder changes to DeviOS" (dv-recovery own-back) puts back each file that differs from it, removes each that came since, and keeps
  *   what it replaced in its copy (conf-now/), so that the undo can be taken back (own_conf_redo).  The baseline then goes into that copy too; the next
  *   change of DeviBuilder's makes a new one.
+ * ONLY DEVIBUILDER'S. The LLM
+ *   panel was down for hours.  So around each action and command of DeviBuilder's (act_run.c) own_conf_mark() looks at the files before and after: what
+ *   changed in between is DeviBuilder's ("w SHA PATH" in OWN_CONF/wrote), what changed before it since the last look is someone else's (the baseline takes
+ *   it, "o - PATH").  The undo takes back only files whose content now is what DeviBuilder wrote; the others are named and left as they are.  Settings
+ *   that a changed program of a set writes by itself while it runs are not seen being written: they count as someone else's.
  * NEVER.  Keys and certificates (*.pem, *.key, *.crt), links, files over OWN_CONF_FILE, hidden and temporary names.  A file that is now exactly what
  *   DeviOS's signed list says (an update wrote it) is DeviOS's, not DeviBuilder's: left alone where own_listed_sha is linked (dv-recovery).
  * Works on the PC too. */
@@ -256,12 +261,169 @@ int own_conf_snap(void)
     return rc;
 }
 
+/* ------------------------------------------------------------ OWN_CONF/wrote: what DeviBuilder itself wrote */
+#define WROTE_MAX (64u * 1024)
+static char *wrote_read(void)
+{
+    char p[300];
+    void *d = 0;
+    size_t n = 0;
+    ksnprintf(p, sizeof p, "%s/wrote", own_conf_dir);
+    if (vfs_read_all(p, &d, &n, 4 * WROTE_MAX) || !d) { kmfree(d); return 0; }
+    return d;
+}
+/* the last line of rel: 1 DeviBuilder wrote it (sha "" it deleted it), 2 someone else changed it since, 0 neither */
+static int wrote_of(const char *w, const char *rel, char sha[65])
+{
+    int r = 0;
+    size_t rl = strlen(rel);
+    sha[0] = 0;
+    for (const char *l = w; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if ((l[0] != 'w' && l[0] != 'o') || l[1] != ' ') continue;
+        const char *h = l + 2, *sp = strchr(h, ' ');
+        if (!sp || (sp - h != 64 && sp - h != 1) || strncmp(sp + 1, rel, rl) || (sp[1 + rl] != '\n' && sp[1 + rl])) continue;
+        r = l[0] == 'w' ? 1 : 2;
+        if (r == 1 && sp - h == 64) { memcpy(sha, h, 64); sha[64] = 0; } else sha[0] = 0;
+    }
+    return r;
+}
+static int wrote_add(char how, const char *sha, const char *rel)
+{
+    char p[300], l[260];
+    struct vfs_stat st;
+    ksnprintf(p, sizeof p, "%s/wrote", own_conf_dir);
+    if (!vfs_stat(p, &st) && st.size > WROTE_MAX) {          /* long: the last line of each path only */
+        char *w = wrote_read(), (*r)[160] = kmalloc(OWN_CONF_MAX * sizeof *r), h[65];
+        size_t cap = (size_t)OWN_CONF_MAX * 240, o = 0;
+        char *b = kmalloc(cap);
+        int n = 0;
+        for (const char *x = w; x && *x && r && b; x = strchr(x, '\n') ? strchr(x, '\n') + 1 : 0) {
+            const char *sp = strchr(x + 2, ' '), *e = strchr(x, '\n');
+            if (!sp || (e && sp > e) || ((x[0] != 'w' && x[0] != 'o'))) continue;
+            char rr[160];
+            int len = (int)((e ? e : x + strlen(x)) - sp - 1), seen = 0;
+            if (len <= 0 || len >= 160) continue;
+            memcpy(rr, sp + 1, (size_t)len);
+            rr[len] = 0;
+            for (int i = 0; i < n && !seen; i++) seen = !strcmp(r[i], rr);
+            if (seen || n >= OWN_CONF_MAX) continue;
+            strlcpy(r[n++], rr, 160);
+            int k = wrote_of(w, rr, h);
+            o += (size_t)ksnprintf(b + o, cap - o, "%c %s %s\n", k == 1 ? 'w' : 'o', k == 1 && h[0] ? h : "-", rr);
+        }
+        if (b && r) put_bytes(p, b, o, 0600);
+        kmfree(w);
+        kmfree(r);
+        kmfree(b);
+    }
+    int fd = dv_open(p, DV_O_WRONLY | DV_O_CREAT | DV_O_APPEND | DV_O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return fd;
+    int n = ksnprintf(l, sizeof l, "%c %s %s\n", how, sha && sha[0] ? sha : "-", rel);
+    long w = dv_write(fd, l, (size_t)n);
+    dv_syscall(74, fd, 0, 0, 0, 0, 0);
+    dv_close(fd);
+    return w == n ? 0 : w < 0 ? (int)w : -EIO;
+}
+
+/* the files as they were right before DeviBuilder's action: rel and SHA ("" not there) */
+static struct { char path[160], sha[65]; } pre[OWN_CONF_MAX];
+static int npre = -1;
+static int pre_add(const char *rel, const char *sha)
+{
+    for (int i = 0; i < npre; i++) if (!strcmp(pre[i].path, rel)) return i;
+    if (npre >= OWN_CONF_MAX) return -1;
+    strlcpy(pre[npre].path, rel, sizeof pre[0].path);
+    strlcpy(pre[npre].sha, sha, sizeof pre[0].sha);
+    return npre++;
+}
+
+int own_conf_mark(int end)
+{
+    struct own_conf *c = kzalloc(sizeof *c);
+    char (*r)[160] = kmalloc(OWN_CONF_MAX * sizeof *r), p[400], q[400], h[65], w[65];
+    int rc = c && r ? list_read(own_conf_dir, c) : -ENOMEM, n = 0, changed = 0;
+    if (rc || !c->have) goto out;                            /* no baseline: own_conf_snap() comes first */
+    n = walk("", r, 0, 0);
+    if (end) {                                               /* what changed while DeviBuilder's action ran is DeviBuilder's */
+        if (npre < 0) goto out;
+        for (int i = 0; i < n; i++) {
+            ksnprintf(p, sizeof p, "%s/%s", own_conf_etc, r[i]);
+            if (sha_file(p, h)) continue;
+            int k = -1;
+            for (int j = 0; j < npre && k < 0; j++) if (!strcmp(pre[j].path, r[i])) k = j;
+            if (k < 0 ? h[0] != 0 : strcmp(pre[k].sha, h)) { wrote_add('w', h, r[i]); changed++; }
+        }
+        for (int j = 0; j < npre; j++) {                     /* and what it deleted */
+            int there = 0;
+            for (int i = 0; i < n && !there; i++) there = !strcmp(r[i], pre[j].path);
+            if (!there && pre[j].sha[0]) { wrote_add('w', "", pre[j].path); changed++; }
+        }
+        if (changed) klog(KLOG_NOTICE, "own: DeviBuilder's action changed %d settings files", changed);
+        npre = -1;
+        goto out;
+    }
+    /* before: each file as it is now; one that is not as DeviBuilder or the baseline left it was changed by someone else since: the baseline takes it */
+    char *wl = wrote_read();
+    int top = 0;
+    npre = 0;
+    for (int i = 0; i < c->nfile; i++) top = KMAX(top, c->file[i].n);
+    for (int i = 0; i < n; i++) {
+        ksnprintf(p, sizeof p, "%s/%s", own_conf_etc, r[i]);
+        if (sha_file(p, h)) continue;
+        pre_add(r[i], h);
+    }
+    for (int i = 0; i < c->nfile; i++) pre_add(c->file[i].path, "");     /* a file of the baseline that is gone now */
+    for (int i = 0; i < npre; i++) {
+        struct own_conf_file *f = 0;
+        for (int k = 0; k < c->nfile && !f; k++) if (!strcmp(c->file[k].path, pre[i].path)) f = &c->file[k];
+        int k = wrote_of(wl ? wl : "", pre[i].path, w);
+        const char *last = k == 1 ? w : f ? f->before : "";
+        if (!strcmp(last, pre[i].sha)) continue;             /* as DeviBuilder or the baseline left it */
+        if (!f) {
+            if (c->nfile >= OWN_CONF_MAX) continue;
+            f = &c->file[c->nfile++];
+            memset(f, 0, sizeof *f);
+            strlcpy(f->path, pre[i].path, sizeof f->path);
+            f->n = ++top;
+        }
+        f->before[0] = 0;
+        if (pre[i].sha[0]) {
+            ksnprintf(p, sizeof p, "%s/%s", own_conf_etc, pre[i].path);
+            ksnprintf(q, sizeof q, "%s/%d", own_conf_dir, f->n);
+            if (copy_file(p, q, 0600)) continue;             /* the baseline keeps what it had: nothing is lost, the undo names it */
+            if (sha_file(q, h) || strcmp(h, pre[i].sha)) continue;
+            strlcpy(f->before, pre[i].sha, sizeof f->before);
+        }
+        wrote_add('o', "", pre[i].path);
+        changed++;
+    }
+    kmfree(wl);
+    if (changed) {
+        rc = list_write(own_conf_dir, c, 0);
+        klog(KLOG_NOTICE, "own: %d settings files were changed by someone else since DeviBuilder's last action: they are the baseline now", changed);
+    }
+out:
+    kmfree(c);
+    kmfree(r);
+    return rc;
+}
+
 static int in_signed(const char *rel, const char *sha)       /* 1: DeviOS's signed list has exactly this file there */
 {
     char p[300], s[65];
     if (!own_listed_sha || !sha[0]) return 0;
     ksnprintf(p, sizeof p, "%s/%s", own_conf_etc, rel);
     return own_listed_sha(p, s) == 1 && !strcmp(s, sha);
+}
+/* f: its before and now are set.  DeviBuilder's (how as it differs), or OWN_CONF_OTHER; 0: leave it out (the same, or DeviOS's own) */
+static int judge(struct own_conf_file *f, const char *wl)
+{
+    char w[65];
+    int k = wrote_of(wl, f->path, w);
+    if (in_signed(f->path, f->now)) return 0;
+    if (!strcmp(f->now, f->before)) { if (k != 2) return 0; f->how = OWN_CONF_OTHER; return 1; }   /* changed by someone else, the baseline took it */
+    f->how = k == 1 && !strcmp(w, f->now) ? (!f->now[0] ? OWN_CONF_GONE : !f->before[0] ? OWN_CONF_MADE : OWN_CONF_CHANGED) : OWN_CONF_OTHER;
+    return 1;
 }
 int own_conf_look(struct own_conf *out)
 {
@@ -270,13 +432,14 @@ int own_conf_look(struct own_conf *out)
     int rc = c && r ? list_read(own_conf_dir, c) : -ENOMEM;
     memset(out, 0, sizeof *out);
     if (rc || !c->have) { kmfree(c); kmfree(r); return rc; }
+    char *wl = wrote_read();
     out->have = 1;
     out->since = c->since;
     for (int i = 0; i < c->nfile && out->nfile < OWN_CONF_MAX; i++) {
         struct own_conf_file f = c->file[i];
         ksnprintf(p, sizeof p, "%s/%s", own_conf_etc, f.path);
-        if (sha_file(p, f.now) || !strcmp(f.now, f.before) || in_signed(f.path, f.now)) continue;
-        f.how = !f.now[0] ? OWN_CONF_GONE : !f.before[0] ? OWN_CONF_MADE : OWN_CONF_CHANGED;
+        if (sha_file(p, f.now) || !judge(&f, wl ? wl : "")) continue;
+        out->nother += f.how == OWN_CONF_OTHER;
         out->file[out->nfile++] = f;
     }
     int n = walk("", r, 0, 0);
@@ -288,13 +451,14 @@ int own_conf_look(struct own_conf *out)
         memset(f, 0, sizeof *f);
         strlcpy(f->path, r[i], sizeof f->path);
         ksnprintf(p, sizeof p, "%s/%s", own_conf_etc, r[i]);
-        if (sha_file(p, f->now) || !f->now[0] || in_signed(f->path, f->now)) continue;
-        f->how = OWN_CONF_MADE;
+        if (sha_file(p, f->now) || !f->now[0] || !judge(f, wl ? wl : "")) continue;
+        out->nother += f->how == OWN_CONF_OTHER;
         out->nfile++;
     }
+    kmfree(wl);
     kmfree(c);
     kmfree(r);
-    return out->nfile;
+    return out->nfile - out->nother;
 }
 
 int own_conf_back(const struct own_conf *c, const char *keep, own_prog p, char *why, size_t cap)
@@ -310,6 +474,7 @@ int own_conf_back(const struct own_conf *c, const char *keep, own_prog p, char *
     k->have = 1;
     for (int i = 0; i < c->nfile; i++) {                     /* first the copy of all of them: without it nothing is changed */
         const struct own_conf_file *f = &c->file[i];
+        if (f->how == OWN_CONF_OTHER) continue;              /* somebody else's: left as it is */
         struct own_conf_file *e = &k->file[k->nfile++];
         *e = *f;
         e->n = i + 1;
@@ -323,6 +488,7 @@ int own_conf_back(const struct own_conf *c, const char *keep, own_prog p, char *
         const struct own_conf_file *f = &c->file[i];
         struct vfs_stat st;
         ksnprintf(a, sizeof a, "%s/%s", own_conf_etc, f->path);
+        if (f->how == OWN_CONF_OTHER) { klog(KLOG_NOTICE, "own: settings file %s was changed by someone else since: left as it is", a); continue; }
         ksnprintf(say, sizeof say, "Putting back %.180s", a);
         if (p) p(-1, say);
         if (!f->before[0]) { int e = dv_unlink(a); rc = e == -ENOENT ? 0 : e; }

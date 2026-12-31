@@ -153,3 +153,5 @@ void undo_redo(void)
     talk_save(0);
     view_bottom();
 }
+
+void undo_vars(varfn v) { SV(lg); SV(nlg); SV(lg_talk); SV(lv); SV(nlv); SV(pw); SV(waiting); SV(puts_left); SV(puts_bad); SV(put_why); }                 /* what is each session's own (bld_sess.c) */

@@ -29,10 +29,19 @@ static int nv_is_routine(const char *s)
     for (int i = 0; nv_routine[i]; i++) if (strstr(s, nv_routine[i])) return 1;
     return 0;
 }
+/* NVIDIA's DisplayPort library talks to every connector over AUX (NV0073_CTRL_CMD_DP_AUXCH_CTRL), also where nothing is plugged in
+ * or a monitor sleeps;  The first two are said, then one line in a hundred with the count */
+static unsigned aux_fails;
 static void put_line(void)
 {
     lb[ll] = 0;
     const char *s = strncmp(lb, "NVRM: ", 6) ? lb : lb + 6;
+    if (ll && strstr(s, "GspRmControl failed") && strstr(s, "cmd=0x00731341")) {
+        if (++aux_fails <= 2 || !(aux_fails % 100))
+            klog(KLOG_INFO, "nvidia: %s (DisplayPort AUX: %u failed so far, normal where nothing answers; one line in 100)", s, aux_fails);
+        ll = 0;
+        return;
+    }
     if (ll && lines++ < LINES_MAX) klog(llev >= NV_DBG_ERRORS && !nv_is_routine(s) ? KLOG_WARN : KLOG_INFO, "nvidia: %s", s);
     if (ll && lines == LINES_MAX) NVLOG(KLOG_WARN, "%d lines from NVIDIA's core: no more of them", LINES_MAX);
     ll = 0;
@@ -222,6 +231,9 @@ void os_flush_cpu_write_combine_buffer(void) { __asm__ volatile ("sfence" ::: "m
 NV_STATUS os_flush_cpu_cache_all(void) { return NV_ERR_NOT_SUPPORTED; }     /* x86-64: the card sees the caches */
 NV_STATUS os_flush_user_cache(void) { return NV_ERR_NOT_SUPPORTED; }
 NvU64 os_get_max_user_va(void) { return 0x7FFFFFFFF000ull; }
+/* FB_INFO's HEAP_RECLAIMABLE (CUDA asks it): what the system could take back of the card's memory, as Linux's
+ * nv_get_reclaimable_memory_usage, which counts only a NUMA-coherent card's memory: a card on PCIe has none */
+NvU64 os_get_reclaimable_memory_usage(void) { return 0; }
 NvBool os_is_administrator(void) { return !nv_for_program(); }       /* our own calls; a program is an ordinary user here */
 NvBool os_check_access(RsAccessRight r) { (void)r; return !nv_for_program(); }
 NV_STATUS os_get_euid(NvU32 *u) { *u = nv_for_program() ? 1000 : 0; return NV_OK; }

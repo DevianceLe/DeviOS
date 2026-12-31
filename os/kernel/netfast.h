@@ -26,7 +26,8 @@
 struct netp_fast {
     uint32_t version, size;
     /* the connection ns now stands for, to be named in the other calls: a socket slot can be another connection later.
-     * 0: not a connected TCP socket (or NF_BUSY) */
+     * 0: not a connected TCP socket (or NF_BUSY). Then only
+     * empty answers, the other calls say NF_BUSY at once (without the lock, for a second after a look found it so) */
     uint64_t (*ident)(int ns);
     /* up to n bytes into buf (a kernel buffer): how many, -EAGAIN when none wait, NF_BUSY for the old way (an error, the
      * end of the stream, another connection).  all (MSG_WAITALL): n bytes or -EAGAIN, unless the stream has ended */

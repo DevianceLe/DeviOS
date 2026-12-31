@@ -18,7 +18,7 @@ enum { C_QUERY = 1, C_KEEP, C_UNDO, T_SEC = 1 };
 static const struct page *const own[] = { &pg_look, &pg_display, &pg_displays, &pg_sound, &pg_net, &pg_power, &pg_input, &pg_time,
                                           &pg_accounts,                 /* the accounts and the sign-in screen (docs/accounts.md) */
                                           &pg_programs,
-                                          &pg_updates, &pg_storage, &pg_devices, &pg_recovery, &pg_dev, &pg_about };
+                                          &pg_updates, &pg_storage, &pg_devices, &pg_printers, &pg_recovery, &pg_dev, &pg_about };
 #define NOWN ((int)(sizeof own / sizeof own[0]))
 int ext_count(void);                                            /* pg_ext.c */
 const struct page *ext_page(int i);
@@ -37,7 +37,7 @@ static struct { int on, left, theirs; uint64_t end; char what[160]; void (*undo)
 int accounts_admin(void);
 static int sys_page(const struct page *p)
 {
-    return p == &pg_displays || p == &pg_updates || p == &pg_storage || p == &pg_devices || p == &pg_recovery || p == &pg_dev;
+    return p == &pg_displays || p == &pg_updates || p == &pg_storage || p == &pg_devices || p == &pg_printers || p == &pg_recovery || p == &pg_dev;
 }
 static int admin_now(void)                                      /* looked at again every 2 s: Accounts may change it */
 {
@@ -510,6 +510,7 @@ void glyph(ui_gc *g, int ic, int x, int y, ui_color c)
     case G_DEV: for (int i = 0; i < 5; i++) { ui_fill(g, x + 6 - i, y + 5 + i, 2, 1, c); ui_fill(g, x + 2 + i, y + 10 + i, 2, 1, c); ui_fill(g, x + 12 + i, y + 5 + i, 2, 1, c); ui_fill(g, x + 16 - i, y + 10 + i, 2, 1, c); } break;
     case G_INFO: RING(20, 20, 18); DOT(20, 11, 3); BAR(9, 8, 2, 7); break;
     case G_USERS: DOT(20, 11, 9); ui_fill_round(g, x + 3, y + 11, 14, 8, 5, c); break;
+    case G_PRINT: BOX(5, 1, 10, 6, 1); BOX(1, 6, 18, 8, 2); BAR(5, 12, 10, 7); break;
     default: BOX(3, 3, 14, 14, 3); DOT(20, 20, 4);
     }
 #undef BOX

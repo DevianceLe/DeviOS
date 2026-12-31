@@ -389,3 +389,5 @@ int tool_diff(struct msg *m)
     kp_u(&w, 400);
     return ask_tool(W_SEARCH, &w, diff_ended) ? 1 : tool_no(m, "Did not look at it", busy);
 }
+
+void files_vars(varfn v) { SV(hits); SV(nhit); }                 /* what is each session's own (bld_sess.c) */

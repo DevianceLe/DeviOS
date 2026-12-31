@@ -29,7 +29,7 @@ LM_SRC_rtl8127 := addons/net/rtl8127.c
 LM_DEPS_rtl8127 := addons/net/rtl8127_hw.c
 # the Radeon: display, VBIOS and engines, the GFX and compute rings, GPU memory, the Linux DRM interface (/dev/dri)
 LM_SRC_amdgpu := addons/gpu/amdgpu.c
-LM_DEPS_amdgpu := $(addprefix addons/gpu/,gfxaccel.c gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c) gpuheat.h
+LM_DEPS_amdgpu := $(addprefix addons/gpu/,gfxaccel.c gpudri.c gpu.c gpu_atom.c gpu_dcn.c gpu_eng.c gpu_gfx.c gpu_vm.c gpu_hang.c gpu_fake.c gpu_gl.c gpu_drm.c) gpuheat.h
 # Radeon HD 6000 "Caicos": survey, the DMA engine's copies, a GART (docs/radeonhd.md)
 LM_MODULES += radeonhd
 LM_SRC_radeonhd := addons/gpu/radeonhd.c
@@ -40,9 +40,9 @@ LM_SRC_amdigpu := addons/gpu/amdigpu.c
 # Intel Gen9 graphics: page flips, cursor plane, blitter; off without /etc/devios/intel.on
 LM_MODULES += intelgfx
 LM_SRC_intelgfx := addons/gpu/intelgfx.c
-LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_head.c igfx_fake.c)
+LM_DEPS_intelgfx := $(addprefix addons/gpu/,gfxaccel.c gpudri.c igfx.h igfx_core.c igfx_disp.c igfx_blt.c igfx_head.c igfx_rcs.c igfx_drm.c igfx_nullstate.h igfx_fake.c)
 LM_SRC_sensors := addons/power/sensors.c
-LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_nct.c addons/power/sensors_ite.c addons/power/sensors_asus.c addons/power/sensors_gpu.c addons/power/aml.c addons/power/aml.h gpuheat.h
+LM_DEPS_sensors := addons/power/sensors_coretemp.c addons/power/sensors_cpu.c addons/power/sensors_nct.c addons/power/sensors_ite.c addons/power/sensors_asus.c addons/power/sensors_gpu.c addons/power/aml.c addons/power/aml.h gpuheat.h
 LM_SRC_powerplan := addons/power/powerplan.c
 # Wi-Fi (QCA9377)
 LM_SRC_ath10k := addons/wifi/ath10k.c

@@ -59,9 +59,12 @@ void os_said(struct kp_msg *m)                              /* K_STATE: one chan
     view_dirty = 1;
 }
 
-/* ------------------------------------------------------------ "make the taskbar taller", said in another talk: a button takes the wish over */
+/* ------------------------------------------------------------ "make the taskbar taller", said in another talk: a button takes the wish over.
+ * The wish is the session's own where it was said: the button stands there only, and Full mode takes it over there only, never in another session */
 static struct sb wish;
 int os_wish_ready(void) { return wish.n && !talk_busy && !proj_os(); }
+void os_wish_drop(void) { sb_free(&wish); }                  /* the session closes or begins again */
+void changes_vars(varfn v) { SV(wish); }                     /* what is each session's own (bld_sess.c) */
 
 int tool_devios(struct msg *m)
 {

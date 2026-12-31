@@ -223,7 +223,7 @@ void kobj_file_gone(struct pfile *f)
 {
     if (ln_on && proc_pfile_kind(f) == 2) ln_drop_obj(f);  /* smp-linux: a pipe's end that a lane of poll names (ux_lane_poll.c); off: none does */
     if (pcmf_n) pcm_gone(proc_pfile_vfs(f));    /* ux_pcm.c */
-    if (flk_n) flk_gone(f);                     /* ux_lock.c */
+    if (flk_n || plk_n) flk_gone(f);            /* ux_lock.c */
     for (struct epitem *it = all_items, *nx; it; it = nx) {
         nx = it->gnext;
         if (it->f == f) item_unlink(it);
@@ -532,7 +532,7 @@ static ssize_t ino_read(void *o, void *buf, size_t n, int ff)
 {
     struct inotify *in = o;
     (void)buf;
-    if (n < 16) return -EINVAL;
+    (void)n;                                    /* ino-read0: Linux says EINVAL only for an event that does not fit, and none ever comes */
     for (;;) {                                  /* nothing ever arrives: wait until a signal */
         if (ff & O_NONBLOCK) return -EAGAIN;
         int r = ux_wait(&in->q, 0);

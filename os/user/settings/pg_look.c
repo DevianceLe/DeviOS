@@ -9,7 +9,8 @@ void taskbar_set_sensors_shown(int on);
 int wm_stats_shown(void);
 void wm_stats_set_shown(int on);
 
-enum { ID_THEME = 1, ID_ACCENT, ID_ANIM, ID_WALL, ID_SENS, ID_STATS, ID_SCALE };
+enum { ID_THEME = 1, ID_ACCENT, ID_ANIM, ID_WALL, ID_SENS, ID_STATS, ID_SCALE, ID_TBALL };
+#define TB_CONF "/etc/devios/taskbar.conf"     /* dv-shell's (sh_taskbar.c): windows=all, every monitor's taskbar shows every window */
 static const int scales[] = { 100, 125, 150, 175, 200 };
 static const char *const scale_name[] = { "100% (normal)", "125%", "150%", "175%", "200%" };
 #define NSCALE ((int)KARRAY_SIZE(scales))
@@ -151,6 +152,10 @@ static void build(void)
     f_head("Taskbar and desktop");
     f_switch(ID_SENS, 0, "Temperature and fans in the taskbar", 0, taskbar_sensors_shown());
     f_switch(ID_STATS, 0, "Build and load in the corner of the desktop", 0, wm_stats_shown());
+    char tb[16];
+    f_switch(ID_TBALL, 0, "Every taskbar shows all windows",
+             "With several monitors. Off: each monitor's taskbar shows the windows on that monitor.",
+             conf(TB_CONF, "windows", tb, sizeof tb) && !strcmp(tb, "all"));
 }
 static void event(int id, int arg, int v)
 {
@@ -158,6 +163,12 @@ static void event(int id, int arg, int v)
     (void)arg;
     if (id == ID_SENS) { taskbar_set_sensors_shown(v); klog(KLOG_INFO, "settings: sensors %d", v); return; }
     if (id == ID_STATS) { wm_stats_set_shown(v); klog(KLOG_INFO, "settings: stats %d", v); return; }
+    if (id == ID_TBALL) {                                       /* dv-shell reads it again within 2 s */
+        int r = conf_set(TB_CONF, "windows", v ? "all" : "screen");
+        klog(KLOG_INFO, "settings: taskbars show %s", v ? "all windows" : "their monitor's windows");
+        if (r) say_error("The taskbar setting could not be saved.", r);
+        return;
+    }
     if (id == ID_SCALE) {
         if (v < 0 || v >= NSCALE) return;
         klog(KLOG_INFO, "settings: display size %d%%", scales[v]);
@@ -183,4 +194,4 @@ static void event(int id, int arg, int v)
     int r = ui_theme_set(&t);
     if (r) say_error("The look could not be changed.", r);
 }
-const struct page pg_look = { "appearance", "Appearance", G_LOOK, "look theme dark light accent colour color wallpaper background picture animations taskbar desktop size scale scaling zoom larger bigger text font dpi", build, event, enter };
+const struct page pg_look = { "appearance", "Appearance", G_LOOK, "look theme dark light accent colour color wallpaper background picture animations taskbar desktop size scale scaling zoom larger bigger text font dpi monitors screens windows", build, event, enter };

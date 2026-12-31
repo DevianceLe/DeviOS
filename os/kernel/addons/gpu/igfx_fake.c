@@ -18,6 +18,12 @@
  * someone looks at RING_HEAD or calls fk_run (a GPU working beside the CPU), fk_exec_ns counts the time the model spends
  * carrying them out, and fk_hang makes the engine never finish.
  *
+ * intel-drm: the render engine in execlist mode (fk_rcs_*): forcewake of the render domain, its reset handshake, GFX_MODE,
+ * ELSP submissions of a context image (igfx_rcs.c's layout: ring registers, PDP0 = the PML4 of a 4-level PPGTT), the
+ * ring's MI_NOOP, MI_ARB_*, MI_LRI, MI_USER_INTERRUPT, PIPE_CONTROL (its qword write to the status page or the PPHWSP)
+ * and MI_BATCH_BUFFER_START into a PPGTT batch, where MI_STORE_DATA_IMM writes through the page tables (3D commands are
+ * stepped over by their length); then the context status buffer's IDLE_TO_ACTIVE and COMPLETE|ACTIVE_TO_IDLE entries.
+ *
  * Every rule the driver breaks is counted and logged ("intel: fake: BAD ..."): a surface not
  * 256 KiB-aligned or not fully mapped, a cursor base not mapped, a GMBUS read on the wrong pin,
  * AUX timing fields not SKL's, a BCS register written without forcewake, an unknown or malformed
@@ -225,6 +231,164 @@ static void fk_aux(uint32_t ch, uint32_t v)
     fk_reg[ctl >> 2] = AUX_DONE | AUX_SIZE(rn);
 }
 
+/* ------------------------------------------------------------ the render engine (intel-drm) */
+static int fk_fwr, fk_fwm;                             /* forcewake of the render and media domains */
+static uint32_t fk_elsp[4], fk_nelsp, fk_csb_w = 7, fk_rjobs, fk_rstores, fk_rskipped, fk_rtlbinv;
+
+/* a PPGTT address through the 4-level tables at pml4 to the CPU, or 0 */
+static uint8_t *fk_ppgtt(uint64_t pml4, uint64_t va)
+{
+    uint64_t t = pml4;
+    for (int lvl = 3; lvl >= 0; lvl--) {
+        uint64_t e = ((const uint64_t *)(uintptr_t)t)[(va >> (12 + 9 * lvl)) & 511];
+        if (!(e & 1)) return 0;
+        t = e & 0x7FFFFFF000ull;
+    }
+    return (uint8_t *)(uintptr_t)(t + (va & 0xFFF));
+}
+
+static void fk_csb_put(uint32_t status, uint32_t ctx)
+{
+    fk_csb_w = fk_csb_w >= CSB_ENTRIES - 1 ? 0 : fk_csb_w + 1;
+    fk_reg[RING_CSB_BUF(RCS, fk_csb_w) >> 2] = status;
+    fk_reg[(RING_CSB_BUF(RCS, fk_csb_w) + 4) >> 2] = ctx;
+    fk_reg[RING_CSB_PTR(RCS) >> 2] = (fk_reg[RING_CSB_PTR(RCS) >> 2] & ~7u) | fk_csb_w;
+}
+
+/* a batch in the PPGTT: the stores done, the rest stepped over; 0, or -1 when it could not be followed (not BAD: Mesa's
+ * 3D state is beyond this model; the job still completes) */
+static int fk_batch(uint64_t pml4, uint64_t va, int depth)
+{
+    for (int guard = 0; guard < 200000; guard++) {
+        uint32_t *c = (uint32_t *)fk_ppgtt(pml4, va);
+        if (!c) { if (depth == 0) fk_badf("batch at %llx not mapped in the PPGTT", (unsigned long long)va); return -1; }
+        uint32_t d0 = c[0], type = d0 >> 29, n;
+        if (type == 0) {                                     /* MI */
+            uint32_t op = (d0 >> 23) & 0x3F;
+            if (op == 0x0A) return 0;                        /* MI_BATCH_BUFFER_END */
+            if (op < 0x10) n = 1;
+            else if (op == 0x20) {                           /* MI_STORE_DATA_IMM */
+                n = (d0 & 0x3FF) + 2;
+                if ((va & 0xFFF) + n * 4 > 4096) return -1;
+                uint64_t a = (uint64_t)c[1] | (uint64_t)c[2] << 32;
+                uint32_t *dst = (uint32_t *)(d0 & MI_USE_GGTT_BIT ? fk_xlate(a) : fk_ppgtt(pml4, a));
+                if (!dst) fk_badf("MI_STORE_DATA_IMM to %llx: not mapped", (unsigned long long)a);
+                else { dst[0] = c[3]; if (n >= 5) dst[1] = c[4]; fk_rstores++; }
+            } else if (op == 0x31) {                         /* MI_BATCH_BUFFER_START: a chain, or a second level */
+                uint64_t a = (uint64_t)c[1] | (uint64_t)(c[2] & 0xFFFF) << 32;
+                if (d0 & (1u << 22)) { if (depth > 3 || fk_batch(pml4, a, depth + 1)) return -1; n = 3; }
+                else { va = a; continue; }
+            } else n = (d0 & 0xFF) + 2;
+        } else if (type == 3) {                              /* GFXPIPE: PIPELINE_SELECT and 3DSTATE_VF_STATISTICS are one dword */
+            uint32_t top = d0 >> 16;
+            n = (top == 0x6904 || top == 0x680B) ? 1 : (d0 & 0xFF) + 2;
+        } else { fk_rskipped++; return -1; }
+        va += (uint64_t)n * 4;
+    }
+    return -1;
+}
+
+/* a context submitted to port 0: its ring from RING_HEAD to RING_TAIL, then saved, then the status buffer */
+static void fk_rcs_run(uint64_t desc)
+{
+    uint32_t lrca = (uint32_t)desc & 0xFFFFF000u, ctx = (uint32_t)(desc >> 32);
+    uint32_t *regs = (uint32_t *)fk_xlate(lrca + 4096);
+    uint8_t *pphwsp = fk_xlate(lrca);
+    if (!(desc & 1) || ((desc >> 3) & 3) != 3 || !regs || !pphwsp) { fk_badf("ELSP descriptor %llx: not valid, not 48-bit, or its image not mapped", (unsigned long long)desc); return; }
+    if (regs[2] != RCS + 0x244 || regs[4] != RCS + 0x34 || regs[8] != RCS + 0x38 || regs[0x30] != RCS + 0x274 || regs[0x54] != RCS + 0x9C) {
+        fk_badf("context %x: its image is not gen9's register list", ctx);
+        return;
+    }
+    fk_csb_put(1u << 0, ctx);                                /* IDLE_TO_ACTIVE */
+    if (fk_hang) return;                                     /* an engine that never finishes */
+    uint32_t start = regs[9], ctl = regs[0xB], head = regs[5] & 0x1FFFFCu, tail = regs[7] & 0x1FFFF8u;
+    uint32_t size = (ctl & 0x1FF000u) + 4096;
+    uint64_t pml4 = (uint64_t)regs[0x31] << 32 | regs[0x33];
+    if (!(ctl & 1)) { fk_badf("context %x: its ring is not valid", ctx); return; }
+    int guard = 0;
+    while (head != tail && guard++ < (int)(size / 4) + 16) {
+        uint32_t *c = (uint32_t *)fk_xlate(start + head), d0, n = 1;
+        if (!c) { fk_badf("context %x: its ring at %08x is not mapped", ctx, start + head); return; }
+        d0 = c[0];
+        uint32_t type = d0 >> 29, op = (d0 >> 23) & 0x3F;
+        if (d0 == MI_NOOP || (type == 0 && (op == 0x08 || op == 0x05 || op == 0x02))) n = 1;
+        else if (type == 0 && op == 0x22) n = (d0 & 0xFF) + 2;    /* MI_LOAD_REGISTER_IMM */
+        else if ((d0 & 0xFFFF00FFu) == (PIPE_CONTROL6 & 0xFFFF00FFu)) {
+            n = 6;
+            if (((c[1] >> 14) & 3) == 1) {                       /* post-sync: write the immediate qword */
+                uint32_t *dst = c[1] & PC_STORE_INDEX ? (uint32_t *)(pphwsp + (c[2] & 0xFF8)) :
+                                c[1] & PC_GLOBAL_GTT ? (uint32_t *)fk_xlate(c[2] & ~7u) : 0;
+                if (!dst) fk_badf("PIPE_CONTROL write to %08x: not the status page nor the PPHWSP", c[2]);
+                else { dst[0] = c[4]; dst[1] = c[5]; }
+            }
+        } else if (type == 0 && op == 0x31) {                    /* MI_BATCH_BUFFER_START */
+            n = 3;
+            if (!(d0 & MI_BB_PPGTT)) fk_badf("a batch from the GGTT on the render engine");
+            else fk_batch(pml4, (uint64_t)c[1] | (uint64_t)(c[2] & 0xFFFF) << 32, 0);
+        } else { fk_badf("render ring: unknown command %08x at %x", d0, head); return; }
+        head = (head + n * 4) % size;
+    }
+    regs[5] = head;                                          /* the save */
+    regs[3] = regs[3] & 0xFFFFu;
+    fk_reg[RING_HEAD(RCS) >> 2] = head;
+    fk_reg[RING_TAIL(RCS) >> 2] = tail;
+    fk_rjobs++;
+    fk_csb_put((1u << 3) | (1u << 4), ctx);                  /* COMPLETE | ACTIVE_TO_IDLE */
+}
+
+/* the render engine's registers: 1 taken here */
+static int fk_rcs_wr(uint32_t off, uint32_t v)
+{
+    if (off >= RCS && off < RCS + 0x800 && !fk_fwr) fk_badf("render register %x written without render forcewake", off);
+    if (off == FW_RENDER) { if (v & 0x10000) fk_fwr = (int)(v & 1); fk_reg[off >> 2] = v; return 1; }
+    if (off == FW_MEDIA) { if (v & 0x10000) fk_fwm = (int)(v & 1); fk_reg[off >> 2] = v; return 1; }
+    if (off == 0x4260u) {                                    /* GEN8_RTCR: the TLB invalidation is done at once */
+        if (!fk_fwr) fk_badf("GEN8_RTCR written without render forcewake");
+        fk_reg[off >> 2] = 0; fk_rtlbinv++; return 1;
+    }
+    if ((off == GEN6_GDRST || off == 0x940Cu) && !(fk_fwr && fk_fwm)) fk_badf("register %x written without render and media forcewake", off);
+    if (off == RING_RESET_CTL(RCS) || off == RING_MODE(RCS) || off == RING_MI_MODE(RCS)) {
+        uint32_t m = v >> 16, *r = &fk_reg[off >> 2];
+        *r = (*r & ~m) | (v & m & 0xFFFF);
+        if (off == RING_RESET_CTL(RCS)) *r = *r & RESET_REQUEST ? *r | RESET_READY : *r & ~RESET_READY;
+        return 1;
+    }
+    if (off == GEN6_GDRST) {                                 /* the reset is done at once */
+        if (v & GRDOM_RENDER) { if (!(fk_reg[RING_RESET_CTL(RCS) >> 2] & RESET_READY)) fk_badf("render reset without the handshake"); fk_nelsp = 0; }
+        fk_reg[off >> 2] = 0;
+        return 1;
+    }
+    if (off == RING_CSB_PTR(RCS)) {
+        uint32_t m = v >> 16, *r = &fk_reg[off >> 2];
+        *r = (*r & ~m) | (v & m & 0xFFFF);
+        fk_csb_w = *r & 7;
+        return 1;
+    }
+    if (off == RING_ELSP(RCS)) {
+        fk_elsp[fk_nelsp++] = v;
+        if (fk_nelsp == 4) {
+            fk_nelsp = 0;
+            if (!(fk_reg[RING_MODE(RCS) >> 2] & GFX_RUN_LIST_ENABLE)) fk_badf("ELSP written without execlist mode");
+            else if (fk_elsp[0] || fk_elsp[1]) fk_badf("ELSP port 1 used");
+            else fk_rcs_run((uint64_t)fk_elsp[2] << 32 | fk_elsp[3]);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int fk_rcs_rd(uint32_t off, uint32_t *v)
+{
+    if (off == FW_RENDER_ACK) { *v = (uint32_t)fk_fwr; return 1; }
+    if (off == FW_MEDIA_ACK) { *v = (uint32_t)fk_fwm; return 1; }
+    if (off == RING_TIMESTAMP_LO || off == RING_TIMESTAMP_HI) {
+        uint64_t t = clock_us() * 12;                      /* 12 MHz */
+        *v = off == RING_TIMESTAMP_LO ? (uint32_t)t : (uint32_t)(t >> 32);
+        return 1;
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------ the register file */
 static uint32_t fk_rd(uint32_t off)
 {
@@ -239,6 +403,8 @@ static uint32_t fk_rd(uint32_t off)
     if (off == FORCEWAKE_ACK_GT) return (uint32_t)fk_fw;
     if (off == RING_HEAD(BCS)) { if (fk_defer) fk_run(); return fk_head; }
     if (off == RING_MI_MODE(BCS)) return fk_reg[off >> 2] | MODE_IDLE;
+    uint32_t v;
+    if (fk_rcs_rd(off, &v)) return v;
     return fk_reg[off >> 2];
 }
 
@@ -247,6 +413,7 @@ static void fk_wr(uint32_t off, uint32_t v)
     fk_nwr++;
     if (off >= FK_REGS || (off & 3)) { fk_badf("write of %08x to register %x", v, off); return; }
     if (off >= BCS && off < BCS + 0x300 && !fk_fw) fk_badf("BCS register %x written without forcewake", off);
+    if (fk_rcs_wr(off, v)) return;
     if (off == PLANE_SURF(0)) {
         uint32_t a = v & 0xFFFFF000u;
         if (a & (IG_ALIGN_SURF - 1)) fk_badf("PLANE_SURF %08x not 256 KiB-aligned", v);
@@ -427,6 +594,7 @@ static void fk_free(void)
     if (!ig_fake) return;
     kmfree(fk_reg); kmfree(fk_gtt); kmfree(fk_stolen_raw); kmfree(fk_fb0_raw); kmfree(fk_ap_raw);
     fk_reg = 0; fk_gtt = 0; fk_stolen_raw = fk_fb0_raw = fk_ap_raw = 0;
+    fk_fwr = fk_fwm = 0; fk_nelsp = 0; fk_csb_w = 7;
 }
 
 static void fk_summary(char *out, int cap)

@@ -82,6 +82,7 @@ static void launch(struct gxs *s, uint32_t v)
     if (v & GXN_L_REMAP) {
         if (R(GXN_SET_REMAP_COMPONENTS) != GXN_REMAP_FILL32) { err(s, "remap set for anything but a fill of dwords", R(GXN_SET_REMAP_COMPONENTS)); return; }
         if ((dst & 3) || (h > 1 && dp < len * 4u)) { err(s, "a fill with a bad address or pitch", (uint32_t)dst); return; }
+        if (h > 1 && R(GXN_PITCH_IN) < len * 4u) { err(s, "a multi-line fill whose PITCH_IN is shorter than its line (Xid 71 on a GB206)", R(GXN_PITCH_IN)); return; }
         struct gxn_span w = { dst, dst + (uint64_t)(h - 1) * dp + (uint64_t)len * 4u };
         if (!phys_ok(s, &w)) { err(s, "a fill outside the memory it was given", (uint32_t)dst); return; }
         order(s, type, 0, &w);

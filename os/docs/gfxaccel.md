@@ -16,8 +16,9 @@ you want to know who draws your desktop, switch it off, or give another graphics
 | anything else | none | the CPU does everything | |
 
 The NVIDIA engine is new: so far it has run only against a stand-in that checks every command, not on a card. On a laptop whose panel another chip shows, it
-stays off unless `/etc/devios/nvidia-gxa.on` exists (the other chip should compose there, and the NVIDIA chip would be kept awake for it). The compositor uses
-no engine while it draws on several monitors at once ([multi-monitor.md](multi-monitor.md)).
+stays off unless `/etc/devios/nvidia-gxa.on` exists (the other chip should compose there, and the NVIDIA chip would be kept awake for it). On several monitors
+at once ([multi-monitor.md](multi-monitor.md)) the compositor's canvas is the device's own scene (`SCENE`, below); of the engines only NVIDIA's (and the
+stand-in) reach such a scene so far, so with the Radeon, the Radeon HD or Intel a desktop over several monitors is composed by the CPU.
 
 One computer has one engine at most: the first graphics add-on that registers one owns `/dev/gfxaccel`.
 
@@ -66,6 +67,7 @@ scene (the back buffer of `/dev/fb`), and `GXA_POOL`. A pixel is a dword `0x00RR
 | `GXA_IOC_INFO` | the engine, what it does, the pool's size and a token |
 | `GXA_IOC_RUN` | a batch of up to 128 fills and copies. The engine takes the first part of it (`queued` says how many) and the caller draws the rest. `-EAGAIN`: the engine was started again, ask `INFO` again; `-ENODEV`: no engine now |
 | `GXA_IOC_SYNC` | waits for a batch: 0 when it is done. Below 0 the engine failed: the caller draws every rectangle of that batch again, and the engine stays off until its add-on starts it again |
+| `GXA_IOC_SCENE` | `struct gxa_scene {w, h}` asks for the device's own scene, RAM the engine reaches at the canvas's size, mapped at mmap offset `GXA_SCENE_MMAP` (4 GiB). From then on the scene of `RUN` is that one and `INFO` reports its size; `0, 0` gives the core's back buffer back. The engine reaches it through the optional `map_scene`/`unmap_scene` of `struct gxa_engine`; one without them answers `-EOPNOTSUPP`. Asked before the pool is made, the pool grows by the scene's size up to the engine's `pool_big`, so the canvas's wallpaper fits beside the windows. A compositor with one screen never asks for a scene |
 
 Every rectangle is checked and clipped against its memory before an engine sees it, and a copy whose two sides overlap is refused. The caller must not touch
 what a batch reads or writes between `RUN` and `SYNC`.
@@ -78,8 +80,11 @@ what a batch reads or writes between `RUN` and `SYNC`.
   copies down, so only packets that the start checked are used.
 - **NVIDIA:** a channel of the card's core made the way NVIDIA's own nvidia-modeset makes its push channels, on a copy engine that reads and writes RAM.
   Copies are one multi-line `LAUNCH_DMA` with physical addresses on both sides; fills go through the engine's remap unit. A batch ends with a semaphore release,
-  which `wait` polls for 100 ms at most. Before the engine is offered, a self-test fills and copies in a scratch block and the CPU reads every word back; a
-  failure keeps it off at every start until `/var/lib/devios/nvidia-gxa.failed` is removed. Its state is in `/proc/driver/nvidia/gxa`. The files are
+  which `wait` polls for 100 ms at most. Every launch from Turing's copy class (c5b5) on sets `DISABLE_PLC`, as NVIDIA's UVM and RM's own memsets do: without
+  it a GB206 stopped the channel at the first batch (Xid 71). Before the engine is offered, a self-test runs three batches of their own (a semaphore release
+  alone, one copy, one fill: the first thing the engine refuses is named), then fills and copies in a scratch block, and the CPU reads every word back; a
+  failure keeps it off at every start until `/var/lib/devios/nvidia-gxa.failed` is removed. `/etc/devios/nvidia-gxa.try` is for a try on one card (`plc=0`
+  launches without `DISABLE_PLC`, `lines` fills one line per launch). With several monitors the canvas is the device's scene (`pool_big` 128 MiB). Its state is in `/proc/driver/nvidia/gxa`. The files are
   [`nvgxa.c`](../kernel/addons/nvidia/nvgxa.c), [`nvgxa_eng.c`](../kernel/addons/nvidia/nvgxa_eng.c) and [`nvgxa_ce.h`](../kernel/addons/nvidia/nvgxa_ce.h); it is
   built with `tools/nvidia/gxa.sh` against NVIDIA's headers ([nvidia.md](nvidia.md)).
 

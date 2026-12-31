@@ -3,6 +3,7 @@
  * update, the program must not die of a closed pipe.  Called only from act_yes(), act_tick() and act_stop(). */
 #include "act_int.h"
 #include "act_click.h"
+#include "fence.h"
 
 #define NR_dup2   33
 #define NR_fork   57
@@ -200,6 +201,197 @@ static int do_put(const struct plan *p)
     return 0;
 }
 
+/* ------------------------------------------------------------ try_program (K_TRY): two steps behind the fence, each a process that walks in
+ * (fence.h): DeviOS's cc in the try's folder, then the program it made.  The fence takes 0, 1 and 2 only from /dev/null or a pipe, so each step
+ * writes into a pipe and this process copies that into the output file; it also ends a step whose time is up (the fence ends all it started) */
+#define NR_poll 7
+#define NR_setsid_ 112
+static void rm_tree(const char *path, int depth)
+{
+    struct vfs_stat st;
+    if (depth > 8 || vfs_lstat(path, &st)) return;
+    if (!S_ISDIR(st.mode)) { dv_unlink(path); return; }
+    for (int round = 0; round < 4; round++) {               /* a folder read while its names go: once more */
+        int e, n = 0;
+        vfs_file *d = vfs_open(path, O_RDONLY | O_DIRECTORY, 0, &e);
+        struct vfs_dirent de;
+        char q[ACT_PATH];
+        while (d && vfs_readdir(d, &de) == 1) {
+            if (!strcmp(de.name, ".") || !strcmp(de.name, "..")) continue;
+            if (ksnprintf(q, sizeof q, "%s/%s", path, de.name) < (int)sizeof q) { rm_tree(q, depth + 1); n++; }
+        }
+        if (d) vfs_close(d);
+        if (!n) break;
+    }
+    vfs_rmdir(path);
+}
+static char *try_env[] = { "PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp", "LANG=C.UTF-8", "TERM=dumb", 0 };
+static int fenced_step(const struct plan *p, const char *tmp, char *const *av, int secs, int *code)
+{
+    static char b[16384];
+    int pp[2], over = 0;
+    long total = 0;
+    if (dv_pipe2(pp, 0) < 0) { say("No pipe could be made.\n"); return -1; }
+    long pid = dv_syscall(NR_fork, 0, 0, 0, 0, 0, 0);
+    if (!pid) {
+        struct dvf_policy f;
+        char cc[ACT_PATH];
+        dv_syscall(NR_dup2, pp[1], 1, 0, 0, 0, 0);
+        dv_syscall(NR_dup2, pp[1], 2, 0, 0, 0, 0);
+        dv_syscall(NR_dup2, pp[1], 3, 0, 0, 0, 0);
+        for (int i = 4; i < 256; i++) dv_close(i);
+        dv_syscall(NR_chdir, (long)p->dir, 0, 0, 0, 0, 0);
+        memset(&f, 0, sizeof f);
+        f.size = sizeof f;
+        f.report_fd = 3;                                    /* what the fence refused comes with the output: "refused open /etc/passwd" (3 or above, fence.h) */
+        strlcpy(f.project, p->dir, sizeof f.project);
+        strlcpy(f.tmp, tmp, sizeof f.tmp);
+        strlcpy(f.exec[0], DV_CC, sizeof f.exec[0]);
+        strlcpy(f.exec[1], "/usr/bin/as", sizeof f.exec[1]);
+        strlcpy(f.exec[2], "/usr/bin/ld", sizeof f.exec[2]);
+        if (!act_resolve(DV_CC, cc, sizeof cc) && strcmp(cc, DV_CC)) strlcpy(f.exec[3], cc, sizeof f.exec[3]);
+        long e = dv_fence(DVF_ENTER, &f);
+        if (e) { say("The fence could not be put up (%s): nothing ran behind it.\n", kstrerror((int)-e)); dv_exit_group(125); }
+        long r = dv_syscall(NR_execve, (long)av[0], (long)av, (long)try_env, 0, 0, 0);
+        say("%s could not be started: %s.\n", av[0], kstrerror((int)-r));
+        dv_exit_group(127);
+    }
+    dv_close(pp[1]);
+    if (pid < 0) { dv_close(pp[0]); say("No process could be made: %s.\n", kstrerror((int)-pid)); return -1; }
+    uint64_t end = clock_ms() + (uint64_t)secs * 1000;
+    for (;;) {
+        struct { int fd; short ev, rev; } q = { pp[0], 1, 0 };
+        uint64_t now = clock_ms();
+        if (now >= end) {
+            if (over) break;                                /* gone three seconds after SIGKILL, or something kept the pipe: enough */
+            over = 1;
+            dv_kill((int)pid, SIGKILL);
+            end = now + 3000;
+            continue;
+        }
+        long r = dv_syscall(NR_poll, (long)&q, 1, (long)(end - now), 0, 0, 0);
+        if (r == -EINTR || r == 0) continue;
+        if (r < 0) break;
+        long n = dv_read(pp[0], b, sizeof b);
+        if (n == -EINTR) continue;
+        if (n <= 0) break;
+        if (total < (1l << 20)) put_all(1, b, KMIN(n, (1l << 20) - total));
+        total += n;
+    }
+    dv_close(pp[0]);
+    int st = 0;
+    if (over) dv_kill((int)pid, SIGKILL);
+    while (dv_syscall(NR_wait4, pid, (long)&st, 0, 0, 0, 0) == -EINTR) { }
+    *code = st & 127 ? 128 + (st & 127) : st >> 8 & 255;
+    if (total > (1l << 20)) say("\n[... %ld more bytes of output left out]\n", total - (1l << 20));
+    return over;
+}
+static int do_try(const struct plan *p)
+{
+    static char *av[16];
+    char top[ACT_PATH], tmp[ACT_PATH], src[ACT_PATH], bin[ACT_PATH];
+    int code = 0, n = 0, secs = KMAX(p->limit_s - 70, 1);              /* m_try: the run's seconds + 70 */
+    ksnprintf(top, sizeof top, "%s/try", act_dir);
+    rm_tree(top, 0);                                        /* what a try that was ended from outside left */
+    ksnprintf(tmp, sizeof tmp, "%s/tmp", p->dir);
+    ksnprintf(src, sizeof src, "%s/test.c", p->dir);
+    ksnprintf(bin, sizeof bin, "%s/test", p->dir);
+    if (vfs_mkdir_p(tmp, 0700) || vfs_write_all(src, p->data.p, (size_t)p->data.n)) { say("Its folder %s could not be made.\n", p->dir); return 125; }
+    char *cav[] = { DV_CC, "-O1", "-pthread", "test.c", "-o", "test", 0 };
+    say("== compiling test.c with DeviOS's cc, behind the fence\n");
+    int over = fenced_step(p, tmp, cav, 60, &code);
+    if (over || code) {
+        say("== %s: the test did not run.\n", over < 0 ? "it could not be started" : over ? "the compiler took more than a minute" : "the compiler found errors (above)");
+        rm_tree(top, 0);
+        return over || !code ? 125 : code;
+    }
+    av[n++] = bin;
+    for (const char *a = p->argv.p + strlen(p->argv.p) + 1; p->argv.n && a < p->argv.p + p->argv.n && n < 15; a += strlen(a) + 1) av[n++] = (char *)a;   /* after "test" */
+    av[n] = 0;
+    say("== running ./test behind the fence, %d seconds at most\n", secs);
+    over = fenced_step(p, tmp, av, secs, &code);
+    if (over > 0) { say("\n== the time was up after %d seconds: it was ended\n", secs); code = 124; }
+    else if (!over) say("\n== the test ended with status %d%s\n", code, code == 139 ? " (a bad memory access)" : code == 132 ? " (an instruction DeviOS does not take)" :
+                        code == 137 ? " (killed)" : "");
+    else code = 125;
+    rm_tree(top, 0);
+    return code;
+}
+
+/* ------------------------------------------------------------ restart_service (K_JOB): a boot job ended and started again as dv-session starts it */
+/* the running ring-3 processes whose name is the job's program (its line's first word, without the folder) */
+int job_pids(const char *line, int *pid, uint64_t *start, int most)
+{
+    char prog[64], *t = 0;
+    size_t n = 0;
+    int k = 0, l = 0;
+    const char *b = line, *e = line;
+    while (*e && *e != ' ') { if (*e == '/') b = e + 1; e++; }
+    while (b < e && l < (int)sizeof prog - 1) prog[l++] = *b++;
+    prog[l] = 0;
+    if (!l || vfs_read_all("/proc/procs", (void **)&t, &n, 1 << 20)) return 0;
+    for (char *s = t, *x; s && *s && k < most; s = x ? x + 1 : 0) {
+        if ((x = strchr(s, '\n'))) *x = 0;
+        char name[64];
+        uint64_t st;
+        int user, p = (int)kstrtol(s, 0, 10);
+        if (p < 2 || p == dv_getpid() || proc_was(p, name, sizeof name, &st, &user) || !user || strcmp(name, prog)) continue;
+        pid[k] = p;
+        start[k++] = st;
+    }
+    kmfree(t);
+    return k;
+}
+static int do_job(const struct plan *p)
+{
+    static char line[1100], *av[32];
+    static char *env[] = { "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/root", "USER=root", 0 };     /* dv-session's for a boot job */
+    int pid[16], k, ac = 0;
+    uint64_t st[16];
+    char name[64];
+    strlcpy(line, p->data.p ? p->data.p : "", sizeof line);
+    k = job_pids(line, pid, st, 16);
+    for (int i = 0; i < k; i++) { dv_kill(pid[i], SIGTERM); say("Ended number %d.\n", pid[i]); }
+    for (int w = 0; w < 60; w++) {                         /* 6 s for them to go, then SIGKILL */
+        int left = 0;
+        uint64_t s;
+        int u;
+        for (int i = 0; i < k; i++) if (!proc_was(pid[i], name, sizeof name, &s, &u) && s == st[i]) { left++; if (w == 50) dv_kill(pid[i], SIGKILL); }
+        if (!left) break;
+        dv_sleep_ms(100);
+    }
+    for (char *s = line; *s && ac < 31; ) {                 /* words; "..." and '...' hold spaces */
+        while (*s == ' ') s++;
+        if (!*s) break;
+        char q = *s == '"' || *s == '\'' ? *s++ : 0, *o = s;
+        av[ac++] = o;
+        while (*s && (q ? *s != q : *s != ' ')) *o++ = *s++;
+        if (*s) s++;
+        *o = 0;
+    }
+    av[ac] = 0;
+    if (!ac) { say("The boot job's line is empty.\n"); return 2; }
+    long a = dv_syscall(NR_fork, 0, 0, 0, 0, 0, 0);
+    if (!a) {                                               /* in a session of its own, so that the end of this action does not end it */
+        dv_syscall(NR_setsid_, 0, 0, 0, 0, 0, 0);
+        if (dv_syscall(NR_fork, 0, 0, 0, 0, 0, 0)) dv_exit_group(0);
+        int nul = dv_open("/dev/null", 2, 0);
+        for (int i = 0; i < 3 && nul >= 0; i++) dv_syscall(NR_dup2, nul, i, 0, 0, 0, 0);
+        for (int i = 3; i < 256; i++) dv_close(i);
+        dv_syscall(NR_chdir, (long)"/", 0, 0, 0, 0, 0);
+        long r = dv_syscall(NR_execve, (long)av[0], (long)av, (long)env, 0, 0, 0);
+        dv_exit_group(r ? 127 : 0);
+    }
+    if (a < 0) { say("It could not be started: %s.\n", kstrerror((int)-a)); return 1; }
+    int ws = 0;
+    while (dv_syscall(NR_wait4, a, (long)&ws, 0, 0, 0, 0) == -EINTR) { }
+    dv_sleep_ms(1500);
+    k = job_pids(p->data.p, pid, st, 16);
+    if (!k) { say("Started again, but after 1.5 seconds it does not run: look into the system's log.\n"); return 1; }
+    say("It runs again (number %d).\n", pid[0]);
+    return 0;
+}
+
 /* What became of the program NAME that was just started, out of the system's log: without it the model said "it runs" of one that crashed at
  * once.  The exit status is 1 when it does not run */
 #define SEE_MS 10000                                        /* so long at most; a large program from a slow drive takes its time */
@@ -298,6 +490,8 @@ static void child(const struct card *c, int out)
     if (memcmp(now, c->seal, 32)) { say("The card was changed.\n"); dv_exit_group(125); }
     if (p->kind == K_CLEAN) dv_exit_group(do_clean(p));
     if (p->kind == K_PUT) dv_exit_group(do_put(p));
+    if (p->kind == K_TRY) dv_exit_group(do_try(p));
+    if (p->kind == K_JOB) dv_exit_group(do_job(p));
     if (p->kind != K_PROG && p->kind != K_START) dv_exit_group(do_file(p));
     int n = 0;
     for (char *a = p->argv.p; a < p->argv.p + p->argv.n && n < 511; a += strlen(a) + 1) av[n++] = a;
@@ -319,14 +513,20 @@ static void child(const struct card *c, int out)
 static void running_file(char *f, size_t cap) { ksnprintf(f, cap, "%s/running", act_dir); }
 
 int own_conf_snap(void) __attribute__((weak));               /* apps/keeper/own_conf.c, in the keeper: the settings before DeviBuilder's first change */
+int own_conf_mark(int end) __attribute__((weak));            /* and what DeviBuilder itself writes into them (own.h) */
+static int conf_marked;                                      /* own_conf_mark(0) was called for the action that runs (one runs at a time) */
 
 int run_start(struct card *c)
 {
     char f[300];
-    /* what can write settings files: the settings as they are now are kept once, so that "Undo all DeviBuilder changes to DeviOS" can put them back */
-    if (own_conf_snap && c->p.kind != K_START && c->p.kind != K_CLEAN) {
+    /* what can write settings files: the settings as they are now are kept once, so that "Undo all DeviBuilder changes to DeviOS" can put them back;
+     * and around each run what changes in them is DeviBuilder's, so that the undo takes back only that */
+    conf_marked = 0;
+    if (own_conf_snap && c->p.kind != K_START && c->p.kind != K_CLEAN && c->p.kind != K_TRY) {
         int e = own_conf_snap();
         if (e) klog(KLOG_WARN, "dv-builder: the settings could not be kept before an action (%d)", e);
+        else if (own_conf_mark && !(e = own_conf_mark(0))) conf_marked = 1;
+        else if (e) klog(KLOG_WARN, "dv-builder: the settings could not be looked at before an action (%d)", e);
     }
     ksnprintf(f, sizeof f, "%s/copies", act_dir);
     vfs_mkdir_p(f, 0700);
@@ -402,6 +602,7 @@ void run_tick(struct card *c)
     c->state = c->stop_ms && c->code ? ACT_STOPPED : c->code ? ACT_FAILED : ACT_DONE;
     if (c->state == ACT_DONE && r < 0) c->lost = 1;
     c->pid = 0;
+    if (conf_marked && own_conf_mark) { conf_marked = 0; own_conf_mark(1); }
     klog(KLOG_INFO, "dv-builder: action %d ended (%d)", c->id, c->code);
     hist(c, c->state == ACT_DONE ? "done" : c->state == ACT_STOPPED ? "stopped" : "failed");
 }

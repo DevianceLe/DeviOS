@@ -1,0 +1,9 @@
+{
+  "manifest_version": 2,
+  "name": "DeviOS links",
+  "description": "Opens the links of DeviOS's other programs in this Firefox (DeviOS has no D-Bus for Firefox's own remote).",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "devios-open@devios.org", "strict_min_version": "115.0" } },
+  "permissions": ["nativeMessaging"],
+  "background": { "scripts": ["background.js"], "persistent": true }
+}

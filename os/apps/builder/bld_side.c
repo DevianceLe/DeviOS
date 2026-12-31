@@ -165,6 +165,8 @@ static int app_part(int y, const struct proj *p)             /* what can be done
     if (last_build) { ksnprintf(t, sizeof t, "go to version %d, the newest", last_build); y = side_link(y, t, B_BACKTO, last_build); }
     y = side_link(y, p->build ? "build it again" : "build it", B_BUILD, 0);
     y = side_link(y, p->net ? "internet: yes \xC2\xB7 take it back" : "internet: no \xC2\xB7 allow it", B_NET, 0);
+    y = side_link(y, p->out ? "outside the fence \xC2\xB7 put the fence back" : "fence: on \xC2\xB7 run it outside", B_OUT, 0);
+    y = side_link(y, "delete this project", B_DELPROJ, 0);  /* the keeper's card asks first (bld_proj.c) */
     return y + CH / 2;
 }
 
@@ -254,6 +256,7 @@ int side_bar(int y)
     const struct proj *p = proj_cur();
     if (view_look == LOOK_WINDOW) return gui_top(y);
     if (FULL) y = full_bar(y);
+    y = sess_tabs(y);
     if (!side_on) {                                          /* no room for the sidebar: its title stands here */
         const char *title = p ? (proj_os() ? "DeviOS itself" : p->name) : "Just talk";
         int nw = nmsg ? view_button_w("+ new session", 2) : 0;
@@ -343,6 +346,21 @@ static void internet(const struct proj *p)
     proj_refresh(0);
 }
 
+/* "Run NAME outside the fence": out only by the keeper's card (W_CARD KC_OUT), the fence back at once (W_INFENCE) */
+static void outside(const struct proj *p)
+{
+    struct kp_w w = { 0 };
+    if (!p->out) {
+        if (card_on() || talk_busy) view_say("This waits for the answer that is still coming: press it again when the answer has ended, or press Stop first.");
+        else ask_out(p->id, p->name, 0, "");
+        return;
+    }
+    kp_t(&w, p->id, -1);
+    ask_keeper(W_INFENCE, &w, nothing);
+    line_add(0, "Fence put back: %s%s", p->name, app_runs() ? ", from its next start on" : "");
+    proj_refresh(0);
+}
+
 static void project(const char *to)                          /* a click on one of them */
 {
     char t[40];
@@ -367,6 +385,8 @@ int side_press(int id, int arg)
         if (card_on() || talk_busy) view_say("This waits for the answer that is still coming: press it again when the answer has ended, or press Stop first.");
         else ask_card(id == B_ADD ? KC_ADD : KC_REMOVE, p->id, p->name, 0);
     } else if (id == B_NET && p) internet(p);
+    else if (id == B_OUT && p) outside(p);
+    else if (id == B_DELPROJ && p) proj_delete(p->id);
     else if (id == B_SRC && arg < nfiles) view_source(files[arg].name);
     else if (id == B_HIST) ask_show(KS_HISTORY);
     else if (id == B_VERSIONS) ask_show(KS_VERSIONS);

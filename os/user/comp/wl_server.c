@@ -60,6 +60,7 @@ int wl_hid_to_evdev(uint16_t hid);
 #define ROLE_XDG     1
 #define ROLE_SUB     2
 #define ROLE_CURSOR  3
+#define ROLE_DND     4          /* a drag's icon (wl_dnd.h) */
 
 struct wlc;
 struct wlo;
@@ -122,6 +123,7 @@ struct wlc {
     int late;                   /* requests wait: its time in this go, or the fenced ones' together, is used up */
     int npools;                 /* fenced: pieces of picture memory it has with us */
     uint64_t input_ms, paste_ms;   /* when a click or key, a Ctrl+V or Shift+Insert went to its window */
+    uint64_t show_ms;           /* discord-one: its starter asked that its window be shown (show_fence): one it shows soon may come to the front */
     uint64_t link_ms;           /* the click or key that has opened a web address already */
     uint64_t act_ms, full_ms, esc_ms;   /* the last click or key but Esc; the one that has filled the screen already; Esc is down since */
     int starter;                /* fenced, and a package's own (fence_known): the program that started it, */
@@ -320,7 +322,7 @@ static const char *const r_ddevice[] = { "?oo?ou", "?ou", "" };
 static const char *const r_viewporter[] = { "", "no" };
 static const char *const r_viewport[] = { "", "ffff", "ii" };
 static const char *const r_fsmgr[] = { "", "no" };
-static const char *const r_session[] = { "s", "os", "u", "sh", "sss", "ss", "" };     /* 6, version 2 */
+static const char *const r_session[] = { "s", "os", "u", "sh", "sss", "ss", "", "" };     /* 6, version 2: 7, version 3: show_fence (discord-one) */
 static const char *const r_shell[] = { "s", "s", "", "s" };
 static const char *const r_kdemgr[] = { "no" };
 static const char *const r_kdedeco[] = { "", "u" };
@@ -385,6 +387,7 @@ extern const struct wli I_relmgr, I_conmgr, I_inhmgr;
 extern const struct wli I_dcmgr, I_scr;                      /* wl_clip.h: for dv-rcclip, for dv-builder only (global_there) */
 extern const struct wli I_tasks;                             /* wl_tasks.h: for dv-tasks only */
 extern const struct wli I_cast;                              /* wl_cast.h: screen-share, for fenced programs only */
+extern const struct wli I_tray;                              /* wl_tray.h: programs' icons in the taskbar's tray */
 static int cap_conf(int now);
 
 struct wlg { const struct wli *ifc; int version; void (*bind)(struct wlc *c, struct wlo *o); };
@@ -398,7 +401,7 @@ static const struct wlg globals[] = {
     { &I_decomgr, 1, bind_deco },
     { &I_ddm, 3, 0 },
     { &I_viewporter, 1, 0 },
-    { &I_session, 2, bind_session },                    /* 2: activate_again */
+    { &I_session, 3, bind_session },                    /* 2: activate_again; 3: show_fence */
     { &I_shell, 1, 0 },
     { &I_kdemgr, 1, bind_kdemgr },
     { &I_shapemgr, 1, 0 },
@@ -411,6 +414,7 @@ static const struct wlg globals[] = {
     { &I_tasks, 1, 0 },
     { &I_fsmgr, 1, 0 },                                   /* scaling: announced only while the scale is not 100 */
     { &I_cast, 1, bind_cast },                                    /* screen-share: fenced clients only (wl_cast.h) */
+    { &I_tray, 1, 0 },                                    /* tray icons (dvtray.h) */
 };
 
 #include "wl_fence.h"
@@ -769,6 +773,15 @@ static uint32_t keys_enter(uint32_t *v, uint32_t max);
 static int key_news(const struct input_key *k);
 static void key_fresh(const struct input_key *k, int back);
 static void clip_tell(struct wlc *c);
+static int dnd_mouse(int x, int y, uint8_t pressed, uint8_t released, int moved);     /* dnd: wl_dnd.h */
+static void dnd_key(const struct input_key *k);
+static void dnd_suspend(void);
+static void dnd_offset(struct wsurf *s, int x, int y);
+static void dnd_commit(struct wsurf *s);
+static void dnd_surface_gone(struct wsurf *s);
+static void dnd_start(struct wlc *c, struct wlo *dev, struct wla *a);
+static void dnd_source_gone(struct wlo *o);
+static void dnd_device_gone(struct wlo *o);
 static void con_update(void);
 static void con_commit(struct wsurf *s);
 static void con_surface_gone(struct wsurf *s);
@@ -1213,6 +1226,34 @@ static void activate_again(struct wlc *c)
     }
     klog(KLOG_INFO, "wl: client %d asked to activate its fence's windows again: %d", c->idx, n);
 }
+/* discord-one: dv_session_v1.show_fence (request 7, version 3).  A package's starter that the owner started once more (Discord's from the Start menu,
+ * a discord:// link) asks that its program's window be shown, as a left click on its tray icon does (comp_tray_click): its window that is there comes
+ * to the front, a minimised one too; and a window that the program shows within FC_SHOW_MS (Discord's, hidden in the tray, which the starter has it
+ * show) may come to the front (fence_ahead).  It counts as no click: no web link, no paste, no menu grab for it.  The same checks as activate_again:
+ * only from a client outside the fence whose pid is the starter of a package's fenced client (fence_known), only that fence's windows, a dialog never */
+static void show_fence(struct wlc *c)
+{
+    int n = 0, shown = 0;
+    if (c->fenced || c->pid <= 1) return;
+    uint64_t now = clock_ms();
+    for (int i = 0; i < WLC_MAX; i++) {
+        struct wlc *o = &clients[i];
+        if (!o->used || o->closing || !o->fenced || !o->known[0] || o->starter != c->pid) continue;
+        o->show_ms = now;
+        n++;
+    }
+    for (int i = 0; i < WL_TOPS && n && !shown; i++) {
+        struct wtop *t = &tops[i];
+        struct wlc *o = t->used && t->o ? t->o->c : 0;
+        if (!o || !o->used || o->closing || !o->fenced || !o->known[0] || o->starter != c->pid || !t->win || t->parent) continue;
+        struct ui_window *u = wm_win(t->win);
+        if (!u || (u->flags & UI_WIN_DIALOG)) continue;
+        ui_window_focus(t->win);                          /* restores a minimised one (comp_shell.c's SHQ_ACTIVATE does the same) */
+        shown = 1;
+    }
+    klog(KLOG_INFO, "wl: client %d asked to show its fence's window: %d clients, %s", c->idx, n, shown ? "one came to the front" : "none open now");
+}
+
 /* the FOCUS that activate_again owes; ms until the next one, 1000 when none waits */
 static uint32_t refocus_tick(void)
 {
@@ -1725,6 +1766,7 @@ static int pop_plain_mouse(int x, int y, uint8_t pressed, uint8_t released, int 
 /* wm.c: every pointer event first; 1 = taken (a popup grab is active, or the pointer is on a popup without one) */
 int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, int hwheel, int moved)
 {
+    if (dnd_mouse(x, y, pressed, released, moved)) return 1;      /* dnd: a drag has the pointer (wl_dnd.h) */
     struct wpop *g = pop_grabbing();
     if (!g) {
         if (swallow_btn && released) { swallow_btn &= (uint8_t)~released; return 1; }
@@ -1759,15 +1801,17 @@ int wl_grab_mouse(int x, int y, uint8_t pressed, uint8_t released, int wheel, in
 
 #include "wl_input.h"
 #include "wl_clip.h"
+#include "wl_dnd.h"
 #include "wl_tasks.h"
 #include "wl_cast.h"
+#include "wl_tray.h"
 
 /* ------------------------------------------------------------ commits */
 /* returns 1 when every copied pixel is opaque (alpha 255, or a format without alpha) */
 static int buf_copy_rect(struct wsurf *s, struct wbuf *b, struct ui_rect r)
 {
     struct memfd *m = b->pool->m;
-    int here = b->pool->fc != 0;                          /* a fenced client's: all rows are read first, never where they lie */
+    int here = b->pool->fc != 0 && !b->pool->dma;         /* a fenced client's: all rows are read first, never where they lie (a dma-buf cannot shrink) */
     if (here) memfd_rows(m, (uint64_t)b->off + (uint64_t)r.y * (uint64_t)b->stride + (uint64_t)r.x * 4, (uint64_t)b->stride,
                          s->px + (size_t)r.y * (size_t)s->bw + (size_t)r.x, (uint64_t)s->bw * 4, (uint64_t)r.w * 4, r.h);
     uint32_t all = 0xFF000000u;
@@ -1943,6 +1987,7 @@ static void surf_commit(struct wsurf *s)
         s->p_frames = 0;
     }
     if (s == cur_surf) cursor_look();                     /* the pointer's own picture */
+    if (s->role == ROLE_DND) dnd_commit(s);               /* dnd: a drag's icon */
     s->painted = !newbuf;
     s->commit_ms = clock_ms();
     struct wsurf *root = surf_root(s);
@@ -2040,6 +2085,7 @@ static int frames_tick(void)
 static int global_there(struct wlc *c, const struct wlg *g)
 {
     if (g->ifc == &I_cast) return c->fenced;              /* screen-share: what our own programs need they read from /dev/fb */
+    if (g->ifc == &I_tray) return !c->fenced || c->known[0];          /* a package's own, not DeviBuilder's apps (wl_tray.h) */
     if (c->fenced) return fence_global(g->ifc);
     return g->ifc == &I_dmabuf ? dmabuf_there() : g->ifc == &I_dcmgr ? c->clipctl : g->ifc == &I_scr ? c->scrctl : g->ifc == &I_tasks ? c->tasksctl :
            g->ifc == &I_fsmgr ? wsc != 100 : 1;
@@ -2111,6 +2157,7 @@ static void x_surface(struct wlo *o)
 {
     struct wsurf *s = o->data;
     if (!s) return;
+    dnd_surface_gone(s);
     con_surface_gone(s);
     if (ptr_focus == s) ptr_focus = 0;
     if (kbd_focus == s) kbd_focus = 0;
@@ -2143,6 +2190,7 @@ static void d_surface(struct wlc *c, struct wlo *o, int op, struct wla *a)
         if (a[0].o && a[0].o->ifc != &I_buffer) { wl_error(c, o->id, 0, "attach: not a wl_buffer"); return; }
         s->p_bid = a[0].o ? a[0].o->id : 0;
         s->p_buid = a[0].o ? a[0].o->uid : 0;
+        if (s->role == ROLE_DND) dnd_offset(s, (int)a[1].u, (int)a[2].u);     /* dnd: moves a drag's icon */
         return;
     case 2: rect_union(&s->p_dmg, &s->p_hasdmg, (int)a[0].u, (int)a[1].u, (int)a[2].u, (int)a[3].u); return;
     case 3: {                                             /* frame */
@@ -2167,7 +2215,9 @@ static void d_surface(struct wlc *c, struct wlo *o, int op, struct wla *a)
         s->p_scale = (int)a[0].u > 64 ? 64 : (int)a[0].u;
         return;
     case 9: rect_union(&s->p_bdmg, &s->p_hasbdmg, (int)a[0].u, (int)a[1].u, (int)a[2].u, (int)a[3].u); return;
-    case 10: return;                                      /* offset */
+    case 10:                                              /* offset: only a drag's icon moves by it */
+        if (s->role == ROLE_DND) dnd_offset(s, (int)a[0].u, (int)a[1].u);
+        return;
     }
 }
 
@@ -2860,6 +2910,7 @@ static void d_session(struct wlc *c, struct wlo *o, int op, struct wla *a)
         else if (a[1].s[0]) ui_open_path(a[1].s);
         return;
     case 6: activate_again(c); return;                   /* The kernel's taskbar widget had this number, never on the wire here */
+    case 7: show_fence(c); return;                       /* discord-one (version 3) */
     }
     (void)o;
 }
@@ -2936,7 +2987,10 @@ static void client_gone(struct wlc *c, const char *why)
         c->objs[id] = 0;
         kmfree(o);
     }
-    for (int i = 0; i < WL_SRVIDS; i++) kmfree(c->sobj[i]);
+    for (int i = 0; i < WL_SRVIDS; i++) {                 /* offers: a drag's has its source to let go of (wl_dnd.h) */
+        if (c->sobj[i] && c->sobj[i]->ifc->destroy) c->sobj[i]->ifc->destroy(c->sobj[i]);
+        kmfree(c->sobj[i]);
+    }
     kmfree(c->objs);
     for (int i = 0; i < c->nfdq; i++) proc_pfile_put(c->fdq[i]);
     for (int i = 0; i < c->nofd; i++) proc_pfile_put(c->ofd[i]);
@@ -3087,6 +3141,7 @@ int wl_step(uint32_t *wait_ms)
     if (!wl_up) { *wait_ms = 1000; return 0; }
     int work = 0;
     fence_tick();
+    tray_tick();
     title_tick();                                         /* sweep3 */
     scale_tick();
     for (int k = 0; k < 2; k++) {
@@ -3128,18 +3183,22 @@ int wl_step(uint32_t *wait_ms)
     return work;
 }
 
+#ifndef WL_SOCK_USER                                      /* a test's own build listens elsewhere */
+#define WL_SOCK_USER "/run/user/1000/wayland-0"
+#define WL_SOCK_ROOT "/run/user/0/wayland-0"
+#endif
 void wl_server_start(void)
 {
     if (wl_up) return;
     wl_debug = (int)kcmdline_int("wl.debug", 0);
     fence_watch();
     int e1 = 0, e2 = 0;
-    lsock[0] = usock_listen_unix("/run/user/1000/wayland-0", 32, &e1);
-    lsock[1] = usock_listen_unix("/run/user/0/wayland-0", 32, &e2);
+    lsock[0] = usock_listen_unix(WL_SOCK_USER, 32, &e1);
+    lsock[1] = usock_listen_unix(WL_SOCK_ROOT, 32, &e2);
     keymap_f = memfd_kernel("xkb-keymap", wl_keymap_us, wl_keymap_us_len);
     if (!lsock[0] && !lsock[1]) { klog(KLOG_WARN, "wl: cannot listen (%d, %d)", e1, e2); return; }
     wl_up = 1;
     frame_t0 = clock_ms();
-    klog(KLOG_INFO, "wl: listening /run/user/1000/wayland-0 (%d) /run/user/0/wayland-0 (%d), keymap %u bytes",
+    klog(KLOG_INFO, "wl: listening " WL_SOCK_USER " (%d) " WL_SOCK_ROOT " (%d), keymap %u bytes",
          e1, e2, wl_keymap_us_len);
 }

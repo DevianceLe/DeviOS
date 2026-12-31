@@ -111,9 +111,9 @@ static void hist_put(struct sb *line)
 void hist(const struct card *c, const char *word)
 {
     struct sb l = { 0 }, x = { 0 };
-    int n = KMIN(c->head ? c->head : c->exact.n, c->full == 1 ? 4000 : 600);          /* not the text written, nor a script's.  What nobody saw before it ran stands there whole */
+    int n = KMIN(c->head ? c->head : c->exact.n, c->full == 1 || c->full == 3 ? 4000 : 600);          /* not the text written, nor a script's.  What nobody saw before it ran stands there whole */
     stamp(&l);
-    sb_fmt(&l, "%-9s%s%s: ", word, c->title.p, c->full == 2 ? " (Always)" : c->full ? " (Full mode)" : "");
+    sb_fmt(&l, "%-9s%s%s: ", word, c->title.p, c->full == 3 ? " (behind the fence)" : c->full == 2 ? " (Always)" : c->full ? " (Full mode)" : "");
     if (c->p.kind == K_CLEAN) sb_fmt(&x, "%s", c->past.p);
     else redact(&x, c->exact.p, n, 1);
     for (int i = 0; i < x.n; i++) if (x.p[i] == '\n') x.p[i] = ' ';
@@ -154,6 +154,8 @@ int act_card(int id, struct act_card *o)
     o->undo = c->undo.p ? c->undo.p : "";
     o->yes = c->yes.p ? c->yes.p : "";
     o->strong = c->strong;
+    o->ask = c->ask;
+    o->fenced = c->fenced;
     return 0;
 }
 
@@ -221,14 +223,12 @@ int act_yes(const struct act_ticket *t)
 
 /* The owner's one click on the keeper's switch stands for this one.  All else is as after a click: the look whether the files are still what they
  * were, the copies, the line in the history before it starts */
-int act_go(int id)
+static int go(struct card *c, int how)
 {
-    struct card *c = card_of(id);
-    if (!act_full) return -EPERM;
     if (!c || c->state != ACT_WAIT || c->spent) return -ENOENT;
     if (act_running()) return -EBUSY;
     act_seal(c, c->seal);
-    c->full = 1;
+    c->full = how;
     end_card(c, ACT_FAILED);
     int r = run_recheck(c, &c->why);
     if (!r) {
@@ -239,6 +239,21 @@ int act_go(int id)
     if (r) { hist(c, "failed"); return r; }
     c->state = ACT_RUN;
     return 0;
+}
+int act_go(int id)
+{
+    struct card *c = card_of(id);
+    if (!act_full || (c && c->ask)) return -EPERM;
+    return go(c, 1);
+}
+
+/* try_program: a test program that runs behind the fence reads what any app may read and writes only its own folder, so nobody is
+ * asked; the history has it whole, marked "(behind the fence)".  Only a card that act_table.c made so (`fenced`), never one the window names */
+int act_free(int id)
+{
+    struct card *c = card_of(id);
+    if (!c || !c->fenced || c->ask) return -EPERM;
+    return go(c, 3);
 }
 
 /* What would run, without the moment: the same words, the same command, the same files and text.  Two cards with the same key do the same */

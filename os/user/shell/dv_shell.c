@@ -135,11 +135,19 @@ void sh_simple(uint32_t op, uint32_t v)
 
 void ui_mk(const char *fmt, ...)
 {
+    static const char tm[] = "ui: menu \"" SH_TRAY_MENU "\" \"", ti[] = "ui: menuitem \"" SH_TRAY_MENU "\" \"";
     char b[UI_MKR_MAX + 2];
     __builtin_va_list ap;
     __builtin_va_start(ap, fmt);
     kvsnprintf(b, sizeof b - 1, fmt, ap);
     __builtin_va_end(ap);
+    if (!strncmp(b, tm, sizeof tm - 1) || !strncmp(b, ti, sizeof ti - 1)) {    /* a program's tray menu: its words stay out, the place stays */
+        const char *e = strrchr(b, '"');
+        char c[UI_MKR_MAX + 2];
+        int k = !strncmp(b, ti, sizeof ti - 1) ? (int)sizeof ti - 1 : (int)sizeof tm - 1;
+        ksnprintf(c, sizeof c, "%.*s(a program's entry)%s", k, b, e && e >= b + k ? e : "\"");
+        strlcpy(b, c, sizeof b);
+    }
     if (shfd >= 0) sh_request(SHQ_LOG, b, (uint32_t)strlen(b) + 1);
     else klog(KLOG_INFO, "%s", b);
 }
@@ -180,10 +188,17 @@ void sh_buttons(const struct sh_btnrec *r, int n)
 }
 
 /* menus: the toolkit's own (ring 3); while one is open it holds the pointer and the keys (wm_grab_sync) */
+/* multimon-taskbar: a menu that opens on another monitor than the primary (a taskbar's there, a window's) stays on that monitor: the
+ * toolkit keeps a menu inside wm_screen_w() and wm_work_h(), which are that monitor's right edge and work area's foot meanwhile */
+static int mn_r, mn_b;
 void sh_menu_popup(int x, int y, const struct ui_menu_item *items, int n, const char *title, sh_menu_cb cb, void *arg,
                    int min_w)
 {
+    struct ui_rect r;
+    tile_work_at(x, y, &r);
+    if (r.x > 0 || r.y > 0) { mn_r = r.x + r.w; mn_b = r.y + r.h; }     /* the primary is the one at 0,0 */
     ui_menu_popup_cb(x, y, items, n, title, cb, arg, min_w);
+    mn_r = mn_b = 0;
 }
 
 /* ------------------------------------------------------------------ the mirrors */
@@ -361,14 +376,14 @@ static void ev_mouse(const uint8_t *p, uint32_t len)
     ptr_x = sx;
     ptr_y = sy;
     if (ui_menu_open_any() && ui_menu_route_mouse(&ev, sx, sy)) return;   /* a menu holds the pointer */
-    if (!(id && tb_layer && id == sh_layer_id(tb_layer)) && nh_mouse(id, &ev, sx, sy, lx == -1)) return;   /* the list of past
+    if (!tb_is_layer(id) && nh_mouse(id, &ev, sx, sy, lx == -1)) return;   /* the list of past
                                                                               notifications (sh_note.c); the taskbar's own clicks close it */
     if (id && note_mouse(id, &ev, sx, sy, lx == -1)) return;               /* a toast's buttons */
     if (qs_is_open() && qs_mouse(&ev, sx, sy, id)) return;                 /* the volume and brightness popups */
     if (sm_holds()) { if (lx != -1 || !id) sm_mouse(&ev, sx, sy); return; }   /* a drag that left the menu */
-    if (id && tb_layer && id == sh_layer_id(tb_layer)) {
-        if (lx == -1) tb_leave();
-        else tb_mouse(&ev, sx, sy);
+    if (tb_is_layer(id)) {                                                  /* a taskbar: there is one a monitor */
+        if (lx == -1) tb_leave(id);
+        else tb_mouse(id, &ev, sx, sy);
     } else if (id && sm_layer && id == sh_layer_id(sm_layer)) {
         if (lx != -1) sm_mouse(&ev, sx, sy);
     } else if (!id || (desk_layer && id == sh_layer_id(desk_layer))) {
@@ -429,7 +444,7 @@ static void dispatch(uint32_t op, const uint8_t *p, uint32_t len)
     case SHE_LEVELS: qs_levels(p, len); break;
     case SHE_START:
         qs_close();
-        if (len >= 4 && rd32(p) == 1) sm_toggle();
+        if (len >= 4 && rd32(p) == 1) { if (!sm_is_open()) tb_use_primary(); sm_toggle(); }   /* the Super key: the primary's */
         else sm_close();
         break;
     case SHE_WALLPAPER:
@@ -444,6 +459,7 @@ static void dispatch(uint32_t op, const uint8_t *p, uint32_t len)
     case SHE_NOTE: wm_ev_note(p, len); break;
     case SHE_HOTKEY: if (len >= 4) wm_ev_hotkey((int)rd32(p)); break;
     case SHE_OUTPUTS: tile_ev_outputs(p, len); break;          /* wm-tiling: the monitors (sh_tile.c) */
+    case SHE_APPTRAY: tb_apptray(p, len); break;                /* a program's tray icon: Discord's (dvtray.h) */
     case SHE_BYE:
         klog(KLOG_WARN, "dv-shell: the kernel took the desktop back (%s)", len ? (const char *)p : "");
         dv_exit_group(0);
@@ -666,8 +682,8 @@ void wm_layer_animate(struct ui_layer *l, int kind, int dur, struct ui_rect from
 /* ------------------------------------------------------------------ the rest of the backend */
 uint64_t wm_now(void) { return clock_ms(); }
 int wm_anim_ms(int ms) { return ms; }               /* the kernel scales it (ui.anim_scale, animations off) */
-int wm_screen_w(void) { return sh_scr_w; }
-int wm_work_h(void) { return sh_work_h; }
+int wm_screen_w(void) { return mn_r ? mn_r : sh_scr_w; }
+int wm_work_h(void) { return mn_b ? mn_b : sh_work_h; }
 void ui_screen_size(int *w, int *h) { if (w) *w = sh_scr_w; if (h) *h = sh_scr_h; }
 void wm_pointer(int *x, int *y) { *x = ptr_x; *y = ptr_y; }
 void taskbar_update(void) { tb_dirty(); }

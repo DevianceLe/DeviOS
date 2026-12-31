@@ -26,7 +26,7 @@ static int ic_mc[SMP_MAX_CPUS], ic_core[SMP_MAX_CPUS], ic_said[SMP_MAX_CPUS];   
 static uint32_t ic_gen[SMP_MAX_CPUS], ic_vgen[SMP_MAX_CPUS], ic_now;           /* the pass that ran on it, that read it valid */
 static int ic_never;                      /* CPUs that have never run a pass (busy since the start) */
 static int pkg_mc = -1;
-#define NCORE 16
+#define NCORE SMP_MAX_CPUS              /* every core of an i7-14700F (20): 16 left four out */
 static int ncore, core_no[NCORE], core_mc[NCORE], core_busy[NCORE];   /* the cores, ascending; their figures; old ones */
 
 static int intel_x2(void)                 /* CPUID 0xB is there and has an SMT level */

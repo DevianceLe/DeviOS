@@ -129,7 +129,7 @@ int dice = 1 + app_random(6);  /* 1 to 6 */
 Plain file names (`fopen` too) lie in the app's own folder; it reaches no other files. The usual C functions are there: strings, malloc, qsort, isdigit ..., files, sscanf, snprintf, printf (only the developer sees it), time localtime mktime strftime, maths (sqrt sin pow round fmod ...).
 
 ## The internet
-The owner allows it for each app: call `ask_internet` before the first look. Refused: say in the app what it cannot do, and do not try another way.
+Every app may use the network: the internet, the home network (10.x, 192.168.x) and this computer. No need to ask.
 ```c
 static void ask(const char *city)
 {
@@ -167,6 +167,9 @@ They return at once. The answer is a `UI_EV_COMMAND` with that id: `ev->command.
 
 ## Python
 `main.py` in place of `main.c` is a Python 3 program with the standard library, without a window (no tkinter). It runs in a Terminal, asks with `input()`, and reaches only its own folder, where it starts (`os.getcwd()`, plain file names; not the folder of `__file__`).
+
+## Icon and tests
+`icon.txt` in the project draws the app's icon from shapes: `kit_lookup icon` tells how; `look_at_app` with the step `icon` shows it. `tests.txt` keeps tests that every build plays again: `kit_lookup tests`.
 
 ## Trying and mending
 Mend every `error` and `warning`, build again. `look_at_app` tells what each step changed: `step 4 click =: label "8" is now "56"`. "Nothing changed" at a button is mostly a mistake. `restart` tells what is not as it was: try it with two or three entries. `wait 1 day`, then `restart`, is tomorrow: what counts for a day or a week is saved with its date. Chance is the same in every look: cards or numbers one look has shown are there in the next too, so try the pair, the right answer, the win. `file a.txt Hello` puts a file into the app's folder.

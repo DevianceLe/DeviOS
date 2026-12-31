@@ -9,6 +9,8 @@
  *                                default.  gpuinfo used to write "firefox Telegram telegram" here by itself: that
  *                                exact line is nobody's choice and counts as none
  * One program: LIBGL_ALWAYS_SOFTWARE=1.  The compositor offers linux-dmabuf only while /dev/dri is there.
+ * gpu-unified: gl.conf is the system's switch for every card (kernel/gpudri.h); gpudri.c reads it, "gpu" also
+ * forces the Radeon, another card's word (nvidia, intel) means software here.  `gpu use ...` and Settings reach gl_apply.
  *
  * The GFX engine is not started at boot: the first program that opens /dev/dri starts it, so a boot never
  * depends on it.  /etc/devios/gl.state says "starting" while the machine may be about to die of the engine: from
@@ -20,7 +22,6 @@
 #define GL_STATE    "/etc/devios/gl.state"
 enum { GL_SOFTWARE, GL_AUTO, GL_RADEON };
 static const char *const gl_names[3] = { "software", "auto", "radeon" };
-static const char gl_deny_old[] = "firefox Telegram telegram";
 static int gl_mode = GL_AUTO, gl_read, gl_marked;   /* gl_marked: gl.state says "starting" now */
 static char gl_deny[200], gl_last[120];                 /* gl_last: gl.state as found */
 static volatile int gl_starting;                        /* the engine's start: 1 under way */
@@ -31,6 +32,11 @@ static uint64_t gl_first, gl_up;                        /* the first program's j
 static int gl_first_ring;
 static int gl_proven, gl_want, gl_writing;              /* a job was done; one is on its way to the ring; gl.state is being written */
 static int drm_files, gl_closed;                        /* open DRM files; the last one was closed */
+/* gpu-unified: the Radeon as one card of the system's (kernel/gpudri.h); gpu_drm.c fills in its DRM file */
+static char radeon_name[48];
+static struct dri_card radeon_card = { .driver = "amdgpu", .word = "radeon", .name = radeon_name, .minor = -1, .slot = -1 };
+static void gl_status(void (*out)(const char *));
+static int gl_apply(int asked);
 
 static void gl_line(const char *file, char *out, size_t cap)
 {
@@ -44,35 +50,14 @@ static void gl_line(const char *file, char *out, size_t cap)
     kmfree(d);
 }
 
+/* gpu-unified: gl.conf is the system's switch now (kernel/gpudri.h, gpudri.c reads it); here what it means for the Radeon */
 static void gl_conf(void)
 {
-    void *d = 0;
-    size_t len = 0;
+    static const int of[3] = { GL_SOFTWARE, GL_AUTO, GL_RADEON };       /* DRI_SOFTWARE, DRI_AUTO, DRI_FORCE */
     gl_read = 1;
-    gl_mode = GL_AUTO;
-    gl_deny[0] = 0;
     gl_line(GL_STATE, gl_last, sizeof gl_last);
-    if (vfs_read_all(GL_CONF, &d, &len, 4096) || !d) return;
-    const char *p = d, *e = p + len;
-    while (p < e) {
-        char l[200];
-        size_t n = 0;
-        while (p < e && *p != '\n') { if (n + 1 < sizeof l) l[n++] = *p; p++; }
-        p++;
-        l[n] = 0;
-        char *k = l, *v;
-        while (*k == ' ' || *k == '\t') k++;
-        if (*k == '#' || !(v = strchr(k, '='))) continue;
-        char *ke = v++;
-        while (ke > k && (ke[-1] == ' ' || ke[-1] == '\t')) ke--;
-        *ke = 0;
-        while (*v == ' ' || *v == '\t') v++;
-        n = strlen(v);
-        while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\r')) v[--n] = 0;
-        if (!strcmp(k, "driver")) { for (int i = 0; i < 3; i++) if (!strcmp(v, gl_names[i])) gl_mode = i; }
-        else if (!strcmp(k, "software")) strlcpy(gl_deny, strcmp(v, gl_deny_old) ? v : "", sizeof gl_deny);
-    }
-    kmfree(d);
+    gl_mode = of[dri_mode(&radeon_card)];
+    strlcpy(gl_deny, dri_cpu_list(), sizeof gl_deny);
 }
 
 static void gl_state(const char *s)
@@ -99,21 +84,16 @@ static void gl_note(const char *what) { gi("gl: %s", what); gl_marked = 0; gl_fa
 
 int gpu_gl_offer(void)
 {
+    if (radeon_card.slot < 0 && g.pd) {                 /* gpu-unified: /proc/gpu/N, for `gpu` and Settings */
+        ksnprintf(radeon_name, sizeof radeon_name, "AMD Radeon Vega (%s)", g.chip ? g.chip : "Raven");
+        radeon_card.pd = g.pd;
+        radeon_card.status = gl_status;
+        radeon_card.apply = gl_apply;
+        dri_register(&radeon_card, gpu_self);
+    }
     if (!gl_read) gl_conf();
     if (gl_failed || hang_dead || gl_mode == GL_SOFTWARE) return 0;
     return gl_mode == GL_RADEON || strncmp(gl_last, "starting", 8) != 0;
-}
-
-/* the program is on the software list */
-static int gl_denied(const char *name)
-{
-    for (const char *p = gl_deny; *p; ) {
-        while (*p == ' ' || *p == ',') p++;
-        const char *t = p;
-        while (*p && *p != ' ' && *p != ',') p++;
-        if (p > t && !strncmp(name, t, (size_t)(p - t))) return 1;
-    }
-    return 0;
 }
 
 static void gl_start_task(void *arg)
@@ -267,5 +247,22 @@ static int gl_command(int argc, char **argv, void (*out)(const char *))
     gi("gl: driver = %s (gpuinfo gl)", gl_names[want]);
     if (gpu_gl_offer()) gpu_drm_start(); else drm_nodes_off();
     gl_status(out);
+    return 0;
+}
+
+/* gpu-unified: gl.conf was changed by `gpu use ...` or Settings (/proc/gpu/N); asked: the owner set it now, so a start
+ * that went wrong before is forgotten, as gpuinfo gl always did */
+static int gl_apply(int asked)
+{
+    if (!gpu_ok && !gfx_fake) return -ENODEV;
+    gl_conf();
+    if (asked && gl_mode != GL_SOFTWARE && !hang_dead) {
+        gl_failed = 0;
+        if (!gl_marked) gl_state("ok\n");
+    }
+    gl_conf();
+    gi("gl: driver = %s (%s)", gl_names[gl_mode], asked ? "gpu use" : "gl.conf");
+    if (gpu_gl_offer()) return gpu_drm_start() ? -EIO : 0;
+    drm_nodes_off();
     return 0;
 }

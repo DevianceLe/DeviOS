@@ -276,7 +276,7 @@ void comp_out_rect(int i, int work, int tb_h, int *x, int *y, int *w, int *h)
     if (i < 0 || i >= comp_nout) i = comp_out_primary();
     const struct comp_out *o = &comp_outs[i];
     *x = o->x; *y = o->y; *w = o->w; *h = o->h;
-    if (work && o->primary) *h -= tb_h;
+    if (work && (o->primary || o->tb)) *h -= tb_h;
 }
 
 int comp_out_clip(int i, int *x, int *y, int *w, int *h)

@@ -32,7 +32,7 @@ $(call stubs,term,$(TERM_CMDS),user/term/cmd-stub)
 
 TERM_SRCS = user/term/term user/term/term_vt user/term/shells
 SETTINGS_SRCS = $(addprefix user/settings/,settings set_lib set_form devctl_client pg_look pg_display pg_displays pg_sound pg_net pg_power pg_input pg_time \
-                pg_accounts pg_programs pg_updates pg_storage pg_devices pg_recovery pg_dev pg_about pg_ext) \
+                pg_accounts pg_programs pg_updates pg_storage pg_devices pg_printers pg_recovery pg_dev pg_about pg_ext) \
                 user/login/accounts user/login/simple user/login/login_auth user/login/login_ask user/login/login_pic apps/appkit/kit/app_png kernel/crypto_sha256
 TERM_CFLAGS = -DUI_BACKEND_WAYLAND -Ikernel -Iuser/include
 TERM_HDRS = $(wildcard kernel/*.h user/include/*.h user/login/*.h) user/term/term_vt.h user/settings/set.h

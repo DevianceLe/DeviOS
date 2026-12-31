@@ -21,6 +21,8 @@
 #include "clock.h"
 #include "dvsys.h"
 #include "dvnet.h"
+#include "debug.h"
+#include "vfs.h"
 
 uint64_t dvsys_real_ms(void);    /* libdvsys: the wall clock in ms */
 
@@ -305,6 +307,14 @@ static int resolvconf_main(int argc, char **argv)
 static int ip_main(int argc, char **argv)
 {
     static const char *const full[] = { "/sbin/ip", "/usr/sbin/ip", "/usr/alpine/bin/ip" };   /* wg-laptop: DeviOS's apk puts it beside ours */
+    /* iproute2 is Alpine's (musl): it never needs another program's libraries.  Windscribe's helper runs with
+     * LD_LIBRARY_PATH=/opt/windscribe/lib, where Debian's libzstd.so.1 is: musl's loader took that one, could not relocate it
+     * (__fprintf_chk), and every `ip` of the helper ended with 127 (no address, routes or gateway for its tunnels). */
+    static char *env[64];
+    int ne = 0;
+    for (char **e = dv_environ; e && *e && ne < 63; e++)
+        if (strncmp(*e, "LD_LIBRARY_PATH=", 16) && strncmp(*e, "LD_PRELOAD=", 11)) env[ne++] = *e;
+    env[ne] = 0;
     if (!(argc > 2 && !strcmp(argv[2], "dhcp")))       /* windscribe: iproute2, when installed, does all the rest */
         for (unsigned i = 0; i < sizeof full / sizeof full[0]; i++) {
             int fd = dv_open(full[i], 0, 0);
@@ -315,7 +325,7 @@ static int ip_main(int argc, char **argv)
             if (r != 4 || memcmp(m, "\177ELF", 4)) continue;     /* a program, not a script that comes back here */
             oflush();
             argv[0] = (char *)full[i];
-            dv_syscall(NR_execve, (long)full[i], (long)argv, (long)dv_environ, 0, 0, 0);
+            dv_syscall(NR_execve, (long)full[i], (long)argv, (long)env, 0, 0, 0);
         }
     int fam = 0, one = 0;                                /* iproute2's options before the object: -4, -6, -o; the rest taken and ignored */
     while (argc > 1 && argv[1][0] == '-' && argv[1][1]) {
@@ -843,11 +853,138 @@ static int iptrestore_main(int argc, char **argv)
     return 0;
 }
 
+/* Til we work out the kinks."
+ * A computer without network cannot be restarted from outside, so it watches itself: a boot job of net-tools
+ * (boot-jobs.d/netguard) starts `dvnet netguard` at every start; without /etc/devios/netguard.conf it ends at once.  Every
+ * 10 s one ping to each default gateway (then to the conf's check= addresses); when nothing has answered for after=
+ * seconds (180 by default, 60 at least) the computer restarts.  A restart from here doubles the next wait (30 minutes at
+ * most), so a router that is down does not restart it every 3 minutes; 30 minutes of network sets the wait back.
+ *   /etc/devios/netguard.conf:  after=180      check=192.168.1.1 (up to 4 addresses, optional) */
+#define NW_CONF  "/etc/devios/netguard.conf"
+#define NW_STATE "/var/lib/devios/netguard.state"
+static int nw_ping(int fd, uint32_t dst, uint16_t id, uint16_t seq)
+{
+    uint8_t p[64], r[1500];
+    memset(p, 0, sizeof p);
+    p[0] = 8; put_be16(p + 4, id); put_be16(p + 6, seq);
+    put_be16(p + 2, csum(p, 64));
+    if (sys_sendto(fd, p, 64, dst, 0) < 0) return 0;
+    uint64_t t0 = now_us();
+    for (;;) {
+        int left = 2000 - (int)((now_us() - t0) / 1000);
+        if (left <= 0 || wait_in(fd, left) <= 0) return 0;
+        uint32_t from = 0;
+        long l = sys_recvfrom(fd, r, sizeof r, &from);
+        if (l < 28) continue;
+        int ihl = (r[0] & 15) * 4;
+        if (l < ihl + 8) continue;
+        const uint8_t *m = r + ihl;
+        if (m[0] == 0 && from == dst && get_be16(m + 4) == id && get_be16(m + 6) == seq) return 1;
+    }
+}
+/* the value after "key=" at the start of a line of t, copied into v ("" without it) */
+static const char *nw_val(const char *t, const char *key, char *v, size_t cap)
+{
+    size_t k = strlen(key);
+    v[0] = 0;
+    for (const char *l = t; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) {
+        if (strncmp(l, key, k) || l[k] != '=') continue;
+        size_t n = 0;
+        for (const char *q = l + k + 1; *q && *q != '\n' && n + 1 < cap; q++) v[n++] = *q;
+        v[n] = 0;
+    }
+    return v;
+}
+static void nw_state(long n)
+{
+    char b[24];
+    int k = ksnprintf(b, sizeof b, "%ld\n", n);
+    vfs_write_all(NW_STATE, b, (size_t)k);
+}
+static int netguard_main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    void *d = 0;
+    size_t len = 0;
+    if (vfs_read_all(NW_CONF, &d, &len, 4096)) { out("netguard: off (no %s)\n", NW_CONF); return 0; }
+    char conf[1024], v[128];
+    if (len >= sizeof conf) len = sizeof conf - 1;
+    memcpy(conf, d, len);
+    conf[len] = 0;
+    kmfree(d);
+    long after = nw_val(conf, "after", v, sizeof v)[0] ? kstrtol(v, 0, 10) : 180;
+    if (after < 60) after = 60;
+    uint32_t extra[4];
+    int nx = 0;
+    nw_val(conf, "check", v, sizeof v);
+    for (char *w = v; *w && nx < 4;) {
+        while (*w == ' ' || *w == ',') w++;
+        char *e = w;
+        while (*e && *e != ' ' && *e != ',') e++;
+        char c = *e;
+        *e = 0;
+        if (*w && !parse_ip(w, &extra[nx])) nx++;
+        *e = c;
+        w = e;
+    }
+    long n = 0;
+    if (!vfs_read_all(NW_STATE, &d, &len, 64)) {
+        char b[24];
+        size_t m = len < sizeof b - 1 ? len : sizeof b - 1;
+        memcpy(b, d, m);
+        b[m] = 0;
+        kmfree(d);
+        n = kstrtol(b, 0, 10);
+        if (n < 0 || n > 16) n = 0;
+    }
+    long limit = after << (n > 5 ? 5 : n);
+    if (limit > 1800) limit = after > 1800 ? after : 1800;
+    int fd = dv_socket(AF_INET, SOCK_RAW, 1);
+    if (fd < 0) { klog(KLOG_WARN, "netguard: no ICMP socket (%s): not watching", kstrerror(fd)); return 1; }
+    klog(KLOG_INFO, "netguard: on: the computer restarts after %ld s without an answer from its gateway%s", limit,
+         nx ? " or the other addresses it checks" : "");
+    uint16_t id = (uint16_t)(now_us() >> 4 ^ (uint64_t)dv_getpid()), seq = 0;
+    uint64_t last_ok = now_us(), good_since = 0;
+    int down_said = 0;
+    for (;;) {
+        int ok = 0, gw = 0;
+        struct dvnet_ifinfo f;
+        for (int i = 0; !ok && if_get(i, &f) == 0; i++)
+            if (f.configured && f.admin_up && f.gateway) { gw = 1; ok = nw_ping(fd, f.gateway, id, ++seq); }
+        for (int i = 0; !ok && i < nx; i++) ok = nw_ping(fd, extra[i], id, ++seq);
+        uint64_t now = now_us();
+        long s = (long)((now - last_ok) / 1000000);
+        if (ok) {
+            if (down_said) klog(KLOG_INFO, "netguard: the network answers again after %ld s", s);
+            down_said = 0;
+            last_ok = now;
+            if (!good_since) good_since = now;
+            if (n && now - good_since >= 1800ull * 1000000) { n = 0; nw_state(0); limit = after; }
+        } else {
+            good_since = 0;
+            if (!down_said && s >= 30) {
+                down_said = 1;
+                klog(KLOG_WARN, "netguard: no answer for %ld s%s; the computer restarts after %ld s", s,
+                     gw ? "" : " (no gateway)", limit);
+            }
+            if (s >= limit) {
+                klog(KLOG_WARN, "netguard: no network for %ld s: the computer restarts", s);
+                nw_state(n + 1);
+                dv_sleep_ms(1500);
+                dv_syscall(169, (long)0xfee1deadu, 672274793L, 0x01234567L, 0, 0, 0);   /* reboot(2): the kernel's safe restart */
+                return 1;
+            }
+        }
+        dv_sleep_ms(10000);
+    }
+}
+
 struct cmd { const char *name; int (*main)(int, char **); const char *usage; };
 static const struct cmd cmds[] = {
     { "ip", ip_main, "ip addr|link|route [show]\nip link set DEV up|down\nip addr add A.B.C.D/N dev DEV\nip addr dhcp dev DEV\n" },
     { "ifconfig", ifconfig_main, "ifconfig [-a | DEV [up|down | ADDR [netmask MASK]]]\n" },
     { "ping", ping_main, "ping [-c count] [-i seconds] [-W timeout] host\n" },
+    { "netguard", netguard_main, "netguard   (a boot job: restarts the computer after a network outage; /etc/devios/netguard.conf turns it on)\n" },
     { "host", host_main, "host name\n" },
     { "nslookup", nslookup_main, "nslookup name\n" },
     { "ntpdate", ntpdate_main, "ntpdate [server]\n" },

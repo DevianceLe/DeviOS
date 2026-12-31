@@ -65,6 +65,11 @@ static void list_came(struct answer *a, struct kp_msg *m)
         p->build = (int)kp_gu(&r);
         p->start = kp_gu(&r) != 0;
         p->net = kp_gu(&r) != 0;
+        p->out = 0;
+    }
+    for (int m = (int)kp_gu(&r), i = 0; i < m && i < 100 && !r.bad; i++) {      /* then the apps outside the fence; an older keeper sends none */
+        const char *id = kp_gt(&r, 400, 0);
+        for (int k = 0; k < nproj; k++) if (!strcmp(proj[k].id, id)) proj[k].out = 1;
     }
 }
 
@@ -108,6 +113,8 @@ static void open_lines(const char *t)                        /* "file NAME SIZE"
     }
 }
 
+static void remember(void);
+void proj_remember(void) { remember(); }
 static void remember(void)
 {
     char f[128];
@@ -151,8 +158,12 @@ static void state_name(char *o, int cap) { if (proj_open_id[0]) ksnprintf(o, (si
 
 void proj_open(const char *id, int take)
 {
-    char f[64];
+    char f[64], g[64], was[64];
     if (!strcmp(id, proj_open_id)) return;
+    if (*id) ksnprintf(g, sizeof g, "project-%s", id); else strlcpy(g, "main", sizeof g);
+    int other = sess_with_talk(g);
+    if (other >= 0 && !take) { sess_show(other); return; }   /* its talk is open in another session already: that one is shown */
+    strlcpy(was, talk_file, sizeof was);
     if (!take) { talk_stop(); card_drop(); talk_save(0); }
     else {                                                   /* the talk goes along; where it was stays what stood before the owner's last words */
         int all = nmsg;
@@ -170,16 +181,159 @@ void proj_open(const char *id, int take)
     nfiles = nbuilds = 0;
     mend_later(0, 0, 0);
     state_name(f, sizeof f);
-    if (take) { strlcpy(talk_file, f, sizeof talk_file); talk_save(0); }
+    if (other >= 0) {                                        /* the talk goes along, but that project's own talk is open elsewhere: a further one */
+        if (*id) ksnprintf(f, sizeof f, "project-%s~%d", id, sess_now + 1); else ksnprintf(f, sizeof f, "main~%d", sess_now + 1);
+    }
+    if (take) { strlcpy(talk_file, f, sizeof talk_file); talk_save(0); if (strchr(was, '~')) cmds_put_aside(was); }
+    else if (strchr(was, '~')) { cmds_aside(); strlcpy(talk_file, f, sizeof talk_file); talk_reload(); }      /* a further session's talk goes among the old ones */
     else talk_switch(f);
     remember();
     proj_refresh(0);
 }
 
+/* ------------------------------------------------------------ deleting one ("also want to delete old projects I no longer want to use")
+ * The owner's command or link only, never the model's.  The keeper asks on its card (W_CARD KC_DELETE, in Full mode too) and does its part: the app
+ * out of Start as "Take out of Start" does (what the app saved for itself stays), its internet and its fence forgotten, the folder with its versions
+ * moved to PROJECTS/.trash/ID-TIME.  Its answer names that folder; here the talks of the project go to TALKS/.trash/ID-TIME (project-ID.state, the
+ * further ones project-ID~N, the old ones old-project-ID-TIME, each with its .older).  DeviOS has no trash of its own that brings a folder back
+ * (Files' ~/.trash is a folder to look in), so both stay there 7 days, then each program erases its own (at its start and after a delete).
+ * Never DeviOS itself or Just talk; not while another session has it open, while its app runs, or while this session answers */
+#define TRASH_DAYS 7
+static int talk_of(const char *name, const char *id)        /* a talk file of project id */
+{
+    char t[120];
+    size_t l = strlen(name), n = strlen(id);
+    if (l < 7 || l >= sizeof t || (strcmp(name + l - 6, ".state") && strcmp(name + l - 6, ".older"))) return 0;
+    strlcpy(t, name, l - 6 + 1);
+    const char *s = t;
+    int old = !strncmp(s, "old-", 4);
+    if (old) s += 4;
+    if (strncmp(s, "project-", 8) || strncmp(s + 8, id, n)) return 0;
+    s += 8 + n;
+    if (old) {                                               /* old-project-ID-YYYYMMDDHHMMSS */
+        if (*s++ != '-') return 0;
+        for (int k = 0; k < 14; k++) if (!k_isdigit((uint8_t)*s++)) return 0;
+        return !*s;
+    }
+    if (*s == '~') { s++; if (!k_isdigit((uint8_t)*s)) return 0; while (k_isdigit((uint8_t)*s)) s++; }
+    return !*s;
+}
+
+static void trash_rm(const char *dir)                        /* a folder of the trash, files only in it */
+{
+    int err;
+    char p[400];
+    struct vfs_dirent de;
+    vfs_file *d = vfs_open(dir, O_RDONLY, 0, &err);
+    while (d && vfs_readdir(d, &de) > 0) {
+        if (!strcmp(de.name, ".") || !strcmp(de.name, "..")) continue;
+        ksnprintf(p, sizeof p, "%s/%s", dir, de.name);
+        dv_unlink(p);
+    }
+    if (d) vfs_close(d);
+    vfs_rmdir(dir);
+}
+
+void proj_trash_sweep(void)                                  /* talks of deleted projects that are older than TRASH_DAYS go for good */
+{
+    int err, gone = 0;
+    char t[200], dirs[16][80];
+    int nd = 0;
+    struct vfs_dirent de;
+    long long now = (long long)clock_time();
+    ksnprintf(t, sizeof t, "%s/.trash", P.dir);
+    vfs_file *d = vfs_open(t, O_RDONLY, 0, &err);
+    while (d && nd < 16 && vfs_readdir(d, &de) > 0) {
+        const char *z = strrchr(de.name, '-');
+        long long when = z ? (long long)kstrtol(z + 1, 0, 10) : 0;
+        if (when > 0 && now - when > (long long)TRASH_DAYS * 86400) strlcpy(dirs[nd++], de.name, sizeof dirs[0]);
+    }
+    if (d) vfs_close(d);
+    for (int i = 0; i < nd; i++) { ksnprintf(t, sizeof t, "%s/.trash/%s", P.dir, dirs[i]); trash_rm(t); gone++; }
+    if (gone) klog(KLOG_INFO, "dv-builder: %d deleted project%s left the trash after %d days", gone, gone == 1 ? "" : "s", TRASH_DAYS);
+}
+
+static int trash_talks(const char *id, const char *folder)   /* the project's talks into TALKS/.trash/FOLDER; how many */
+{
+    int err, moved = 0, nn = 0;
+    char to[200], from[200], (*names)[64] = kmalloc(200 * 64);
+    struct vfs_dirent de;
+    if (!names) return 0;
+    vfs_file *d = vfs_open(P.dir, O_RDONLY, 0, &err);
+    while (d && nn < 200 && vfs_readdir(d, &de) > 0) if (strlen(de.name) < 64 && talk_of(de.name, id)) strlcpy(names[nn++], de.name, 64);
+    if (d) vfs_close(d);
+    ksnprintf(to, sizeof to, "%s/.trash/%s", P.dir, folder);
+    if (nn && vfs_mkdir_p(to, 0700)) { kmfree(names); return -1; }
+    for (int i = 0; i < nn; i++) {
+        ksnprintf(from, sizeof from, "%s/%s", P.dir, names[i]);
+        ksnprintf(to, sizeof to, "%s/.trash/%s/%s", P.dir, folder, names[i]);
+        moved += !dv_rename(from, to);
+    }
+    kmfree(names);
+    return moved;
+}
+
+static void deleted(struct answer *a)
+{
+    char id[40], folder[80], name[100];
+    strlcpy(id, a->keep.p ? a->keep.p : "", sizeof id);
+    strlcpy(name, a->name, sizeof name);
+    if (a->rc) {
+        if (a->rc == -EACCES || a->rc == -ETIMEDOUT || a->rc == -ECANCELED) view_say(a->rc == -EACCES ? "Not deleted: you said no." : "Not deleted.");
+        else if (a->rc == -EPERM && !a->why[0]) view_say("This DeviBuilder's keeper cannot delete projects yet: that comes with an update of DeviOS.");
+        else view_say(a->why[0] ? a->why : "The project could not be deleted.");
+        return;
+    }
+    strlcpy(folder, TEXT(a, 0), sizeof folder);
+    if (!folder[0] || strchr(folder, '/') || folder[0] == '.') ksnprintf(folder, sizeof folder, "%s-%lld", id, (long long)clock_time());
+    int was = sess_now;
+    for (int i = 0; i < SESS_OPEN; i++) {                    /* a session that has it: it begins again, its talk is not kept here */
+        if (!sess_on(i)) continue;
+        sess_use(i);
+        if (!strcmp(proj_open_id, id)) sess_renew(0);
+    }
+    sess_use(sess_on(was) ? was : sess_shown);
+    int n = trash_talks(id, folder);
+    proj_trash_sweep();
+    nproj = 0;
+    proj_refresh(0);
+    sess_refresh();
+    char t[300];
+    ksnprintf(t, sizeof t, "\"%.80s\" is deleted. Its folder and its talks are kept %d days in DeviBuilder's trash, then they are erased.", name, TRASH_DAYS);
+    view_say(t);
+    klog(KLOG_INFO, "dv-builder: a project was deleted (%d talk files to the trash)", n < 0 ? 0 : n);
+}
+
+void proj_delete(const char *id)                             /* the owner's: the keeper's card asks first */
+{
+    const struct proj *p = proj_find(id);
+    char t[200];
+    if (!id[0] || !strcmp(id, DEVIOS) || !p) { view_say("DeviOS itself and Just talk are never deleted."); return; }
+    int o = sess_proj_open_in(id);
+    if (o >= 0) { ksnprintf(t, sizeof t, "\"%.60s\" is open in %s. Close that session first, or pick another project there.", p->name, sess_label(o)[0] ? sess_label(o) : "another session"); view_say(t); return; }
+    if (talk_busy || card_on()) { view_say("This session is still at work. Delete it when the answer has ended, or press Esc twice first."); return; }
+    if (!strcmp(id, proj_open_id) && app_runs()) { ksnprintf(t, sizeof t, "\"%.60s\" is running. Close it first (Close it, above the talk), then delete it.", p->name); view_say(t); return; }
+    struct kp_w w = { 0 };
+    kp_u(&w, KC_DELETE);
+    kp_t(&w, id, -1);
+    struct answer *a = ask_keeper(W_CARD, &w, deleted);
+    if (!a) { view_say("The keeper takes no more questions now: try again in a moment."); return; }
+    sb_put(&a->keep, id, -1);
+    ask_change(a, p->name);
+    klog(KLOG_INFO, "dv-builder: the owner asks to delete a project");
+}
+
 void proj_start(void)                                        /* its talk; what is in it is asked for once the window is up */
 {
-    char f[128], *d = 0;
+    char f[128], *d = 0, id[40];
     size_t n = 0;
+    proj_trash_sweep();
+    if (sess_first(f, 64) && talk_proj(f, id)) {             /* the session that was shown last (bld_sess.c); the others come with sess_restore() */
+        strlcpy(proj_open_id, id, sizeof proj_open_id);
+        strlcpy(talk_file, f, sizeof talk_file);
+        talk_load();
+        return;
+    }
     ksnprintf(f, sizeof f, "%s/open", P.dir);
     if (!vfs_read_all(f, (void **)&d, &n, 100) && d) {
         char id[40], t[40];
@@ -190,3 +344,5 @@ void proj_start(void)                                        /* its talk; what i
     state_name(talk_file, sizeof talk_file);
     talk_load();
 }
+
+void proj_vars(varfn v) { SV(proj_open_id); SV(prev_build); SV(last_build); SV(files); SV(nfiles); SV(loading); SV(q_open); SV(q_list); SV(thens); SV(nthen); SV(builds); SV(nbuilds); }                 /* what is each session's own (bld_sess.c) */

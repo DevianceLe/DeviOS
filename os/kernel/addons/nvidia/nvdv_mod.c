@@ -47,6 +47,9 @@ static void set_word(const char *k, const char *v)
     else if (!strcmp(k, "fw") && *v == '/') strlcpy(nx.fw, v, sizeof nx.fw);
 #ifndef NVDV_LOOK
     else if (!strcmp(k, "msg")) strlcpy(nv_msg, strcmp(v, "off") ? v : "", sizeof nv_msg);
+    else if (!strcmp(k, "acpi")) nv_acpi_on = kstrtoul(v, 0, 0) != 0;
+    else if (!strcmp(k, "dnotify")) nv_dnotify_on = kstrtoul(v, 0, 0) != 0;
+    else if (!strcmp(k, "ctgp")) nv_ctgp_on = kstrtoul(v, 0, 0) != 0;
 #endif
     if (nx.steps < 1) nx.steps = 1;
     if (nx.steps > ST_READY) nx.steps = ST_READY;
@@ -68,7 +71,7 @@ static void settings(void)
         }
     }
     if (d) kmfree(d);
-    static const char *const k[] = { "steps", "limit", "fw", "msg" };
+    static const char *const k[] = { "steps", "limit", "fw", "msg", "acpi", "dnotify", "ctgp" };
     char key[24];
     for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
         ksnprintf(key, sizeof key, "nvidia.%s", k[i]);
@@ -174,10 +177,11 @@ static int dv_cmd(struct ptext *t, char *line)
     if (!strcmp(w[0], "test")) return core_test(t, n > 1 ? w[1] : "");
     if (!strcmp(w[0], "stop")) return stop_all();
     if (!strcmp(w[0], "power")) return nv_power(n > 1 ? w[1] : "");
+    if (!strcmp(w[0], "dnotify")) return nv_dnotify(n > 1 ? w[1] : "");
     if (!strcmp(w[0], "fail")) { nv_fail_set(n > 1 ? (long)kstrtoul(w[1], 0, 0) : 0, n > 1 && strchr(w[1], '+') != 0); return 0; }    /* fail N: the N-th allocation; N+: it and all after it */
 #endif
     if (n < 2 || (strcmp(w[0], "steps") && strcmp(w[0], "fw") && strcmp(w[0], "limit") && strcmp(w[0], "msg"))) {
-        ptext_printf(t, "steps N, fw FOLDER, limit SECONDS, msg RULE (before step 7), power WATTS or max (at step 11), stop, test [NAME]\n");
+        ptext_printf(t, "steps N, fw FOLDER, limit SECONDS, msg RULE (before step 7), power WATTS or max (at step 11), dnotify 1-5 (a notebook, at step 11), stop, test [NAME]\n");
         return -EINVAL;
     }
     set_word(w[0], w[1]);
@@ -207,6 +211,7 @@ static void nv_exit(struct module *self, int handover)
     (void)self; (void)handover;
 #ifndef NVDV_LOOK
     stop_all();
+    nv_acpi_end();
     nv_pages_end();
 #endif
     NVLOG(KLOG_INFO, "unloaded");

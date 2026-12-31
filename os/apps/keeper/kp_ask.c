@@ -5,12 +5,16 @@
  * on at once: it is the one place where that is so for every request.
  * What goes back has been through redact() when it can hold something private. */
 #include "kp_int.h"
+#include "kp_match.h"
 #include "dvwl.h"
 #include "devwm.h"
 
 #define FILE_MAX (256 * 1024)
 static struct req R[KP_OPEN_MAX + 4];                        /* 4: programs that still end after their request */
-static struct req *model, *finder, *shot;                    /* the one that has the line, the search, the screen */
+static struct req *finder, *shot;                            /* the search, the screen */
+static struct req *mq[KP_OPEN_MAX + 4];                      /* questions to the model that wait for their turn, the oldest first */
+static int nmq;
+static char who[60];                                         /* W_USE: the window's session that asks now, for the cards ("" one only) */
 static char cur[40];                                         /* the project the window has open, "" none */
 static struct pr { char id[40], name[64]; int python, build, start; } proj[100];
 static int nproj;
@@ -97,11 +101,13 @@ struct req *req_new(uint32_t id, int type)
     r->t = clock_ms();
     r->j.arg = r;
     strlcpy(r->proj, cur, sizeof r->proj);
+    strlcpy(r->who, who, sizeof r->who);
     return r;
 }
+static void model_off(struct req *r);
 static void req_free(struct req *r)
 {
-    if (r == model) model = 0;
+    model_off(r);
     if (r == finder) finder = 0;
     if (r == shot) shot = 0;
     os_gone(r);
@@ -159,6 +165,18 @@ int req_job(struct req *r, char *const *av, int ms, void (*fin)(struct req *r, i
     return e;
 }
 
+int req_fork(struct req *r, int (*fn)(void *arg), int ms, void (*fin)(struct req *r, int rc))
+{
+    r->fin = fin;
+    r->j.arg = r;
+    r->j.line = keep_line;
+    r->j.end = req_over;
+    r->j.limit_ms = ms;
+    int e = job_fork(&r->j, fn, r);
+    if (e) req_end(r, e, 0, e == -EBUSY ? "Too much runs at once: try again in a moment." : "It could not be started.");
+    return e;
+}
+
 static const char *result(const struct sb *o)                /* after the last "result " at the start of a line */
 {
     const char *r = 0;
@@ -175,21 +193,23 @@ int kit_num(const struct sb *o, const char *key)
 /* ------------------------------------------------------------ cards for a request */
 static void (*card_yes)(struct req *r, int how);
 static char card_title[120];
+static void out_no_req(struct req *r);
 static void carded(int how, void *arg)
 {
     struct req *r = arg;
     if (how == CARD_YES) { req_card(r, 2, card_title, 0); if (card_yes) card_yes(r, how); return; }
     if (r->act) return;                                      /* ask_tick() has the action's own words */
-    if (how == CARD_NO || how == CARD_LATE) os_refused(r);
+    if (how == CARD_NO || how == CARD_LATE) { os_refused(r); out_no_req(r); }
     req_end(r, how == CARD_NO ? -EACCES : how == CARD_LATE ? -ETIMEDOUT : -ECANCELED, 0, how == CARD_NO ? "You said no." : how == CARD_LATE ? "Nobody answered, so it was not done." : "Not done.");
 }
 void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how))
 {
     struct act_card a;
-    if (os_full()) {
+    int fenced = k->act && !act_card(k->act, &a) && a.fenced && !a.ask;     /* try_program: behind the fence, changes nothing: no card in any mode */
+    if (fenced || (os_full() && !k->owner_only && !(k->act && !act_card(k->act, &a) && a.ask))) {         /* a card that asks in Full mode too goes on below */
         int e = k->act ? card_none(k->act) : 0;
         if (e == -EBUSY || e == -EPERM) { r->act = 0; req_end(r, e, 0, "Another action is still at work. Wait until it is done, then ask again."); return; }
-        klog(KLOG_INFO, TAG ": Full mode: done without a card");
+        klog(KLOG_INFO, TAG ": %s: done without a card", fenced ? "behind the fence" : "Full mode");
         strlcpy(card_title, k->act && !act_card(k->act, &a) ? a.title : k->title, sizeof card_title);
         req_card(r, 2, card_title, 0);
         if (done) done(r, CARD_YES);                         /* an action: ask_tick() says how it ended, also when it did not start */
@@ -198,7 +218,7 @@ void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how
     /* "Always": offered on a card that warns of nothing, needs one click and is no "Keep it?".  Clicked on one before that does exactly the same
      * (card_known), this one goes as after that click, until the keeper ends */
     int strong = k->act ? !act_card(k->act, &a) && a.strong : k->strong;
-    k->always = !strong && !k->twice && !k->band && !k->keep && !kp_chat;       /* the Help chat asks each time */
+    k->always = !strong && !k->twice && !k->band && !k->keep && !kp_chat && !k->owner_only;       /* the Help chat asks each time */
     if (k->always && card_known(k)) {
         int e = k->act ? card_again(k->act) : 0;
         if (e == -EBUSY || e == -EPERM || e == -ENOENT) {
@@ -217,6 +237,7 @@ void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how
 ask_it:
     k->done = carded;
     k->arg = r;
+    k->who = r->who;
     int e = card_open(k);                                    /* the one before it is ended in here: its `done` is still in card_yes */
     if (e) {
         r->act = 0;
@@ -282,6 +303,10 @@ static void projects_send(struct req *r)
         kp_t(&w, p->id, -1); kp_t(&w, p->name, -1);
         kp_u(&w, (uint32_t)p->python); kp_u(&w, (uint32_t)p->build); kp_u(&w, (uint32_t)p->start); kp_u(&w, (uint32_t)act_net_may(p->id));
     }
+    static char out[100][40];                                /* at the end: an older window reads no further */
+    int m = own_app_out_list(out, (int)KARRAY_SIZE(out));
+    kp_u(&w, (uint32_t)m);
+    for (int i = 0; i < m; i++) kp_t(&w, out[i], -1);
     if (r->id) kp_send(&K, K_PROJECTS, r->id, &w); else kmfree(w.p);
 }
 static void projects_got(struct req *r, int rc)
@@ -415,6 +440,7 @@ static void run_line(struct job *j, char *l)
 {
     struct req *r = j->arg;
     if (!strncmp(l, "started pid=", 12)) { r->n = (int)kstrtol(l + 12, 0, 10); r->t = clock_ms(); }
+    if (!strncmp(l, "fence refused ", 14)) app_out_offer(r->proj);      /* the owner tries it, and it needs more than the fence gives */
     safe_line(r, l);
 }
 static void run_over(struct req *r, int rc)
@@ -434,7 +460,7 @@ static void run_go(struct req *r)
 /* The kit starts nothing outside the fence (docs/fence.md).  Should one do it all the same, the app is ended here. */
 static void run_look(struct req *r)
 {
-    if (r->n <= 1 || r->by_hand || clock_ms() - r->t < 700) return;
+    if (r->n <= 1 || r->by_hand || clock_ms() - r->t < 700 || own_app_out(r->proj)) return;     /* the owner let it out (own.h): the kit says so */
     if (dv_fence(DVF_ASK, r->n) == 1) { if (clock_ms() - r->t > 5000) r->n = 0; return; }
     klog(KLOG_WARN, TAG ": the kit started an app without its fence: ended");
     req_line(r, "result failed the app was started without its fence, so it was ended: update DeviOS");
@@ -446,10 +472,10 @@ static void run_look(struct req *r)
 
 static int step_ok(const char *s, int *waits)                /* the form of a step, whatever the window has checked */
 {
-    static const char *const kw[] = { "wait ", "click ", "doubleclick ", "drag ", "type ", "key ", "size ", "file ", "shot", "restart", "clock ", "hover ", "rightclick " };
+    static const char *const kw[] = { "wait ", "click ", "doubleclick ", "drag ", "type ", "key ", "size ", "file ", "shot", "restart", "clock ", "hover ", "rightclick ", "icon" };
     int k = 0, n = (int)strlen(s);
-    while (k < 13 && strncmp(s, kw[k], strlen(kw[k]))) k++;
-    if (k == 13 || n > 239 || ((k == 8 || k == 9) && s[strlen(kw[k])])) return 0;
+    while (k < 14 && strncmp(s, kw[k], strlen(kw[k]))) k++;      /* icon: the app's icon (appkit's ak_icon.c) */
+    if (k == 14 || n > 239 || ((k == 8 || k == 9 || k == 13) && s[strlen(kw[k])])) return 0;
     for (int i = 0; i < n; i++) if ((uint8_t)s[i] < 32 || s[i] == 127) return 0;
     if (!k) *waits += (int)KCLAMP(kstrtol(s + 5, 0, 10), 0L, 20000L);
     return 1;
@@ -544,6 +570,7 @@ static void new_yes(struct req *r, int how)
     (void)how;
     strlcpy(id, r->proj, sizeof id);
     act_net_never(id);                                       /* left over from an app of that name */
+    own_app_out_set(id, 0);
     kit_yes(r, "Make a new app", "new", id, r->n ? "--python" : "--name", r->n ? 0 : r->s, 1);
 }
 /* The name stays with its request (r->s, the project's id in r->proj, r->n python): the next wish must not change what a card that stands there does.
@@ -623,6 +650,225 @@ static void net_yes(struct req *r, int how)
     hist_own(e ? "failed" : "done", "Let this app use the internet", r->s);
     req_end(r, e ? -EIO : 0, 0, e ? "It could not be written down. The app stays without the internet." : "");
 }
+/* "Run NAME outside the fence?" (own.h, OWN_APPS_OUT; docs/keeper.md).  A switch of the owner's like the window's own: only the click on this card writes it,
+ * in Full mode too, never "Always".  The model may ask for it (ask_outside_fence, its reason stands under "DeviBuilder says"), the owner's link too, and the
+ * first fence refusal of a trial run (app_out_offer).  "Not now" holds until the keeper ends: then nothing asks again for that app */
+static char out_no[16][40];
+static int nout_no;
+static int out_declined(const char *id) { for (int i = 0; i < nout_no; i++) if (!strcmp(out_no[i], id)) return 1; return 0; }
+static void out_decline(const char *id) { if (!out_declined(id)) strlcpy(out_no[nout_no++ % 16], id, 40); if (nout_no > 16) nout_no = 16; }
+static const char OUT_EXACT[] = "For this app only, until you put the fence back: its own program and what it starts, from its next start, in DeviBuilder and from Start, its later versions too.\n"
+                                "Its build and the looks DeviBuilder takes of it stay behind the fence, and so do all other apps.\n"
+                                "On this computer only: a copy of the app that is shared or exported runs behind the fence elsewhere.\n"
+                                "This is only about the app. Changes of DeviOS and the kernel that you ask DeviBuilder for go its own way as before: a card for each, or Full mode.";
+static const char OUT_UNDO[] = "\"Put the fence back\" undoes it: in DeviBuilder at the app, or Settings, DeviBuilder, Apps outside the fence.";
+static void out_card(struct kcard *k, const char *name, int refused, char *w, int cap)
+{
+    static char title[120];
+    ksnprintf(title, sizeof title, "Run \"%.60s\" outside the fence?", name);
+    k->title = title;
+    ksnprintf(w, (size_t)cap, "\"%s\" %s Behind the fence an app has its window, sound and its own files, and nothing else of this computer.\n"
+              "Outside the fence it is an ordinary program of yours: it can do whatever your account can. It can read, change and delete your files and the "
+              "system's, use devices and the kernel's calls, reach the network, and start other programs. Nothing stands between it and the system, and a "
+              "mistake in it can do harm.", name, refused ? "asked for something the fence held back while you tried it." : "may need more than the fence lets an app do.");
+    k->what = w;
+    k->exact = OUT_EXACT;
+    k->undo = OUT_UNDO;
+    k->yes = "Allow";
+    k->no = "Not now";
+    k->strong = 1;
+    k->owner_only = 1;
+}
+static void out_set(const char *id)                          /* after the click on the card: nothing else calls it with 1 */
+{
+    int e = own_app_out_set(id, 1);
+    hist_own(e ? "failed" : "done", "Run this app outside the fence", proj_name(id) ? proj_name(id) : id);
+    klog(KLOG_WARN, TAG ": an app runs outside the fence from its next start (the owner's click)%s", e ? " (it could not be written)" : "");
+    nproj = 0;
+}
+static void out_yes(struct req *r, int how)
+{
+    if (how != CARD_YES) return;
+    out_set(r->proj);
+    req_end(r, own_app_out(r->proj) ? 0 : -EIO, 0, own_app_out(r->proj) ? "" : "It could not be written down. The app stays behind the fence.");
+}
+static void out_back_yes(struct req *r, int how)
+{
+    if (how != CARD_YES) return;
+    int e = own_app_out_set(r->proj, 0);
+    hist_own(e ? "failed" : "done", "Put the fence back", proj_name(r->proj) ? proj_name(r->proj) : r->proj);
+    klog(KLOG_WARN, TAG ": an app runs behind the fence again from its next start%s", e ? " (it could not be written)" : "");
+    req_end(r, e, 0, e ? "It could not be written." : "");
+}
+static void out_ask(struct req *r, struct kp_r *f, const char *name)
+{
+    static char w[900], says[700];
+    uint32_t n = 0;
+    const char *why = kp_gt(f, 600, &n);
+    struct kcard k = { 0 };
+    strlcpy(r->proj, r->s, sizeof r->proj);
+    if (f->bad) { req_end(r, -EINVAL, 0, "That is not a way to ask for it."); return; }
+    if (own_app_out(r->proj)) {
+        ksnprintf(w, sizeof w, "\"%s\" can do whatever your account can. Put the fence back, and from its next start it has its window, sound and its own files again, "
+                  "and nothing else of this computer.", name);
+        static char title[120];
+        ksnprintf(title, sizeof title, "\"%.60s\" runs outside the fence", name);
+        k = (struct kcard){ .title = title, .what = w, .exact = "", .yes = "Put the fence back", .no = "Leave it outside", .owner_only = 1 };
+        req_ask(r, &k, out_back_yes);
+        return;
+    }
+    if (out_declined(r->proj)) { req_end(r, -EACCES, 0, "The owner said not now. It stays behind the fence: the owner can let it out at the app in DeviBuilder."); return; }
+    out_card(&k, name, 0, w, sizeof w);
+    if (n && plain_text(why, (int)n, 1)) { strlcpy(says, why, sizeof says); k.says = says; }
+    req_ask(r, &k, out_yes);
+}
+static void out_no_req(struct req *r) { if (r->type == W_CARD && r->n == KC_OUT && !own_app_out(r->proj)) out_decline(r->proj); }
+
+/* the keeper itself, after the first fence refusal while a trial run of this app runs: no request waits, the card is ours */
+static char offer_id[40];
+static void offered(int how, void *arg)
+{
+    (void)arg;
+    if (how == CARD_YES && id_ok(offer_id)) out_set(offer_id);
+    else if (how == CARD_NO || how == CARD_LATE) out_decline(offer_id);
+    offer_id[0] = 0;
+}
+void app_out_offer(const char *id)
+{
+    static char w[900];
+    struct kcard k = { 0 };
+    const char *name = proj_name(id);
+    if (kp_chat || !name || !id_ok(id) || own_app_out(id) || out_declined(id) || offer_id[0] || card_up(0) || card_up(1) || often()) return;
+    out_decline(id);                                         /* once in this keeper's life, whatever the answer */
+    strlcpy(offer_id, id, sizeof offer_id);
+    out_card(&k, plain_text(name, (int)strlen(name), 0) ? name : id, 1, w, sizeof w);
+    k.done = offered;
+    if (card_open(&k)) { offer_id[0] = 0; klog(KLOG_WARN, TAG ": the question could not be shown"); }
+}
+
+/* `dv-builder --app-fences` (Settings, DeviBuilder, Apps outside the fence): our own window with each app the owner let out and "Put the fence back"
+ * for each.  Back behind the fence is the safe way: the click needs no card.  Out only by the card above */
+static ui_window *fw;
+static char fids[12][40];
+static int nfid;
+static int fences_event(const struct ui_event *ev)
+{
+    if (ev->type == UI_EV_DESTROY) { fw = 0; return 0; }
+    if (ev->type != UI_EV_COMMAND) return 0;
+    int i = ev->command.id - 1;
+    if (i >= 0 && i < nfid && own_app_out(fids[i])) {
+        int e = own_app_out_set(fids[i], 0);
+        hist_own(e ? "failed" : "done", "Put the fence back", proj_name(fids[i]) ? proj_name(fids[i]) : fids[i]);
+        klog(KLOG_WARN, TAG ": an app runs behind the fence again from its next start%s", e ? " (it could not be written)" : "");
+        nproj = 0;
+    }
+    ui_window_close(fw);
+    fw = 0;
+    if (i >= 0) app_fences();                                /* the list as it is now; OK (0) only closes it */
+    return 1;
+}
+void app_fences(void)
+{
+    char ids[12][40], t[200];
+    int n = own_app_out_list(ids, 12), h = n ? 96 + n * 44 : 150;
+    if (fw) ui_window_close(fw);
+    struct ui_window_desc d = { .title = "Apps outside the fence", .x = UI_POS_CENTER, .y = UI_POS_CENTER, .w = 560, .h = h, .flags = UI_WIN_DIALOG,
+                                .icon = UI_ICON_WARNING, .on_event = fences_event };
+    if (!(fw = ui_window_open(&d))) { klog(KLOG_WARN, TAG ": the list could not be shown"); return; }
+    nfid = n;
+    ui_label(fw, 20, 14, 520, 40, n ? "These apps you made run outside the fence: each can do whatever your account can. Put the fence back, and from its next start it "
+                                      "has its window, sound and its own files again." : "None. Every app you made with DeviBuilder runs behind the fence.", UI_TEXT_WRAP);
+    for (int i = 0; i < n; i++) {
+        const char *nm = proj_name(ids[i]);
+        strlcpy(fids[i], ids[i], sizeof fids[i]);
+        ksnprintf(t, sizeof t, "%s", nm && plain_text(nm, (int)strlen(nm), 0) ? nm : ids[i]);
+        ui_label(fw, 20, 66 + i * 44, 330, 30, t, 0);
+        ui_button(fw, 370, 62 + i * 44, 170, 34, "Put the fence back", i + 1);
+    }
+    ui_button_set_style(ui_button(fw, 440, h - 48, 100, 34, "OK", 0), UI_BUTTON_DEFAULT);
+}
+
+/* "Delete NAME?" ("also want to delete old projects I no longer want to use"): the owner's command or link in the window, never
+ * the model's, and always a card (Full mode too, never "Always").  Yes: the folder with every kept version goes to PROJECTS/.trash/ID-TIME, the app out
+ * of Start as KC_REMOVE takes it (what the app saved for itself stays), its internet and its fence are forgotten.  K_TEXT names the trash folder: the
+ * window moves the project's talks to its own trash under that name (bld_proj.c).  There is no other way back for a folder on DeviOS (Files' ~/.trash
+ * is a folder to look in), so it stays TRASH_DAYS and trash_sweep() erases it then.  DeviOS itself is no project of the list: never deleted */
+#define TRASH PROJECTS "/.trash"
+#define TRASH_DAYS 7
+static int made_here(const char *id);
+void trash_sweep(void)                                       /* at the start and after a delete: what was deleted more than TRASH_DAYS ago goes for good */
+{
+    struct vfs_dirent de;
+    int err, n = 0;
+    char names[16][104], p[300];
+    long long now = (long long)clock_time();
+    vfs_file *d = vfs_open(TRASH, O_RDONLY, 0, &err);
+    while (d && n < 16 && vfs_readdir(d, &de) == 1) {
+        const char *z = strrchr(de.name, '-');
+        long long when = z ? (long long)kstrtol(z + 1, 0, 10) : 0;
+        if (when > 0 && now - when > (long long)TRASH_DAYS * 86400 && strlen(de.name) < sizeof names[0]) strlcpy(names[n++], de.name, sizeof names[0]);
+    }
+    if (d) vfs_close(d);
+    for (int i = 0; i < n; i++) { ksnprintf(p, sizeof p, TRASH "/%s", names[i]); own_rm_tree(p); }
+    if (n) klog(KLOG_INFO, TAG ": %d deleted project%s erased after %d days in the trash", n, n == 1 ? "" : "s", TRASH_DAYS);
+}
+static void delete_yes(struct req *r, int how)
+{
+    char id[40], name[64], from[200], to[200], folder[80];
+    struct sb o = { 0 };
+    const struct pr *p = proj_of(r->s);
+    (void)how;
+    if (!p || !strcmp(r->s, KP_DEVIOS) || !made_here(r->s)) { req_end(r, -EPERM, 0, "There is no such project."); return; }
+    strlcpy(id, p->id, sizeof id);
+    strlcpy(name, p->name, sizeof name);
+    int start = p->start;
+    ksnprintf(folder, sizeof folder, "%s-%lld", id, (long long)clock_time());
+    ksnprintf(from, sizeof from, PROJECTS "/%s", id);
+    ksnprintf(to, sizeof to, TRASH "/%s", folder);
+    vfs_mkdir_p(TRASH, 0755);
+    int e = dv_rename(from, to);
+    if (e) {
+        hist_own("failed", "Delete a project", name);
+        req_end(r, e, 0, "Its folder could not be moved to the trash, so nothing was deleted.");
+        return;
+    }
+    if (start && !kit(&o, "remove", id, 0, 0)) klog(KLOG_WARN, TAG ": a deleted project's app could not be taken out of Start");
+    sb_free(&o);
+    act_net_never(id);
+    own_app_out_set(id, 0);
+    hist_own("done", "Delete a project", name);
+    klog(KLOG_INFO, TAG ": a project went to the trash (%d days)", TRASH_DAYS);
+    nproj = 0;                                               /* read again when it is needed */
+    trash_sweep();
+    req_text(r, folder, (int)strlen(folder));
+    req_end(r, 0, 0, "");
+}
+static int made_here(const char *id)                         /* only a folder DeviBuilder made (its app.conf) and no git tree */
+{
+    char f[200];
+    struct vfs_stat st;
+    ksnprintf(f, sizeof f, PROJECTS "/%s/.git", id);
+    if (!vfs_lstat(f, &st)) return 0;
+    ksnprintf(f, sizeof f, PROJECTS "/%s/app.conf", id);
+    return !vfs_lstat(f, &st) && S_ISREG(st.mode);
+}
+static void delete_ask(struct req *r, const char *name)
+{
+    char w[800], x[700], title[120];
+    const struct pr *p = proj_of(r->s);
+    int start = p && p->start;
+    if (!made_here(r->s)) { req_end(r, -EPERM, 0, "Only a project DeviBuilder made can be deleted here: this folder has no app.conf or is a git tree."); return; }
+    ksnprintf(title, sizeof title, "Delete \"%.60s\"?", name);
+    ksnprintf(w, sizeof w, "The project \"%s\" goes: its folder with the source and every kept version, and your talks with DeviBuilder about it.%s "
+              "What the app saved for itself stays. All of it is kept %d days in DeviBuilder's trash, then erased.",
+              name, start ? " Its entry in the Start menu and its copy there go too." : "", TRASH_DAYS);
+    ksnprintf(x, sizeof x, PROJECTS "/%s -> " TRASH "/%s-TIME\n" KP_TALKS "/project-%s.state, project-%s~N.state, old-project-%s-*.state -> " KP_TALKS "/.trash/%s-TIME%s%s",
+              r->s, r->s, r->s, r->s, r->s, r->s, start ? "\nappkit remove " : "", start ? r->s : "");
+    struct kcard k = { .title = title, .what = w, .exact = x, .yes = "Delete it", .no = "Keep it", .strong = 1, .owner_only = 1,
+                       .undo = "For 7 days it can be brought back by hand: its folder from " TRASH ", its talks from " KP_TALKS "/.trash, moved back where they were." };
+    req_ask(r, &k, delete_yes);
+}
+
 static void card_ask(struct req *r, struct kp_r *f)
 {
     int what = (int)kp_gu(f);
@@ -632,6 +878,8 @@ static void card_ask(struct req *r, struct kp_r *f)
     if (!n) { req_end(r, -EPERM, 0, "There is no such project."); return; }
     char name[64];
     strlcpy(name, plain_text(n, (int)strlen(n), 0) ? n : id, sizeof name);
+    if (what == KC_OUT) { r->n = KC_OUT; out_ask(r, f, name); return; }
+    if (what == KC_DELETE) { r->n = KC_DELETE; delete_ask(r, name); return; }
     ksnprintf(x, sizeof x, "appkit %s %s\n/usr/share/applications/my-%s.desktop\n/usr/share/icons/hicolor/48x48/apps/my-%s.png, 128x128 too\n/var/lib/appkit/apps/my-%s and made/%s.conf", what == KC_ADD ? "add" : "remove", id, id, id, id, id);
     struct kcard k = { .exact = x, .what = w };
     if (what == KC_ADD) {
@@ -688,6 +936,8 @@ static void act_ask(struct req *r, struct kp_r *f)
     strlcpy(name, kp_gt(f, 79, 0), sizeof name);
     const char *args = kp_gt(f, 300 * KP_KB, &n);
     if (f->bad || !act_known(name)) { req_end(r, -EPERM, 0, "There is no such action."); return; }
+    if (r->proj[0] && id_ok(r->proj) && !kp_chat) ksnprintf(act_here, sizeof act_here, PROJECTS "/%s", r->proj);       /* the asking session's project (W_USE) */
+    else act_here[0] = 0;
     int id = act_propose(name, args, (int)n, &why);
     if (id <= 0) {
         req_text(r, why.p ? why.p : "Refused.", why.p ? why.n : 8);
@@ -723,9 +973,13 @@ static void act_over(struct req *r, int st)                  /* it has ended, on
     sb_free(&s);
 }
 
-/* ------------------------------------------------------------ the line to the model: to the address of the settings only */
+/* ------------------------------------------------------------ the line to the model: to the address of the settings only
+ * Several of the window's sessions ask at once:  So that the bots are not starved, at most `parallel` (chat.conf, 1 to NET_MAX,
+ * default PAR_DEFAULT) run at once; the others wait in the order they came, so every session gets its turn.  A waiting one hears K_LINE "queued N"
+ * (N ahead of it), then "asking" when it goes out. */
+#define PAR_DEFAULT 4
 static char host[64], mname[96];
-static int port;
+static int port, parallel = PAR_DEFAULT;
 static void conf_line(const char *k, const char *v)
 {
     long p = kstrtol(v, 0, 10);
@@ -733,6 +987,7 @@ static void conf_line(const char *k, const char *v)
     if (!strcmp(k, "host")) strlcpy(host, v, sizeof host);
     else if (!strcmp(k, "model")) strlcpy(mname, v, sizeof mname);
     else if (!strcmp(k, "port") && p > 0 && p < 65536) port = (int)p;
+    else if (!strcmp(k, "parallel") && p > 0) parallel = (int)KMIN(p, (long)NET_MAX);
 }
 static void conf_load(void)                                  /* as chat_talk.c does for Chat */
 {
@@ -741,6 +996,7 @@ static void conf_load(void)                                  /* as chat_talk.c d
     size_t n = 0;
     host[0] = 0;
     port = 8000;
+    parallel = PAR_DEFAULT;
     mname[0] = 0;
     for (int i = 0; i < 3; i++) { const char *v = dv_getenv(env[i][1]); if (v) conf_line(env[i][0], v); }
     if (vfs_read_all("/etc/devios/chat.conf", (void **)&d, &n, 8192) || !d) return;
@@ -757,30 +1013,67 @@ static void conf_load(void)                                  /* as chat_talk.c d
 }
 void model_name(char *o, int cap) { conf_load(); strlcpy(o, mname, (size_t)cap); }
 
-static void on_data(const char *p, int n)
+static void model_next(void);
+static void on_data(void *u, const char *p, int n)
 {
+    struct req *r = u;
     struct kp_w w = { 0 };
-    if (!model || !model->id) return;
+    if (!r->id || !r->net) return;
     kp_t(&w, p, n);
-    if (kp_send(&K, K_DATA, model->id, &w)) { struct req *r = model; net_stop(); req_end(r, NE_LOST, 0, "The answer was too large."); }
+    if (kp_send(&K, K_DATA, r->id, &w)) { net_end(r->net - 1); r->net = 0; req_end(r, NE_LOST, 0, "The answer was too large."); model_next(); }
 }
-static void on_done(int err, int http) { if (model) req_end(model, err, (uint32_t)http, ""); }
-static void model_ask(struct req *r, struct kp_r *f)
+static void on_done(void *u, int err, int http)
+{
+    struct req *r = u;
+    if (!r->net) return;
+    r->net = 0;
+    req_end(r, err, (uint32_t)http, "");
+    model_next();
+}
+static int model_running(void) { int n = 0; for (int i = 0; i < (int)KARRAY_SIZE(R); i++) n += R[i].busy && R[i].net; return n; }
+static void model_go(struct req *r)                          /* r->op: KM_*; r->out: the body */
 {
     static const char *const path[] = { 0, "/props", "/v1/models", "/v1/chat/completions" };
-    uint32_t what = kp_gu(f), n;
-    const char *t = kp_gt(f, 32 * KP_MB - 64, &n);
     char was[96];
-    struct sb b = { 0 };
-    if (f->bad || what < KM_PROPS || what > KM_CHAT) { req_end(r, -EINVAL, 0, ""); return; }
-    if (model) { req_end(r, -EBUSY, 0, "One question to the model at a time."); return; }
+    int h = 0;
     strlcpy(was, mname, sizeof was);
     conf_load();
     if (strcmp(was, mname)) { struct kp_w w = { 0 }; kp_t(&w, mname, -1); kp_send(&K, K_MODEL, 0, &w); }
-    if (what == KM_CHAT) sb_put(&b, t, (int)n);
-    model = r;
-    int e = net_start(host, port, path[what], what == KM_CHAT ? &b : 0, on_data, on_done);
-    if (e) req_end(r, e, 0, "");
+    struct sb b = r->out;
+    memset(&r->out, 0, sizeof r->out);
+    int e = net_go(host, port, path[r->op], r->op == KM_CHAT ? &b : 0, r, on_data, on_done, &h);
+    sb_free(&b);
+    if (e) { req_end(r, e, 0, ""); return; }
+    r->net = h + 1;
+}
+static void model_next(void)                                 /* a place is free: the oldest that waits goes */
+{
+    while (nmq && model_running() < parallel) {
+        struct req *r = mq[0];
+        memmove(mq, mq + 1, sizeof mq[0] * (size_t)--nmq);
+        req_line(r, "asking");
+        model_go(r);
+    }
+    for (int i = 0; i < nmq; i++) { char l[24]; ksnprintf(l, sizeof l, "queued %d", i); req_line(mq[i], l); }
+}
+static void model_off(struct req *r)                         /* the request ends: its connection, its place in the line */
+{
+    if (r->net) { net_end(r->net - 1); r->net = 0; }
+    for (int i = 0; i < nmq; i++) if (mq[i] == r) { memmove(mq + i, mq + i + 1, sizeof mq[0] * (size_t)(--nmq - i)); i--; }
+}
+static void model_ask(struct req *r, struct kp_r *f)
+{
+    uint32_t what = kp_gu(f), n;
+    const char *t = kp_gt(f, 32 * KP_MB - 64, &n);
+    if (f->bad || what < KM_PROPS || what > KM_CHAT) { req_end(r, -EINVAL, 0, ""); return; }
+    if (what == KM_CHAT) sb_put(&r->out, t, (int)n);
+    if (r->out.bad) { req_end(r, NE_MEM, 0, ""); return; }
+    r->op = (int)what;
+    conf_load();
+    if (model_running() < parallel && !nmq) { model_go(r); return; }
+    if (nmq >= (int)KARRAY_SIZE(mq)) { req_end(r, -EBUSY, 0, "Too many questions to the model at once."); return; }
+    mq[nmq++] = r;
+    model_next();
 }
 
 /* ------------------------------------------------------------ what goes along with a question */
@@ -939,6 +1232,45 @@ static void clip_ask(struct req *r)
 }
 
 /* ------------------------------------------------------------ what it may know about this computer */
+/* diagnose and watch_log (kp_diag.c): each in a copy of the keeper, so that its loop never waits; what it printed is the answer */
+static int diag_fn(void *arg)
+{
+    struct req *r = arg;
+    char *sp = strchr(r->s, ' '), *q;
+    if (r->op == KF_WATCH) return watch_run(r->s, r->n);
+    struct sb o = { 0 };
+    int pid = sp ? (int)kstrtol(sp + 1, &q, 10) : 0;
+    if (sp) *sp = 0;
+    int e = diag_text(&o, r->s, pid);
+    for (int i = 0; i < o.n; ) { long w = dv_write(1, o.p + i, (size_t)(o.n - i)); if (w <= 0) break; i += (int)w; }
+    return e ? 2 : 0;
+}
+static void diag_fin(struct req *r, int rc)
+{
+    req_text(r, r->out.p, r->out.n);
+    if (r->op == KF_WATCH && rc == 1) req_end(r, 0, 1, "");                 /* nothing came: it worked, in vain */
+    else req_end(r, rc ? -EIO : 0, 0, rc && r->out.n ? r->out.p : "");
+}
+static int diag_ask(struct req *r, struct sb *o)
+{
+    int watching = 0;
+    if (r->op == KF_WATCH) {
+        for (int i = 0; i < (int)KARRAY_SIZE(R); i++) watching += R[i].busy && R[i].op == KF_WATCH && R[i].type == W_FACT && R[i].j.pid;
+        if (watching >= 2) { sb_put(o, "Two waits for the log run already: wait for one of them.", -1); return -EBUSY; }
+        const char *bad = km_ok(r->s);
+        if (bad) { sb_put(o, bad, -1); return -EINVAL; }
+        r->n = KCLAMP(r->n, 1, 30);
+        return req_fork(r, diag_fn, r->n * 60000 + 15000, diag_fin) ? 1 : 0;
+    }
+    char name[32], *sp = strchr(r->s, ' '), *q;
+    int pid = sp ? (int)kstrtol(sp + 1, &q, 10) : 0;
+    if (sp && (*q || pid <= 0)) pid = -1;
+    strlcpy(name, r->s, (size_t)KMIN((long)sizeof name, sp ? (long)(sp - r->s) + 1 : (long)sizeof name));
+    int e = diag_check(o, name, pid);
+    if (e) return e;
+    return req_fork(r, diag_fn, 20000, diag_fin) ? 1 : 0;
+}
+
 static void found(struct sb *res, int vain)
 {
     struct req *r = finder;
@@ -961,6 +1293,10 @@ static void fact(struct req *r, int how)
     case KF_PACKAGES: facts_packages(&o, r->s); break;
     case KF_FILE: e = facts_file(&o, r->s); break;
     case KF_FOLDER: e = facts_folder(&o, r->s); break;
+    case KF_DIAG: case KF_WATCH:
+        if (!(e = diag_ask(r, &o))) { sb_free(&o); return; }
+        if (e == 1) { sb_free(&o); return; }                 /* req_fork ended it */
+        break;
     case KF_FIND: case KF_LARGEST:
         if (finder) { sb_put(&o, "It is still looking for something else: try again in a moment.", -1); e = -EBUSY; break; }
         if (!(e = find_start(&o, r->op == KF_LARGEST, r->s, found))) { finder = r; sb_free(&o); return; }
@@ -982,6 +1318,24 @@ static int many(void)                                        /* some of them tak
     room -= 1000;
     return 0;
 }
+/* list_folder, read_text_file, largest_files: a path that does not begin with / is one in the open project of the session that asks ("user/clippy");
+ * it is made whole here, before every check.  Just talk has no project: the model is told to give the whole path */
+static int fact_path(struct req *r, struct sb *o)
+{
+    char p[sizeof r->s];
+    const char *t = r->s;
+    if (r->op != KF_FILE && r->op != KF_FOLDER && r->op != KF_LARGEST) return 0;
+    if (!*t || *t == '/') return 0;
+    if (!r->proj[0] || !id_ok(r->proj) || (strcmp(r->proj, KP_DEVIOS) && !proj_of(r->proj))) {
+        sb_put(o, "That is no full path, and no project is open to start it from. Give it from the start, like /home/user/Documents.", -1);
+        return -EINVAL;
+    }
+    while (t[0] == '.' && t[1] == '/') t += 2;
+    if (!strcmp(t, ".")) t = "";
+    if (ksnprintf(p, sizeof p, PROJECTS "/%s%s%s", r->proj, *t ? "/" : "", t) >= (int)sizeof p) { sb_put(o, "That path is too long.", -1); return -EINVAL; }
+    strlcpy(r->s, p, sizeof r->s);
+    return 0;
+}
 static void fact_ask(struct req *r, struct kp_r *f)
 {
     if (many()) { req_end(r, -EBUSY, 0, "Too many lookups at once: wait a moment."); return; }
@@ -990,6 +1344,9 @@ static void fact_ask(struct req *r, struct kp_r *f)
     r->n = number(f, 1000);
     r->by_hand = kp_gu(f) != 0;
     if (f->bad) { req_end(r, -EINVAL, 0, "\"path\" is the full path of a file or folder, \"word\" one word."); return; }
+    struct sb o = { 0 };
+    int e = fact_path(r, &o);
+    if (e) { req_text(r, o.p, o.n); req_end(r, e, 0, o.p); sb_free(&o); return; }
     if ((r->op == KF_FILE || r->op == KF_FOLDER) && !secret_path(r->s) && asks(r->op == KF_FILE ? "Read a file" : "Look into a folder", name_plain(r->s, 1000) ? r->s : "?")) {       /* what is private is refused anyway, without a card */
         char x[1100];
         if (!name_plain(r->s, 1000)) { req_end(r, -EINVAL, 0, "That is no path."); return; }
@@ -1062,7 +1419,8 @@ static void drop(uint32_t id)
     for (int i = 0; i < (int)KARRAY_SIZE(R); i++) if (R[i].busy && R[i].id == id && id) r = &R[i];
     if (!r) return;
     if (r->type == W_KIT && r->op == KK_RUN && r->j.pid) { r->by_hand = 1; job_stop(&r->j); return; }       /* run_over() says when it is gone */
-    if (r == model) net_stop();
+    model_off(r);
+    model_next();
     if (r == finder) find_stop();
     if (r == clip) clip = 0;
     if (r == nr) { nr = 0; ui_window_close(nw); }
@@ -1128,6 +1486,14 @@ void ask(struct kp_msg *m)
     if ((m->type == W_SHOW || m->type == W_PICK || m->type == W_CLIP || m->type == W_SCREEN || m->type == W_NEW) && often()) { req_end(r, -EBUSY, 0, "That was asked too often: wait a moment."); return; }
     switch (m->type) {
     case W_MODEL: model_ask(r, &f); return;
+    case W_USE:                                              /* what follows is about this project and comes from this session: nothing is read or run */
+        t = kp_gt(&f, 39, 0);
+        if (f.bad || (*t && strcmp(t, KP_DEVIOS) && !proj_of(t)) || (!strcmp(t, KP_DEVIOS) && !os_there())) { req_end(r, -ENOENT, 0, "There is no such project."); return; }
+        strlcpy(cur, t, sizeof cur);
+        t = kp_gt(&f, 200, &l);
+        strlcpy(who, !f.bad && name_plain(t, 59) ? t : "", sizeof who);
+        req_end(r, 0, 0, "");
+        return;
     case W_PROJECTS: { char *av[] = { (char *)KIT, (char *)"projects", 0 }; req_job(r, av, 10000, projects_got); return; }
     case W_OPEN:
         t = kp_gt(&f, 39, 0);
@@ -1176,6 +1542,18 @@ void ask(struct kp_msg *m)
         t = kp_gt(&f, 39, 0);
         if (f.bad || !id_ok(t)) { req_end(r, -EINVAL, 0, ""); return; }
         act_net_never(t);
+        req_end(r, 0, 0, "");
+        return;
+    case W_INFENCE:                                          /* the fence back: the safe way needs no click.  Out again only by KC_OUT's card */
+        t = kp_gt(&f, 39, 0);
+        if (f.bad || !id_ok(t)) { req_end(r, -EINVAL, 0, ""); return; }
+        if (own_app_out(t)) {
+            int e = own_app_out_set(t, 0);
+            hist_own(e ? "failed" : "done", "Put the fence back", proj_name(t) ? proj_name(t) : t);
+            klog(KLOG_WARN, TAG ": an app runs behind the fence again from its next start%s", e ? " (it could not be written)" : "");
+            req_end(r, e, 0, e ? "It could not be written. Try again in Settings, DeviBuilder." : "");
+            return;
+        }
         req_end(r, 0, 0, "");
         return;
     case W_ACTS: req_text(r, act_spec(), (int)strlen(act_spec())); req_end(r, 0, 0, ""); return;

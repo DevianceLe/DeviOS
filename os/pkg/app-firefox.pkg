@@ -1,5 +1,7 @@
 # pkg/app-firefox.pkg -- written by tools/alpine/alpinepkg.py from Alpine v3.25 (verified apks);
 # its Alpine files come from the release tool (pkg/alpine-files.txt), at Alpine's own paths.
+# firefox-one (alpinepkg.py lists them from data/): the add-on "DeviOS links", its prefs file and its native messaging host's manifest
+# (the host is dv-session's command dv-firefox-open, package pkg-session): links of other programs go to the running Firefox.
 name     = app-firefox
 kind     = app
 summary  = Firefox: the web browser (Mozilla Firefox 162.0.1, from Alpine)
@@ -10,6 +12,10 @@ depends  = core alpine-base
 app      = firefox
 exec     = /usr/lib/firefox/firefox
 files    = /usr/share/applications/firefox.desktop=data/usr/share/applications/firefox.desktop \
+           /usr/lib/firefox/browser/extensions/devios-open@devios.org/manifest.json=data/usr/lib/firefox/browser/extensions/devios-open@devios.org/manifest.json \
+           /usr/lib/firefox/browser/extensions/devios-open@devios.org/background.js=data/usr/lib/firefox/browser/extensions/devios-open@devios.org/background.js \
+           /usr/lib/firefox/browser/defaults/preferences/devios-open.js=data/usr/lib/firefox/browser/defaults/preferences/devios-open.js \
+           /usr/lib/mozilla/native-messaging-hosts/devios_open.json=data/usr/lib/mozilla/native-messaging-hosts/devios_open.json \
            /usr/bin/firefox=@deployer \
            /usr/lib/firefox/application.ini=@deployer \
            /usr/lib/firefox/browser/chrome/icons/default/default128.png=@deployer \

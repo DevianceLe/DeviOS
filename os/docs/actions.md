@@ -22,6 +22,21 @@ approval, the run, the copies and the history. This page is for developers who c
 
 The Help chat uses the same code with a short list (volume, brightness, text size, desktop icons, starting and closing a program) and declines the rest.
 
+### Work on the running system
+
+In the project DeviOS the model gets these too (`ship[]` in [`apps/builder/bld_spec.c`](../apps/builder/bld_spec.c)). All are typed: a name from a list
+or a file of DeviOS's, never a command line of the model's.
+
+| Action | What runs | Card |
+|---|---|---|
+| `try_program` {source or file, seconds 1-120 (20), args} | the C text is compiled by DeviOS's `cc -O1 -pthread` and run, both **behind the fence** (`do_try` in act_run.c): two steps, each a process that walks in with its own folder. Output, the fence's refusals and the exit status go back; the time is up: 124. The folder is deleted after | **none, in any mode** ([keeper.md](keeper.md), "A card that needs no click"). History: "(behind the fence)" with the command line |
+| `reload_addon` {name, how reload/load} | `dvsys modreload NAME /lib/modules/<ABI>/NAME.ko` or `dvsys modload NAME`; the ABI from `/proc/modset`, the file must be there (no link). Never linux, update, livepatch, selfbuild, install | strong |
+| `restart_service` {name} | `sound`, `power`: `kill -TERM` of dv-sound/dv-power, the kernel starts it again. Else a boot job `/usr/share/devios/boot-jobs.d/NAME`: its processes (by the program's name) get SIGTERM, 6 s later SIGKILL, then its line starts again as dv-session starts it. Never devibuilder or recovery | strong for a boot job; the job's file checked again before |
+| `switch_check` {check, to on/off} | a fixed list: `gfxaccel_check` (`dvsys gfxaccel check on/off`), `gfxaccel` (`dvsys gfxaccel on/off`); none lasts past a restart | yes |
+| `end_program` | as before (by pid, its name on the card); never init, dv-session, dv-compositor, dv-shell, DeviBuilder itself ... | strong |
+
+A boot job restarted this way is a child of the keeper's action until the next start: whether a sign-out ends it was not tried.
+
 ## The files
 
 | File | |

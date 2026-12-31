@@ -1,4 +1,5 @@
-/* devbuild.c -- dv-build: build what is in a folder, or one source file, with the tools that work on this computer, and run it if asked.
+/* devbuild.c -- dv-build: build what is in a folder, or one source file, with the tools that work on this computer, and run it if asked
+ * (docs/compile-on-devios.md).
  *
  *   dv-build [PATH] [--run] [--release|--debug] [--install-tools] [-v] [-- ARGS FOR THE PROGRAM]
  *
@@ -115,7 +116,7 @@ static int which(const char *name, char *o, size_t cap)
     return 0;
 }
 
-/* what installs a tool */
+/* what installs a tool: DeviOS's own package first where there is one, else Alpine's (docs/compile-on-devios.md has the same list) */
 static const struct { const char *tool, *how; } installs[] = {
     { "cc", "pkg install devtools" },       { "c++", "pkg install devtools" },     { "musl-dev", "pkg install musl-dev" },
     { "gcc", "pkg install dev-gnu" },       { "g++", "pkg install dev-gnu" },      { "make", "pkg install dev-gnu" },

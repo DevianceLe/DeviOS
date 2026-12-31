@@ -49,7 +49,7 @@ Removing the package leaves these folders.
 
 | What | Where |
 |---|---|
-| the starter `/usr/bin/dv-discord` | [`user/discord/`](../user/discord/): [`dc_main.c`](../user/discord/dc_main.c) the start behind the fence, [`dc_get.c`](../user/discord/dc_get.c) the installer, [`dc_link.c`](../user/discord/dc_link.c) web links, [`dc_wl.c`](../user/discord/dc_wl.c) notices on the desktop, [`dc_pulse.c`](../user/discord/dc_pulse.c) the sound server for calls, [`dc_bus.c`](../user/discord/dc_bus.c) and [`dc_portal.c`](../user/discord/dc_portal.c) the D-Bus and screen-cast portal; build rules [`mk/discord.mk`](../mk/discord.mk) |
+| the starter `/usr/bin/dv-discord` | [`user/discord/`](../user/discord/): [`dc_main.c`](../user/discord/dc_main.c) the start behind the fence (and one Discord at a time, and the end of what it leaves behind), [`dc_get.c`](../user/discord/dc_get.c) the installer, [`dc_link.c`](../user/discord/dc_link.c) web links, [`dc_wl.c`](../user/discord/dc_wl.c) notices on the desktop, [`dc_pulse.c`](../user/discord/dc_pulse.c) the sound server for calls, [`dc_bus.c`](../user/discord/dc_bus.c) and [`dc_portal.c`](../user/discord/dc_portal.c) the D-Bus and screen-cast portal, [`dc_tray.c`](../user/discord/dc_tray.c) its tray icon; build rules [`mk/discord.mk`](../mk/discord.mk) |
 | `/usr/lib/discord/xdg-open` | the same program again: what Discord calls for a link in a message |
 | `/usr/lib/discord/lib/libpipewire-0.3.so.0` | DeviOS's own PipeWire stand-in for screen sharing ([`user/discord/pw/`](../user/discord/pw/)) |
 | Debian's glibc and 113 libraries | `/usr/lib/x86_64-linux-gnu`, package `lib-debian` (shared with Chrome and Signal) |
@@ -67,7 +67,7 @@ new disk data. It may start only its own programs and the starter's `xdg-open`.
 |---|---|
 | `--no-sandbox` | Chromium's own sandbox needs namespaces and seccomp, which the Linux layer does not have; the fence stands around all of Discord instead. It does not separate Discord's processes from each other |
 | `--ozone-platform=wayland` | DeviOS's compositor |
-| `--disable-gpu` | the fence has no way to the graphics card; Discord draws with the processor |
+| `--disable-gpu` | left out when a card offers its render node and Debian's Mesa is installed (package lib-debian-gpu): then dv-discord walks in with `DVFP_GPU` and Discord draws with the card ([gpu-unified.md](gpu-unified.md)). Without them Discord draws with the processor, and the log says why |
 | `--disable-features=HardwareMediaKeyHandling,MediaSessionService,SpareRendererForSitePerProcess` | media keys and the media session ask D-Bus, which the fence refuses every time; the spare renderer is a process of 100 to 200 MB kept ready for a site Discord never opens |
 | `--disable-http-cache`, only while the open-file limit is under 4096 | Chromium's network process keeps one file open for each cache entry. With the current limit of 8192 a program, Discord keeps its cache |
 
@@ -79,6 +79,53 @@ Two details the starter handles:
 
 - **Discord restarts itself** after installing and after updates. The process that entered the fence must outlive that, so it is the starter's own.
 - **Links that start with `..`**: Discord's installer makes one for its voice module. The fence's rules for links are in [fence.md](fence.md).
+
+## One Discord at a time
+
+Discord's own lock (Chromium's ProcessSingleton, which hands a second start to the first) does not see across fences: in a new fence the first
+one's process is not there, so its lock counts as stale, and two Discords ran at once (the second one's sound server took the first one's socket,
+and the call's sound broke). So:
+
+- The dv-discord that runs (the one outside the fence) has a door, `/run/dv-discord.sock` (its pid in `/run/dv-discord.pid`). A second `dv-discord`
+  (Start menu, a `discord://` link) knocks, says `show` or `show LINK`, gets `1` and ends with status 0; no second fence. The one that runs then:
+  1. asks dv-compositor through `dv_session_v1.show_fence` (request 7, version 3; [wayland.md](wayland.md)) to bring its fence's window to the
+     front, a minimised one too, and to let a window that Discord shows within 10 s come to the front once. Only a package's starter may ask, only
+     for its own fence; it counts as no click (no web link, no paste). With an older dv-compositor a notice says "Discord is open already: its icon
+     is beside the clock."
+  2. tells the process behind the fence through a pipe: for `show`, Discord's tray icon gets Activate (as a left click); for a link, and for `show`
+     when no Discord runs in the fence any more, Discord's own program starts once more in the same fence with `--url -- LINK`, the way a Linux
+     desktop starts it, and Chromium's lock hands it to the Discord that runs.
+- Only a dv-discord may knock (SO_PEERCRED: `/proc/PID/exe` is `/usr/bin/dv-discord` or the same file as the one that runs); nothing behind any
+  fence can reach the door. A door whose dv-discord has gone is cleared away by the next start; one whose dv-discord lives but does not answer
+  within 4 s (it is still fetching Discord) gives "Discord is starting already".
+
+## What Discord leaves behind
+
+Discord restarts itself when its voice engine stops answering, and after its updates, through Electron's relauncher: `Discord --type=relauncher`
+asks for SIGUSR2 at its parent's end (`prctl(PR_SET_PDEATHSIG)`), tells the old Discord it may go, waits for the signal, and then starts Discord anew.
+linux.ko now keeps and sends that signal (`pdeath_set`, `pdeath_send` in `kernel/addons/linux/linux.c`); before, Discord vanished at such a restart
+and the relauncher waited for good, holding the fence.
+
+Also: once the starter's own child (Discord's installer program, which starts the app and goes) has ended, the process behind the fence looks every
+2 s at the other processes of its fence. A Discord that runs has a browser process with dozens of threads: while any process has more than one thread
+nothing happens. When only single-threaded ones are left for 15 s, each gets SIGUSR2 first (a relauncher that still waits then starts Discord: the
+log says `discord: Discord started again: its restart had waited for the end of the one before`), 3 s later SIGTERM if it is still there, 3 s after
+that SIGKILL; then the fence and the dv-discord outside end. Each is signalled by its pid, never -1. The log gets one line, with no names.
+
+## The tray icon
+
+- **Discord's icon is in the taskbar's tray**, left of the system's icons: Discord's own picture (its unread badge with it), its tooltip; a click shows
+  its window (also after "minimize to tray"), a right click its menu (Open Discord, Mute, Deafen, Quit Discord ...) as DeviOS's own, and a choice does
+  it there. It goes when Discord ends.
+- **How:** Electron on Wayland knows one tray, KDE's StatusNotifierItem on the session bus. The process behind the fence is its watcher and host
+  ([`dc_tray.c`](../user/discord/dc_tray.c), on `dc_bus.c`): it asks the item for its picture (IconPixmap, made 32x32), tooltip and menu
+  (com.canonical.dbusmenu's GetLayout, flat) and again after each of its signals, and hands them to dv-compositor through `dv_tray_v1`
+  (`user/include/dvtray.h`, `user/comp/wl_tray.h`; the fence lets a package's own program have it, DeviBuilder's apps not), which gives them to
+  dv-shell (`user/shell/sh_taskbar.c`). The clicks go back the same way and become Activate, AboutToShow and Event. A left click also brings
+  Discord's window to the front (a program on Wayland cannot raise its own).
+- **Only with a tray:** while dv-compositor has no `dv_tray_v1` nobody owns `org.kde.StatusNotifierWatcher`, and Discord keeps its window when it is
+  closed, as before.
+- Nothing of Discord's is logged: no tooltip, no menu label.
 
 ## Sound, microphone, camera
 

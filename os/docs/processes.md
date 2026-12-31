@@ -59,7 +59,11 @@ A program thread (`struct uthread`, [`kernel/uproc.h`](../kernel/uproc.h)) is th
   where the thread trapped, instead of sending it to CPU 0.
 - **Some calls need no lock at all** and run on the thread's own CPU: memory calls under the address space's own lock, futex wait and wake, the time
   (the vDSO answers `clock_gettime`, `gettimeofday`, `time` and `getcpu` in user mode, from a page the kernel keeps current), and the ids. With
-  `/proc/lanes` on, reads, writes and waits on local sockets, eventfds and pipes do too ([smp-net.md](smp-net.md)).
+  `/proc/lanes` on, reads, writes and waits on local sockets, eventfds and pipes do too ([smp-net.md](smp-net.md)). A parked wait whose time is up
+  more than 1 ms ago is ended by the next application processor that passes through a system call (`pk_late_check`), so a kernel task that keeps
+  CPU 0 or the kernel's lock no longer holds up every timer on the computer (Firefox paces its frames with such a timer); `/proc/lanes` counts them
+  ("timed waits an AP ended"). Waits of the old way (a kernel task in poll) still need CPU 0.
+- **File locks:** fcntl's `F_SETLK`, `F_SETLKW`, `F_GETLK` and `flock()` are real ([locks.md](locks.md)).
 - **Everything else** (files, terminals, pipes' data, processes) runs in the kernel half with the ordinary kernel interfaces, and may wait like any
   task. Then the thread runs on.
 

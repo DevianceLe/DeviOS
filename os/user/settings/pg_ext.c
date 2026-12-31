@@ -168,6 +168,7 @@ const struct sfind set_index[] = {
     { "appearance", 5, "Temperature in the taskbar", "heat fan sensors cpu" }, { "appearance", 6, "Build and load on the desktop", "stats corner" },
     { "display", 1, "Brightness", "bright dark screen backlight" }, { "display", 2, "Dim the screen", "idle darker energy" },
     { "display", 3, "Switch the screen off", "idle black sleep blank timeout" }, { "display", 4, "Radeon for 3D programs", "graphics card gpu game games fast opengl" },
+    { "display", 6, "Draw with the graphics card", "graphics card gpu radeon nvidia intel game games fast opengl vulkan 3d" },
     { "display", 5, "Resolution", "size pixels monitor" },
     { "sound", 1, "Play through", "output speaker headphones device" }, { "sound", 2, "Microphone", "input record recording" },
     { "sound", 3, "Volume", "loud quiet level" }, { "sound", 7, "Sounds for events", "beep notification ding" },

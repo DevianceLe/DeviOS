@@ -8,7 +8,8 @@
  * opens.  Only one graphics add-on drives a machine's screen, so only one registers.
  *
  * WHAT THE ENGINE DRAWS.  Rectangles in two kinds of memory, both RAM:
- *   GXA_SCENE  the composed scene = the core's back buffer (/dev/fb's mmap at offset 0), vga_w pixels a row;
+ *   GXA_SCENE  the composed scene = the core's back buffer (/dev/fb's mmap at offset 0), vga_w pixels a row; or, after
+ *              GXA_IOC_SCENE, the device's own scene (below);
  *   GXA_POOL   a block of RAM that the device lends dv-compositor (mmap of /dev/gfxaccel at offset 0) for its
  *              windows' pixels and the wallpaper, so the engine reaches them (identity-mapped, contiguous,
  *              mapped once into the engine's address space).
@@ -27,6 +28,14 @@
  *                 batch drew may be trusted (the caller draws every rectangle of it again with the CPU) and
  *                 the engine is off (RUN answers -ENODEV) until the add-on starts it again.
  * The caller must not touch what a batch reads or writes between RUN and SYNC.
+ *   GXA_IOC_SCENE struct gxa_scene in/out (several monitors): w x h > 0 asks for the device's own scene, RAM the engine
+ *                 reaches, w pixels a row: dv-compositor's canvas of all its screens (the core's back buffer is one screen's).
+ *                 From then on GXA_SCENE is that scene and INFO's scene_w/h its size, until w = h = 0 gives the core's back
+ *                 buffer back.  mmap of the device at offset GXA_SCENE_MMAP maps it (bytes long).  A scene asked for before
+ *                 the pool is made (the first INFO) makes the pool big enough for the canvas's wallpaper too (pool_big).
+ *                 -EOPNOTSUPP: this engine reaches no scene of its own (the CPU composes such a canvas, as before);
+ *                 -ENODEV: no engine now; -ENOMEM.  A device without it answers -ENOTTY.  INFO's version stays 1: a
+ *                 dv-compositor that never asks for a scene (one screen) sees the device it always saw.
  *
  * Every rectangle is checked and clipped against its memory by gfxaccel.c before the engine sees it.
  * What the engine cannot do (an op it refuses, a full ring, a failure) the CPU does as before, rectangle by
@@ -46,6 +55,8 @@
 #define GXA_IOC_INFO   0x47584101u
 #define GXA_IOC_RUN    0x47584102u
 #define GXA_IOC_SYNC   0x47584103u
+#define GXA_IOC_SCENE  0x47584104u
+#define GXA_SCENE_MMAP 0x100000000ull   /* mmap offset of the device's scene (the pool's is 0) */
 #define GXA_OPS_MAX    128
 
 enum { GXA_FILL = 1, GXA_COPY = 2 };
@@ -75,6 +86,11 @@ struct gxa_op {
     int32_t dx, dy, sx, sy, w, h;
 };
 
+struct gxa_scene {
+    int32_t w, h;                 /* in: the canvas's size; 0, 0: the core's back buffer again */
+    uint32_t bytes, id;           /* out: what mmap at GXA_SCENE_MMAP maps; the scene's id (another id: another buffer) */
+};
+
 #define GXA_RUN_DONE   1u
 struct gxa_batch {
     uint32_t n, token;            /* in */
@@ -101,6 +117,11 @@ struct gxa_engine {
     int  (*kick)(void);
     /* wait for what was started: 0 done, < 0 failed (the engine turns itself off) */
     int  (*wait)(void);
+    /* optional (GXA_IOC_SCENE): the device's scene (page-aligned RAM, bytes long, w pixels a row) into the engine's address
+     * space, after which a GXA_SCENE surface is that scene (pitch = the surface's): 0, or < 0 (no such scene for this engine) */
+    int  (*map_scene)(void *scene, uint32_t bytes);
+    void (*unmap_scene)(void);    /* GXA_SCENE is the core's back buffer again */
+    uint32_t pool_big;            /* the most pool it reaches when a canvas of several screens asks for one (0: pool_max) */
 };
 /* gfxaccel.c: the engine is there (the device file is made on the first call); 0 = none any more */
 int  gxa_register(const struct gxa_engine *e, struct module *owner);

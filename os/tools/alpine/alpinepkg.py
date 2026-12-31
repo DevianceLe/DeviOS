@@ -348,8 +348,9 @@ def main():
     for x in addon:
         more.update(addon_files(a, ADDON[x], x, pk, prov, chosen, files, links, own))
     listed = os.path.join(a.tree, "pkg", "alpine-files.txt")
-    with open(listed) as f:                 # Debian's libraries of app-discord (tools/discord/mkpkg.py), the fonts (fontpkg.py) and dev-gnu's musl-dev (gnupkg.py) stay
-        debian = [ln for ln in f if " debian/" in ln or " fonts/" in ln or " gnu/" in ln]
+    with open(listed) as f:                 # Debian's libraries of app-discord (tools/discord/mkpkg.py), the fonts (fontpkg.py), dev-gnu's musl-dev (gnupkg.py),
+        # mesa-nvk's NVK (nvkpkg.py), lib-vulkan-intel's anv (vkpkg.py) and the NVIDIA add-ons stay
+        debian = [ln for ln in f if " debian/" in ln or " fonts/" in ln or " gnu/" in ln or " nvk/" in ln or " vk/" in ln or " devios/" in ln]
     with open(listed, "w") as f:
         f.write("# pkg/alpine-files.txt -- written by tools/alpine/alpinepkg.py: the Alpine bytes of\n"
                 "# alpine-base and %s (<disk path> <size> <sha256> <mode> <apk>); the deployer puts\n"
@@ -382,6 +383,13 @@ def main():
         name, app, exe, dname, summary = APPS[x]
         desk = "/usr/share/applications/%s.desktop" % dname
         extra = ["%s=data%s" % (desk, desk)] if os.path.exists(os.path.join(a.tree, "data" + desk)) else []
+        if x == "firefox":      # firefox-one: the add-on "DeviOS links", its prefs and its native messaging host's manifest
+            for top in ("/usr/lib/firefox/browser/extensions", "/usr/lib/firefox/browser/defaults/preferences",
+                        "/usr/lib/mozilla/native-messaging-hosts"):
+                for dp, _, fs in sorted(os.walk(os.path.join(a.tree, "data" + top))):
+                    for fn in sorted(fs):
+                        d = os.path.join(dp, fn)[len(os.path.join(a.tree, "data")):]
+                        extra.append("%s=data%s" % (d, d))
         pkgfile(name, "app", summary % pk[x]["V"].split("-")[0], "core alpine-base", app, exe, extra, app_f[x])
     for x in addon:
         ad = ADDON[x]

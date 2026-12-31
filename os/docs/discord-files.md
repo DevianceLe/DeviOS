@@ -209,6 +209,63 @@ The Debian packages the libraries were taken from:
 
 79,918,140 bytes in all.
 
+## Debian 13.8 (trixie) for amd64: Mesa (`lib-debian-gpu`)
+
+The package `lib-debian-gpu` ([gpu-unified.md](gpu-unified.md)) carries Debian's Mesa for Discord and Chrome. [`tools/discord/mesadebs.py`](../tools/discord/mesadebs.py)
+fetches and checks the packages; the files are unpacked with Python's tarfile, no install script is run, and nothing of the packages runs on the PC that
+fetches them.
+
+- **The indexes:** `dists/trixie/InRelease` (13.8, the same as above, with Packages.xz
+  `be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412`), `trixie-updates` and `trixie-security` (security.debian.org); a package's newest
+  version of the three counts.
+- **The signatures:** mesadebs.py checks them itself, so it needs no gpg (OpenPGP v4, RSA with PKCS#1 v1.5, SHA-256), with the keys from
+  `https://ftp-master.debian.org/keys/` (`archive-key-12.asc`, `-13`, `-12-security`, `-13-security`). A subkey counts only with a good binding
+  signature by its primary key. Each index had two good signatures:
+  - trixie and trixie-updates: by the archive keys 12 and 13, with the subkeys `4CB50190…E131` and `B8E5F131…2265`, the same as above;
+  - trixie-security: by the security archive keys 12 (`05AB90340C0C5E797F44A8C8254CF3B5AEC0A8F0`, subkey `B0CAB926…C7A8`) and 13
+    (`5E04A1E3223A19A20706E20F9904613D4CCE68C6`, subkey `89C87ACE…BA95`).
+
+  The primary keys' fingerprints are the ones https://ftp-master.debian.org/keys.html states; the archive keys' agree with the gpgv check above. A changed
+  byte in the text, or the wrong set of keys, is refused.
+- **The packages:** each Packages.xz by the SHA-256 and size in its InRelease, and each package by the SHA-256 in Packages. Where the table above has the
+  same version, its hash agreed: 28 of 30.
+- **Their dependencies:** the packages that lib-debian carries already were not fetched: libc6, libstdc++6, libgcc-s1, zlib1g, libx11-6, libx11-xcb1,
+  libxcb1, libxcb-shm0, libwayland-client0, libexpat1, libdrm2, libffi8, libudev1.
+
+| Package | Version | Bytes | SHA-256 | |
+| libbsd0 | 0.12.2-2 | 130968 | `e5a85986fa6bec3307ab1bc860736b478b331882bc45e17675a7bdf88eecb43a` | the same as above |
+| libdrm-amdgpu1 | 2.4.124-2 | 22632 | `c1d97a5e32e2bc68e833b8abeae026b6306198e87ee4396a7ffecd4779caefbf` | the same as above |
+| libdrm-intel1 | 2.4.124-2 | 64104 | `188ab1fd74c838b3c8055d62107351e16a4bb7a25d39c30bbb9aac30ddd37238` | the same as above |
+| libedit2 | 3.1-20250104-1 | 93832 | `b002ea172b9c1e34a67bc497c523c67bb74c3f0a4e98113cb083990a1f1d3bfe` | the same as above |
+| libegl-mesa0 | 25.0.7-2+deb13u1 | 128456 | `0ddebd7e91b048aac812611d6bd008343386cb140b51e5e66df74c6b6263be65` | the same as above |
+| libegl1 | 1.7.0-1+b2 | 34588 | `62e7bc8ccd47a60e55aad17f83d8d474310d782eb8589bbce2ab714c31712406` | the same as above |
+| libelf1t64 | 0.192-4 | 189408 | `94497b7e17b6f574a0605b380d454e20d3f01a9c63b70c2a2263f679d30053e1` | the same as above |
+| libgbm1 | 25.0.7-2+deb13u1 | 44592 | `31fb6d76b9ceaf13848fa617df53f85f62626b4fe7464a93811c720af6d5f2dd` | the same as above |
+| libgl1-mesa-dri | 25.0.7-2+deb13u1 | 46240 | `722fad9944bdfd29eb6421576331a2697f83bc4b3551d693edb7aefdde6bb198` | the same as above |
+| libgles2 | 1.7.0-1+b2 | 17256 | `e12c18aa77939d122ee1dea520ba0440b97dc19200b7396e03dff03a3ece74c1` | the same as above |
+| libglvnd0 | 1.7.0-1+b2 | 51960 | `887f74008166549ce9e100c906aa937e95d6e5ce1c8d86efe8c95fd953359b9c` | the same as above |
+| libllvm19 | 1:19.1.7-3+b1 | 25978316 | `db0d614d61345ca710fb73e75105f1ec6e38898fa7b3aa99fa7eb7d8b0a11d57` | the same as above |
+| liblzma5 | 5.8.1-1+deb13u2 | 309696 | `b38acab30f295bf1066a6632e31cbd0a1980f2924b38040cda131d5dea5384ec` | the same as above |
+| libmd0 | 1.1.0-2+b1 | 36272 | `7244ec3839b61fac0c1884fe08aaa040f26e8f1f35f1f5d3482eacefd30d1b44` | the same as above |
+| libpciaccess0 | 0.17-3+b3 | 51920 | `d9a0091071635a84e837051e4813005ac445071731becea28fba4d9806df5252` | the same as above |
+| libsensors5 | 1:3.6.2-2 | 37492 | `f0a994a6d7cfa695dea5343d0d1ba7eed796c0ad920c7282998b95f60049c4f6` | the same as above |
+| libtinfo6 | 6.5+20250216-2 | 348380 | `8b9f6a7983e9418564e48a627518de4c03917b56efe68d7f3e93bd8fffa1cc10` | the same as above |
+| libvulkan1 | 1.4.309.0-1 | 130128 | `f47da79cd140264fe21cceb08bc87a71bc7fec05819e4a421f3f518d21101a37` | the same as above |
+| libwayland-server0 | 1.23.1-3 | 34432 | `2967212bd582e0dffca443fdc44f4c660e7368d41f7ee3a7f6314e0c3abfe9ea` | the same as above |
+| libxcb-dri3-0 | 1.17.0-2+b1 | 106892 | `f446d42fb5fcebbb3e347368ba83616769fdb271d85b2f49048e337f3163d267` | the same as above |
+| libxcb-present0 | 1.17.0-2+b1 | 105612 | `db95ea4630c55bd7f3281cb60ccf75b1627ef2f4399e1939f8f6161e584a92fb` | the same as above |
+| libxcb-randr0 | 1.17.0-2+b1 | 116736 | `f5d9fe5fdf797918f81f0abf6cfd4270bd54659540cddb4da709ab7154523214` | the same as above |
+| libxcb-sync1 | 1.17.0-2+b1 | 108688 | `0ce4770ed1505be9ddc6473045e4662d062aff2f3077ee684265f01cfb543559` | the same as above |
+| libxcb-xfixes0 | 1.17.0-2+b1 | 109288 | `f9c1aafc18bf9e4662e34bbaf3bb00f1f4e8c2fc1dd786fdfb6cb9cb6c64fae7` | the same as above |
+| libxml2 | 2.12.7+dfsg+really2.9.14-2.1+deb13u3 | 699724 | `e0c6b63ce4602a036a526f60fe5e6c1586710688058d98fc1001b9b3147b7efd` | the same as above |
+| libxshmfence1 | 1.3.3-1 | 10884 | `7b339e9e5b2349723d35af4df89bcc7aa456bbdf8ba1754358f9b44c3fe1f964` | the same as above |
+| libz3-4 | 4.13.3-1 | 8560036 | `71383373523ef62d47eccf660cf6535c3febcbb3f88e54cb7a43124014b57359` | the same as above |
+| libzstd1 | 1.5.7+dfsg-1+deb13u1 | 304140 | `23a6f8a774d5dceda5f759b4ecdcdd652dfbefbf8271912e6a7ab0ee3250dc75` | new, trixie-security |
+| mesa-libgallium | 25.0.7-2+deb13u1 | 9630224 | `3e610f29321cdcc61337c86e6b4031ff60f0c9915fe19e6a862ac06480620ff4` | the same as above |
+| mesa-vulkan-drivers | 25.0.7-2+deb13u1 | 14185752 | `caf2f7d296b7522efe74e40a74bce762a3ce84c33b53b5e54e1248ac2e0a13a5` | new, trixie |
+
+61,688,648 bytes in all.
+
 ## Windscribe's own app
 
 The package for Windscribe's own Linux app adds 23 more Debian libraries in `/opt/windscribe/lib`, checked the same way. They are listed in

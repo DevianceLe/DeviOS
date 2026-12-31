@@ -4,7 +4,9 @@ DeviOS can show another computer's SMB shares (Windows file sharing, Samba) as f
 computer's other volumes by their UUID at a fixed place. Both are listed in one file, `/etc/devios/netmounts`, and the
 command `netmount` mounts them. Read this if you want a share or a second drive to appear in the same folder at every start.
 
-The SMB part has been checked against a real Samba server (SMB 3.1.1) and run on a few computers.
+The SMB part has been checked against a real Samba server (SMB 3.1.1) and run on a few computers. The other way round, this computer's folders
+for other computers, is **dv-smbd**, DeviOS's own read-only SMB server ([smbd.md](smbd.md)); a netmounts line `//ADDRESS/SHARE /mnt/NAME smb
+guest,ro` mounts what it serves.
 
 ## Using it
 

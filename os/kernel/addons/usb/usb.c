@@ -377,10 +377,9 @@ static void usb_mod_gone(struct module *m, int handover)
             for (int e = 2; e < 32; e++) {
                 struct usb_ep *ep = &d->ep[e];
                 if (ep->iso && !d->gone) usb_iso_stop(ep);
-                for (int j = 0; j < 4; j++) if (ep->pend[j]) ep->pend[j]->cb = 0;
-                if (!d->gone) for (int j = 0; j < 4; j++) if (ep->pend[j]) { xhci_abort_xfer(ep->pend[j]); break; }
+                xhci_ep_orphan(ep, !d->gone);
             }
-            for (int j = 0; j < 4; j++) if (d->ep[1].pend[j]) d->ep[1].pend[j]->cb = 0;
+            xhci_ep_orphan(&d->ep[1], 0);
             klog(KLOG_WARN, "usb: %s: its driver %s went away without letting go; its transfers are cancelled",
                  d->name, drv->name);
         }
@@ -1019,8 +1018,7 @@ static void usb_ctxdump(void (*out)(const char *line, void *octx), void *octx)
             const volatile uint32_t *c = ctx(d->out_ctx, i, csz);
             uint64_t dq = ((uint64_t)c[3] << 32 | c[2]) & ~0xFull;
             uint64_t enq = (uint64_t)(uintptr_t)&ep->ring.trb[ep->ring.enq];
-            int np = 0;
-            for (int k = 0; k < 4; k++) if (ep->pend[k]) np++;
+            int np = xhci_ep_inflight(ep);
             ksnprintf(l, sizeof l, "  ep %02x dci %u %s %s interval %u (%u us) mps %u burst %u esit %u avg %u cerr %u:"
                       " dequeue %s enqueue (%lld TRBs), %d waiting%s%s", ep->addr, i, est[c[0] & 7], ety[(c[1] >> 3) & 7],
                       (c[0] >> 16) & 0xFF, 125u << ((c[0] >> 16) & 15), c[1] >> 16, (c[1] >> 8) & 0xFF, c[4] >> 16,

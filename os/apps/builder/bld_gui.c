@@ -254,7 +254,7 @@ static int plink(int x, int y, int w, int icon, const char *t, int id, int arg, 
 static int project_card(int x, int y, int w, const struct proj *p, int y0, int y1)
 {
     char t[400], v[40];
-    int nl = 2 + (last_build ? 1 : 0), h = 12 + CH + 4 + CH + 6 + nl * (ROW_H + 2) + (nfiles ? 8 + CH + nfiles * ROW_H : 0) + 10;
+    int nl = 4 + (last_build ? 1 : 0), h = 12 + CH + 4 + CH + 6 + nl * (ROW_H + 2) + (nfiles ? 8 + CH + nfiles * ROW_H : 0) + 10;
     int yy = card(x, y, w, h, p->name, 0, y0, y1, 1);
     if (y + h < y0 || y > y1) return y + h + 12;
     what_now(t, sizeof t);
@@ -263,6 +263,8 @@ static int project_card(int x, int y, int w, const struct proj *p, int y0, int y
     if (last_build) { ksnprintf(v, sizeof v, "Go to version %d, the newest", last_build); yy = plink(x + 6, yy, w - 12, VI_CLOCK, v, B_BACKTO, last_build, y0, y1); }
     yy = plink(x + 6, yy, w - 12, VI_TERMINAL, p->build ? "Build it again" : "Build it", B_BUILD, 0, y0, y1);
     yy = plink(x + 6, yy, w - 12, VI_GLOBE, p->net ? "Internet: yes \xC2\xB7 take it back" : "Internet: no \xC2\xB7 allow it", B_NET, 0, y0, y1);
+    yy = plink(x + 6, yy, w - 12, VI_SHIELD, p->out ? "Outside the fence \xC2\xB7 put the fence back" : "Fence: on \xC2\xB7 run it outside", B_OUT, 0, y0, y1);
+    yy = plink(x + 6, yy, w - 12, VI_CROSS, "Delete this project", B_DELPROJ, 0, y0, y1);         /* the keeper's card asks first (bld_proj.c) */
     if (nfiles) {
         yy = heading(x + 14, yy + 6, w - 28, "Files", 0);
         for (int k = 0; k < nfiles; k++) yy = file_line(x + 6, yy, w - 12, files[k].name, 0, 0, B_SRC, k, y0, y1);
@@ -403,6 +405,7 @@ int gui_top(int y)                                           /* the bar: the tit
     ui_text_box(G, sm, (struct ui_rect){ tx, y + 9 + CH - 2, r - tx, 18 }, t, at ? col(VC_ACCENT) : col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     y += TOP_H;
     if (FULL) y = full_banner(y);
+    y = sess_tabs(y);
     if (nb && !inbar) { buttons_at(view_col_x, y + 10, bt, nb); y += view_bh + 20; }
     return y;
 }

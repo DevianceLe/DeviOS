@@ -301,3 +301,5 @@ void calls_end(struct look *k, int row)
                         "The last %d calls changed nothing. Do not try it like that again: read_source the file, then send the whole new file with write_source.", row);
     else sb_fmt(&k->res, "The last %d calls brought nothing. Do not try it like that again: do the next step of the work another way, or tell the owner in plain words what does not work.", row);
 }
+
+void calls_vars(varfn v) { SV(barred); SV(only_do); }                 /* what is each session's own (bld_sess.c) */

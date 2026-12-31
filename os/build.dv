@@ -25,6 +25,7 @@
 #   gltest   the 3D test app on libdvui (mk/gltest.mk): /usr/bin/dv-gltest
 #   tasks    the Task Manager on libdvui (mk/tasks.mk): /usr/bin/dv-tasks
 #   solitaire  the card game on libdvui (mk/solitaire.mk): /usr/bin/dv-solitaire
+#   print    printing, IPP Everywhere without drivers, and its print window, on libdvui (mk/print.mk): /usr/bin/dv-print
 #   chat     the ring-3 app that talks to the language model on the owner's PC (mk/chat.mk):
 #            /usr/bin/dv-builder, DeviBuilder
 #   appkit   /usr/bin/appkit and /usr/lib/appkit, the kit that builds apps in the OS
@@ -103,6 +104,8 @@ INST_CFLAGS += -Icompiler/include
 HWT_CFLAGS += -Icompiler/include
 # the devbuild step builds with its own DVBLD_CFLAGS.
 DVBLD_CFLAGS += -Icompiler/include
+# the smbd step builds with its own SMBD_CFLAGS.
+SMBD_CFLAGS += -Icompiler/include
 # the bt step builds with its own BT_CFLAGS.
 BT_CFLAGS += -Icompiler/include
 # the jellyfin step builds with its own JELLYFIN_CFLAGS.
@@ -554,6 +557,22 @@ output build/apps/dv-solitaire /usr/bin/dv-solitaire
 endif
 
 # ======================================================================
+step print
+# /usr/bin/dv-print, DeviOS's own driverless printing and its print window (package print, docs/printing.md), on the toolkit
+# with the fetcher's TLS for ipps; the lists are mk/print.mk's, so `make dv-print` and this step build the same
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/print
+mkdir build/apps
+for f in $(PRINT_ALL)
+    uptodate build/print/$(notdir $(f)).o $(f).c $(PRINT_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(PRINT_CFLAGS) -c $(f).c -o build/print/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(PRINT_OBJS) -o build/apps/dv-print
+output build/apps/dv-print /usr/bin/dv-print
+endif
+
+# ======================================================================
 step dvmixer
 # /usr/bin/dv-mixer, the mixer (package pkg-sound), on the toolkit's objects of step apps
 # (mk/sound.mk)
@@ -826,6 +845,20 @@ output build/apps/mkfs.ext4 /usr/bin/mkfs.ext4
 output build/apps/mkfs.xfs /usr/bin/mkfs.xfs
 output build/apps/xfs_info /usr/bin/xfs_info
 output build/apps/drive-to-ext4 /usr/lib/devios/drive-to-ext4
+step smbd
+# dv-smbd (docs/smbd.md), package smb-share: /usr/bin/dv-smbd, DeviOS's own read-only guest SMB2/3 server for /etc/devios/shares.
+# The list is mk/smbd.mk's.
+ifeq ($(PROG_FORMAT),elf)
+need $(TCC) $(TLD)
+mkdir build/smbd
+mkdir build/apps
+for f in $(SMBD_ALL)
+    uptodate build/smbd/$(notdir $(f)).o $(f).c $(SMBD_HDRS)
+    run $(TCC) $(PCFLAGS) $(PROG_CFLAGS) $(SMBD_CFLAGS) -c $(f).c -o build/smbd/$(notdir $(f)).o
+end
+run $(TLD) $(PROG_LINK) $(SMBD_OBJS) -o build/apps/dv-smbd
+output build/apps/dv-smbd /usr/bin/dv-smbd
+endif
 endif
 step bt
 # Bluetooth (docs/bluetooth.md), package pkg-bluetooth: /usr/bin/dvbt, the daemon (Intel's firmware, HCI, LE, L2CAP, GATT) and its tool;
@@ -975,7 +1008,7 @@ output build/apps/netboot-once /usr/bin/netboot-once
 output build/apps/reboot /usr/bin/reboot
 endif
 step devbuild
-# /usr/bin/dv-build (package devtools): builds one source file or a folder with the
+# /usr/bin/dv-build (package devtools, docs/compile-on-devios.md): builds one source file or a folder with the
 # tools that work on this computer and runs the result.  The lists are mk/devbuild.mk's.
 ifeq ($(PROG_FORMAT),elf)
 need $(TCC) $(TLD)

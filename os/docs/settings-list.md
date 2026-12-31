@@ -36,6 +36,7 @@ administrator has "All settings" at its end.
 | Animations | `ui.conf` `animations=0\|1`; on the kernel command line `ui.noanim` switches them off |
 | Wallpaper | `ui.conf` `wallpaper=PATH` (empty: the built-in picture). Wallpapers are in `/usr/share/wallpapers/` |
 | Temperature and fans in the taskbar | `/etc/devios/sensors.conf` `show=0\|1` |
+| Every taskbar shows all windows (several monitors) | `/etc/devios/taskbar.conf` `windows=all` (dv-shell; [multi-monitor.md](multi-monitor.md)) |
 | Build and load in the corner of the desktop | `/etc/devios/desktop.conf` `stats=0\|1` |
 
 `ui.conf` is `/etc/devios/ui.conf`; with accounts, each account's copy in `~/.config/devios/ui.conf` is put there at its sign-in.
@@ -47,7 +48,7 @@ administrator has "All settings" at its end.
 | Brightness (laptops and screens DeviOS can dim) | `/proc/devctl backlight`; each power plan keeps its own |
 | Resolution | shown only: the start sets it (one monitor), or Settings > Displays |
 | Dim the screen after, Switch the screen off after | `/etc/devios/power.conf` `dim.PLAN=` and `off.PLAN=`, seconds without use, 0 never, for each power plan (`saver`, `balanced`, `performance`) |
-| Use the Radeon for 3D programs | `/etc/devios/gl.conf`, through `gpuinfo gl auto\|software` ([opengl.md](opengl.md)); counts for programs opened afterwards |
+| Graphics card: "Draw with the graphics card", each card's state | `/etc/devios/gl.conf`, through `gpu use auto\|software`, `/proc/gpu/N` (`gpuinfo gl` with an older amdgpu.ko; [gpu-unified.md](gpu-unified.md)); counts for programs opened afterwards |
 
 ### Displays
 
@@ -162,6 +163,7 @@ There is no update server behind DeviOS: `url=` in `update.conf` names your own 
 | Page | What it has |
 |---|---|
 | Devices | shown: every PCI and USB device with the add-on that drives it (`/sys/bus/pci/devices`, `/proc/modules`), and the add-ons in use |
+| Printers | printers set up and found on the network, Add by address, Make default, Remove, Test page, each printer's state, ink or toner and queue: `/etc/devios/printers.conf` through `dv-print` (package print, [printing.md](printing.md)); administrators only |
 | Recovery | Go back to the build before (Software's History); Start safely once (without the graphics, sound and Wi-Fi add-ons and without autostart); Start Recovery (`/var/lib/devios/recovery/want`, [recovery.md](recovery.md)); this start's state; Undo all DeviBuilder changes to DeviOS, Take the last undo back ([devibuilder.md](devibuilder.md)). <kbd>F8</kbd> during the start opens Recovery too |
 | Developer | the build and the core's interface; the start line as the core got it (`/proc/cmdline`) and `/etc/devios/cmdline`; How much is logged (until the next start; for good `loglevel=` in `/etc/devios/cmdline`); the last warnings and errors. `dmesg` shows the whole log, `dmesg -w` follows it |
 | About | the computer's name (Change), processor, memory, screen, storage, how long it has run, DeviOS's version |

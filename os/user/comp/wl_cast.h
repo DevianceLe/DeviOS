@@ -25,7 +25,9 @@
  * has the Stop button; closing it stops too.  The number of a share is random and works only in the fence that asked for it.
  *
  * WHAT IT COSTS US: a copy of the screen into the pool after a frame that changed something, at most 30 a second (20 above
- * 1920x1080), and once a second when nothing changes: about 8 MB a copy at 1920x1080. */
+ * 1920x1080), and once a second when nothing changes: about 8 MB a copy at 1920x1080.  The copy is read from the canvas
+ * (vga_backbuf, ordinary memory: the frame just composed, the picture multi_flush gives the screens), never from the screen's
+ * own picture. */
 
 #define CAST_GRANTS   4                                   /* shares, of all programs together */
 #define CAST_STREAMS  4                                   /* streams of all together */
@@ -353,9 +355,12 @@ void cast_tick(void)
         int b = 0;
         while (b < CAST_BUFS && s->held[b]) b++;
         if (b == CAST_BUFS) continue;                     /* it has them all: the next frame then */
-        int ostride = o->stride ? o->stride : o->w;
+        const uint32_t *cv = vga_backbuf();               /* the canvas: o's part starts at o->x, o->y; vga_w a row */
+        if (!cv || o->x < 0 || o->y < 0 || o->x + s->w > vga_w || o->y + s->h > vga_h) { cs_end(s, "the screen is not on the canvas"); continue; }
+        wm_worker_wait();                                 /* the frame is whole (as comp_cap_tick) */
         uint8_t *d = s->map + s->one * (size_t)b;
-        for (int y = 0; y < s->h; y++) memcpy(d + (size_t)y * (size_t)s->stride, o->px + (size_t)y * (size_t)ostride, (size_t)s->w * 4);
+        for (int y = 0; y < s->h; y++)
+            memcpy(d + (size_t)y * (size_t)s->stride, cv + (size_t)(o->y + y) * (size_t)vga_w + (size_t)o->x, (size_t)s->w * 4);
         s->held[b] = 1;
         s->seen = comp_presents;
         s->last_ms = now;

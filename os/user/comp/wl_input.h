@@ -431,6 +431,7 @@ static int key_news(const struct input_key *k)
 /* wm.c, before a key event is routed */
 void wl_key_state(const struct input_key *k)
 {
+    dnd_key(k);                                           /* dnd: Esc ends a drag (wl_dnd.h) */
     if (k->code >= KEY_MAX) return;
     if (k->down) KSET(key_phys, k->code);
     else KCLR(key_phys, k->code);
@@ -455,6 +456,7 @@ void wl_key_sync(void)
 /* the rescue screen takes the keyboard: releases do not come here any more */
 void wl_input_suspend(void)
 {
+    dnd_suspend();                                        /* dnd: no drag goes on behind the lock (wl_dnd.h) */
     memset(key_phys, 0, sizeof key_phys);
     comp_input_key_mods((uint16_t)(input_mods() & (MOD_CAPS | MOD_NUM)));
     wl_key_sync();

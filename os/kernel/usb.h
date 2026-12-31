@@ -75,6 +75,10 @@ struct usb_xfer;
 typedef void (*usb_xfer_cb)(struct usb_xfer *x);
 
 #define USB_XFER_MAXTRB 8
+/* usbdeep: transfers an endpoint takes at once (usbcore before it: 4; usb_submit says -EBUSY past them, and when the
+ * endpoint's ring has no room: on a bulk ring 119 TRBs in flight, i.e. 16 transfers of up to 7 TRBs, a 64 KiB buffer
+ * takes 1 or 2) */
+#define USB_EP_MAXPEND 16
 struct usb_xfer {
     struct usb_ep *ep;
     uint64_t trb[USB_XFER_MAXTRB];   /* physical address of each TRB */
@@ -100,6 +104,9 @@ struct usb_ep {
     uint8_t  burst;
     uint8_t  halted;            /* stalled / error: needs usb_ep_recover */
     uint16_t esit;
+    /* transfers in flight: the first 4 here, the rest (up to USB_EP_MAXPEND) in xhci.c's own record of the endpoint.
+     * usbcore's alone: a driver counts its own (the form of struct usb_ep is in the core's module.c and in every
+     * USB add-on, through struct usb_dev, so it stays as it is) */
     struct usb_xfer *pend[4];
     struct usb_dev *dev;
     struct usb_iso *iso;        /* an isochronous stream (usb_iso_*), else 0 */
@@ -176,6 +183,8 @@ int  xhci_ep_init(struct usb_ep *ep);         /* the ring */
 int  usb_submit(struct usb_xfer *x, struct usb_ep *ep, int setup_valid,
                 const uint8_t *setup, void *buf, uint32_t len);
 void xhci_cancel_dev(struct usb_dev *d, int err);
+int  xhci_ep_inflight(struct usb_ep *ep);     /* transfers on the endpoint now */
+void xhci_ep_orphan(struct usb_ep *ep, int abort);   /* their callbacks dropped; abort: the endpoint stopped, they cancelled */
 const char *xhci_cc_name(int cc);
 /* Configure Endpoint with drop flags too (bit n = DCI n): an alternate
  * setting's endpoints out, another's in.  xhci_configure(d, add) is

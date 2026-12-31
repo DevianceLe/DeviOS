@@ -324,6 +324,44 @@ static int lx_zone_link(const char *tgt)       /* /etc/localtime: a link to tgt,
     kmfree(d);
     return r;
 }
+/* clock-tzif: a machine without tzdata (no alpine-base:  Then /etc/localtime is a small TZif file of our own: the zone's
+ * standard time as its one type, one transition (1970) so that glibc and musl use the footer's rule for every time after it
+ * (with none both keep the first type and never change to summer time), and the zone's POSIX rule as the footer.  ICU
+ * (Firefox, Chrome) maps the libc's offset and names (EST/EDT) to the zone; /etc/timezone names it as well */
+const char *clock_tz_posix(const char *name);           /* kernel/clock.c, ring 3 only */
+static void tzif_be32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static int lx_zone_tzif(void)
+{
+    struct clock_tzrule z;
+    const char *rule = clock_tz_posix(tzname);
+    if (!rule || clock_tz_rule(tzname, &z)) return -EINVAL;
+    uint8_t f[256];
+    size_t n = 0, al = strnlen(z.abbr[0], sizeof z.abbr[0]) + 1;
+    if (al > sizeof z.abbr[0] || strlen(rule) > 100) return -EINVAL;
+    for (int v = 0; v < 2; v++) {                       /* the version 1 block, then the version 2 block (64-bit times) */
+        static const uint32_t zero = 0;
+        uint32_t cnt[6] = { 0, 0, 0, 1, 1, (uint32_t)al };  /* isutcnt isstdcnt leapcnt timecnt typecnt charcnt */
+        memcpy(f + n, "TZif2", 5); n += 5;
+        memset(f + n, 0, 15); n += 15;
+        for (int i = 0; i < 6; i++) { tzif_be32(f + n, cnt[i]); n += 4; }
+        for (int i = 0; i < (v ? 2 : 1); i++) { tzif_be32(f + n, zero); n += 4; }    /* the transition: 1970-01-01 */
+        f[n++] = 0;                                     /* to type 0 */
+        tzif_be32(f + n, (uint32_t)z.off[0]); n += 4;   /* type 0: seconds east of UTC, not summer time, its name at 0 */
+        f[n++] = 0; f[n++] = 0;
+        memcpy(f + n, z.abbr[0], al - 1); f[n + al - 1] = 0; n += al;
+    }
+    n += (size_t)ksnprintf((char *)f + n, sizeof f - n, "\n%s\n", rule);
+    void *old = 0;
+    size_t olen = 0;
+    char cur[8];
+    int same = dv_syscall(89 /* readlink */, (long)"/etc/localtime", (long)cur, sizeof cur, 0, 0, 0) < 0 &&
+               !vfs_read_all("/etc/localtime", &old, &olen, 4096) && olen == n && !memcmp(old, f, n);
+    kmfree(old);
+    if (same) return 0;
+    dv_unlink("/etc/localtime.new");
+    int r = vfs_write_all("/etc/localtime.new", f, n);
+    return r ? r : dv_rename("/etc/localtime.new", "/etc/localtime");
+}
 static void lx_zone(void)
 {
     static char done[48];
@@ -332,11 +370,13 @@ static void lx_zone(void)
     if (!strcmp(done, tzname)) return;
     strlcpy(done, tzname, sizeof done);                /* once a zone, failed or not: not again after each NTP sync */
     ksnprintf(tgt, sizeof tgt, ZONEINFO "%s", tzname);
-    if (tzname[0] == '/' || strstr(tzname, "..") || vfs_stat(tgt, &st)) {
-        klog(KLOG_WARN, "clock: no tzdata for zone %s; Linux programs without TZ show UTC", tzname);
+    if (tzname[0] == '/' || strstr(tzname, "..")) {
+        klog(KLOG_WARN, "clock: zone %s is not a name; Linux programs without TZ show UTC", tzname);
         return;
     }
-    int r = lx_zone_link(tgt);
+    int tzdata = !vfs_stat(tgt, &st);
+    int r = tzdata ? lx_zone_link(tgt) : lx_zone_tzif();
+    if (!tzdata && !r) klog(KLOG_INFO, "clock: no tzdata here: /etc/localtime is DeviOS's own file for %s", tzname);
     if (!r) {
         int k = ksnprintf(b, sizeof b, "%s\n", tzname);
         void *old = 0;

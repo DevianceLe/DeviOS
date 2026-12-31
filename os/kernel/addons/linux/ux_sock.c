@@ -471,13 +471,15 @@ static void us_close(struct usock *s)
     if (s->peer && is_conn(s) && s->rq) {     /* closing with unread data: the peer gets ECONNRESET (TCP) */
         if (is_inet(s) && s->peer->peer == s) s->peer->err = ECONNRESET;
     }
-    us_detach_peer(s);
-    q_flush(s);
+    us_detach_peer(s);                        /* (wakes the peer and the datagram sockets connected to s) */
+    q_flush(s);                               /* (may close the peer: its last file can wait in s's queue) */
+    int ns = s->ns;
     if (s->ns >= 0) { net_close(s->ns); s->ns = -1; }
     s->state = ST_CLOSED;
     s->conn_task = 0;
+    if (ns >= 0) ln_wake(LN_NSKEY(ns));       /* p1-ipc: threads parked for its TCP connection (smp-net) */
+    wake(s);                                  /* p1-ipc: s's own waiters (the peer's: us_detach_peer), not every waiter on the computer */
     us_free(s);
-    kpoll_kick();
 }
 
 /* ------------------------------------------------------------ connections (in memory) */
@@ -591,20 +593,20 @@ static long stream_send(struct usock *s, const uint8_t *buf, size_t n, struct se
         int room = queue_room(r);
         if (room <= 0) {
             if (nonblock) return done ? (long)done : -EAGAIN;
-            if (done) return (long)done;               /* a partial write, as Linux returns it once blocked */
+            /* smp-net 3: blocking, it waits until all of it went, as Linux; a part only when a signal or SO_SNDTIMEO ends the
+             * wait.  It gave back what went once it had to wait: a write over 212992 bytes (UNIX_BUF) came back short */
             uint32_t ms = timeo(s->sndtimeo_ms);   /* recv-spin: SO_SNDTIMEO is for the whole wait */
             if (ms) {
                 uint64_t gone = clock_ms() - t0;
-                if (gone >= ms) return -EAGAIN;
+                if (gone >= ms) return done ? (long)done : -EAGAIN;
                 ms -= (uint32_t)gone;
             }
             struct lnw lw;
             lnw_add(&lw, s);
             int w = queue_room(r) > 0 ? 0 : ux_wait(&s->q, ms);
             lnw_del(&lw);
-            if (w == -EINTR) return -EINTR;
-            if (w == -ETIMEDOUT) return -EAGAIN;
-            if (w == -EAGAIN) return -EAGAIN;
+            if (w == -EINTR) return done ? (long)done : -EINTR;
+            if (w == -ETIMEDOUT || w == -EAGAIN) return done ? (long)done : -EAGAIN;
             continue;
         }
         size_t c = n - done;
@@ -1050,6 +1052,12 @@ void ux_sock_cut(int fd)                                        /* linux_fs.c: r
     if (proc_fd_ops(fd, &o) == &sock_ops) sock_cut(o);
 }
 
+int ux_sock_whole(int fd)                                       /* linux_fs.c */
+{
+    void *o = 0;
+    return proc_fd_ops(fd, &o) == &sock_ops && ((struct usock *)o)->type != SOCK_STREAM;
+}
+
 static struct usock *sock_of(int fd, long *err)
 {
     void *o = 0;
@@ -1089,7 +1097,7 @@ static long so_bind(struct usock *s, struct saddr *a, int autobind)
             char *sl = strrchr(dir, '/');
             if (sl && sl != dir) { *sl = 0; if (vfs_stat(dir, &st) || !S_ISDIR(st.mode)) return -ENOENT; }
             int e = 0;
-            vfs_file *f = vfs_open(a->name, O_CREAT | O_EXCL | O_WRONLY, 0777, &e);
+            vfs_file *f = vfs_open(a->name, O_CREAT | O_EXCL | O_WRONLY, 0777 | UX_SOCK_MARK, &e);   /* wine-files: stays a socket's */
             if (f) vfs_close(f);
             else if (e == -EEXIST) return -EADDRINUSE;
             else if (e == -ENOENT || e == -ENOTDIR) return e;
@@ -1195,7 +1203,7 @@ static long so_connect(struct usock *s, struct saddr *d, int nonblock)
         }
         struct usock *l = inet_find(d, SOCK_STREAM, 1);
         if (!l) {
-            if (nonblock) { s->err = ECONNREFUSED; s->state = ST_NEW; kpoll_kick(); return -EINPROGRESS; }
+            if (nonblock) { s->err = ECONNREFUSED; s->state = ST_NEW; wake(s); return -EINPROGRESS; }     /* p1-ipc: s alone */
             return -ECONNREFUSED;
         }
         r = mem_connect(s, l, d);

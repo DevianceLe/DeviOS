@@ -1,0 +1,35 @@
+DeviOS: a kernel client may ask for a channel with a user's privilege (nvidia-drm.ko: programs' push buffers on the card, docs/nvidia-drm.md).
+Bit 31 of internalFlags is read before RM clears the internal flags (the first version read it after: it never took effect).
+
+diff --git a/src/nvidia/src/kernel/gpu/fifo/kernel_channel.c b/src/nvidia/src/kernel/gpu/fifo/kernel_channel.c
+index a23b031..ad64289 100644
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_channel.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_channel.c
+@@ -235,6 +235,9 @@ kchannelConstruct_IMPL
+     // Save the UVM owned flag.
+     bUvmOwnedFlag = FLD_TEST_DRF(_KERNELCHANNEL, _ALLOC_INTERNALFLAGS, _UVM_OWNED, _YES, pChannelGpfifoParams->internalFlags);
+ 
++    // DeviOS: bit 31 too, a kernel client's ask for a user's privilege (below), before the internal flags are cleared
++    NvBool bDvUserChannel = (pChannelGpfifoParams->internalFlags & 0x80000000U) != 0;
++
+     // Internal fields must be cleared when RMAPI call is from client
+     if (!hypervisorIsVgxHyper() || IS_GSP_CLIENT(pGpu))
+         pChannelGpfifoParams->hPhysChannelGroup = NV01_NULL_OBJECT;
+@@ -296,7 +299,16 @@ kchannelConstruct_IMPL
+     else
+     {
+         RS_PRIV_LEVEL privLevel = pCallContext->secInfo.privLevel;
+-        if (privLevel >= RS_PRIV_LEVEL_KERNEL)
++        //
++        // DeviOS (nvidia-drm.ko, docs/nvidia-drm.md): a channel that runs a program's push buffers.  The add-on is a
++        // kernel client, but the channel must have a user's privilege (no physical-mode copies, no privileged host
++        // methods), as nouveau's channels have.  Bit 31 of internalFlags asks for it (read above, where the flags are cleared).
++        //
++        if ((privLevel >= RS_PRIV_LEVEL_KERNEL) && bDvUserChannel)
++        {
++            pKernelChannel->privilegeLevel = NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_USER;
++        }
++        else if (privLevel >= RS_PRIV_LEVEL_KERNEL)
+         {
+             pKernelChannel->privilegeLevel = NV_KERNELCHANNEL_ALLOC_INTERNALFLAGS_PRIVILEGE_KERNEL;
+             pChannelGpfifoParams->flags = FLD_SET_DRF(OS04, _FLAGS, _PRIVILEGED_CHANNEL, _TRUE, pChannelGpfifoParams->flags);

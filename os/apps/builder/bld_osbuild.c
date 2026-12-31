@@ -231,3 +231,5 @@ void os_parts(struct sb *o)
         sb_fmt(o, "%s: %s%s%s%s\n", part[i].plain, b[KCLAMP(part[i].built, 0, 3)], part[i].kind == OWN_ADDON ? ", an add-on of the kernel" : part[i].kind == OWN_CORE ? ", the kernel's core" : part[i].kind == OWN_BOOT ? ", the very first start: is never put in" : "",
                part[i].flags & OWN_F_RESTART ? ", needs a restart" : "", part[i].flags & OWN_F_PROTECTS ? ", protects this computer" : "");
 }
+
+void osbuild_vars(varfn v) { SV(part); SV(nparts); SV(going); SV(out); SV(tried); SV(nerr); SV(by_model); SV(pct); SV(good_no); SV(stage); SV(doing); SV(last); }                 /* what is each session's own (bld_sess.c) */

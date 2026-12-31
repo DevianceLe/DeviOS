@@ -7,6 +7,7 @@
  *   kp_card.c    the cards, each in a window of its own, and the only way to a yes
  *   kp_facts.c   what may be said about this computer, and what is kept back
  *   kp_find.c    two lookups that take their time      kp_pic.c  pictures      kp_job.c  programs that run for it
+ *   kp_diag.c    diagnose and watch_log: a fixed list of DeviOS's own figures, a wait for the log (kp_match.h); dv-builder --diag, --watch
  * The rule for all of it: what comes through the pipe is a stranger's text.  A name, a number, an order that the keeper has not looked at itself
  * does nothing. */
 #ifndef KP_INT_H
@@ -50,6 +51,14 @@ void facts_disks(struct sb *o);
 int  facts_file(struct sb *o, const char *path);             /* 0, -EACCES private, other -errno: o says why */
 int  facts_folder(struct sb *o, const char *path);
 void facts_packages(struct sb *o, const char *word);
+int  window_mark(const char *t, const char *e);              /* a window's mark for tests ("ui: ..."): it may have a title in it */
+
+/* ------------------------------------------------------------- kp_diag.c: diagnose and watch_log, read-only */
+int  diag_check(struct sb *o, const char *name, int pid);    /* 0: one of the fixed list (and a running pid where it needs one); else why not */
+int  diag_text(struct sb *o, const char *name, int pid);     /* its text, redacted; 0 or -errno */
+void diag_list(struct sb *o);
+int  watch_run(const char *pattern, int minutes);            /* waits, then says on stdout: 0 found, 1 nothing, 2 a wrong pattern */
+int  diag_main(int argc, char **argv);                       /* dv-builder --diag NAME [PID] | --watch MINUTES PATTERN */
 
 /* ------------------------------------------------------------- kp_job.c */
 struct job {
@@ -88,8 +97,10 @@ struct kcard {                                               /* what a card says
     int act;                                                 /* a card of apps/actions: all of the above comes from there */
     int keep;                                                /* "Keep it?": seconds to answer; it may stand beside another card */
     int always;                                              /* req_ask() sets it: the card offers "Always", the same card again goes without one until the keeper ends */
+    int owner_only;                                          /* a switch of the owner's ("Run NAME outside the fence"): a card in Full mode too, never "Always" */
     void (*done)(int how, void *arg);                        /* once */
     void *arg;
+    const char *who;                                         /* the window's session that asks (W_USE), in the card's title; 0 or "": one only */
 };
 enum { CARD_YES = 1, CARD_NO, CARD_LATE, CARD_GONE };        /* GONE: dropped, or another one took its place */
 int  card_open(const struct kcard *c);                       /* its texts are copied.  0, -EAGAIN: too many of them lately, or one that is hardly read yet */
@@ -107,6 +118,8 @@ int  act_net_allow(const char *id);
 void hist_own(const char *word, const char *title, const char *exact);       /* a card of our own in the history, or what went in without one */
 void show_text(const char *title, const char *text);         /* a window with a text to read */
 void act_start(void);                                        /* once at the start */
+void app_fences(void);                                       /* `dv-builder --app-fences`: the apps outside the fence, each with "Put the fence back" */
+void app_out_offer(const char *id);                          /* the fence held back something a trial run of this app asked for: "Run NAME outside the fence?", once */
 struct dvwl_conn; struct dvwl_obj;
 struct dvwl_obj *screen_bind(struct dvwl_conn *c);           /* dv_screen_v1 on this connection: requests 0 front, 1 away, 2 back; 0: the compositor has none */
 
@@ -155,6 +168,8 @@ struct req {                                                 /* a request of the
     struct sb out;                                           /* what its program said, when it is read at the end */
     char proj[40], s[1024];                                  /* the project it is about; its text */
     int n, act, dropped, by_hand;
+    int net;                                                 /* W_MODEL: its connection + 1, 0 none (it waits for its turn, or has ended) */
+    char who[60];                                            /* the window's session that asked (W_USE), "" one only: its cards name it */
     uint64_t t;
     void (*fin)(struct req *r, int rc);                      /* its program has ended */
 };
@@ -168,6 +183,7 @@ void req_text(struct req *r, const char *t, int n);
 void req_line(struct req *r, const char *l);
 void req_card(struct req *r, int state, const char *title, int flags);       /* flags: KCF_* */
 int  req_job(struct req *r, char *const *av, int ms, void (*fin)(struct req *r, int rc));       /* its lines go to r->out; 0, or it is ended */
+int  req_fork(struct req *r, int (*fn)(void *arg), int ms, void (*fin)(struct req *r, int rc));  /* the same with a function of ours in a copy of this process (arg: r) */
 void req_ask(struct req *r, struct kcard *k, void (*done)(struct req *r, int how));             /* a card; no: it is ended, done is not called */
 int  kit_num(const struct sb *o, const char *key);           /* a number of the line "result ok ..", -1 */
 int  kit_ok(const struct sb *o);
@@ -176,6 +192,7 @@ int  id_ok(const char *id);
 static inline int number(struct kp_r *f, uint32_t most) { uint32_t v = kp_gu(f); return (int)(v < most ? v : most); }       /* not KMIN(kp_gu(f), ..): that reads two */
 void model_name(char *o, int cap);
 const char *proj_name(const char *id);                       /* 0: there is no such project */
+void trash_sweep(void);                                      /* deleted projects (KC_DELETE) older than 7 days go for good: at the start, after a delete */
 
 /* -------------------------------------------------------------- kp_os.c */
 int  os_there(void);
@@ -208,4 +225,5 @@ void os_window_kept(int kept);                               /* kp_ver.c: the pa
 void os_list(void);                                          /* W_SHOW KS_CHANGES */
 void os_undo_all(void);                                      /* "Undo all DeviBuilder changes to DeviOS": the list, one question (dv-builder --undo-all) */
 void os_undo_back(void);                                     /* that undo taken back (dv-builder --undo-back) */
+
 #endif

@@ -22,4 +22,8 @@ int nvdv_rmapi(void *ops)
     return (int)nv_enter("rmapi", CX_TASK, 0, kapi_run, ops, 0);
 }
 
-MOD_EXPORT(nvdv_ready) MOD_EXPORT(nvdv_rmapi)
+/* 1: this nvidia.ko's core has tools/nvidia/userchan.patch: a channel a kernel client asks for with bit 31 of internalFlags gets a
+ * user's privilege (nvidia-drm.ko: programs' push buffers, docs/nvidia-drm.md).  nvidia-drm.ko makes no channel without it. */
+int nvdv_user_channels(void) { return 1; }
+
+MOD_EXPORT(nvdv_ready) MOD_EXPORT(nvdv_rmapi) MOD_EXPORT(nvdv_user_channels)

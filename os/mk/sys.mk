@@ -9,7 +9,7 @@ SYS_CMDS += poweroff swapon swapoff memstat memfg
 SYS_CMDS += bootslot coreswap restart-to
 SYS_CMDS += livepatch
 # the add-ons' commands:
-SYS_CMDS += gpuinfo intelinfo gfxaccel sensors lights wifi lsusb lptest nvmeinfo
+SYS_CMDS += gpu gpuinfo intelinfo gfxaccel sensors lights wifi lsusb lptest nvmeinfo
 SYS_CMDS += netmount storage
 SYS_CMDS += machine-color
 SYS_SRCS := $(sort $(patsubst %.c,%,$(wildcard user/sys/*.c)))

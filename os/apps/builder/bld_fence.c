@@ -20,7 +20,8 @@ void fence_words(struct sb *o, const char *t, int build)     /* what the refusal
         while (i < (int)KARRAY_SIZE(h) && strncmp(p + 14, h[i].k, strlen(h[i].k))) i++;
         int bit = i == 1 ? 1 : 1 << i;                       /* the first two say the same */
         if (said & bit) continue;
-        if (!said) sb_put(o, "The fence is around every app and cannot be opened from inside; do not look for a way around it.\n", -1);
+        if (!said) sb_put(o, "The fence is around every app and cannot be opened from inside; do not look for a way around it. Only when the wish itself needs "
+                          "the system, ask_outside_fence asks the owner.\n", -1);
         said |= bit;
         sb_put(o, build ? "While building only the files of the project and the kit can be read." : i < (int)KARRAY_SIZE(h) ? h[i].w : "Use only what app.h offers.", -1);
         sb_put(o, "\n", 1);

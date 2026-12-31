@@ -102,6 +102,7 @@ extern volatile int smp_task_mig;
 extern volatile int smp_ap_in_task[];
 void smp_ap_poll_job(int idx);
 int sched_idle_ap(void);                     /* uentry.c: an AP halted with nothing to do, -1 */
+int sched_ap_wanted(int cpu);                /* uentry.c: a program thread was queued for this idle AP (p1-cpu0) */
 void smp_ipi(int cpu, int vec);
 static struct task *curv[SMP_MAX_CPUS] = { &t0 };
 static struct task apmain[SMP_MAX_CPUS];     /* an AP's own context (ap_main's stack): tid 0 */
@@ -116,6 +117,7 @@ static volatile int offer_lost;              /* the AP woken for one found the l
 /* what the lock costs (/proc/cpustat): CPU 0's and the APs' waits, the
  * APs' give-ups (the thread went to CPU 0 instead), runs on APs */
 static uint64_t bkl_wait0_us, bkl_waitap_us, bkl_giveups, bkl_ap_runs, bkl_ipi0;
+static uint64_t bkl_handoffs, bkl_idle_offers;   /* p1-cpu0: CPU 0's yields that let an AP in; tasks left to APs so CPU 0 could halt */
 /* the main loop waits on the disk (task_io_drive) with the
  * lock let go: an AP may run the K task of a program thread that trapped
  * there (task_run_here) but no other kernel task (ap_run_ready), since the
@@ -147,20 +149,33 @@ static void bkl_unlock_ap(void)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (sched_tocpu0_pending()) smp_ipi(0, 0x40);
 }
-/* an AP: 1 with the lock; 0 if it gave up (spin_us passed, or CPU 0 wants it back) */
+/* p1-cpu0: how long an AP waits for the lock before it gives its work to CPU 0.  Before, task_run_here
+ * (a program thread's system call, spin 0) gave up at once and task_ap_run (a task CPU 0 offered, spin 50) after 50 us,
+ * while CPU 0 kept the lock through its whole pass and the desktop's: bash's one-byte reads cost 186 us each on the
+ * test PC.  Now an AP waits for CPU 0's next yield point (bkl_yield: between pollers and tasks, after the pass), which
+ * lets the waiting APs in first. */
+#define HANDOFF_RUN_US   40
+#define HANDOFF_OFFER_US 250
+/* an AP: 1 with the lock; 0 if it gave up (its time passed, or the work is no longer there for it) */
+DV_INUSE_OK(bkl_lock_ap, "p1-cpu0: how long an AP waits for the lock; an old wait and a new one side by side are harmless");
 static int bkl_lock_ap(int cpu, uint64_t spin_us)
 {
     int exp = -1;
     if (__atomic_compare_exchange_n(&bkl_owner, &exp, cpu, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+    int run_here = spin_us == 0;                 /* task_run_here's 0, task_ap_run's 50 */
+    spin_us = run_here ? HANDOFF_RUN_US : HANDOFF_OFFER_US;
     __atomic_add_fetch(&bkl_want, 1, __ATOMIC_SEQ_CST);
     uint64_t t0 = clock_us();
     int got = 0;
     for (;;) {
+        int o = __atomic_load_n(&bkl_owner, __ATOMIC_RELAXED);
         exp = -1;
-        if (!bkl_cpu0_wants &&
+        if (o == -1 && !bkl_cpu0_wants &&
             __atomic_compare_exchange_n(&bkl_owner, &exp, cpu, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { got = 1; break; }
         smp_ap_poll_job(cpu);                    /* the holder may wait for our share of a smp_run */
         if (clock_us() - t0 > spin_us) break;
+        if (run_here ? o > 0 : offered_n <= 0 || sched_ap_wanted(cpu)) break;   /* another AP runs it (it drains CPU 0's
+                                                                                  * queue); the offer is gone, or a thread waits */
         __asm__ volatile ("pause");
     }
     __atomic_sub_fetch(&bkl_want, 1, __ATOMIC_SEQ_CST);
@@ -172,19 +187,29 @@ int task_bkl_text(char *b, size_t cap)
 {
     if (!smp_task_mig) return 0;
     int l = ksnprintf(b, cap, "kernel lock: CPU 0 waited %llu ms, APs waited %llu ms, %llu give-ups, %llu runs on APs, "
-                      "%llu wake-ups of CPU 0\n", (unsigned long long)(bkl_wait0_us / 1000),
+                      "%llu wake-ups of CPU 0, %llu hand-overs by CPU 0, %llu tasks left to APs at a halt\n",
+                      (unsigned long long)(bkl_wait0_us / 1000),
                       (unsigned long long)(bkl_waitap_us / 1000), (unsigned long long)bkl_giveups,
-                      (unsigned long long)bkl_ap_runs, (unsigned long long)bkl_ipi0);
-    bkl_wait0_us = bkl_waitap_us = bkl_giveups = bkl_ap_runs = bkl_ipi0 = 0;
+                      (unsigned long long)bkl_ap_runs, (unsigned long long)bkl_ipi0, (unsigned long long)bkl_handoffs,
+                      (unsigned long long)bkl_idle_offers);
+    bkl_wait0_us = bkl_waitap_us = bkl_giveups = bkl_ap_runs = bkl_ipi0 = bkl_handoffs = bkl_idle_offers = 0;
     return l;
 }
-/* CPU 0, between pieces of work: a waiting AP goes first */
+/* CPU 0, between pieces of work: the waiting APs go first.  p1-cpu0: for up to BKL_SHARE_US together, one after the
+ * other, each for what it came for (a thread's call, the tasks offered to it, and what those woke), before CPU 0 wants
+ * the lock back (then the AP that has it leaves after the task it runs).  Before, CPU 0 asked for it back as soon as an
+ * AP had it, so an AP ran one task of those offered to it and left the rest to CPU 0 (offer_lost). */
+#define BKL_SHARE_US 80
 static void bkl_yield(void)
 {
     if (!bkl_want || bkl_owner != 0) return;
+    bkl_handoffs++;
     bkl_unlock();
     uint64_t t0 = clock_us();
-    while (bkl_owner == -1 && bkl_want && clock_us() - t0 < 50) __asm__ volatile ("pause");
+    while (clock_us() - t0 < BKL_SHARE_US) {
+        if (__atomic_load_n(&bkl_owner, __ATOMIC_RELAXED) == -1 && !__atomic_load_n(&bkl_want, __ATOMIC_RELAXED)) break;
+        __asm__ volatile ("pause");
+    }
     bkl_lock_cpu0();
 }
 int task_bkl_owner(void) { return bkl_owner; }
@@ -410,11 +435,27 @@ int task_spawn(const char *name, task_fn fn, void *arg, size_t stack_bytes)
     return t->tid;
 }
 
+/* p1-cpu0: find walked the whole list (one task per program thread: hundreds with Firefox, Discord and wine) for every
+ * system call an AP runs where its thread trapped (task_run_here), with the kernel's lock held.  A hint per tid's low
+ * bits first.  Only the lock's holder keeps a hint, only of a task that has not ended, and task_exit (with the lock)
+ * drops its own: so a hint never points at a task task_join or reap frees (they free only ended ones, with the lock). */
+#define FIND_HINTS 256
+static struct task *find_hint[FIND_HINTS];
+static int bkl_mine(void)
+{
+    int c = smp_task_mig ? smp_cpu_index() : on_ap() ? -2 : 0;
+    return __atomic_load_n(&bkl_owner, __ATOMIC_RELAXED) == c;
+}
 static struct task *find(int tid)
 {
     if (tid == 0) return &t0;
+    struct task *h = find_hint[tid & (FIND_HINTS - 1)];
+    if (h && h->tid == tid) return h;
     for (struct task *t = tasks; t; t = t->next)
-        if (t->tid == tid) return t;
+        if (t->tid == tid) {
+            if (t->state != 'Z' && bkl_mine()) find_hint[tid & (FIND_HINTS - 1)] = t;
+            return t;
+        }
     return 0;
 }
 
@@ -479,6 +520,7 @@ void task_exit(int code)
     if (me == &t0 || on_ap())
         panic("task_exit called outside a task");
     me->exit_code = code;
+    if (find_hint[me->tid & (FIND_HINTS - 1)] == me) find_hint[me->tid & (FIND_HINTS - 1)] = 0;   /* p1-cpu0 */
     me->state = 'Z';
     for (struct task *j; (j = (struct task *)me->joiners.first); ) wake(j, 1);
     back_to_main();
@@ -862,6 +904,7 @@ static __attribute__((noinline)) void kloop_work(void)
         uint64_t p0 = now_us();
         if (pollers[i].fn(pollers[i].arg)) { busy = 1; busy_note('p', pollers[i].name); }
         pollers[i].us += now_us() - p0;
+        bkl_yield();                                        /* p1-cpu0: a waiting AP goes first between pollers too */
     }
     pollers_busy = busy;
     uint64_t now = now_us();
@@ -879,7 +922,14 @@ static __attribute__((noinline)) void kloop_work(void)
         if ((int32_t)(t->born - this_pass) > 0) continue;   /* spawned during this pass */
         if (t->run_on) continue;                            /* an AP runs it */
         if (t->state == 'S') check_wake(t, now);
-        if (t->state == 'R' && !offer(t, now, lost)) { switch_to(t); bkl_yield(); }
+        if (t->state == 'R' && !offer(t, now, lost)) {
+            switch_to(t);
+            /* t may have ended, and an AP let in now may join it (a parent's wait4 on the AP, task_join), which frees it
+             * unless a join_ref holds it: the loop reads t->next after this.  Held, reap frees it later. */
+            t->join_refs++;
+            bkl_yield();
+            t->join_refs--;
+        }
     }
     reap();
     bkl_yield();
@@ -911,17 +961,19 @@ void sched_cpu_add_sys(int cpu, uint64_t us);   /* uentry.c: /proc/cpustat */
  * passed or CPU 0 wants the lock; then, if a ready task is left that this AP
  * did not run (pinned, or no time), get CPU 0 out of its halt for it.
  * Returns how many runs it did.  t0_: when the AP took the lock. */
+DV_INUSE_OK(ap_run_ready, "p1-cpu0: one walk of the task list instead of two; a round that runs now ends in the old code");
 static int ap_run_ready(int cpu, uint64_t t0_)
 {
     int ran = 0;
     for (;;) {
         if (clock_us() - t0_ > 2000 || bkl_cpu0_wants || bkl_main_drive) break;
         sched_drain_tocpu0();                   /* threads other APs handed over meanwhile: their K tasks */
-        for (struct task *t = tasks; t; t = t->next)   /* a disk wait that ended */
-            if (t->state == 'S' && t->io_wait && !t->run_on && t->cond && t->cond(t->cond_arg)) wake(t, 1);
-        struct task *pick = 0;
-        for (struct task *t = tasks; t; t = t->next)
-            if (t->state == 'R' && t->movable && !t->pin_once && !t->run_on) { pick = t; break; }
+        struct task *pick = 0;                  /* p1-cpu0: one walk (it was two, each over every task, each round) */
+        for (struct task *t = tasks; t; t = t->next) {
+            if (t->run_on) continue;
+            if (t->state == 'S' && t->io_wait && t->cond && t->cond(t->cond_arg)) wake(t, 1);   /* a disk wait that ended */
+            if (!pick && t->state == 'R' && t->movable && !t->pin_once) pick = t;
+        }
         if (!pick) break;
         switch_to(pick);
         ran++;
@@ -984,15 +1036,23 @@ int task_run_here(int tid, void (*prep)(void *), void *arg)
     return ok;
 }
 
+/* p1-cpu0: a ready task that an idle AP may run is offered to it here (offer), so the main loop can halt: kloop_idle lets
+ * the lock go, and the AP (woken by the offer) takes it and runs it.  Before, every task that became ready after the
+ * pass's own look (woken by a later task, by the desktop's pass, by an AP) kept CPU 0 awake and was run by CPU 0 in the
+ * next pass. */
 int kloop_busy(void)
 {
     if (pollers_busy) return 1;
     uint64_t now = now_us();
     for (int i = 0; i < MAX_TIMERS; i++)
         if (timers[i].fn && now >= timers[i].due_us) { busy_note('t', "timer"); return 1; }
+    int lost = __atomic_load_n(&offer_lost, __ATOMIC_RELAXED);
     for (struct task *t = tasks; t; t = t->next) {
         if (t->run_on) continue;                    /* an AP runs it */
-        if (t->state == 'R' && t->offered_us && !offer_lost && now - t->offered_us < 2000) continue;   /* an AP's */
+        if (t->state == 'R' && !lost) {
+            int was = t->offered_us != 0;
+            if (offer(t, now, 0)) { if (!was) bkl_idle_offers++; continue; }    /* an AP's (offered within 2 ms) */
+        }
         if (t->state == 'R') { busy_note('r', t->name); return 1; }
         /* a task waiting on a condition no longer keeps the loop awake:
          * the condition is re-checked after the next interrupt (the 1 kHz PIT at

@@ -107,6 +107,17 @@ SYS_CMD("gpuinfo", gpuinfo_main, "show the Radeon driver's state (VBIOS, panel, 
     "auto = the engine unless its last start froze the machine.\n"
     "gpuinfo gl stats shows how long programs waited for the engine since the last time\n"
     "(on, off: also when each job starts and ends).\n")
+SYS_CMD("gpu", gpu_main, "which programs draw with the graphics card, on every card, and the switch for it",
+    "Usage: gpu [status] | gpu use auto|software|gpu|radeon|nvidia|intel | gpu cpu NAME...|none | gpu for PROGRAM\n"
+    "Shows each graphics card that offers programs Linux's /dev/dri (Mesa draws with it inside the\n"
+    "program: OpenGL, Vulkan, Firefox, games), whether its engine runs, and the system's switch\n"
+    "(/etc/devios/gl.conf), one for all cards.\n"
+    "gpu use auto      the cards, unless a card's last start went wrong (the default)\n"
+    "gpu use software  no card: every program draws with the CPU (llvmpipe)\n"
+    "gpu use gpu       every card, also after a start that went wrong\n"
+    "gpu use radeon    (nvidia, intel) that card only, also after a start that went wrong\n"
+    "gpu cpu NAME ...  these programs stay on the CPU (names as ps shows them); gpu cpu none: no exceptions\n"
+    "gpu for PROGRAM   whether a program of that name gets the card now (exit status 0)\n")
 SYS_CMD("gfxaccel", gfxaccel_main, "switch the desktop's copies on the graphics engine off, on, or checked",
     "Usage: gfxaccel [off|on|check on|check off]\n"
     "dv-compositor copies windows, the wallpaper and the desktop into the screen with the\n"

@@ -153,7 +153,8 @@ static void outputs_setup(int fb_w, int fb_h)
     }
     if (r) return;
     size_t cb = ((size_t)comp_canvas_w * (size_t)comp_canvas_h * 4 + 4095) & ~(size_t)4095;
-    void *c = dv_mmap(0, cb, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_PRIVATE | DV_MAP_ANON, -1, 0);
+    void *c = gxa_scene_canvas(comp_canvas_w, comp_canvas_h);       /* the graphics engine composes into it (comp_gxa.c) */
+    if (!c) c = dv_mmap(0, cb, DV_PROT_READ | DV_PROT_WRITE, DV_MAP_PRIVATE | DV_MAP_ANON, -1, 0);
     mpend = kmalloc(MPEND_MAX * sizeof *mpend);
     if (c == DV_MAP_FAILED || ((long)c < 0 && (long)c > -4096) || !mpend) {
         klog(KLOG_WARN, "comp: outputs: no memory for a %dx%d canvas: one screen", comp_canvas_w, comp_canvas_h);
@@ -246,7 +247,7 @@ static void outputs_teardown(void)
         else if (o->kind == OUT_FAKE) dv_munmap(o->px, ((size_t)o->w * (size_t)o->h * 4 + 4095) & ~(size_t)4095);
         o->px = 0;
     }
-    if (bb && bb != kbb) dv_munmap(bb, ((size_t)comp_canvas_w * (size_t)comp_canvas_h * 4 + 4095) & ~(size_t)4095);
+    if (bb && bb != kbb && !gxa_scene_release(bb)) dv_munmap(bb, ((size_t)comp_canvas_w * (size_t)comp_canvas_h * 4 + 4095) & ~(size_t)4095);
     if (mpend) kmfree(mpend);
     mpend = 0;
     nmpend = 0;
@@ -407,6 +408,19 @@ int comp_fb_init(void)
 }
 
 uint32_t *vga_backbuf_rw(void) { return bb; }
+
+int comp_canvas_own(void) { return bb && bb != kbb; }
+
+/* comp_gxa.c, between frames: the canvas of several screens to p (the device's scene); the old one is the caller's to give back */
+void *comp_canvas_move(void *p)
+{
+    if (!comp_canvas_own() || !p) return 0;
+    wm_worker_wait();
+    memcpy(p, bb, (size_t)comp_canvas_w * (size_t)comp_canvas_h * 4);
+    void *old = bb;
+    bb = p;
+    return old;
+}
 const uint32_t *vga_backbuf(void) { return bb; }
 int vga_driver_in_module(void) { return 0; }
 

@@ -130,6 +130,7 @@ static long do_start(void *a, void *b)
     rm_get_gpu_uuid_raw(sp, &nv_card);
     nv_card.flags |= NV_FLAG_INITIALIZED;
     rm_request_dnotifier_state(sp, &nv_card);
+    nv_dnotify_start(sp);                                       /* nvdv_acpi.c: no ACPI events here, so the firmware's D1 is given */
     rm_unref_dynamic_power(sp, &nv_card, NV_DYNAMIC_PM_FINE);
     return 0;
 }
@@ -269,4 +270,5 @@ void core_text(struct ptext *t)
     nv_pages_text(t);
     nv_os_text(t);
     ptext_printf(t, "files %d\n", nv_dev_open_files());
+    nv_acpi_text(t);
 }

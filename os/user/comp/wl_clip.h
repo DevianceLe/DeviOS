@@ -1,5 +1,5 @@
 /* wl_clip.h -- the clipboard between Wayland clients
- * (wl_data_device's selection; drags are still cancelled at once).
+ * (wl_data_device's selection; its drags are wl_dnd.h's).
  *
  * Part of wl_server.c, which includes it once (see wl_input.h).  The server
  * keeps no data: a paste hands the reader's pipe to the program that copied,
@@ -15,7 +15,12 @@
  * may be hostile is fenced: wl_fence.h). */
 
 #define CLIP_MIMES 32
-struct wsrc { int n; char *mime[CLIP_MIMES]; };
+struct wsrc {
+    int n; char *mime[CLIP_MIMES];
+    uint32_t acts, act;                                   /* dnd (wl_dnd.h): its set_actions; the action agreed on now */
+    int acts_set, dnd, accepted;                          /* it said set_actions; it was used for a drag; the target accepted a type */
+    struct wlo *doff;                                     /* the drag's offer that reads from it now, 0 */
+};
 static struct wlo *clip_src;                              /* the wl_data_source that owns the selection */
 static struct wlo *dd_list;                               /* every wl_data_device (o->next) */
 
@@ -101,9 +106,14 @@ static void d_ddm(struct wlc *c, struct wlo *o, int op, struct wla *a)
 }
 static void d_dsource(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
-    (void)c;
     struct wsrc *s = o->data;
     if (op == 1) { obj_destroy(o); return; }
+    if (op == 2) {                                        /* set_actions (dnd) */
+        if (a[0].u & ~7u) { wl_error(c, o->id, 0, "invalid action mask"); return; }
+        s->acts = a[0].u;
+        s->acts_set = 1;
+        return;
+    }
     if (op || s->n >= CLIP_MIMES || strlen(a[0].s) > 255) return;
     size_t n = strlen(a[0].s) + 1;
     if (!(s->mime[s->n] = kmalloc(n))) return;
@@ -112,6 +122,7 @@ static void d_dsource(struct wlc *c, struct wlo *o, int op, struct wla *a)
 static void x_dsource(struct wlo *o)
 {
     struct wsrc *s = o->data;
+    dnd_source_gone(o);
     if (clip_src == o) {
         clip_src = 0;
         clip_changed();
@@ -120,13 +131,14 @@ static void x_dsource(struct wlo *o)
     kmfree(s);
     o->data = 0;
 }
-static void x_ddevice(struct wlo *o) { list_unlink(&dd_list, o); }
+static void x_ddevice(struct wlo *o) { list_unlink(&dd_list, o); dnd_device_gone(o); }
 static void d_ddevice(struct wlc *c, struct wlo *o, int op, struct wla *a)
 {
     if (op == 2) { obj_destroy(o); return; }
     if (a[0].o && a[0].o->ifc != &I_dsource) { wl_error(c, o->id, 0, "not a data source"); return; }
-    if (op == 0) { if (a[0].o) post(c, a[0].o->id, 2, ""); return; }   /* start_drag: cancelled */
-    if (!kbd_focus || kbd_focus->o->c != c) {             /* set_selection: only from the program in use */
+    if (op == 0) { dnd_start(c, o, a); return; }          /* start_drag (wl_dnd.h) */
+    if (!kbd_focus || kbd_focus->o->c != c || (a[0].o && ((struct wsrc *)a[0].o->data)->dnd)) {
+        /* set_selection: only from the program in use, and not with a source a drag had */
         if (a[0].o) post(c, a[0].o->id, 2, "");
         return;
     }

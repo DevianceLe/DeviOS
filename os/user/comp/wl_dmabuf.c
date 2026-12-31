@@ -5,7 +5,13 @@
  * pool's memory and copied at the commit the same way.  Unlike wl_shm the picture may still be in the
  * making when the commit arrives: the dma-buf polls readable once the GPU is done with it, and until then
  * the client's requests wait (dmabuf_hold), not the desktop.
- * Offered only while /dev/dri/renderD128 is there; without it Mesa draws with the CPU into wl_shm. */
+ * Offered only while a card offers a render node; without one Mesa draws with the CPU into wl_shm.
+ *
+ * gpu-unified: the same for every card (kernel/gpudri.h).  The render node is the first of /dev/dri/renderD128..135
+ * that is there (the first card's), and the feedback names it.  A card's dma-buf only has to map (PROT_READ, MAP_SHARED: its
+ * pixels, linear, in memory the CPU reads) and poll readable when its jobs are done: the composition does not know the card.
+ * A fenced client (linux.ko's DVFP_GPU: Discord, Chrome ...) gets the global too; its dma-bufs count among its pools and
+ * are read where they lie, as a dma-buf cannot be made shorter under us (a memfd can: wl_server.c reads those first). */
 #define DMA_XR24 0x34325258u
 #define DMA_AR24 0x34325241u
 #define DMA_HANG_MS 2000                        /* a job this late was most likely ended by the driver (gpu_hang.c) */
@@ -14,10 +20,15 @@ int pfile_fd(const struct pfile *f);             /* comp_sys.c */
 struct memfd *memfd_of_dmabuf(struct pfile *f, uint64_t need);
 struct wparams { struct pfile *f; uint32_t off, stride, modhi, modlo; int bad, used; };
 
+static uint32_t dmabuf_minor = 128;            /* the render node's minor, as dmabuf_there found it last */
 static int dmabuf_there(void)
 {
-    static const char node[] = "/dev/dri/renderD128";
-    return dv_syscall(21, (long)node, 0, 0, 0, 0, 0) == 0;      /* access(F_OK) */
+    char node[24];
+    for (uint32_t m = 128; m < 136; m++) {
+        ksnprintf(node, sizeof node, "/dev/dri/renderD%u", m);
+        if (dv_syscall(21, (long)node, 0, 0, 0, 0, 0) == 0) { dmabuf_minor = m; return 1; }   /* access(F_OK) */
+    }
+    return 0;
 }
 
 static void bind_dmabuf(struct wlc *c, struct wlo *o)
@@ -34,7 +45,7 @@ static void dmabuf_feedback(struct wlc *c, struct wlo *o)
 {
     static struct pfile *table;
     static const uint32_t entries[8] = { DMA_XR24, 0, 0, 0, DMA_AR24, 0, 0, 0 };        /* format, pad, modifier: LINEAR */
-    static const uint64_t dev = (226u << 8) | 128u;             /* renderD128 */
+    uint64_t dev = (226u << 8) | dmabuf_minor;                  /* the render node (Linux's dev_t for major 226, minor < 256) */
     static const uint16_t both[2] = { 0, 1 };
     if (!table) table = memfd_kernel("dmabuf-formats", entries, sizeof entries);
     if (!table) { wl_error(c, 1, 2, "out of memory"); return; }
@@ -81,12 +92,14 @@ static const char *dmabuf_make(struct wlc *c, struct wparams *p, uint32_t id, in
     if (p->bad || !p->f || p->modhi || p->modlo || flags) return "one linear plane, no flags";
     if (p->stride < (uint32_t)w * 4 || p->stride > 65536 || p->off > 0x10000000u) return "bad stride or offset";
     uint64_t need = (uint64_t)p->off + (uint64_t)(h - 1) * p->stride + (uint64_t)w * 4;
+    if (c->fenced && fence_pools(c)) return "too many pools";
     struct memfd *m = need > 0x7FFFFFFFu ? 0 : memfd_of_dmabuf(p->f, need);
     if (!m) return "the dma-buf is too small or cannot be mapped";
     struct wbuf_pool *pl = kzalloc(sizeof *pl);
     struct wbuf *b = kzalloc(sizeof *b);
     if (!pl || !b) { kmfree(pl); kmfree(b); return "out of memory"; }
     pl->refs = 1; pl->f = p->f; pl->m = m; pl->size = (int32_t)need; pl->dma = 1;
+    if (c->fenced) { pl->fc = c; c->npools++; }                 /* gpu-unified: a fenced client's, among its pools */
     p->f = 0;
     b->pool = pl; b->off = (int32_t)p->off; b->w = w; b->h = h; b->stride = (int32_t)p->stride; b->fmt = fmt == DMA_XR24;
     b->o = obj_new(c, id, &I_buffer, 1, b);

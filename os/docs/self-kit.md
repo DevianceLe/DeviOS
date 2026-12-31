@@ -53,7 +53,12 @@ The project lives in `/home/user/Projects/devios` (`APPKIT_PROJECTS` names anoth
 | `.changes/order`, `.changes/open` | the changes that are in, in the order they came; the one being written now |
 | `.orig/` | the original tree, as far as it was needed to compile the original of a changed object |
 
-Files edited by hand are noticed too (by their time, then by their text) and belong to the open change.
+Files edited by hand are noticed too (by their time, then by their text) and belong to the open change. So are **new files** that came in another
+way than `write` (write_file, a command, a copy, the Editor): every command but find and outline reads the folders newer than `.kit/stamp` (all of
+them once, `.kit/walked`) and records each new text file with a source ending (.c .h .mk .pkg .py .desktop .json ...) as a change by hand with
+nothing before it; find and outline see them without writing. New folders are kept in `.kit/dirs`. What the build writes beside the source stays out
+(build/, kernel/mod/, kernel/kabi.h, panic_art.c, ksyms_data.c). Pictures and other files that are no text are not taken: an icon can come as text
+instead (below).
 
 ## How it works
 
@@ -73,16 +78,20 @@ source file has to be in its program's list in the `.mk` file, as always.
 
 **Only what really changed is built.** An object that a changed file goes into is compiled twice: as it is now, and in `.orig/` as DeviOS has
 it. If both come out the same, nothing hangs on it any more, and a program linked only from such objects is DeviOS's own file and is not
-made at all. So a number changed in a header that many programs read costs seconds, not a rebuild of all of them. The tools are
+made at all. "The same" means the same code and data: the compiler's `.note.dvlayout` (the size and hash of every struct the file saw, used or not)
+may differ ([`src_obj.c`](../apps/appkit/src_obj.c)), so a field added to a struct that only a few programs use does not make the core's objects
+"other ones". So a number changed in a header that many programs read costs seconds, not a rebuild of all of them. The tools are
 `/usr/bin/cc`, `as`, `ld` and `ar`, each behind the fence ([fence.md](fence.md)) with nothing but the project's folder.
 
 **The core and its add-ons fit together.** A change of the core's ABI makes the core and all add-ons one set. When the core and an add-on both
 change through a header that the ABI hash does not see, the kit asks for a new `KABI_EPOCH` instead of letting an add-on go live into a core
 with other structs ([addons.md](addons.md)).
 
-**The bytes.** An unchanged source gives, byte for byte, what dvmake makes of it with DeviOS's own tools: all parts, the core too. `make` on a
-PC uses gcc, so a DeviOS built there has other bytes for the same source. An own part is therefore compared with the original as this
-compiler makes it, and a live patch made here does not fit a core built on a PC: `try core` then says "restart".
+**The bytes.** An unchanged source gives, byte for byte, what dvmake makes of it with DeviOS's own tools: all parts, the core too. So when the
+running DeviOS was built by DeviOS's own compiler from the same source (its self-build), `verify core` says `part core same` and a change of the
+core goes in as a live patch: `try core` compares with the core that runs (`core_runs()`, src_build.c; the cases are in [keeper.md](keeper.md),
+"The core and live patches"). `make` on a PC uses gcc, so a DeviOS built there has other bytes for the same source: an own part is then compared
+with the original as this compiler makes it, and a live patch made here does not fit a core built on a PC: `try core` says "restart".
 
 **The protecting parts.** Some parts guard the system: the fence and the parts listed in [`apps/keeper/own.h`](../apps/keeper/own.h). While
 the switch for them is off in DeviBuilder, the kit writes none of their files, does not build their programs, and refuses a build in which
@@ -100,6 +109,14 @@ everything out beside the old source first, and its last step is done again afte
 
 **For the keeper**, the kit prints lines and a last line `result ok ...` or `result failed WHY`. `built` lists the last good build in the form
 the keeper needs to put it in and to check for itself what it touches ([`apps/keeper/kit_os.h`](../apps/keeper/kit_os.h)).
+
+## Icons as text, saved tests
+
+Two things of the app builder in the kit ([`ak_icon.c`](../apps/appkit/ak_icon.c), [`ak_test.c`](../apps/appkit/ak_test.c)):
+- **Icons the model can make.** `icon.txt` in a project, a picture as text (shapes, or rows of characters with a palette), drawn by the kit with its
+  own PNG writer ([`kit/app_png.c`](../apps/appkit/kit/app_png.c)), 48 and 128 pixels (`appkit icon --text`; `appkit icon --from` takes `icon.png`,
+  `icon.txt` or the letters of `app.conf`).
+- **Saved tests.** `tests.txt` in a project: played after every build that works, reported, never blocking.
 
 ## Limits
 

@@ -12,11 +12,18 @@
  *  - cn_switch: the configurations, the switch, d->config and d->intf as usb.c would have made them;
  *  - cn_start: the descriptors (cdc_ncm_fmt.c), the NTB sizes (GET_NTB_PARAMETERS, SET_NTB_INPUT_SIZE), the data
  *    interface's setting, the packet filter, the MAC (iMACAddress), then net_if.c's interface (netp_attach);
- *  - receiving: CN_NRX bulk IN transfers stay in flight; rx() hands net.ko one frame at a time out of the block that
- *    came first, then puts that buffer back on the endpoint;
- *  - sending: frames go into a block (NTB16) that goes out as soon as the endpoint has room; while CN_TXFLY blocks are
- *    in flight the next one fills on, so a burst travels many frames to a transfer (cdc_ncm_more: net.ko says when a
- *    burst starts and ends);
+ *  - receiving: CN_NRXB buffers in a ring, CN_NRX of them on the endpoint at once (usbcore takes USB_EP_MAXPEND an
+ *    endpoint, 4 before usbdeep: past that it says -EBUSY and the buffer waits), the others full and waiting for net.ko,
+ *    so the endpoint never runs dry while net.ko reads; a block that comes in puts the next free buffer on at once.
+ *    rx() hands net.ko one frame at a time out of the block that came first;
+ *  - sending: frames go into a block (NTB16, up to the adapter's dwNtbOutMaxSize) that goes out as soon as the endpoint
+ *    has room; while CN_TXFLY blocks are in flight the next ones fill on (CN_NTXB in all), so a burst travels many frames
+ *    to a transfer (cdc_ncm_more: net.ko says when a burst starts and ends).  Frames of the main loop's pass collect in
+ *    one block that the add-on's poller sends at the end of the pass.  When every block is taken a frame WAITS for the
+ *    adapter (the main loop polls usbcore, at most CN_TXWAIT ms, CN_WAITMAX in any CN_WAITWIN: "stalled"); only then is
+ *    it dropped ("no room");
+ *  - the poller (cn_poll): while blocks wait or travel, and for CN_RXTAIL ms after a block came in, it keeps the main
+ *    loop going round, so that usbcore's poller takes the adapter's answers at once instead of at the next tick;
  *  - the link: the adapter's notifications on the interrupt endpoint (NETWORK_CONNECTION, CONNECTION_SPEED_CHANGE);
  *  - errors: a halted endpoint is reset in the usb task (cn_service), never in a transfer's callback;
  *  - unplugged: the interface (ethN, its address and routes) stays with its link down; the same adapter plugged in
@@ -31,17 +38,31 @@
 #include "usb.h"
 #include "drvmod.h"             /* usb_add_driver_mod, usb_del_driver */
 #include "ptext.h"
+#include "task.h"               /* task_in_main */
 
 #include "cdc_ncm_fmt.c"
 
 #define CN_MAXDEV  2            /* adapters at once */
-#define CN_NRX     4            /* bulk IN transfers in flight (usb_submit takes 4 an endpoint) */
+/* usbcore takes USB_EP_MAXPEND (16) transfers an endpoint since usbdeep, 4 before it.  An older usbcore says -EBUSY
+ * past its 4: the block or buffer then waits for the next completion, so this add-on runs on either.  Each transfer
+ * takes 1 or 2 of the ring's TRBs (a buffer of at most 64 KiB, 4 KiB aligned), well within its room */
+#define CN_NRX     8            /* bulk IN transfers on the endpoint at once */
+#define CN_NRXB    16           /* receive buffers (a power of 2): CN_NRX on the endpoint, the rest full and waiting */
 #define CN_RXBUF   65536        /* one block (we ask for no more), or one ECM frame */
-#define CN_NTXB    8            /* blocks to send: in flight, closed and waiting, the one being filled */
-#define CN_TXBUF   16384
-#define CN_TXFLY   4            /* bulk OUT transfers in flight */
+#define CN_NTXB    32           /* blocks to send (a power of 2): in flight, closed and waiting, the one being filled */
+#define CN_TXBUF   32768        /* a block's buffer; the adapter's dwNtbOutMaxSize is the limit (the RTL8157's: 17404) */
+#define CN_TXFLY   16           /* bulk OUT transfers in flight */
+#define CN_TXWAIT  4            /* ms a frame may wait for a free block (the main loop only) before it is dropped */
+#define CN_WAITWIN 20           /* and in any CN_WAITWIN ms the main loop waits CN_WAITMAX at most (it holds the kernel's */
+#define CN_WAITMAX 8            /*   lock meanwhile); past that a frame is refused at once, TCP sends it next round */
+#define CN_TXIDLE  20           /* ms the poller keeps the main loop going for blocks the adapter does not take */
+#define CN_RXTAIL  2            /* ms the poller keeps the main loop going after a block came in */
 #define CN_INTBUF  1024         /* one notification packet (an interrupt endpoint's packet is 1024 bytes at most) */
 #define CN_FRAME   1518         /* the largest frame we send (1514, or 1518 with a VLAN tag) */
+
+#if CN_NRX > USB_EP_MAXPEND || CN_TXFLY > USB_EP_MAXPEND || CN_NRX >= CN_NRXB || CN_TXFLY >= CN_NTXB
+#error "cdc-ncm: more transfers an endpoint than usbcore takes, or no buffer left to wait or fill"
+#endif
 
 #define CN_FILTER  0x0E         /* directed, broadcast (DHCP, ARP), all multicast (IPv6, mDNS) */
 
@@ -74,17 +95,23 @@ struct cn_dev {
     int link, notes, assumed;
     uint32_t mbps, down_raw, up_raw;
     uint64_t t_start;
-    /* receiving */
-    struct cn_buf rx[CN_NRX];
-    uint32_t r_next;            /* the buffer whose data comes next */
+    /* receiving: [r_next, r_sub) went on the endpoint in this order (full, or still there: r_fly of them), the rest idle */
+    struct cn_buf rx[CN_NRXB];
+    uint32_t r_next, r_sub;     /* the buffer whose data comes next; the next to go on the endpoint */
+    int r_fly, r_most;          /* r_most: the most on the endpoint at once (/proc/cdc-ncm) */
     struct cn_rx it;            /* the block being handed out */
     int it_on;
     /* sending: [t_done, t_sub) in flight, [t_sub, t_fill) closed and waiting, t_fill filling while fill_on */
     struct cn_buf tx[CN_NTXB];
     uint32_t t_done, t_sub, t_fill;
+    int t_most;                 /* the most in flight at once */
     struct cn_tx tb;
     int fill_on;
     uint16_t seq;
+    int nowait;                 /* a wait for room ran out: none until the adapter takes a block again */
+    uint32_t waited;            /* ms waited for room since wait_win */
+    uint64_t wait_win;
+    uint64_t t_prog, rx_last;   /* when a block last went in or out, when one last came in (cn_poll) */
     /* notifications */
     struct usb_xfer ix;
     uint8_t *ib;
@@ -92,12 +119,15 @@ struct cn_dev {
     /* counters (/proc/cdc-ncm) */
     uint64_t rx_blocks, rx_frames, rx_bytes, rx_bad, rx_skip, rx_big, rx_err;
     uint64_t tx_blocks, tx_frames, tx_bytes, tx_full, tx_err, halts, plugs;
+    uint64_t stalled;           /* times a frame found every block taken and waited for the adapter */
     /* the log (rtl8157: loud, for logs read blind): firsts, the first errors, a summary at 10 s, 30 s, 60 s, then 5 minutes */
-    int said_rx, said_tx, said_err, said_note, said_odd, stat_n;
+    int said_rx, said_tx, said_err, said_note, said_odd, said_stall, stat_n;
     uint64_t t_stat;
 };
 static struct cn_dev cn[CN_MAXDEV];
 static struct module *cn_self;
+static int cn_polling;          /* cn_poll is registered: a block of the main loop's frames may wait for the end of its pass */
+static uint64_t cn_poll_ms;     /* when cn_poll last ran */
 
 static const char *cn_kind_name(int k) { return k == CN_NCM ? "NCM" : k == CN_ECM ? "ECM" : "none"; }
 static const char *cn_name(const struct cn_dev *c) { return c->nif ? c->nif->i.name : c->d ? c->d->name : "?"; }
@@ -138,19 +168,24 @@ static void cn_xfer_err(struct cn_dev *c, int st)
 }
 
 /* ------------------------------------------------------------------ receiving */
+static void cn_rx_fill(struct cn_dev *c);
+static void cn_tx_pump(struct cn_dev *c, int close);
 static void rx_cb(struct usb_xfer *x)
 {
     struct cn_buf *b = x->ctx;
     struct cn_dev *c = b->c;
+    if (c->r_fly > 0) c->r_fly--;
+    b->st = B_FULL;                                          /* in its place: the blocks after it still come in order */
     if (!x->status) {
         b->len = x->actual;
-        b->st = B_FULL;
+        c->rx_last = clock_ms();
         if (!c->said_rx++)
             klog(KLOG_INFO, "cdc-ncm: %s: the first transfer from the adapter came: %u bytes, %u s after the start", cn_name(c),
                  (unsigned)x->actual, (unsigned)((clock_ms() - c->t_start) / 1000));
+        cn_rx_fill(c);                                       /* a free buffer onto the endpoint at once */
         return;
     }
-    b->st = B_IDLE;
+    b->len = 0;                                              /* failed: an empty block, passed over */
     if (x->status != -ENODEV && x->status != -ECANCELED) {
         c->rx_err++;
         if (c->said_err++ < 6)
@@ -172,12 +207,14 @@ static int cn_rx_submit(struct cn_dev *c, struct cn_buf *b)
     }
     return r;
 }
-/* every idle buffer back on the endpoint, in ring order from r_next (so the data comes in that order) */
+/* free buffers onto the endpoint in ring order from r_sub (so the data comes in that order), CN_NRX there at most */
 static void cn_rx_fill(struct cn_dev *c)
 {
-    for (uint32_t i = 0; i < CN_NRX; i++) {
-        struct cn_buf *b = &c->rx[(c->r_next + i) % CN_NRX];
-        if (b->st == B_IDLE && cn_rx_submit(c, b)) break;
+    while (c->r_fly < CN_NRX && c->r_sub - c->r_next < CN_NRXB) {
+        struct cn_buf *b = &c->rx[c->r_sub % CN_NRXB];
+        if (b->st != B_IDLE || cn_rx_submit(c, b)) break;
+        c->r_sub++;
+        if (++c->r_fly > c->r_most) c->r_most = c->r_fly;
     }
 }
 static void cn_rx_done(struct cn_dev *c, struct cn_buf *b)
@@ -192,10 +229,11 @@ static int cn_rx(struct netp_if *n, uint8_t *buf, int cap)
 {
     struct cn_dev *c = cn_by_if(n);
     if (!c || !cn_live(c)) return 0;
-    for (int guard = 0; guard <= CN_NRX; guard++) {
-        struct cn_buf *b = &c->rx[c->r_next % CN_NRX];
-        if (b->st != B_FULL) {
-            if (b->st == B_IDLE) cn_rx_fill(c);
+    for (int guard = 0; guard <= CN_NRXB; guard++) {
+        struct cn_buf *b = &c->rx[c->r_next % CN_NRXB];
+        if (c->r_next == c->r_sub || b->st != B_FULL) {
+            cn_rx_fill(c);                                   /* (after a submit that failed) */
+            if (c->fill_on) cn_tx_pump(c, 1);                /* all read: the answers to it go now */
             return 0;
         }
         if (c->ds.kind == CN_ECM) {                          /* one frame a transfer */
@@ -232,11 +270,14 @@ static int cn_rx_ready(struct netp_if *n)
 {
     struct cn_dev *c = cn_by_if(n);
     if (!c || !cn_live(c)) return 0;
-    return c->it_on || c->rx[c->r_next % CN_NRX].st == B_FULL;
+    return c->it_on || (c->r_next != c->r_sub && c->rx[c->r_next % CN_NRXB].st == B_FULL);
 }
 
 /* ------------------------------------------------------------------ sending */
-static void cn_tx_pump(struct cn_dev *c);
+/* may the block being filled go now?  In the main loop (net.ko's pass) it waits for cn_poll at the end of the pass, so
+ * that the pass's frames (a burst's tail, the answers to what came in) travel together; anywhere else it goes now, and
+ * so it does when the pollers do not run (net_flush at a shutdown, the panic's flush) */
+static int cn_close_now(void) { return !cn_polling || !task_in_main() || clock_ms() - cn_poll_ms > 2; }
 static void tx_cb(struct usb_xfer *x)
 {
     struct cn_buf *b = x->ctx;
@@ -249,7 +290,11 @@ static void tx_cb(struct usb_xfer *x)
                      kstrerror(x->status), (unsigned)x->cc);
         }
         cn_xfer_err(c, x->status);
-    } else if (!c->said_tx++) {
+    } else {
+        c->t_prog = clock_ms();
+        c->nowait = 0;                                       /* it takes blocks: a full queue may wait for it again */
+    }
+    if (!x->status && !c->said_tx++) {
         uint32_t off = 0, fl = 0;
         struct cn_rx it;
         if (c->ds.kind == CN_NCM && !cn_rx_begin(&it, b->b, b->len)) cn_rx_next(&it, &off, &fl);
@@ -267,7 +312,7 @@ static void tx_cb(struct usb_xfer *x)
         c->tx[c->t_done % CN_NTXB].st = B_IDLE;
         c->t_done++;
     }
-    if (!x->status) cn_tx_pump(c);
+    if (!x->status) cn_tx_pump(c, 1);
 }
 static void cn_tx_close(struct cn_dev *c)
 {
@@ -277,12 +322,14 @@ static void cn_tx_close(struct cn_dev *c)
     c->t_fill++;
     c->fill_on = 0;
     c->tx_blocks++;
+    c->t_prog = clock_ms();
 }
-/* closed blocks onto the endpoint while it has room; the block being filled goes too when nothing waits before it */
-static void cn_tx_pump(struct cn_dev *c)
+/* closed blocks onto the endpoint while it has room; the block being filled goes too when nothing waits before it
+ * (close: it may go now, cn_close_now) */
+static void cn_tx_pump(struct cn_dev *c, int close)
 {
     if (!cn_live(c)) return;
-    if (c->fill_on && !c->more && c->t_sub == c->t_fill && c->t_sub - c->t_done < CN_TXFLY) cn_tx_close(c);
+    if (close && c->fill_on && !c->more && c->t_sub == c->t_fill && c->t_sub - c->t_done < CN_TXFLY) cn_tx_close(c);
     while (c->t_sub != c->t_fill && c->t_sub - c->t_done < CN_TXFLY) {
         struct cn_buf *b = &c->tx[c->t_sub % CN_NTXB];
         b->x.cb = tx_cb;
@@ -295,7 +342,31 @@ static void cn_tx_pump(struct cn_dev *c)
             break;
         }
         c->t_sub++;
+        if ((int)(c->t_sub - c->t_done) > c->t_most) c->t_most = (int)(c->t_sub - c->t_done);
     }
+}
+
+static int cn_tx_room(const struct cn_dev *c) { return c->t_fill - c->t_done < CN_NTXB; }
+/* Every block is taken: wait for the adapter instead of dropping the frame, as the other cards' drivers wait for their
+ * ring.  Only on the main loop (net.ko's pass), which may poll usbcore (usb_sleep: its answers come in, each finished
+ * block lets the next waiting one out), and at most CN_TXWAIT ms; a task's frame is not held (TCP sends it again from
+ * net.ko's next round).  1: there is room now. */
+static int cn_tx_wait(struct cn_dev *c)
+{
+    if (c->nowait || !task_in_main()) return 0;
+    uint64_t t0 = clock_ms();
+    if (t0 - c->wait_win >= CN_WAITWIN) { c->wait_win = t0; c->waited = 0; }
+    if (c->waited >= CN_WAITMAX) return 0;
+    c->stalled++;
+    if (!c->said_stall++)
+        klog(KLOG_INFO, "cdc-ncm: %s: all %d send blocks taken: frames wait for the adapter (up to %d ms) instead of being "
+             "dropped", cn_name(c), CN_NTXB, CN_TXWAIT);
+    while (!cn_tx_room(c) && cn_live(c) && clock_ms() - t0 < CN_TXWAIT) usb_sleep(1);
+    c->waited += (uint32_t)(clock_ms() - t0);
+    if (!cn_live(c)) return 0;
+    if (cn_tx_room(c)) return 1;
+    c->nowait = 1;                                           /* it took nothing: no more waits until it takes a block */
+    return 0;
 }
 
 static int cn_tx(struct netp_if *n, const void *frame, int len)
@@ -304,7 +375,11 @@ static int cn_tx(struct netp_if *n, const void *frame, int len)
     if (!c || !cn_live(c)) return -ENETDOWN;
     if (len < CN_ETH_MIN || len > CN_FRAME) return -EINVAL;
     if (c->ds.kind == CN_ECM) {
-        if (c->t_fill - c->t_done >= CN_NTXB) { c->tx_full++; return -ENOBUFS; }
+        if (!cn_tx_room(c) && !cn_tx_wait(c)) {
+            if (!cn_live(c)) return -ENETDOWN;
+            c->tx_full++;
+            return -ENOBUFS;
+        }
         struct cn_buf *b = &c->tx[c->t_fill % CN_NTXB];
         memcpy(b->b, frame, (size_t)len);
         b->len = (uint32_t)len;
@@ -313,9 +388,16 @@ static int cn_tx(struct netp_if *n, const void *frame, int len)
         c->t_fill++;
         c->tx_blocks++;
     } else {
-        if (c->fill_on && cn_tx_add(&c->tb, frame, (uint32_t)len)) cn_tx_close(c);   /* full: it waits its turn */
+        if (c->fill_on && cn_tx_add(&c->tb, frame, (uint32_t)len)) {
+            cn_tx_close(c);                                  /* full: it goes as soon as the endpoint has room */
+            cn_tx_pump(c, 0);
+        }
         if (!c->fill_on) {
-            if (c->t_fill - c->t_done >= CN_NTXB) { c->tx_full++; return -ENOBUFS; }
+            if (!cn_tx_room(c) && !cn_tx_wait(c)) {
+                if (!cn_live(c)) return -ENETDOWN;
+                c->tx_full++;
+                return -ENOBUFS;
+            }
             cn_tx_begin(&c->tb, c->tx[c->t_fill % CN_NTXB].b, &c->txp);
             c->fill_on = 1;
             if (cn_tx_add(&c->tb, frame, (uint32_t)len)) { c->fill_on = 0; return -EINVAL; }
@@ -323,7 +405,7 @@ static int cn_tx(struct netp_if *n, const void *frame, int len)
     }
     c->tx_frames++;
     c->tx_bytes += (uint64_t)len;
-    cn_tx_pump(c);                                           /* the block being filled waits while net.ko says more come */
+    cn_tx_pump(c, cn_close_now());                           /* the block being filled waits while net.ko says more come */
     return 0;
 }
 
@@ -333,7 +415,7 @@ int cdc_ncm_more(struct netp_if *n, int on)
     struct cn_dev *c = cn_by_if(n);
     if (!c) return 0;
     c->more = on;
-    if (!on) cn_tx_pump(c);
+    if (!on) cn_tx_pump(c, cn_close_now());
     return 0;
 }
 MOD_EXPORT(cdc_ncm_more)
@@ -393,22 +475,28 @@ static void int_cb(struct usb_xfer *x)
     cn_int_arm(c);
 }
 
-static int cn_pending(const struct usb_ep *ep)
+/* Stop an endpoint of the adapter's: one of this add-on's transfers on it is aborted, which stops the endpoint and
+ * cancels the rest (usbcore's own list of them is its business: past its first 4 they are not in struct usb_ep) */
+static void cn_abort_ep(struct cn_dev *c, struct usb_ep *ep)
 {
-    int k = 0;
-    if (ep) for (int i = 0; i < 4; i++) if (ep->pend[i]) k++;
-    return k;
+    if (!ep) return;
+    for (int i = 0; i < CN_NRXB + CN_NTXB; i++) {
+        struct cn_buf *b = i < CN_NRXB ? &c->rx[i] : &c->tx[i - CN_NRXB];
+        if (b->st == B_BUSY && b->x.ep == ep && !b->x.done) { xhci_abort_xfer(&b->x); return; }
+    }
+    if (c->i_busy && c->ix.ep == ep && !c->ix.done) xhci_abort_xfer(&c->ix);
 }
 static void cn_summary(struct cn_dev *c)
 {
     klog(KLOG_INFO, "cdc-ncm: %s after %u s: link %s %u Mb/s (notifications %d), in %llu transfers %llu blocks %llu frames, "
-         "out %llu blocks %llu frames, errors in %llu out %llu, damaged %llu, no room %llu, resets %llu; waiting in %d/out %d/"
-         "notify %d%s%s", cn_name(c), (unsigned)((clock_ms() - c->t_start) / 1000), c->link ? "up" : "down",
-         (unsigned)c->mbps, c->notes, (unsigned long long)c->said_rx, (unsigned long long)c->rx_blocks,
+         "out %llu blocks %llu frames, errors in %llu out %llu, damaged %llu, no room %llu, stalled %llu, resets %llu; waiting "
+         "in %d/out %d/notify %d, queued out %u%s%s", cn_name(c), (unsigned)((clock_ms() - c->t_start) / 1000),
+         c->link ? "up" : "down", (unsigned)c->mbps, c->notes, (unsigned long long)c->said_rx, (unsigned long long)c->rx_blocks,
          (unsigned long long)c->rx_frames, (unsigned long long)c->tx_blocks, (unsigned long long)c->tx_frames,
          (unsigned long long)c->rx_err, (unsigned long long)c->tx_err, (unsigned long long)c->rx_bad,
-         (unsigned long long)c->tx_full, (unsigned long long)c->halts, cn_pending(c->ep_in), cn_pending(c->ep_out),
-         cn_pending(c->ep_int), c->ep_in && c->ep_in->halted ? ", in HALTED" : "", c->ep_out && c->ep_out->halted ? ", out HALTED" : "");
+         (unsigned long long)c->tx_full, (unsigned long long)c->stalled, (unsigned long long)c->halts, c->r_fly,
+         (int)(c->t_sub - c->t_done), c->i_busy, (unsigned)(c->t_fill - c->t_done),
+         c->ep_in && c->ep_in->halted ? ", in HALTED" : "", c->ep_out && c->ep_out->halted ? ", out HALTED" : "");
 }
 
 static int cn_link(struct netp_if *n)
@@ -421,15 +509,16 @@ static int cn_link(struct netp_if *n)
         c->t_stat = c->t_start + 1000ull * (c->stat_n < 3 ? at_s[c->stat_n] : 60 + 300ull * (uint64_t)(c->stat_n - 2));
         c->stat_n++;
     }
-    if (c->more) { c->more = 0; cn_tx_pump(c); }            /* net.ko ended in the middle of a burst */
+    if (c->more) { c->more = 0; cn_tx_pump(c, 1); }         /* net.ko ended in the middle of a burst */
     if (!c->link && !c->notes && !c->assumed && clock_ms() - c->t_start > 5000) {
         c->assumed = 1;
         c->link = 1;
         klog(KLOG_INFO, "cdc-ncm: %s: no word from the adapter about its link in 5 s: taken as up", n->i.name);
     }
     if (!c->link) return NETP_LINK_LATER;                   /* first_attach does not wait for it */
-    /* busy when one more block would not fit: net.ko's screen pump (the remote viewer) waits instead of losing frames (no_room) */
-    return NETP_LINK_UP | NETP_LINK_FD | (int)(c->mbps << 8) | (c->t_fill - c->t_done >= CN_NTXB - 1 ? NETP_LINK_BUSY : 0);
+    /* busy when half the send blocks are taken: net.ko's bulk senders (the remote viewer's screen, the log) hold back and
+     * leave the rest to the connections */
+    return NETP_LINK_UP | NETP_LINK_FD | (int)(c->mbps << 8) | (c->t_fill - c->t_done >= CN_NTXB / 2 ? NETP_LINK_BUSY : 0);
 }
 
 static const struct netp_drv cn_drv_ncm = {
@@ -475,7 +564,7 @@ static struct cn_dev *cn_slot(const uint8_t mac[6])
 
 static void cn_free_bufs(struct cn_dev *c)
 {
-    for (int i = 0; i < CN_NRX; i++) { if (c->rx[i].b) mod_dma_free(cn_self, c->rx[i].b); c->rx[i].b = 0; }
+    for (int i = 0; i < CN_NRXB; i++) { if (c->rx[i].b) mod_dma_free(cn_self, c->rx[i].b); c->rx[i].b = 0; }
     for (int i = 0; i < CN_NTXB; i++) { if (c->tx[i].b) mod_dma_free(cn_self, c->tx[i].b); c->tx[i].b = 0; }
     if (c->ib) mod_dma_free(cn_self, c->ib);
     c->ib = 0;
@@ -484,7 +573,7 @@ static int cn_bufs(struct cn_dev *c)
 {
     if (c->ib) return 0;
     int ok = 1;
-    for (int i = 0; i < CN_NRX; i++) { c->rx[i].c = c; if (!(c->rx[i].b = mod_dma_alloc(cn_self, CN_RXBUF, 4096))) ok = 0; }
+    for (int i = 0; i < CN_NRXB; i++) { c->rx[i].c = c; if (!(c->rx[i].b = mod_dma_alloc(cn_self, CN_RXBUF, 4096))) ok = 0; }
     for (int i = 0; i < CN_NTXB; i++) { c->tx[i].c = c; if (!(c->tx[i].b = mod_dma_alloc(cn_self, CN_TXBUF, 4096))) ok = 0; }
     if (!(c->ib = mod_dma_alloc(cn_self, CN_INTBUF, 64))) ok = 0;
     if (!ok) { cn_free_bufs(c); return -ENOMEM; }
@@ -493,10 +582,10 @@ static int cn_bufs(struct cn_dev *c)
 
 static void cn_reset(struct cn_dev *c)
 {
-    for (int i = 0; i < CN_NRX; i++) c->rx[i].st = B_IDLE;
+    for (int i = 0; i < CN_NRXB; i++) c->rx[i].st = B_IDLE;
     for (int i = 0; i < CN_NTXB; i++) c->tx[i].st = B_IDLE;
-    c->r_next = c->t_done = c->t_sub = c->t_fill = 0;
-    c->it_on = c->fill_on = c->i_busy = c->more = c->fix = 0;
+    c->r_next = c->r_sub = c->t_done = c->t_sub = c->t_fill = 0;
+    c->it_on = c->fill_on = c->i_busy = c->more = c->fix = c->r_fly = c->nowait = 0;
 }
 
 /* NCM's sizes: GET_NTB_PARAMETERS, no CRC, 16-bit blocks, the largest block it may send us */
@@ -633,7 +722,7 @@ static int cn_start(struct usb_dev *d, struct usb_intf *ci)
     c->t_start = clock_ms();
     c->t_stat = c->t_start + 10000;
     c->stat_n = 1;
-    c->said_rx = c->said_tx = c->said_err = c->said_note = c->said_odd = 0;
+    c->said_rx = c->said_tx = c->said_err = c->said_note = c->said_odd = c->said_stall = 0;
     c->plugs++;
     cn_rx_fill(c);
     cn_int_arm(c);
@@ -652,11 +741,9 @@ static int cn_start(struct usb_dev *d, struct usb_intf *ci)
         if (!c->nif) {
             klog(KLOG_WARN, "cdc-ncm: %s: no network interface (the network add-on is not there, or every one is taken)", d->name);
             c->stopping = 1;
-            for (int i = 0; i < 3; i++) {
-                struct usb_ep *e = i == 0 ? ein : i == 1 ? eout : eint;
-                if (!e) continue;
-                for (int k = 0; k < 4; k++) if (e->pend[k]) { xhci_abort_xfer(e->pend[k]); break; }
-            }
+            cn_abort_ep(c, ein);
+            cn_abort_ep(c, eout);
+            cn_abort_ep(c, eint);
             xhci_configure_ep(d, mask, 0);
             usb_control(d, 0x01, USB_REQ_SET_INTERFACE, 0, ds.data_if, 0, 0, 1000);
             cn_reset(c);
@@ -681,11 +768,9 @@ static void cn_stop(struct cn_dev *c, int gone)
     if (!d) return;
     c->stopping = 1;
     if (!gone && !d->gone) {
-        struct usb_ep *eps[3] = { c->ep_in, c->ep_out, c->ep_int };
-        for (int i = 0; i < 3; i++) {
-            if (!eps[i]) continue;
-            for (int k = 0; k < 4; k++) if (eps[i]->pend[k]) { xhci_abort_xfer(eps[i]->pend[k]); break; }
-        }
+        cn_abort_ep(c, c->ep_in);
+        cn_abort_ep(c, c->ep_out);
+        cn_abort_ep(c, c->ep_int);
         xhci_configure_ep(d, c->dcis, 0);
         usb_control(d, 0x01, USB_REQ_SET_INTERFACE, 0, c->ds.data_if, 0, 0, 1000);
     }
@@ -762,7 +847,7 @@ static void cn_service(struct usb_dev *d, struct usb_intf *in)
     if (c->d != d || !cn_live(c)) return;
     cn_rx_fill(c);
     cn_int_arm(c);
-    cn_tx_pump(c);
+    cn_tx_pump(c, 1);
 }
 
 static const struct usb_driver cn_usb = { "cdc-ncm", cn_probe, cn_detach, 0, cn_service };
@@ -785,18 +870,45 @@ static void cn_text(struct ptext *t)
                      (unsigned long long)c->rx_blocks, (unsigned long long)c->rx_frames, (unsigned long long)c->rx_bytes,
                      (unsigned long long)c->rx_bad, (unsigned long long)c->rx_skip, (unsigned long long)c->rx_big,
                      (unsigned long long)c->rx_err);
-        ptext_printf(t, "sent blocks %llu frames %llu bytes %llu no_room %llu errors %llu\n", (unsigned long long)c->tx_blocks,
-                     (unsigned long long)c->tx_frames, (unsigned long long)c->tx_bytes, (unsigned long long)c->tx_full,
-                     (unsigned long long)c->tx_err);
+        ptext_printf(t, "sent blocks %llu frames %llu bytes %llu no_room %llu errors %llu stalled %llu\n",
+                     (unsigned long long)c->tx_blocks, (unsigned long long)c->tx_frames, (unsigned long long)c->tx_bytes,
+                     (unsigned long long)c->tx_full, (unsigned long long)c->tx_err, (unsigned long long)c->stalled);
+        int full = 0;
+        for (uint32_t k = c->r_next; k != c->r_sub; k++) full += c->rx[k % CN_NRXB].st == B_FULL;
+        ptext_printf(t, "queues out %u of %d blocks, in %d of %d full, %d on the adapter\n", (unsigned)(c->t_fill - c->t_done),
+                     CN_NTXB, full, CN_NRXB, c->r_fly);
+        ptext_printf(t, "deepest out %d of %d, in %d of %d\n", c->t_most, CN_TXFLY, c->r_most, CN_NRX);
         ptext_printf(t, "halts %llu plugged %llu\n", (unsigned long long)c->halts, (unsigned long long)c->plugs);
     }
 }
 static struct ptext_file cn_file = { "/proc/cdc-ncm", cn_text, 0, 0, 0 };
 
+/* ------------------------------------------------------------------ the poller */
+/* Once a pass of the main loop: the pass's block goes out; and the main loop goes round again at once (instead of
+ * sleeping to the next tick, when usbcore's poller would see the adapter's answers) while blocks wait or travel and the
+ * adapter takes them, and for CN_RXTAIL ms after a block came in.  usbcore has no interrupt and 4 transfers an endpoint:
+ * how often it is polled is how fast this adapter is. */
+static int cn_poll(void *arg)
+{
+    (void)arg;
+    int busy = 0;
+    uint64_t now = clock_ms();
+    cn_poll_ms = now;
+    for (int i = 0; i < CN_MAXDEV; i++) {
+        struct cn_dev *c = &cn[i];
+        if (!cn_live(c)) continue;
+        if (c->fill_on) cn_tx_pump(c, 1);
+        if (c->t_fill != c->t_done && now - c->t_prog < CN_TXIDLE) busy = 1;
+        if (now - c->rx_last < CN_RXTAIL) busy = 1;
+    }
+    return busy;
+}
+
 /* ------------------------------------------------------------------ the module */
 static int cn_init(struct module *self)
 {
     cn_self = self;
+    cn_polling = !mod_poller_add(self, cn_poll, 0);
     ptext_add(&cn_file, self);
     usb_add_driver_mod(&cn_usb, self);                       /* adapters already on the bus are probed now */
     return 0;

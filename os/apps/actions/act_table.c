@@ -4,7 +4,7 @@
 #include "act_int.h"
 #include "act_click.h"
 
-#define NP 3
+#define NP 4
 struct val { int set; struct sb s; long i; };
 struct param { const char *key; char type; int need; const char *about, *choice; };      /* type s, i, b; choice "a|b" */
 struct action { const char *name, *about; struct param p[NP]; int (*make)(struct card *c, struct val *v, struct sb *why); };
@@ -518,7 +518,7 @@ static int m_clean(struct card *c, struct val *v, struct sb *why)
     return 0;
 }
 
-/* ------------------------------------------------------------ building: dv-build (user/devbuild) */
+/* ------------------------------------------------------------ building: dv-build (user/devbuild, docs/compile-on-devios.md) */
 #ifndef DV_BUILD
 #define DV_BUILD "/usr/bin/dv-build"                    /* a test's own dv-actions may name another one (-DDV_BUILD=...) */
 #endif
@@ -550,14 +550,325 @@ static int m_compile(struct card *c, struct val *v, struct sb *why)
     return 0;
 }
 
+/* ------------------------------------------------------------ DeviOS's own work on a running machine ("devibuilder is like the os
+ * heart of improving all aspects of the os and the kernel itself"): show a bug with a small test before a change and gone after it, run a test of the
+ * source, and the small repairs that need no restart.  Each is typed: a name from a list or a file of DeviOS's, never a command line of the model's */
+#ifndef DEVIOS_SRC
+#define DEVIOS_SRC "/home/user/Projects/devios"         /* the kit's project DeviOS (apps/appkit/src.h), unpacked from /usr/src/devios.tar */
+#endif
+#define TRY_MAX 65536
+
+static int words_ok(const char *s, int most)            /* plain words for a program's arguments: letters, digits, _ . / = : , + - */
+{
+    int n = 0, in = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == ' ') { in = 0; continue; }
+        if (!k_isalnum((uint8_t)*p) && !strchr("_./=:,+-", *p)) return -1;
+        if (!in) n++;
+        in = 1;
+    }
+    return n <= most ? n : -1;
+}
+static void words_to(struct card *c, const char *s, int card)     /* each word an argument; card: also onto the card's command line */
+{
+    char w[200];
+    for (const char *p = s; *p; ) {
+        while (*p == ' ') p++;
+        int k = 0;
+        while (*p && *p != ' ') { if (k < (int)sizeof w - 1) w[k++] = *p; p++; }
+        w[k] = 0;
+        if (!k) continue;
+        if (card) arg(c, w);
+        else { sb_put(&c->p.argv, w, k + 1); c->p.argc++; }
+    }
+}
+#define words_arg(c, s)  words_to(c, s, 1)
+#define words_argv(c, s) words_to(c, s, 0)
+static int read_text(const char *path, struct sb *o, struct sb *why)
+{
+    void *d = 0;
+    size_t n = 0;
+    if (vfs_read_all(path, &d, &n, TRY_MAX + 1) || n > TRY_MAX) { kmfree(d); return no(why, "%.300s cannot be read, or it is over 64 KB.", path); }
+    sb_put(o, d ? d : "", (int)n);
+    kmfree(d);
+    if (!plain_text(o->p ? o->p : "", o->n, 1)) return no(why, "%.300s has characters in it that cannot be shown as text.", path);
+    return 0;
+}
+
+/* try_program: no card.  The program can read what any app behind the fence may read (/usr, /lib, a few files of /etc), write its own folder and its
+ * /tmp, and call the kernel as any program does; it reaches no network, no file of the owner's, no other process (docs/fence.md) */
+static int m_try(struct card *c, struct val *v, struct sb *why)
+{
+    struct sb text = { 0 };
+    char path[ACT_PATH], in[ACT_PATH];
+    const char *is, *name = "test.c";
+    struct vfs_stat st;
+    int secs = v[2].set ? (int)KCLAMP(v[2].i, 1L, 120L) : 20, r = 0;
+    if (v[0].set == v[1].set) return no(why, "Send either source (the whole C text of the test) or file (a .c file)%s.", "");
+    if (v[1].set) {
+        const char *f = v[1].s.p;
+        if (f[0] != '/' && act_here[0]) { if (ksnprintf(in, sizeof in, "%s/%s", act_here, f) >= (int)sizeof in) return no(why, "%.300s is too long.", f); f = in; }
+        if (f[0] != '/' || act_resolve(f, path, sizeof path) || !plain_text(path, (int)strlen(path), 0)) return no(why, "%.300s is not a full path, nor a file in the open project.", v[1].s.p);
+        if ((is = never_touch(path))) { sb_fmt(why, "%.300s is not read: %s." NEVER, path, is); return -EACCES; }
+        size_t l = strlen(path);
+        if (l < 3 || strcmp(path + l - 2, ".c") || vfs_stat(path, &st) || !S_ISREG(st.mode)) return no(why, "%.300s is no C file (.c) that is there.", path);
+        if ((r = read_text(path, &text, why))) return r;
+        name = strrchr(path, '/') + 1;
+    } else {
+        if (!v[0].s.n || v[0].s.n > TRY_MAX) return no(why, "The test is empty or over 64 KB%s.", "");
+        if (!plain_text(v[0].s.p, v[0].s.n, 1)) return no(why, "The test has characters in it that cannot be shown as text%s. Write it without them.", "");
+        sb_put(&text, v[0].s.p, v[0].s.n);
+    }
+    if (v[3].set && words_ok(v[3].s.p, 8) < 0) { sb_free(&text); return no(why, "The arguments are plain words, 8 at most: letters, digits and _ . / = : , + -%s.", ""); }
+    if (vfs_stat(DV_CC, &st)) { sb_free(&text); return no(why, "DeviOS's C compiler is not on this computer: install the packages devtools and musl-dev (install_program) first%s.", ""); }
+    if (vfs_stat(DV_LIBC, &st)) { sb_free(&text); return no(why, "The C library for DeviOS's compiler is not on this computer: install the package musl-dev (install_program) first%s.", ""); }
+    set(&c->title, "Try a test program");
+    set(&c->what, "%s is compiled with DeviOS's own compiler and runs behind the fence for %d seconds at most, against the running system. It can read what any app may "
+        "read and write only its own folder, which is deleted when it ends; it reaches no network and none of the owner's files.", name, secs);
+    set(&c->undo, "Nothing to take back: it changes nothing on the system.");
+    set(&c->yes, "Run it");
+    set(&c->past, "Tried the test program %.200s", name);
+    set(&c->exact, "cc -O1 -pthread test.c -o test && ./test%s%s\n\n", v[3].set && v[3].s.n ? " " : "", v[3].set ? v[3].s.p : "");
+    c->head = c->exact.n - 2;
+    sb_put(&c->exact, text.p, text.n);
+    c->p.kind = K_TRY;
+    c->fenced = 1;
+    c->p.limit_s = secs + 70;                               /* the compiler's minute too; the run itself ends after secs (act_run.c, do_try) */
+    sb_put(&c->p.data, text.p, text.n);
+    sb_free(&text);
+    words_argv(c, "test");                                  /* the card says it in its first line */
+    if (v[3].set) words_argv(c, v[3].s.p);
+    ksnprintf(c->p.dir, sizeof c->p.dir, "%s/try/%d-%d", act_dir, dv_getpid(), c->id);
+    return 0;
+}
+
+/* run_test: the script's whole text on the card, its bytes checked again before it runs */
+static int m_test(struct card *c, struct val *v, struct sb *why)
+{
+    char top[ACT_PATH], p[ACT_PATH], real[ACT_PATH], rel[200];
+    const char *t = v[0].s.p, *s = v[1].set ? v[1].s.p : "run.sh", *how = 0, *is;
+    struct vfs_stat st;
+    struct sb text = { 0 };
+    int mins = v[3].set ? (int)KCLAMP(v[3].i, 1L, 30L) : 10, r;
+    if (!pkg_name(t)) return no(why, "%.80s is not the name of a folder in test/, like undo-all.", t);
+    if (!pkg_name(s)) return no(why, "%.80s is not the name of a file in that folder, like run.sh.", s);
+    if (v[2].set && words_ok(v[2].s.p, 8) < 0) return no(why, "The arguments are plain words, 8 at most: letters, digits and _ . / = : , + -%s.", "");
+    if (act_resolve(DEVIOS_SRC, top, sizeof top) || vfs_stat(top, &st) || !S_ISDIR(st.mode)) return no(why, "DeviOS's source is not on this computer (%s): open the project DeviOS once.", DEVIOS_SRC);
+    ksnprintf(rel, sizeof rel, "test/%s/%s", t, s);
+    ksnprintf(p, sizeof p, "%s/%s", top, rel);
+    if (act_resolve(p, real, sizeof real) || strcmp(real, p) || vfs_stat(real, &st) || !S_ISREG(st.mode)) return no(why, "There is no file %.300s (a link is not followed).", p);
+    if ((is = never_touch(real))) { sb_fmt(why, "%.300s is not run: %s." NEVER, real, is); return -EACCES; }
+    if ((r = read_text(real, &text, why))) return r;
+    size_t l = strlen(s);
+    int py = l > 3 && !strcmp(s + l - 3, ".py"), bash = !vfs_stat("/bin/bash", &st);
+    if (py) how = "/usr/bin/python3";
+    else if (!strncmp(text.p ? text.p : "", "#!/bin/sh", 9) && (text.p[9] == '\n' || text.p[9] == ' ')) how = "/bin/sh";
+    else if ((l > 3 && !strcmp(s + l - 3, ".sh")) || !strncmp(text.p ? text.p : "", "#!/bin/bash", 11) || !strncmp(text.p ? text.p : "", "#!/usr/bin/env bash", 19)) how = bash ? "/bin/bash" : "/bin/sh";
+    if (!how) { sb_free(&text); return no(why, "%.300s is no shell or Python script: only those are run here.", p); }
+    if (vfs_stat(how, &st)) { sb_free(&text); return no(why, "%s is not on this computer: install it first.", how); }
+    set(&c->title, "Run a test of DeviOS's source");
+    set(&c->what, "The script below (%s, from DeviOS's source in %.300s) runs with all rights on this computer, in that folder, for %d minutes at most. A test may build "
+        "and start programs and write in its own folders, most below /tmp: read it first.", rel, top, mins);
+    set(&c->undo, "What the test changes cannot be taken back here.");
+    set(&c->yes, "Run the test");
+    set(&c->past, "Ran the test %.200s", rel);
+    c->strong = 1;
+    prog(c, how, rel, 0, 0);
+    if (v[2].set) words_arg(c, v[2].s.p);
+    c->head = c->exact.n;
+    sb_fmt(&c->exact, "      (in %s)\n\n", top);
+    sb_put(&c->exact, text.p, text.n);
+    sb_free(&text);
+    strlcpy(c->p.dir, top, sizeof c->p.dir);
+    c->p.limit_s = mins * 60;
+    struct script *x = &c->p.script[c->p.nscript++];
+    strlcpy(x->path, real, sizeof x->path);
+    if (file_sha(real, TRY_MAX, x->sha)) return no(why, "%.300s cannot be read.", real);
+    return 0;
+}
+
+/* load or reload an add-on of DeviOS's: by its name, from the folder of the running core's ABI (/proc/modset), a file a package installed */
+static int m_addon(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const never[] = { "linux", "update", "livepatch", "selfbuild", "install", 0 };
+    char n[80], dir[200] = "", f[ACT_PATH], real[ACT_PATH], sz[32];
+    char *t = 0;
+    size_t len = 0;
+    struct vfs_stat st;
+    int reload = !strcmp(v[1].s.p, "reload");
+    strlcpy(n, v[0].s.p, sizeof n);
+    size_t l = strlen(n);
+    if (l > 3 && !strcmp(n + l - 3, ".ko")) n[l - 3] = 0;
+    if (!pkg_name(n) || strchr(n, '.')) return no(why, "%.80s is not an add-on's name, like snd-hda or sound.", v[0].s.p);
+    for (int i = 0; never[i]; i++)
+        if (!strcmp(n, never[i])) return no(why, "The add-on %s holds the fence, the updates or the installer: it is not loaded from here." NEVER, n);
+    if (!vfs_read_all("/proc/modset", (void **)&t, &len, 512) && t)
+        for (char *s = t; s && *s; s = strchr(s, '\n') ? strchr(s, '\n') + 1 : 0) if (!strncmp(s, "dir ", 4)) { strlcpy(dir, s + 4, sizeof dir); if (strchr(dir, '\n')) *strchr(dir, '\n') = 0; }
+    kmfree(t);
+    if (strncmp(dir, "/lib/modules/", 13) || strchr(dir + 13, '/')) return no(why, "The folder of the running core's add-ons is not known here%s.", "");
+    ksnprintf(f, sizeof f, "%s/%s.ko", dir, n);
+    if (act_resolve(f, real, sizeof real) || strcmp(real, f) || vfs_stat(f, &st) || !S_ISREG(st.mode)) return no(why, "DeviOS has no add-on %.80s for the running core.", n);
+    size_txt(sz, sizeof sz, st.size);
+    set(&c->title, reload ? "Load an add-on again" : "Load an add-on");
+    if (reload) set(&c->what, "The kernel's add-on \"%s\" is loaded again from DeviOS's own file (%s) and takes over from the running one without a restart; it keeps its state. "
+        "If it fails to start or crashes within 60 seconds, the one before comes back.", n, sz);
+    else set(&c->what, "The kernel's add-on \"%s\" is loaded from DeviOS's own file (%s), with what it needs, and takes the devices it drives.", n, sz);
+    set(&c->undo, reload ? "The one before comes back by itself if this one fails." : "It can be unloaded again (modunload), unless something uses it.");
+    set(&c->yes, reload ? "Load it again" : "Load it");
+    set(&c->past, "%s the add-on %s", reload ? "Loaded again" : "Loaded", n);
+    c->strong = 1;
+    prog(c, "/usr/bin/dvsys", reload ? "modreload" : "modload", n, reload ? f : 0);
+    c->p.limit_s = 120;
+    return 0;
+}
+
+/* a service: one the kernel keeps running (ended, it starts again by itself), or a boot job (/usr/share/devios/boot-jobs.d/NAME: ended, run again) */
+#define JOBS "/usr/share/devios/boot-jobs.d"
+static const struct { const char *name, *prog, *what; } kept[] = {
+    { "sound", "dv-sound", "the sound service: sound stops for a second" },
+    { "power", "dv-power", "the power service (fans, power plan, battery): the fans may run up for a moment" },
+};
+int job_pids(const char *line, int *pid, uint64_t *start, int most);    /* act_run.c: the running processes of a boot job's program */
+static int m_service(struct card *c, struct val *v, struct sb *why)
+{
+    static const char *const never[] = { "devibuilder", "recovery", 0 };
+    const char *n = v[0].s.p;
+    char p[ACT_PATH], real[ACT_PATH], name[64], id[16];
+    struct sb text = { 0 };
+    int user, pid = 0;
+    for (int i = 0; i < (int)KARRAY_SIZE(kept); i++) {
+        if (strcmp(n, kept[i].name)) continue;
+        char *t = 0, *l, *e;                                /* its process by name: /proc/procs */
+        size_t len = 0;
+        if (!vfs_read_all("/proc/procs", (void **)&t, &len, 1 << 20))
+            for (l = t; l && *l && !pid; l = e ? e + 1 : 0) {
+                if ((e = strchr(l, '\n'))) *e = 0;
+                char *tab = strchr(l, '\t'), *sp = tab ? tab : l + strlen(l);
+                while (sp > l && sp[-1] != ' ') sp--;
+                if (!strncmp(sp, kept[i].prog, strlen(kept[i].prog)) && (sp[strlen(kept[i].prog)] == 0 || sp[strlen(kept[i].prog)] == '\t')) pid = (int)kstrtol(l, 0, 10);
+            }
+        kmfree(t);
+        if (pid < 2 || proc_was(pid, name, sizeof name, &c->p.pid_start, &user) || !user) return no(why, "%s does not run now; the kernel starts it by itself when it can.", kept[i].prog);
+        ksnprintf(id, sizeof id, "%d", pid);
+        set(&c->title, "Restart a service");
+        set(&c->what, "%s (number %d), %s, is ended; the kernel starts it again within a few seconds.", kept[i].prog, pid, kept[i].what);
+        set(&c->undo, "Nothing to take back: it comes back as it was.");
+        set(&c->yes, "Restart it");
+        set(&c->past, "Restarted %s", kept[i].prog);
+        c->p.pid = pid;
+        return prog(c, "/usr/bin/kill", "-TERM", id, 0);
+    }
+    if (!pkg_name(n)) return no(why, "%.80s is no service's name: sound, power, or a boot job's name from " JOBS ".", n);
+    for (int i = 0; never[i]; i++) if (!strcmp(n, never[i])) return no(why, "The boot job %s is DeviBuilder's own or Recovery's: it is not restarted from here." NEVER, n);
+    ksnprintf(p, sizeof p, JOBS "/%s", n);
+    if (act_resolve(p, real, sizeof real) || strcmp(real, p) || read_text(real, &text, why)) { sb_free(&text); why->n = 0; return no(why, "There is no service or boot job %.80s. The services: sound, power, and the names in " JOBS ".", n); }
+    char *nl = text.p ? strchr(text.p, '\n') : 0;
+    if (nl) { *nl = 0; text.n = (int)(nl - text.p); }
+    if (!text.n || text.p[0] != '/') { sb_free(&text); return no(why, "The boot job %.80s has no program to start.", n); }
+    int pids[8];
+    uint64_t st[8];
+    int k = job_pids(text.p, pids, st, 8);
+    set(&c->title, "Restart a boot job");
+    set(&c->what, "The boot job \"%s\" is ended (%d %s of it %s) and started again as at the computer's start, with the line below.", n, k, k == 1 ? "process" : "processes", k == 1 ? "runs" : "run");
+    set(&c->undo, "Nothing to take back: it starts again as at the computer's start.");
+    set(&c->yes, "Restart it");
+    set(&c->past, "Restarted the boot job %s", n);
+    set(&c->exact, "%s", text.p);
+    sb_put(&c->p.data, text.p, text.n);
+    sb_free(&text);
+    c->p.nscript = 1;                                       /* the job's file is read again before it runs */
+    strlcpy(c->p.script[0].path, real, sizeof c->p.script[0].path);
+    if (file_sha(real, TRY_MAX, c->p.script[0].sha)) return no(why, "%.300s cannot be read.", real);
+    c->strong = 1;
+    c->p.kind = K_JOB;
+    c->p.limit_s = 60;
+    strlcpy(c->p.path, real, sizeof c->p.path);
+    return 0;
+}
+
+/* a check from a fixed list, switched on or off; none lasts past a restart */
+static const struct { const char *name, *what, *on[4], *off[4]; } checks[] = {
+    { "gfxaccel_check", "the check of the desktop's copies on the graphics engine (each copy compared with the CPU's; a difference goes into the log as gxa: check)",
+      { "/usr/bin/dvsys", "gfxaccel", "check", "on" }, { "/usr/bin/dvsys", "gfxaccel", "check", "off" } },
+    { "gfxaccel", "the desktop's copies on the graphics engine (off: the CPU draws everything, from the next frame)",
+      { "/usr/bin/dvsys", "gfxaccel", "on", 0 }, { "/usr/bin/dvsys", "gfxaccel", "off", 0 } },
+};
+static int m_switch(struct card *c, struct val *v, struct sb *why)
+{
+    int on = !strcmp(v[1].s.p, "on");
+    for (int i = 0; i < (int)KARRAY_SIZE(checks); i++) {
+        if (strcmp(v[0].s.p, checks[i].name)) continue;
+        const char *const *a = on ? checks[i].on : checks[i].off;
+        set(&c->title, on ? "Switch a check on" : "Switch a check off");
+        set(&c->what, "%s: %s. It holds until the next restart.", on ? "Switched on" : "Switched off", checks[i].what);
+        set(&c->undo, "Switch it %s again, or restart the computer.", on ? "off" : "on");
+        set(&c->yes, on ? "Switch it on" : "Switch it off");
+        set(&c->past, "Switched %s %s", checks[i].name, on ? "on" : "off");
+        return prog(c, a[0], a[1], a[2], a[3]);
+    }
+    return no(why, "%.80s is no check of the list: gfxaccel_check, gfxaccel.", v[0].s.p);
+}
+
 /* ------------------------------------------------------------ the last one */
+char act_here[256];
+
+/* A walk over the whole drive (find /, du /, ls -R /, grep -r x /) reads every file's details, and on DeviOS each costs the first processor some
+ * milliseconds: a find / can hold it for many minutes.  0, or what to say */
+static const char WHOLE[] = "That would walk through the whole drive, which takes many minutes on DeviOS and slows everything else down. In the open project use "
+    "search_source (a word, or \"file names\") and list_folder with a path in it like user/clippy; elsewhere name the folder where it can be, like /home/user or /etc";
+static const char *whole_disk(const char *cmd, int n)
+{
+    char tok[16][64];
+    int k = 0, i = 0;
+    for (;;) {
+        int end = i >= n || strchr("|;&\n()", cmd[i]);
+        if (end) {                                      /* one simple command in tok[0..k) */
+            int a = 0;
+            while (a < k && (!strcmp(tok[a], "nice") || !strcmp(tok[a], "time") || !strcmp(tok[a], "command") || !strcmp(tok[a], "exec") || !strcmp(tok[a], "busybox")))
+                a++;
+            if (a < k && !strcmp(tok[a], "timeout")) { a++; while (a < k && tok[a][0] == '-') a++; a++; }
+            if (a < k) {
+                const char *p = strrchr(tok[a], '/') ? strrchr(tok[a], '/') + 1 : tok[a];
+                int root = 0, rec = 0;
+                for (int j = a + 1; j < k; j++) {
+                    root |= !strcmp(tok[j], "/") || !strcmp(tok[j], "/*") || !strcmp(tok[j], "/.") || !strcmp(tok[j], "//");
+                    rec |= tok[j][0] == '-' && (strchr(tok[j], 'R') || (strcmp(p, "ls") && strchr(tok[j], 'r')) || !strcmp(tok[j], "--recursive"));
+                }
+                int walks = !strcmp(p, "find") || !strcmp(p, "du") || !strcmp(p, "tree") || !strcmp(p, "rg") ||
+                            ((!strcmp(p, "ls") || !strcmp(p, "grep") || !strcmp(p, "egrep") || !strcmp(p, "fgrep") || !strcmp(p, "chmod") || !strcmp(p, "chown")) && rec);
+                if (root && walks) return WHOLE;
+            }
+            k = 0;
+            if (i >= n) return 0;
+            i++;
+            continue;
+        }
+        if (cmd[i] == ' ' || cmd[i] == '\t') { i++; continue; }
+        int l = 0;                                      /* a word, its quotes taken off */
+        char q = 0;
+        while (i < n && (q || !strchr(" \t|;&\n()", cmd[i]))) {
+            if (!q && (cmd[i] == '"' || cmd[i] == '\'')) q = cmd[i];
+            else if (q && cmd[i] == q) q = 0;
+            else if (l < 63) tok[k < 16 ? k : 15][l++] = cmd[i];
+            i++;
+        }
+        tok[k < 16 ? k : 15][l] = 0;
+        if (k < 16) k++;
+    }
+}
+
 static int m_shell(struct card *c, struct val *v, struct sb *why)
 {
     struct sb notes = { 0 };
-    char dir[ACT_PATH];
+    char dir[ACT_PATH], in[ACT_PATH];
     struct vfs_stat st;
-    const char *cmd = v[0].s.p, *is, *want = v[1].set ? v[1].s.p : vfs_stat("/home/user", &st) ? "/" : "/home/user";
+    const char *cmd = v[0].s.p, *is, *want = v[1].set ? v[1].s.p : act_here[0] && !vfs_stat(act_here, &st) && S_ISDIR(st.mode) ? act_here : vfs_stat("/home/user", &st) ? "/" : "/home/user";
     int n = v[0].s.n;
+    if (v[1].set && want[0] != '/' && act_here[0]) {     /* a folder in the open project: "user/clippy" */
+        if (ksnprintf(in, sizeof in, "%s/%s", act_here, want) >= (int)sizeof in) return no(why, "There is no folder %.300s.", want);
+        want = in;
+    }
+    if (n <= 4000 && (is = whole_disk(cmd, n))) { sb_fmt(why, "The command was not run: %s.", is); return -EACCES; }
     if (act_resolve(want, dir, sizeof dir) || !plain_text(dir, (int)strlen(dir), 0) || vfs_stat(dir, &st) || !S_ISDIR(st.mode)) return no(why, "There is no folder %.300s.", want);
     if ((is = never_touch(dir))) { sb_fmt(why, "Not in the folder %.300s: %s." NEVER, dir, is); return -EACCES; }
     if (n > 4000) return no(why, "The command is too long%s.", "");
@@ -584,7 +895,7 @@ static int m_shell(struct card *c, struct val *v, struct sb *why)
     for (int i = 0; i < c->past.n; i++) if ((uint8_t)c->past.p[i] < 32) c->past.p[i] = ' ';
     c->strong = 1;
     c->p.kind = K_PROG;
-    c->p.limit_s = act_full ? 3600 : 600;
+    c->p.limit_s = act_full ? 300 : 120;                 /* one command, not a job: dv-build, installs and releases have actions of their own */
     strlcpy(c->p.dir, dir, sizeof c->p.dir);
     sb_put(&c->p.argv, "/bin/sh\0-c", 11);
     sb_put(&c->p.argv, cmd, n + 1);
@@ -618,8 +929,23 @@ static const struct action table[] = {
     { "compile", "Compile a source file or a folder with dv-build: C, C++, a Makefile, CMake, Meson, configure, Rust, Go, Node.js, Python. It picks the tools that "
       "work here and builds into the folder's build/. The answer has the build's first errors; a missing tool is named with what installs it (then install_program).",
       { { "path", 's', 1, "full path of the file or folder", 0 }, { "run", 'b', 0, "also run the program it made", 0 }, { "how", 's', 0, "optimised or for debugging; the project's own way if left out", "release|debug" } }, m_compile },
-    { "run_command", "One shell command, only when no other action does it. Plain commands joined by | && || ; with > and < only: no variables, $(...), loops, cd or &. It starts DeviOS's programs and short scripts of the owner's, never what was made here.",
-      { { "command", 's', 1, "the command", 0 }, { "folder", 's', 0, "where it runs; /home/user if left out", 0 } }, m_shell },
+    { "try_program", "Compiles a small C test program with DeviOS's own compiler and runs it behind the fence against the running system, for a few seconds; gives its "
+      "output and exit status. To show a bug before a change and that it is gone after it: print PASS or FAIL. It can read what any app may and write only its own folder and /tmp; "
+      "no network, none of the owner's files, no other process. Nobody is asked: it changes nothing.",
+      { { "source", 's', 0, "the whole C text of the test (#include <stdio.h> ... int main(void) ...)", 0 }, { "file", 's', 0, "or a .c file: a full path, or a file in the open project", 0 },
+        { "seconds", 'i', 0, "how long it may run, 1 to 120; 20 if left out", 0 }, { "args", 's', 0, "its arguments: plain words, 8 at most", 0 } }, m_try },
+    { "run_test", "Runs one test of DeviOS's source on this computer: test/NAME/run.sh (or another script in that folder), with all rights. The owner reads the script on the card first. Gives its output and exit status.",
+      { { "test", 's', 1, "the folder in test/, like undo-all", 0 }, { "script", 's', 0, "a .sh or .py file in it; run.sh if left out", 0 },
+        { "args", 's', 0, "its arguments: plain words, 8 at most", 0 }, { "minutes", 'i', 0, "how long it may run, 1 to 30; 10 if left out", 0 } }, m_test },
+    { "reload_addon", "Loads one of DeviOS's own kernel add-ons (.ko) again without a restart (it keeps its state; the one before comes back if it fails), or loads one that is not loaded.",
+      { { "name", 's', 1, "the add-on's name, like snd-hda or sound", 0 }, { "how", 's', 1, "which", "reload|load" } }, m_addon },
+    { "restart_service", "Restarts a system service (sound, power: the kernel starts it again) or a boot job by its name (a file in /usr/share/devios/boot-jobs.d): ends it and starts it again.",
+      { { "name", 's', 1, "sound, power, or the boot job's name", 0 } }, m_service },
+    { "switch_check", "Switches one of DeviOS's checks on or off, until the next restart: gfxaccel_check (the graphics engine's copies compared with the CPU's), gfxaccel (the copies on the graphics engine at all).",
+      { { "check", 's', 1, "which", "gfxaccel_check|gfxaccel" }, { "to", 's', 1, "which", "on|off" } }, m_switch },
+    { "run_command", "One shell command, only when no other action does it. Plain commands joined by | && || ; with > and < only: no variables, $(...), loops, cd or &. It starts DeviOS's programs and short scripts of the owner's, never what was made here. "
+      "It is ended after 2 minutes (5 in Full mode). Never over the whole drive (find /, du /, ls -R /): that is refused.",
+      { { "command", 's', 1, "the command", 0 }, { "folder", 's', 0, "where it runs: a full path, or a folder in the open project like user/clippy; left out: the open project's folder, else /home/user", 0 } }, m_shell },
 };
 
 /* The Help chat (act_chat): these few, each asked for; anything else is declined with the words below, which the model passes on kindly */
@@ -645,7 +971,7 @@ const char *act_spec(void)
         if (act_chat ? !chat_allows(a->name) : chat_only(a)) continue;
         sb_fmt(&o, "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"", m++ ? "," : "", a->name);
         sb_json(&o, act_full && a->make == m_shell ? "Any shell command, run at once as the system's administrator, in one go: variables, loops, scripts and what was made here too. It has an hour at most; what it leaves running in the background ends with it." : a->about, -1);
-        sb_put(&o, act_full ? "\"" : act_chat ? " She is asked first, with Yes and No.\"" : " The owner is asked first.\"", -1);
+        sb_put(&o, act_full || a->make == m_try ? "\"" : act_chat ? " She is asked first, with Yes and No.\"" : " The owner is asked first.\"", -1);
         sb_put(&o, ",\"parameters\":{\"type\":\"object\",\"properties\":{", -1);
         for (int k = 0; k < NP && a->p[k].key; k++) {
             const struct param *p = &a->p[k];

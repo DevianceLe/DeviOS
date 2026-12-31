@@ -471,7 +471,9 @@ void nh_close(void)
 void nh_toggle(void)
 {
     if (nh_l) { nh_close(); return; }
-    int max_rows = (sh_work_h - 80 - NH_HEAD) / NH_ROW;
+    struct sh_area a;                               /* multimon-taskbar: under the clock that was pressed */
+    sh_pop_area(&a);
+    int max_rows = (a.foot - a.y - 80 - NH_HEAD) / NH_ROW;
     if (max_rows > 8) max_rows = 8;
     if (max_rows < 1) max_rows = 1;
     nh_rows = nhist < max_rows ? (nhist ? nhist : 1) : max_rows;
@@ -479,7 +481,7 @@ void nh_toggle(void)
     nh_top = 0;
     nh_hot_clear = 0;
     nh_touch = wm_now();
-    nh_l = wm_layer_new(LK_TIP, sh_scr_w - NH_W - 8, sh_work_h - h - 8, NH_W, h, 0);
+    nh_l = wm_layer_new(LK_TIP, a.x + a.w - NH_W - 8, a.foot - h - 8, NH_W, h, 0);
     if (!nh_l) return;
     nh_l->radius = 12;
     nh_l->shadow = GFX_SH_SMALL;

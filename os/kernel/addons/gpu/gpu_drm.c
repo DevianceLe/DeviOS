@@ -12,7 +12,8 @@
  * it is done, which the compositor waits for).
  * dma-buf, syncobj and sync_file file descriptors are opens of one hidden node,
  * /dev/dri/.share: the object is handed to that open just before it (drm_pending).
- * /sys/dev/char/226:{0,128}/device/ holds the PCI files libdrm's drmGetDevice2 reads.
+ * /sys/dev/char/226:{0,128}/device/ holds the PCI files libdrm's drmGetDevice2 reads.  gpu-unified: the nodes, these
+ * files and the deny list are gpudri.c's, the same for every card (kernel/gpudri.h); minor 0 while the Radeon is the first.
  * DeviOS's own ioctl DEVIOS_SHOW (number 0x60): a buffer shown in a desktop window, until the
  * Wayland compositor takes buffers.
  * Part of the module amdgpu: every open file holds the module (mod_get), so it is not unloaded
@@ -1365,12 +1366,7 @@ static void *drm_open(void *ctx, int flags, int *err)
     if (!drm_on) { *err = -ENODEV; return 0; }
     struct proc *me = proc_cur();
     const char *nm = me ? proc_name(me) : "";
-    if (gl_denied(nm)) {                        /* gl.conf: this one stays on the CPU */
-        static int told;
-        if (told++ < 20) gi("drm: %s stays on the CPU (%s)", nm, GL_CONF);
-        *err = -EACCES;
-        return 0;
-    }
+    if ((*err = dri_may_open(&radeon_card, nm))) return 0;     /* gl.conf: this one stays on the CPU (gpudri.c) */
     if ((*err = gpu_gl_open())) return 0;       /* the engine starts with the first program */
     struct drm_file *d = kzalloc(sizeof *d);
     if (!d) { *err = -ENOMEM; return 0; }
@@ -1418,73 +1414,7 @@ static const struct vfs_node_ops drm_dev_ops = {
     .ioctl = drm_dev_ioctl, .close = drm_close, .open_priv = drm_open,
 };
 
-/* ------------------------------------------------------------ sysfs for libdrm */
-static char drm_sys[6][192];                    /* (96 cut the uevent's PCI_SLOT_NAME off: libdrm found no device) */
-static ssize_t drm_sys_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
-{
-    (void)flags;
-    const char *s = ctx;
-    size_t l = strlen(s);
-    if (off >= l) return 0;
-    if (n > l - off) n = l - (size_t)off;
-    memcpy(buf, s + off, n);
-    return (ssize_t)n;
-}
-static uint64_t drm_sys_size(void *ctx) { return strlen((const char *)ctx); }
-static const struct vfs_node_ops drm_sys_ops = { .read = drm_sys_read, .size = drm_sys_size };
-
-static ssize_t drm_cfg_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
-{
-    (void)ctx; (void)flags;
-    if (off >= 256) return 0;
-    if (n > 256 - off) n = 256 - (size_t)off;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t o = (uint32_t)(off + i);
-        ((uint8_t *)buf)[i] = (uint8_t)(pci_read32(g.pd, (uint16_t)(o & ~3u)) >> ((o & 3) * 8));
-    }
-    return (ssize_t)n;
-}
-static uint64_t drm_cfg_size(void *ctx) { (void)ctx; return 256; }
-static const struct vfs_node_ops drm_cfg_ops = { .read = drm_cfg_read, .size = drm_cfg_size };
-
-/* what libdrm looks at to know the device's bus (a link ending in "pci") and that it is a DRM device */
-static ssize_t drm_link_read(void *ctx, void *buf, size_t n, uint64_t off, int flags)
-{
-    (void)ctx; (void)off; (void)flags;
-    static const char to[] = "/sys/bus/pci";
-    size_t l = sizeof to - 1 < n ? sizeof to - 1 : n;
-    memcpy(buf, to, l);
-    return (ssize_t)l;
-}
-static const struct vfs_node_ops drm_link_ops = { .read = drm_link_read };
-
-static void drm_sysfs(void)
-{
-    const struct pci_dev *pd = g.pd;
-    ksnprintf(drm_sys[0], sizeof drm_sys[0], "DRIVER=amdgpu\nPCI_CLASS=%X%02X%02X\nPCI_ID=%04X:%04X\nPCI_SUBSYS_ID=%04X:%04X\n"
-              "PCI_SLOT_NAME=0000:%02x:%02x.%x\n", pd->class_code, pd->subclass, pd->prog_if, pd->vendor, pd->device,
-              pd->subsys_vendor, pd->subsys_id, pd->bus, pd->dev, pd->fn);
-    ksnprintf(drm_sys[1], 96, "0x%04x\n", pd->vendor);
-    ksnprintf(drm_sys[2], 96, "0x%04x\n", pd->device);
-    ksnprintf(drm_sys[3], 96, "0x%04x\n", pd->subsys_vendor);
-    ksnprintf(drm_sys[4], 96, "0x%04x\n", pd->subsys_id);
-    ksnprintf(drm_sys[5], 96, "0x%02x\n", pd->revision);
-    static const char *const names[6] = { "uevent", "vendor", "device", "subsystem_vendor", "subsystem_device", "revision" };
-    static const char *const nodes[2] = { "226:0", "226:128" };
-    for (int n = 0; n < 2; n++) {
-        char p[96];
-        for (int i = 0; i < 6; i++) {
-            ksnprintf(p, sizeof p, "/sys/dev/char/%s/device/%s", nodes[n], names[i]);
-            vfs_synth_node_mod(p, S_IFREG | 0444, 0, &drm_sys_ops, drm_sys[i], gpu_self);
-        }
-        ksnprintf(p, sizeof p, "/sys/dev/char/%s/device/config", nodes[n]);
-        vfs_synth_node_mod(p, S_IFREG | 0444, 0, &drm_cfg_ops, 0, gpu_self);
-        ksnprintf(p, sizeof p, "/sys/dev/char/%s/device/subsystem", nodes[n]);
-        vfs_synth_node_mod(p, S_IFLNK | 0777, 0, &drm_link_ops, 0, gpu_self);
-        ksnprintf(p, sizeof p, "/sys/dev/char/%s/device/drm/%s/dev", nodes[n], n ? "renderD128" : "card0");
-        vfs_synth_node_mod(p, S_IFREG | 0444, 0, &drm_sys_ops, n ? "226:128\n" : "226:0\n", gpu_self);
-    }
-}
+/* ------------------------------------------------------------ sysfs for libdrm: gpudri.c's dri_nodes_on makes it (gpu-unified) */
 
 int gpu_drm_start(void)
 {
@@ -1493,17 +1423,21 @@ int gpu_drm_start(void)
     if (gpu_gfx_on() && gpu_vm_init()) return -1;
     gpu_hang_start();
     static int render = 1;
-    if (vfs_synth_node_mod("/dev/dri/card0", S_IFCHR | 0666, (DRM_MAJOR << 8) | 0, &drm_dev_ops, 0, gpu_self) ||
-        vfs_synth_node_mod("/dev/dri/renderD128", S_IFCHR | 0666, (DRM_MAJOR << 8) | 128, &drm_dev_ops, &render, gpu_self) ||
+    radeon_card.pd = g.pd;                              /* gpu-unified: the nodes and /sys files are gpudri.c's, for every card alike */
+    radeon_card.ops = &drm_dev_ops;
+    radeon_card.ctx_primary = 0;
+    radeon_card.ctx_render = &render;
+    if (dri_nodes_on(&radeon_card) ||
         (!drm_share_on && vfs_synth_node_mod("/dev/dri/.share", S_IFCHR | 0666, 0, &drm_share_ops, 0, gpu_self))) {
+        dri_nodes_off(&radeon_card);
         gi("drm: the device nodes could not be made");
         return -1;
     }
-    drm_sysfs();
     drm_on = drm_share_on = 1;
-    if (!gpu_gfx_on()) gi("drm: /dev/dri/card0 and /dev/dri/renderD128 up: the graphics engine starts when a program opens one");
-    else gi("drm: /dev/dri/card0 and /dev/dri/renderD128 up: amdgpu 3.64 (gfx ring %s, compute ring %s)",
-       gpu_gfx_ring_on(GPU_RING_GFX) ? "on" : "off", gpu_gfx_ring_on(GPU_RING_COMPUTE) ? "on" : "off");
+    if (!gpu_gfx_on()) gi("drm: /dev/dri/card%d and /dev/dri/renderD%d up: the graphics engine starts when a program opens one",
+                          radeon_card.minor, 128 + radeon_card.minor);
+    else gi("drm: /dev/dri/card%d and /dev/dri/renderD%d up: amdgpu 3.64 (gfx ring %s, compute ring %s)", radeon_card.minor,
+       128 + radeon_card.minor, gpu_gfx_ring_on(GPU_RING_GFX) ? "on" : "off", gpu_gfx_ring_on(GPU_RING_COMPUTE) ? "on" : "off");
     return 0;
 }
 
@@ -1511,20 +1445,7 @@ int gpu_drm_start(void)
 static void drm_nodes_off(void)
 {
     if (!drm_on) return;
-    static const char *const names[8] = { "uevent", "vendor", "device", "subsystem_vendor", "subsystem_device",
-                                          "revision", "config", "subsystem" };
-    static const char *const nodes[2] = { "226:0", "226:128" };
-    char p[96];
-    for (int n = 0; n < 2; n++) {
-        for (int i = 0; i < 8; i++) {
-            ksnprintf(p, sizeof p, "/sys/dev/char/%s/device/%s", nodes[n], names[i]);
-            vfs_synth_remove(p);
-        }
-        ksnprintf(p, sizeof p, "/sys/dev/char/%s/device/drm/%s/dev", nodes[n], n ? "renderD128" : "card0");
-        vfs_synth_remove(p);
-    }
-    vfs_synth_remove("/dev/dri/card0");
-    vfs_synth_remove("/dev/dri/renderD128");
+    dri_nodes_off(&radeon_card);
     drm_on = 0;
     gi("drm: /dev/dri removed (%u ioctls, %u refused)", drm_calls, drm_errors);
 }
@@ -1536,4 +1457,5 @@ void gpu_drm_stop(void)
     if (gl_marked) { gl_marked = 0; gl_state("ok\n"); }          /* the next instance does not know of this start */
     if (drm_share_on) vfs_synth_remove("/dev/dri/.share");
     drm_share_on = 0;
+    dri_unregister(&radeon_card);                               /* gpu-unified: /proc/gpu/N */
 }

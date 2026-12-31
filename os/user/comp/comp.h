@@ -46,6 +46,10 @@ int  comp_outputs_wait_ms(void);                                 /* the loop's l
 void comp_relayout(int was_w, int was_h);                        /* comp_main.c: everything that follows the canvas's size */
 void wm_relayout(void);                                          /* wm.c: the wallpaper's memory, windows on a gap, the pointer */
 void gxa_relayout(void);                                         /* comp_gxa.c: the engine's scene is no longer the canvas */
+void *gxa_scene_canvas(int w, int h);                            /* comp_gxa.c: a canvas of several screens the engine reaches, or 0 */
+int  gxa_scene_release(void *p);                                 /* 1: p was that canvas (given back) */
+int  comp_canvas_own(void);                                      /* comp_sys.c: 1 with several screens (the canvas is not the core's back buffer) */
+void *comp_canvas_move(void *p);                                 /* the canvas copied to p and used from now on; the old one returned */
 struct ui_theme;
 void comp_theme_request(const struct ui_theme *t);               /* WMQ_THEME: the kernel sets and saves it */
 struct image;
@@ -99,8 +103,13 @@ void comp_shell_state(uint32_t state, uint32_t proto);           /* WME_SHELL */
 void comp_shell_req(const uint8_t *p, uint32_t len);             /* WME_SHREQ */
 void comp_shell_tick(void);
 void comp_shell_screen(void);                                    /* the shell's screen: the primary output's size (multimon) */
+void wm_refit_max(void);                                         /* wm.c, multimon-taskbar: maximised windows fill their work area again */
 uint32_t comp_shell_deco_rev(struct ui_window *w);
 void comp_shell_rescale(void);                                   /* a new display scale: title bars made again, all redrawn */
+void comp_shell_ev(uint32_t op, const void *p, uint32_t len);   /* an event for dv-shell (WMQ_SHEV), while one is there */
+/* wl_tray.h: programs' tray icons (dvtray.h) */
+void comp_tray_shell(int up);                                    /* the shell came (its items again) or went */
+void comp_tray_click(uint32_t id, int how, uint32_t cmd, int x, int y);   /* the owner clicked one (SH_WOP_TRAY) */
 
 /* wm.c */
 void wm_set_size(int w, int h);

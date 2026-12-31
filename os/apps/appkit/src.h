@@ -2,6 +2,7 @@
  *   src_tree.c  the files: unpacked once, what is changed, the changes with their names, back, bringing them to a newer DeviOS
  *   src_diff.c  comparing lines: what is different, and three-way
  *   src_plan.c  the build file read as a list: which part a file ends up in, what hangs on it
+ *   src_obj.c   whether two objects differ in more than the compiler's note of the structs' forms
  *   src_build.c building only that, side by side, with DeviOS's own tools behind the fence; the core; trying; a look off screen
  *   src_find.c  search, who uses a name, an outline
  *   ctext.c     definitions in a source text
@@ -94,6 +95,9 @@ void closure_was(int on);
 int  src_differs(int u, uint8_t *seen);
 int  plan_strip(const char *path, const char *rt, char *o);
 int  plan_run(const char *step, const char *rt, int orig, int (*run)(const char *cwd, int ac, char **av));
+
+/* src_obj.c */
+int  obj_same(const void *a, size_t n, const void *b, size_t m);  /* 1: the same object but for .note.dvlayout, the compiler's note of the structs */
 
 /* the commands; each says "result ok ..." or "result failed ..." */
 int cmd_devios(int argc, char **argv);

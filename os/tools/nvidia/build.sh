@@ -70,11 +70,11 @@ N=$OUT/o/uvminc; rm -rf "$N"; mkdir -p "$N"
 cp "$OBJ"/kernel-open/common/inc/*.h "$N/"; cp "$SRC/kernel-open/nvidia/nv_uvm_interface.c" "$OUT/o/"; rm -f "$N"/{nv-linux,conftest}.h; : > "$N/conftest.h"
 cc1 -w -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -D__KERNEL__ -DNVRM -DNV_KERNEL_INTERFACE_LAYER -I"$A/uvm" -I"$A" -I"$N" -I"$SRC/kernel-open/nvidia" $(echo $I | sed "s#-I$OUT/o/inc##;s#-I$OBJ/kernel-open/common/inc##") \
     -c "$OUT/o/nv_uvm_interface.c" -o "$OUT/o/uvmif.o"
-for f in mod look cards ctx os pages mem dev names start link fake test uvm kapi power heat; do
+for f in mod look cards ctx os pages mem dev names start link fake test uvm kapi power heat acpi; do
     cc1 -D_GNU_SOURCE $I -Wno-unused-function -c "$A/nvdv_$f.c" -o "$OUT/o/$f.o" & pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p"; done
-L=("$OUT/o/uvmif.o"); for f in mod look cards ctx os pages mem dev names start link fake test uvm kapi power heat; do L+=("$OUT/o/$f.o"); done
+L=("$OUT/o/uvmif.o"); for f in mod look cards ctx os pages mem dev names start link fake test uvm kapi power heat acpi; do L+=("$OUT/o/$f.o"); done
 "$(gcc -print-prog-name=ld)" -r -o "$OUT/o/most.o" "${L[@]}" "$CORE"
 nm -u "$OUT/o/most.o" | awk '{print $2}' | sort > "$OUT/o/asked"
 grep -ohE '\b(KX|KXA|UXE)\(\w+\)' "$K"/kernel/kexports*.c | sed 's/.*(\(.*\))/\1/' | sort -u > "$OUT/o/kernel"

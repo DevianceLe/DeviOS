@@ -72,7 +72,7 @@ static int ln_timed(long nr);                          /* smp-linux: below */
  * id, written with ln_lock when the lane is.  Nothing here calls net.ko with ln_lock or fw_lock held (netfast.h's order). */
 #include "netfast.h"
 #define LN_TCP   5                                      /* the lane kind; ln_lane_poll and ln_epoll turn it away (-1: the old way) */
-#define LN_TBUF  32768u                                 /* the most one call of kind 5 copies, in its CPU's own buffer */
+#define LN_TBUF  32768u                                 /* the most one call (or one piece of a send) of kind 5 copies, in its CPU's own buffer */
 #define LN_NSKEY(ns) ((const void *)(uintptr_t)(0x7FF0000000000000ull + (uint64_t)(uint32_t)(ns)))
 static const struct netp_fast *volatile ln_nf;          /* net.ko's table, 0: none (ux_set_netfast) */
 static volatile int ln_nf_in;                           /* calls into it now */
@@ -80,6 +80,10 @@ static struct { int ns; uint64_t id; } ln_tcp[LN_N];
 static uint8_t ln_tbuf[SMP_MAX_CPUS][LN_TBUF];
 static volatile uint32_t ln_tcp_eats;                   /* ln_lock: a lane cleared a socket's ns_last bit (net_watch looks) */
 static uint64_t ln_tdid[6];                             /* /proc/lanes: TCP sent, received, empty, parked, kicks, to the old way */
+/* engine-poll0 (ln_poll): a poll that does not wait and asks a TCP lane off the fast way only for reading (these bits)
+ * gets net.ko's look without a lock (nf_empty).  /proc/lanes' eighth line: sockets found empty so, polls answered with them */
+#define LN_PIN (KP_IN | KP_RDNORM | KP_RDHUP)
+static uint64_t ln_p0[2];
 /* when a thread last went to park for net.ko socket ns (by ns & 1023): a parked thread looks again within LN_LOOK_NS and
  * parks anew, so a kick for a socket nobody parked for lately needs no ln_lock (a stream kicks for every segment) */
 static volatile uint64_t ln_tpark[1024];
@@ -92,15 +96,109 @@ struct usock;
 static struct usock *ln_tcp_lane(struct uthread *t, int fd, int mode, int *ns, uint64_t *id, int *nonblock);
 static int ln_tbits(const struct usock *s, int n);
 
+/* smp-net 2 (docs/smp-net.md "Sends over 32 KB"): a send on a TCP lane of more than LN_TBUF goes in pieces of
+ * LN_TPIECE, each copied into the CPU's buffer and handed to net.ko as before (ln_tsend).  Where the lane stops before the
+ * end (a blocking send whose next piece finds no room, the network's lock taken, a page not in, an error), the old way
+ * ends the call from there: ln_tcs says how far the lane came, for the thread and the call (its number, fd and first two
+ * arguments) and the socket.  Taken by ln_tc_run when CPU 0 does the call, by ln_tc_sig when a signal handler is to run
+ * first (the call then ends with what went, as Linux's), by ln_tc_drop when the thread ends; while t has one, its lane
+ * sends go the old way (bots-lost's call run again).  New variables only: struct lane and the rest keep their form. */
+#define LN_TPIECE 32120u                                /* 22 segments of 1460 (the MSS at MTU 1500): a piece ends on a full one */
+#define LN_TSMAX  (1ull << 30)                          /* a send of more goes the old way */
+#define LN_TC     64
+struct ln_tc { struct uthread *t; struct usock *s; uint64_t a1, a2, done; long nr; int tid, fd, ns; };
+static struct ln_tc ln_tcs[LN_TC];                      /* ln_lock */
+static volatile int ln_tcn;                             /* ln_lock: entries in use (read without it: any at all?) */
+/* /proc/lanes: TCP sends over LN_TBUF: calls, pieces, bytes the lane sent in them, calls whose rest the old way did, non-blocking
+ * ones that ended short (the ring full), and ones that ended short because ln_tcs had no room (never expected) */
+static uint64_t ln_tsp[6];
+static long ln_tc_run(struct uthread *t, long nr);
+static void ln_tc_sig(struct uthread *t);
+static void ln_tc_drop(struct uthread *t);
+static int ln_tc_mine(struct uthread *t);
+static int ln_tc_put(struct uthread *t, struct usock *s, int ns, long nr, int fd, uint64_t done);
+
+/* smp-net 3: one send call at a time on a stream socket, as Linux's socket lock (the LLM engine moves tensors
+ * over these sockets: two sends that met inside one call would be a garbled stream).  A mark says which thread's send call is
+ * in the middle on a socket: the old way takes it for each send call on a stream socket for the whole call, waits while
+ * another thread has it (ux_wait, so the kernel's lock is free meanwhile) and answers EAGAIN to one that may not wait; a TCP
+ * lane takes it for its send (ln_tcp_lane) and keeps it when it hands the rest over (ln_tcs: the old way's call gives it
+ * back); a local socket's lane send only looks (its message goes in whole under ln_lock).  It goes when the call ends
+ * (ln_so_leave, ln_so_put_ap), when a signal ends a handed-over call (ln_tc_sig), when the thread ends, when the socket is
+ * freed (ln_drop_obj), and at the thread's next call on CPU 0 when its call did not end (ln_so_enter).  A send turned away meanwhile marks it (refused):
+ * whoever gives it back wakes the socket's waiters.  One old-way send that waits is the next (nt): the mark goes on to it, not back to the table, so a lane
+ * that sends again and again cannot keep it from the waiter (whose looks are 1 ms apart); it says so when it stops waiting without it. */
+#define LN_SO 256
+struct ln_so { const void *s; struct uthread *t, *nt; int tid, ntid, refused; };
+static struct ln_so ln_sos[LN_SO];                      /* ln_lock: ln_son entries, packed */
+static volatile int ln_son;
+/* /proc/lanes: old-way send calls that waited for another's, non-blocking ones turned away, lane sends sent the old way for
+ * another's mark, marks not taken because the table was full (the call goes on without), and marks a call left behind
+ * (linux.ko started again in the middle of it: ln_so_enter) */
+static uint64_t ln_sod[5];
+static int ln_so_at(const void *s) { for (int i = 0; i < ln_son; i++) if (ln_sos[i].s == s) return i; return -1; }
+static int ln_so_mine(const struct ln_so *e, const struct uthread *t) { return e->t == t && e->tid == t->tid; }
+static int ln_so_next(const struct ln_so *e, const struct uthread *t) { return e->nt == t && e->ntid == t->tid; }
+/* ln_lock is held: may t send on s now (nobody's send call is in the middle, or it is t's own)? */
+static int ln_so_free(const struct uthread *t, const void *s) { int i = ln_son ? ln_so_at(s) : -1; return i < 0 || ln_so_mine(&ln_sos[i], t); }
+/* ln_lock is held: s is t's from now on (1; also when it was already), or 0: another's (it is told it turned one away; t is
+ * the next when it will wait and there is none yet), no room */
+static int ln_so_get(struct uthread *t, const void *s, int wait)
+{
+    int i = ln_son ? ln_so_at(s) : -1;
+    if (i >= 0) {
+        struct ln_so *e = &ln_sos[i];
+        if (ln_so_mine(e, t)) return 1;
+        e->refused = 1;
+        if (wait && !e->nt) { e->nt = t; e->ntid = t->tid; }
+        return 0;
+    }
+    if (ln_son >= LN_SO) return 0;
+    struct ln_so *e = &ln_sos[ln_son++];
+    memset(e, 0, sizeof *e);
+    e->s = s;
+    e->t = t;
+    e->tid = t->tid;
+    return 1;
+}
+static void ln_so_del(int i)                            /* ln_lock is held: entry i goes */
+{
+    ln_sos[i] = ln_sos[--ln_son];
+    memset(&ln_sos[ln_son], 0, sizeof ln_sos[0]);
+}
+/* ln_lock is held: entry i's owner gives it back: to the next, or the entry goes.  1: the socket's waiters are to be woken
+ * (the next, or one that was turned away) */
+static int ln_so_rm(int i)
+{
+    struct ln_so *e = &ln_sos[i];
+    if (e->nt) {
+        e->t = e->nt;
+        e->tid = e->ntid;
+        e->nt = 0;
+        e->ntid = 0;
+        return 1;
+    }
+    int ref = e->refused;
+    ln_so_del(i);
+    return ref;
+}
+static long ln_so_enter(struct uthread *t, long nr, struct usock **so);
+static void ln_so_leave(struct uthread *t, struct usock *s);
+static void ln_so_put_ap(struct uthread *t, struct usock *s);
+
 static struct lane *ln_at(struct uproc *up, int fd)
 {
     uint64_t x = ((uint64_t)(uintptr_t)up >> 4) * 0x9E3779B97F4A7C15ull;
     return &lanes[((x >> 40) + (unsigned)fd) & (LN_N - 1)];
 }
+static void ln_dq_drop(const void *o);
 static void ln_drop_obj(const void *o)
 {
     ln_get();
     for (int i = 0; i < LN_N; i++) if (lanes[i].o == o) memset(&lanes[i], 0, sizeof lanes[i]);
+    ln_dq_drop(o);                                      /* p1-ipc: a wake-up handed on for it goes too */
+    int so = ln_son ? ln_so_at(o) : -1;                 /* smp-net 3: a send's mark on a socket that is freed */
+    if (so >= 0) ln_so_del(so);
     ln_put();
 }
 static void ln_drop_up(const struct uproc *up)          /* 0: all */
@@ -302,3 +400,28 @@ static int ln_lane_poll(const struct lane *l, const void **ko);
 static int ln_poll_text(char *b, size_t cap);
 static uint64_t ln_kk[3][6];                            /* /proc/cpustat: read, write, ioctl the old way, by what the fd is (ln_kk_kind) */
 static int ln_kk_kind(int fd);
+
+/* p1-ipc: pipes' reads and writes (kind 3) without the kernel's lock, and wake-ups of kernel tasks handed on.
+ * PIPES: the core moves the bytes (proc_pipe_lane, proc.c, with its pipe_lk; looked up with mod_symbol, so this linux.ko
+ * still loads in a core without it, and pipes go the old way there); the lane looks up the pipe's end, checks who waits,
+ * kicks and parks as for sockets.  The object a pipe's waits and kicks name is the core's struct pipe (proc_pfile_kobj).
+ * HANDED ON: before, a call whose object a kernel task waited for (an old-way poll or epoll with a timerfd or a network
+ * socket beside it: Chromium's, Firefox's, glib's loops; a blocking read the old way) went the old way, since only a holder
+ * of the kernel's lock can wake a kernel task.  Now the lane does the call and puts the object into ln_dq; CPU 0's main
+ * loop (pk_timeouts, with the kernel's lock) does the old way's wake-up for it: wake() for a socket, efd_changed() for an
+ * eventfd, proc_pipe_wake() for a pipe's end.  The first entry sends CPU 0 an IPI (tm_need), so a halted CPU 0 comes at
+ * once.  An entry goes when its object is freed (ln_drop_obj, which every free of a lane's object calls first); while
+ * ln_dq is full, such calls go the old way as before.  A rollback to a linux.ko without ln_dq after a crash loses the
+ * entries in it: their waiters wake at the next change of the object (or their own timeout). */
+#define LN_DQ 64
+struct ln_dqe { const void *o; uint8_t kind; };          /* kind: 1 socket, 2 eventfd, 3 a pipe's end (o: its open file) */
+static struct ln_dqe ln_dq[LN_DQ];                      /* ln_lock */
+static volatile int ln_dqn;                             /* ln_lock (read without it: anything to do?) */
+typedef long (*ln_pipe_fn)(struct pfile *f, int wr, size_t n, int all, int (*copy)(void *ctx, char *p, size_t c, size_t off),
+                           void *ctx, int kw_ok, int *kw);
+static ln_pipe_fn volatile ln_pipe_lane;                /* the core's proc_pipe_lane, 0: none */
+static void (*volatile ln_pipe_wake)(struct pfile *f);   /* the core's proc_pipe_wake */
+static uint64_t ln_did3[8];                             /* /proc/lanes: pipe reads, writes, empty or full, parked, old way;
+                                                         * wake-ups handed on, CPU 0 called for them, handed-on objects woken */
+static void ln_dq_run(void);
+static void ln_pipe_find(void);                          /* ln_init */

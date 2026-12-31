@@ -33,16 +33,17 @@ The log has a line for each client and window: `wl: client N pid P`, `wl: toplev
 | `xdg_wm_base` | 5 | toplevels and popups, below |
 | `zxdg_decoration_manager_v1` | 1 | server-side frames; client-side when a client asks for it |
 | `org_kde_kwin_server_decoration_manager` | 1 | always server-side (GTK 3 then draws no frame of its own) |
-| `wl_data_device_manager` | 3 | the clipboard between Wayland clients and DeviOS's own programs; drags are cancelled |
+| `wl_data_device_manager` | 3 | the clipboard between Wayland clients and DeviOS's own programs; drag and drop between Wayland clients and within one, with actions, an icon and Esc (`user/comp/wl_dnd.h`) |
 | `wp_viewporter` | 1 | a surface's size on screen, and the part of its buffer shown |
 | `wp_fractional_scale_manager_v1` | 1 | announced only while the display scale is not 100 % |
 | `wp_cursor_shape_manager_v1` | 1 | the pointer shapes DeviOS has a picture for |
 | `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1` | 1 | for games: the pointer's own movement, locked and confined pointers |
 | `zwp_idle_inhibit_manager_v1` | 1 | while a visible window asks, the screen does not dim |
-| `dv_session_v1` | 2 | DeviOS's own: an app's key, its windows kept across a restart, notices, opening files and addresses ([session.md](session.md)) |
+| `dv_session_v1` | 3 | DeviOS's own: an app's key, its windows kept across a restart, notices, opening files and addresses ([session.md](session.md)). Version 3 adds request 7 `show_fence`, no arguments, for a package's starter only: its fence's window comes to the front (a minimised one too), and one that the program shows within 10 s may come to the front once; it counts as no click ([discord.md](discord.md), "One Discord at a time") |
 | `dv_shell_v1` | 1 | DeviOS's own, for Settings and Software only: wallpaper and theme |
 | `dv_tasks_v1` | 1 | DeviOS's own, for the Task Manager only: the open windows, and whether their programs still answer ([task-manager.md](task-manager.md)) |
 | `dv_cast_v1` | 1 | DeviOS's own, for fenced programs only: sharing a screen that you picked in a window of the compositor's ([screen-sharing.md](screen-sharing.md)) |
+| `dv_tray_v1` | 1 | DeviOS's own, for a package's own program: its icon, tooltip and menu in the taskbar's tray (`user/comp/wl_tray.h`, `user/include/dvtray.h`; [discord.md](discord.md), "The tray icon") |
 
 DeviOS's own protocols are described in [`user/libdvwl/protocols/devios-v1.xml`](../user/libdvwl/protocols/devios-v1.xml).
 
@@ -126,6 +127,6 @@ answers come back as events ([session.md](session.md)).
 
 - No X server and no XWayland: X11-only programs do not run.
 - Subsurfaces: no synchronized mode and no reordering; their commits apply at once.
-- No drag and drop between programs, no input methods (`zwp_text_input_v3`), no `xdg_activation_v1`, no presentation timing.
+- Drag and drop works between Wayland clients only: DeviOS's own toolkit apps neither start nor take drags yet. No input methods (`zwp_text_input_v3`), no `xdg_activation_v1`, no presentation timing.
 - Programs keep the outputs they saw when they connected: a monitor added later is not announced to them.
 - Touch objects get no touch events.

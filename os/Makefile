@@ -60,7 +60,7 @@ include kernel/mk/lead-modules.mk mk/kernel.mk mk/lib.mk
 # by name, not mk/*.mk: an installed system unpacks a new source over the old one in /usr/src, and a fragment
 # that is gone from the tree still lies there
 MK_PROGRAMS = appkit apps bootcheck browser buildtool chat chrome compositor devbuild discord gltest hwtools install keeper login net netd power recovery session shell \
-              software solitaire sound sys tasks term bt windscribe wsgui jellyfin notify
+              software solitaire sound sys tasks term bt windscribe wsgui jellyfin notify print smbd
 include $(addprefix mk/,$(addsuffix .mk,$(MK_PROGRAMS)))
 # (a fragment's rules must not become the goal of a bare `make`)
 .DEFAULT_GOAL := all

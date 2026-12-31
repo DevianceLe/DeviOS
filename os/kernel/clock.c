@@ -561,3 +561,15 @@ int clock_fmt_time(char *buf, size_t cap, const struct clock_tm *tm, int secs)
     return secs ? ksnprintf(buf, cap, "%d:%02d:%02d %s", h, tm->min, tm->sec, ap)
                 : ksnprintf(buf, cap, "%d:%02d %s", h, tm->min, ap);
 }
+
+#ifdef UI_BACKEND_WAYLAND
+/* clock-tzif (dv-netd): a zone name's POSIX rule as the table writes it, for the footer of the TZif file dv-netd
+ * makes where no tzdata is; a name that is not in the table is taken as a rule itself (clock_tz_rule does the same).  At the
+ * end of the file so that nothing the core compiles moves */
+const char *clock_tz_posix(const char *name)
+{
+    for (const char *p = tzdb; *p; p = tz_next(p))
+        if (*p != '=' && !strcmp(p, name)) { while (*p != '=') p = tz_next(p); return p + 1; }
+    return name;
+}
+#endif

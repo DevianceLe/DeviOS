@@ -16,7 +16,8 @@
 #define SEND_MAX   600000                       /* the oldest messages stay behind when there is more, or more than the model's context takes */
 #define SEND_PICS  4                            /* ... and all but the newest pictures */
 
-struct msg msgs[MAXMSG];
+static struct msg msgs0[MAXMSG];                /* the first session's; another session has an array of its own (talk_vars) */
+struct msg *msgs = msgs0;
 int nmsg, talk_busy, talk_quiet, talk_eyes = -1, think_shown = 1, talk_agent, talk_ctx, talk_ctx_max;
 int talk_sent;                                  /* the messages the last request took: the owner's words after them wait for the next (Queued) */
 struct sb talk_summary;
@@ -43,10 +44,38 @@ static struct sb now;                           /* chatprog.now, of this answer 
 static int eyes_asked;                          /* GET /props, once for each question: the owner may run another model by now */
 char talk_file[64] = "main";
 static struct sb oops;                          /* the server's own words about an error */
+static int asked_again;                         /* since something came: an empty answer is asked for once more */
+static void call_off(void);
+static void calls_drop(void);
+static void msg_drop(int from, int n);
 
 /* ------------------------------------------------------------ messages */
 struct att pend[MAXATT];
 int npend;
+
+/* Several talks side by side (DeviBuilder's sessions, apps/builder/bld_sess.c): everything of one talk is in these variables while it is the
+ * loaded one, and the program keeps a copy of them for each of the others.  What belongs to the model or the window stays one */
+void talk_vars(void (*var)(void *p, size_t n))
+{
+#define V(x) var(&(x), sizeof (x))
+    V(msgs); V(nmsg); V(talk_busy); V(talk_quiet); V(talk_agent); V(talk_ctx); V(talk_sent); V(talk_summary); V(talk_model); V(compacting);
+    V(thought); V(think_t0); V(talk_since); V(ans); V(call); V(ncall); V(at_call); V(looks); V(rounds); V(empty); V(row); V(going); V(now);
+    V(eyes_asked); V(talk_file); V(oops); V(pend); V(npend); V(asked_again);
+#undef V
+}
+
+void talk_close(void)                           /* the session closes: its talk was saved; nothing of it stays in memory */
+{
+    talk_stop();
+    call_off();
+    calls_drop();
+    msg_drop(0, nmsg);
+    while (npend) pend_drop(npend - 1);
+    sb_free(&talk_summary);
+    sb_free(&thought);
+    sb_free(&now);
+    sb_free(&oops);
+}
 
 void att_free(struct att *a)
 {
@@ -495,7 +524,6 @@ static void on_data(const char *p, int n)
 
 static void ask(void);
 static void call_off(void);
-static int asked_again;                         /* since something came: an empty answer is asked for once more */
 static void calls_drop(void)
 {
     for (int i = 0; i < MAXCALL; i++) { sb_free(&call[i].args); call[i].name[0] = 0; }

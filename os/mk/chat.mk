@@ -8,7 +8,7 @@ CHAT_SHARED = $(addprefix apps/chat/,chat_view chat_gui chat_talk chat_net chat_
 # The chat bubble app (dv-chat) is gone: DeviBuilder does what it did. Its talk stays here.
 CHAT_SRCS = $(CHAT_SHARED)
 BUILDER_SRCS = $(addprefix apps/builder/,dv-builder bld_looks bld_link bld_self bld_model bld_ask bld_attach bld_view bld_side bld_chview bld_about \
-                 bld_aboutos bld_spec bld_tools bld_calls bld_lookup bld_files bld_build bld_osbuild bld_run bld_look bld_letters bld_fence bld_proj bld_changes bld_steps bld_cmds bld_undo bld_todo bld_gui bld_chat)
+                 bld_aboutos bld_spec bld_tools bld_calls bld_lookup bld_files bld_build bld_osbuild bld_run bld_look bld_letters bld_fence bld_proj bld_changes bld_steps bld_cmds bld_undo bld_todo bld_gui bld_chat bld_sess)
 CHAT_CFLAGS = -DUI_BACKEND_WAYLAND -Iapps/chat -Iapps/actions -Iapps/keeper -Ikernel -Iuser/include
 CHAT_HDRS = $(wildcard kernel/*.h user/include/*.h apps/chat/*.h apps/builder/*.h apps/keeper/*.h apps/actions/*.h)
 CHAT_OBJS = $(addprefix build/chat/,$(addsuffix .o,$(notdir $(CHAT_SRCS))))

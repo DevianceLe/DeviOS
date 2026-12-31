@@ -206,10 +206,12 @@ int cmd_run(struct project *p, int wait_ms, int build, int net)
     if (!t || trial_open(t, p, build, env_or("HOME", "/home/user"), id, 1)) return 1;
     if (net && !net_allowed(p->dir)) return fail("nothing was started: this app may not use the internet. DeviBuilder asks for it with a card");
     const char *data = t->env[2] + 7;
+    int out = app_outside(p->id);                        /* the owner's switch: its own program runs as an ordinary one */
     fence_init(&f, DVFP_RO_PROJECT | (p->python ? 0 : DVFP_WAYLAND | DVFP_SOUND) | (net ? DVFP_NET : 0), t->dir, data);
     if (p->python) fence_program(&f, py);
     char *av[] = { p->python ? py : t->prog, p->python ? t->prog : 0, 0 };
-    if (child_start(&c, av, t->envp, data, &f, -1)) return 1;
+    if (child_start(&c, av, t->envp, data, out ? 0 : &f, -1)) return 1;
+    if (out) say("note outside the fence: the owner let this app do whatever their account can (DeviBuilder's keeper's card)");
     say("started pid=%d build=%d", c.pid, build ? build : p->last);
     uint64_t t0 = clock_ms(), busy0 = t0;
     long cpu0 = 0;

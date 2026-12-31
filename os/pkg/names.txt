@@ -10,9 +10,13 @@
 # meta) are contract words, not package names: a rename leaves them alone.
 alpine-base      lib
 lib-debian       lib
+lib-debian-gpu   lib
+lib-vulkan-intel lib
+lib-display-info lib
 app-about        app
 app-camera       app
 app-chrome       app
+print            program
 app-devibuilder  app
 app-discord      app
 app-diskuse      app
@@ -22,6 +26,7 @@ app-firefox      app
 app-gallery      app
 app-jellyfin     app
 app-prismlauncher app
+app-pdf          app
 app-screenshot   app
 app-settings     app
 app-software     app
@@ -35,6 +40,7 @@ app-windscribe   app
 app-windscribe-gui app
 base             meta
 base-shell       program
+mesa-nvk         lib
 core             core
 core-patch       core-patch
 boot-efi         data
@@ -95,6 +101,7 @@ mod-kvm          module
 mod-vfat         module
 mod-nvme         module
 mod-smbfs        module
+smb-share        program
 mod-ntfs         module
 mod-ath10k       module
 mod-btusb        module
@@ -120,6 +127,7 @@ pkg-bluetooth    program
 pkg-unix-tools   meta
 pkg-unix-tools-sys meta
 pkg-unix-tools-net meta
+mupdf-tools      meta
 git              program
 gl-test          app
 appkit           program

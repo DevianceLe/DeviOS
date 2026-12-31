@@ -1,0 +1,13 @@
+# pkg/mesa-nvk.pkg -- written by tools/alpine/nvkpkg.py (docs/nvidia-drm.md): Mesa's NVK, Vulkan on NVIDIA cards through
+# nvidia-drm.ko (nouveau's interface over NVIDIA's core).  From Alpine v3.25: mesa-vulkan-nouveau 26.3.2-r0, libdisplay-info 0.3.0-r1, checked against Alpine's
+# signed index; files from the release tool (pkg/alpine-files.txt, tagged nvk/).  DeviOS's Mesa (alpine-base) stays as it is: NVK
+# is its own Vulkan driver.  OpenGL on it is Mesa's zink (MESA_LOADER_DRIVER_OVERRIDE=zink).
+name     = mesa-nvk
+kind     = lib
+summary  = Vulkan on NVIDIA cards with Mesa's NVK (nouveau's interface over NVIDIA's driver)
+section  = On request
+required = 0
+default  = 0
+depends  = core alpine-base lib-display-info
+files    = /usr/lib/libvulkan_nouveau.so=@deployer \
+           /usr/share/vulkan/icd.d/nouveau_icd.x86_64.json=@deployer

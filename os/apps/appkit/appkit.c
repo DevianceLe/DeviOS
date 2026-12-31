@@ -16,6 +16,10 @@ static const char usage[] =
     "  add PROJECT                        into the Start menu\n"
     "  remove NAME [--data]               out of the Start menu (--data: its saved files too)\n"
     "  made                               the apps added here\n"
+    "  icon PROJECT                       its icon (icon.png, icon.txt or the letters) as .builds/icon.png, 128 pixels\n"
+    "  icon --from DIR --out FILE [--size N]   the same for any folder of an app's sources (for a build)\n"
+    "  icon --text FILE.txt --out FILE [--size N]   a picture written as text (icon.txt's words) as a PNG: the build's apps/icons/*.txt\n"
+    "  test PROJECT [N]                   the tests in its tests.txt (or test N alone) against the newest build; a build runs them too\n"
     "  projects                           the projects\n"
     "  devios WORD...                     DeviOS's own source as a project: appkit devios help\n"
     "  guide                              the text for the model: guide and examples\n"
@@ -108,6 +112,13 @@ static int proj_load(struct project *p)
     p->last = t ? (int)kstrtol(t, 0, 10) : 0;
     kmfree(t);
     return 0;
+}
+
+void proj_conf(struct project *p, const char *dir)
+{
+    memset(p, 0, sizeof *p);
+    strlcpy(p->dir, dir, sizeof p->dir);
+    proj_load(p);
 }
 
 int proj_open(struct project *p, const char *dir)
@@ -309,6 +320,8 @@ static int cmd_guide(void)
 
 static int cmd_lookup(const char *word)
 {
+    const char *h = !strcmp(word, "icon") || !strcmp(word, "icon.txt") ? icon_help : !strcmp(word, "tests") || !strcmp(word, "tests.txt") || !strcmp(word, "test") ? tests_help : 0;
+    if (h) { put(h, strlen(h)); say("result ok found=1"); return 0; }
     int n = strcmp(word, "timer") ? example(word) : 0;       /* the guide ends with that one */
     if (!n && !(n = idx_internet(word)) && !(n = idx_find(word, 24))) idx_none(word);
     say("result ok found=%d", n);
@@ -317,7 +330,7 @@ static int cmd_lookup(const char *word)
 
 int main(int argc, char **argv)
 {
-    const char *cmd = argc > 1 ? argv[1] : "", *arg = 0, *name = 0, *ex = "counter", *num = 0;
+    const char *cmd = argc > 1 ? argv[1] : "", *arg = 0, *name = 0, *ex = "counter", *num = 0, *from = 0, *out = 0, *text = 0;
     char *steps[STEPS_MAX];
     int python = 0, data = 0, ms = 0, build = 0, net = 0, term = 0, nsteps = 0;
     struct project p;
@@ -334,15 +347,21 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "--example") && v) { ex = v; i++; }
         else if (!strcmp(a, "--ms") && v) { ms = build_num(v); i++; }
         else if (!strcmp(a, "--build") && v) { build = build_num(v); i++; }
+        else if (!strcmp(a, "--from") && v) { from = v; i++; }
+        else if (!strcmp(a, "--text") && v) { text = v; i++; }
+        else if (!strcmp(a, "--out") && v) { out = v; i++; }
+        else if (!strcmp(a, "--size") && v) { ms = build_num(v); i++; }
         else if (a[0] == '-') return fail("unknown option %s", a), 2;
         else if (!arg) arg = a;
         else if (!num) num = a;
         else return fail("too many words"), 2;
     }
-    fence_waits = !strcmp(cmd, "build") || !strcmp(cmd, "look");
+    fence_waits = !strcmp(cmd, "build") || !strcmp(cmd, "look") || !strcmp(cmd, "test");
     if (!strcmp(cmd, "guide")) return cmd_guide();
     if (!strcmp(cmd, "made")) return cmd_made();
     if (!strcmp(cmd, "projects")) return cmd_projects();
+    if (!strcmp(cmd, "icon") && text) return !out ? (fail("--text needs --out FILE"), 2) : icon_text_file(text, out, ms);
+    if (!strcmp(cmd, "icon") && from) return !out ? (fail("--from needs --out FILE"), 2) : cmd_icon(&p, from, out, ms);
     if (arg) {
         if (!strcmp(cmd, "lookup")) return cmd_lookup(arg);
         if (!strcmp(cmd, "new")) return cmd_new(arg, name, ex, python);
@@ -350,6 +369,11 @@ int main(int argc, char **argv)
         int (*const f[])(struct project *) = { cmd_build, cmd_add, cmd_builds };
         static const char *const fn[] = { "build", "add", "builds" };
         for (int i = 0; i < 3; i++) if (!strcmp(cmd, fn[i])) return proj_open(&p, arg) || f[i](&p);
+        if (!strcmp(cmd, "icon")) return proj_open(&p, arg) || cmd_icon(&p, 0, 0, ms);
+        if (!strcmp(cmd, "test")) {
+            if (num && !build_num(num)) return fail("\"%s\" is not a test's number", num);
+            return proj_open(&p, arg) || cmd_test(&p, num ? build_num(num) : 0);
+        }
         if (!strcmp(cmd, "run")) return proj_open(&p, arg) || cmd_run(&p, ms, build, net);
         if (!strcmp(cmd, "look")) return proj_open(&p, arg) || cmd_look(&p, steps, nsteps, net);
         if (!strcmp(cmd, "open")) return cmd_open(arg, term);

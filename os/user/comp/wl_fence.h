@@ -21,6 +21,7 @@
  *     a package's own may have a web address opened, one for each click or key that went to its windows (fence_link);
  *     and its window in use may fill the screen, one time for each click or key; we say so on the screen, and Esc held ends it (fence_full);
  *   - the clipboard: what another program copied only within a second after Ctrl+V or Shift+Insert went to its window;
+ *     what another program drags only within a second after the drop on its window (wl_dnd.h);
  *   - the whole screen: it gets the largest window with a frame instead, the taskbar stays;
  *   - menus: only while it is in use, touching what they hang from, never over the taskbar or the Start menu; one that
  *     takes every click (a grab) only within a second after a click or key that went to it;
@@ -39,7 +40,8 @@
 #define FENCE_CALL(op, arg) dv_fence(op, arg)
 #endif
 
-#define FC_PROC     4                                     /* connections: of one process, */
+#define FC_PROC     8                                     /* connections: of one process (Discord's stayer: notices, the tray,
+                                                           * the portal and a screen share's PipeWire sockets, which it opens), */
 #define FC_CLIENTS 12                                     /* of all */
 #define FC_IDS   2048u                                    /* objects of a client */
 #define FC_WINS     8                                     /* windows of a client, of all (wm.c has 32) */
@@ -110,6 +112,7 @@ static int fence_session_room(int pid)                    /* the session has pla
 }
 static int fence_global(const struct wli *ifc)
 {
+    if (ifc == &I_dmabuf) return dmabuf_there();          /* gpu-unified: what linux.ko's DVFP_GPU lets it make (wl_dmabuf.c) */
     for (int i = 0; i < N(fence_globals); i++) if (fence_globals[i] == ifc) return 1;
     return 0;
 }
@@ -391,11 +394,13 @@ static int fence_menus(struct wlc *c)
 /* May its new window come to the front and take the keyboard?  When nothing has it, when the app is in use, and three times
  * (then once in five seconds) by itself, as every app does when it starts.  Else it opens behind the window in use: an app
  * that opens windows all day must not keep the owner from the Task Manager, or read what is typed elsewhere. */
+#define FC_SHOW_MS 10000                                  /* discord-one: show_fence (wl_server.c), until the program has shown its window */
 static int fence_ahead(struct wlc *c)
 {
     static struct ration fronts;
     struct ui_window *f = wm_focused();
     struct wtop *t = f ? top_of_win(wm_handle(f)) : 0;
+    if (c->show_ms && clock_ms() - c->show_ms < FC_SHOW_MS) { c->show_ms = 0; return 1; }      /* once for each show_fence */
     return !f || fence_used(c) || (t && t->o && t->o->c->pid == c->pid) || ration(&fronts, 3, 5000);
 }
 static void fence_key(struct wlc *c, const struct input_key *k)      /* a key goes to its window */

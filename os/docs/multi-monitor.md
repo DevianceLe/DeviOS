@@ -1,7 +1,7 @@
 # Several monitors
 
 DeviOS can show one desktop across several monitors: windows move from one to the next, each monitor has its own resolution
-and refresh rate, and the taskbar sits on the one you choose as the main screen. This document says which computers can do
+and refresh rate, and each monitor has a taskbar of its own (the main one on the monitor you choose as the main screen). This document says which computers can do
 it, how to set it up in Settings > Displays, which files hold the layout, and how it is built.
 
 **Where it works today:** NVIDIA GeForce RTX 4060 (AD107) and RTX 5060 cards (GB206: the desktop RTX 5060 Ti and the RTX 5060
@@ -41,6 +41,15 @@ can show that size.
 - A compositor too old to send the shell its list of monitors (a new one waits for a restart while Wayland programs are open): the shell then
   reads `/etc/devios/outputs.conf` itself, as the compositor does.
 - The pointer never sits in a gap between monitors.
+
+### A taskbar on every monitor
+
+dv-shell puts a taskbar at the foot of each monitor's work area, each with its own Start button, tray (the system's icons and programs' ones such as
+Discord's), clock and the buttons of the windows on that monitor, as KDE and Windows do. Settings > Appearance > "Every taskbar shows all windows"
+writes `windows=all` in `/etc/devios/taskbar.conf` (the shell reads it again within 2 s). The main screen's taskbar is the one there always was: with
+one monitor nothing changes. The Start menu, the clock's notification list, the volume and brightness panels, the tray's menus and tips open on the
+monitor whose taskbar was pressed (Super opens Start on the main screen); notification toasts stay on the main screen. A fullscreen window hides only
+its own monitor's taskbar. Monitors that come and go make and take their taskbars without a restart.
 
 <kbd>Print Screen</kbd> takes all monitors in one picture, <kbd>Shift</kbd>+<kbd>Print Screen</kbd> the one under the pointer
 ([screenshots.md](screenshots.md)). At shutdown every monitor fades with the shutdown screen ([boot-intro.md](boot-intro.md)).
@@ -172,6 +181,11 @@ heads up is refused (one screen).
   main screen's size and every output with its work area (at the shell's hello and whenever the outputs change), and the shell
   makes its taskbar and desktop again at that size. So the main screen has to be at 0,0 but may be any size, and the
   kernel's screen may be on another monitor.
+- **The other taskbars.** dv-compositor finds the taskbars among the shell's layers (`tb_marks` in
+  [`user/comp/comp_shell.c`](../user/comp/comp_shell.c), `comp: taskbars on 4 of 4 outputs`), keeps their room out of that output's work area, fits
+  maximised windows again, and says so to the shell with a flags word after the list of outputs (`SH_OUTS_TASKBARS`,
+  [`user/include/dvtray.h`](../user/include/dvtray.h)). The shell makes the other taskbars only when that flag comes (`shell: taskbars 4 (monitors 4)`),
+  so a new dv-shell with an older dv-compositor keeps one taskbar.
 - **Docking and tiling** per monitor are in the shell ([`user/shell/sh_tile.c`](../user/shell/sh_tile.c)). After a change, a
   docked window finds its monitor by its corner, else by its place in the list, else the nearest.
 - **The pointer.** With several monitors the compositor draws the pointer itself, and keeps it out of gaps in the canvas.

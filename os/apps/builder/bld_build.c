@@ -49,6 +49,15 @@ static void line(struct answer *a, const char *l)
     if (a->tool) steps_tail(l);
 }
 
+static int tests_said(int *failed)                           /* "tests ok=N failed=M" of appkit (ak_test.c, tests.txt): N + M, 0 none */
+{
+    const char *t = out.p ? strstr(out.p, "\ntests ok=") : 0;
+    char *e;
+    if (!t) return 0;
+    long ok = kstrtol(t + 10, &e, 10);
+    *failed = strncmp(e, " failed=", 8) ? 0 : (int)kstrtol(e + 8, 0, 10);
+    return (int)ok + *failed;
+}
 /* what the model reads after a build, behind the compiler's lines */
 static void for_model(struct look *k, int ok, const char *none)
 {
@@ -57,7 +66,9 @@ static void for_model(struct look *k, int ok, const char *none)
     if (none) fence_none_words(&k->res);
     else if (fails >= 6) sb_put(&k->res, "This is the sixth build in a row that failed. Do not try again now: tell the owner in plain words what does not work.", -1);
     else if (ok) {
+        int failed = 0;
         round_built();
+        if (tests_said(&failed) && failed) sb_put(&k->res, "A saved test of tests.txt failed (the lines \"test N failed\" say why): mend the app, then build again. ", -1);
         sb_put(&k->res, "It is not tried yet: call look_at_app with the steps the owner would do first.", -1);
     }
 }
@@ -68,9 +79,11 @@ static void told(void)
     const struct proj *p = proj_cur();
     const char *none = fence_none(out.p);
     struct msg *m = told_tool ? talk_tool() : 0;
+    int failed = 0, tests = tests_said(&failed);
     if (told_tool && !m) return;                             /* Stop came first */
     if (!m) m = line_add("What the compiler said", "%s", "");
-    if (told_ok) set_text(m, "Built %.60s, version %d", p ? p->name : "", p ? p->build : 0);
+    if (told_ok && tests) set_text(m, "Built %.60s, version %d; tests: %d of %d passed", p ? p->name : "", p ? p->build : 0, tests - failed, tests);
+    else if (told_ok) set_text(m, "Built %.60s, version %d", p ? p->name : "", p ? p->build : 0);
     else if (none) set_text(m, "%s", none);
     else if (nerr) set_text(m, "%d error%s%s", nerr, nerr == 1 ? "" : "s", told_tool ? ", mending" : "");
     else set_text(m, "The build did not work");
@@ -209,3 +222,5 @@ int tool_kit(struct msg *m)
     sb_free(&word);
     return ask_tool(W_KIT, &w, kit_ended) ? 1 : tool_no(m, "Did not look it up", "Try again in a moment.");
 }
+
+void build_vars(varfn v) { SV(going); SV(out); SV(nerr); SV(fails); SV(waits); SV(bad); SV(told_ok); SV(told_tool); }                 /* what is each session's own (bld_sess.c) */

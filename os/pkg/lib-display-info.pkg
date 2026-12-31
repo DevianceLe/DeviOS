@@ -1,0 +1,11 @@
+# lib-display-info.pkg -- libdisplay-info 0.3.0-r1 from Alpine (verified against its signed index), the one library both
+# Vulkan drivers from Alpine need that alpine-base does not have: mesa-nvk (NVK) and lib-vulkan-intel (anv) depend on it, so
+# the file has one owner.  nvkpkg.py and vkpkg.py list it as theirs: after running either, take the line out of their package again.
+name     = lib-display-info
+kind     = lib
+summary  = libdisplay-info from Alpine, for Mesa's Vulkan drivers
+section  = System
+required = 0
+default  = 0
+depends  = core alpine-base
+files    = /usr/lib/libdisplay-info.so.3=@deployer

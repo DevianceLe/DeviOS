@@ -29,6 +29,8 @@ Most source files also say at their top how they work.
 | [screenshots.md](screenshots.md) | Print Screen and the Screenshot app |
 | [task-manager.md](task-manager.md) | The Task Manager |
 | [disk-usage.md](disk-usage.md) | Disk Usage: what takes the room on a drive |
+| [pdf.md](pdf.md) | The PDF Viewer |
+| [printing.md](printing.md) | **Printing** to network printers (IPP Everywhere, no drivers), Settings > Printers, and Firefox's printing |
 | [recovery.md](recovery.md) | The Recovery screen, when a start goes wrong |
 | [updater.md](updater.md) | The Software app and updates |
 | [devibuilder.md](devibuilder.md) | **DeviBuilder**, with pictures: making an app, what needs a click, connecting a language model |
@@ -48,6 +50,7 @@ Most source files also say at their top how they work.
 |---|---|
 | [nvme.md](nvme.md) | NVMe drives: the driver |
 | [netmount.md](netmount.md) | Network shares and other volumes |
+| [smbd.md](smbd.md) | Sharing this computer's folders with others: dv-smbd, a read-only SMB server |
 | [usb-net.md](usb-net.md) | USB network adapters |
 | [smp-net.md](smp-net.md), [sockets.md](sockets.md) | The network stack on all cores; sockets |
 | [vpn.md](vpn.md) | VPN, WireGuard and the Windscribe app |
@@ -66,6 +69,8 @@ Most source files also say at their top how they work.
 | [radeonhd.md](radeonhd.md) | The Radeon HD 6000 series |
 | [amdigpu.md](amdigpu.md) | AMD's Ryzen 7000 and 9000 graphics: a first look |
 | [nvidia.md](nvidia.md), [nvidia-uvm.md](nvidia-uvm.md), [vulkan.md](vulkan.md) | NVIDIA cards, their memory manager, and Vulkan |
+| [gpu-unified.md](gpu-unified.md) | Drawing with the graphics card, every card alike: `/dev/dri`, the switch `gpu`, what a card's driver implements |
+| [nvidia-drm.md](nvidia-drm.md) | NVIDIA cards for Mesa's NVK (Vulkan, and OpenGL through zink): not yet tried on a card |
 | [opengl.md](opengl.md) | OpenGL windows |
 | [gfxaccel.md](gfxaccel.md) | The desktop's copies on the graphics chip |
 | [wayland.md](wayland.md) | The Wayland server, and what Linux programs need from it |
@@ -75,6 +80,7 @@ Most source files also say at their top how they work.
 | Document | What it is about |
 |---|---|
 | [processes.md](processes.md) | Processes, swap, and the Linux program layer |
+| [locks.md](locks.md) | File locks (fcntl and flock) of Linux programs |
 | [linux-update.md](linux-update.md) | A new Linux layer while Linux programs run |
 | [packages.md](packages.md) | **Packages**: what one is and how to describe one |
 | [packages-alpine.md](packages-alpine.md) | Alpine Linux's packages as DeviOS's app catalog |

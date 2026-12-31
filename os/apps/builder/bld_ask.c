@@ -122,10 +122,23 @@ void new_owner(void)
 static void card_over(struct answer *a)
 {
     char done[200];
-    int k = (int)a->n;
-    ksnprintf(done, sizeof done, k == KC_ADD ? "\"%s\" is in the Start menu now" : k == KC_REMOVE ? "\"%s\" is out of the Start menu" : "\"%s\" may use the internet, from its next start on", a->name);
+    int k = (int)(a->n & 0xff);
+    if (k == KC_OUT) {
+        int back = (a->n & 0x100) != 0;                      /* it was out: the card was "Put the fence back" */
+        ksnprintf(done, sizeof done, back ? "\"%s\" runs behind the fence again, from its next start on" : "\"%s\" runs outside the fence, from its next start on", a->name);
+        if (!a->rc) proj_refresh(0);
+        over(a, done, back ? "The owner put the fence back: from its next start the app has its window, sound and its own folder only." :
+             "The owner let the app run outside the fence: from its next start (start_app, and from Start) it can do whatever the owner's account can. "
+             "Its build and look_at_app still run behind the fence, so a look shows the fence's refusals: they do not hold when it is started.",
+             "The owner said not now: the app stays behind the fence. Do not ask for it again; make it work with what the fence allows, or say in a sentence "
+             "what it cannot do there.");
+        return;
+    }
+    ksnprintf(done, sizeof done, k == KC_ADD ? "\"%s\" is in the Start menu now" : k == KC_REMOVE ? "\"%s\" is out of the Start menu" :
+              "\"%s\" may use the internet, from its next start on", a->name);
     if (!a->rc) proj_refresh(0);
-    over(a, done, k == KC_NET ? "The app may use the internet from its next look and its next start on." : "It is done.",
+    over(a, done, k == KC_NET ? "The app may use the internet from its next look and its next start on." :
+         "It is done.",
          k != KC_NET ? said_no : "The owner said no: the app gets nothing from the internet. Do not ask for it again in this answer, and do not build something else in its place. "
          "Say in a sentence or two what the app can do without it, and ask whether they want that.");
 }
@@ -139,6 +152,21 @@ int ask_card(int kc, const char *id, const char *name, int model)
     if (!a) return 0;
     a->n = kc;
     is_card(a, kc, name, model);
+    return 1;
+}
+
+/* "Run NAME outside the fence?": the keeper's card, the click there is the only yes (keeper.h, KC_OUT); why: the model's reason, under "DeviBuilder says" */
+int ask_out(const char *id, const char *name, int model, const char *why)
+{
+    struct kp_w w = { 0 };
+    const struct proj *p = proj_find(id);
+    kp_u(&w, KC_OUT);
+    kp_t(&w, id, -1);
+    kp_t(&w, why ? why : "", -1);
+    struct answer *a = model ? ask_tool(W_CARD, &w, card_over) : ask_keeper(W_CARD, &w, card_over);
+    if (!a) return 0;
+    a->n = KC_OUT | (p && p->out ? 0x100 : 0);
+    is_card(a, KC_OUT, name, model);
     return 1;
 }
 
@@ -190,3 +218,5 @@ int ask_action(struct msg *m)
     is_card(a, ACTION, m->lk->name, 1);
     return 1;
 }
+
+void ask_vars(varfn v) { SV(card); SV(kind); }                 /* what is each session's own (bld_sess.c) */

@@ -11,6 +11,7 @@
 #include "clock.h"
 #include "kobj.h"
 #include "ux_int.h"
+extern const struct kobj_ops inotify_ops;   /* ux_event.c (ino-read0) */
 #include "net.h"           /* the DNS servers for /etc/resolv.conf */
 
 #define NEED NEED_CPU0
@@ -31,8 +32,37 @@ static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static struct mm *MM(struct uthread *t) { return t->up->mm; }
 
 static int self_through(struct uthread *t, char *out);
+/* p1-exec-vfs: where the path calls' time goes, for /proc/cpustat (since the last read): the program's name made
+ * absolute (at_path), the walks of stat, open, readlink and readdir in the VFS; calls and wall us (a disk wait counts) */
+enum { PTH_NAME, PTH_STAT, PTH_OPEN, PTH_LINK, PTH_DIR, PTH_N };
+static uint64_t pth_n[PTH_N], pth_ns[PTH_N];
+static const char *const pth_nm[PTH_N] = { "name", "stat", "open", "readlink", "readdir entries" };
+static void pth_add(int k, uint64_t t0)
+{
+    pth_n[k]++;
+    pth_ns[k] += clock_ns() - t0;
+}
+static int pth_text(char *b, size_t cap)
+{
+    int l = ksnprintf(b, cap, "paths since the last read (calls, wall ms):");
+    for (int k = 0; k < PTH_N; k++)
+        l += ksnprintf(b + l, cap - (size_t)l, "%s %s %llu %llu.%llu", k ? "," : "", pth_nm[k], (unsigned long long)pth_n[k],
+                       (unsigned long long)(pth_ns[k] / 1000000), (unsigned long long)(pth_ns[k] / 100000 % 10));
+    l += ksnprintf(b + l, cap - (size_t)l, "\n");
+    memset(pth_n, 0, sizeof pth_n);
+    memset(pth_ns, 0, sizeof pth_ns);
+    return l;
+}
+static int at_path_1(struct uthread *t, long dirfd, uint64_t u, char *out, int empty_ok);
 /* a path from the program, made absolute against dirfd; 1 = empty (allowed) */
 static int at_path(struct uthread *t, long dirfd, uint64_t u, char *out, int empty_ok)
+{
+    uint64_t t0 = clock_ns();
+    int r = at_path_1(t, dirfd, u, out, empty_ok);
+    pth_add(PTH_NAME, t0);
+    return r;
+}
+static int at_path_1(struct uthread *t, long dirfd, uint64_t u, char *out, int empty_ok)
 {
     char *rel = kmalloc(VFS_PATH_MAX);
     if (!rel) return -ENOMEM;
@@ -71,12 +101,47 @@ static long do_chroot(struct uthread *t, uint64_t upath)         /* ux_cage.c */
     return r;
 }
 
+/* wine-files: st_nlink of an open file whose names are all gone (unlinked while open): 0, as on Linux.  A plain 0 from a
+ * file system means "not counted" for most (mediafs, vfat, ntfs, devices, pipes): those say 1 */
+#define NL_ZERO 0xFFFFFFFFu
+static uint32_t nl_out(const struct vfs_stat *s) { return s->nlink == NL_ZERO ? 0 : s->nlink ? s->nlink : 1; }
+/* Which open files are unlinked: ramfs (/tmp), XFS and ext4 count a file's names, so 0 there means none is left; mediafs,
+ * vfat and ntfs say 0 for every file.  So a 0 is believed only when the name the file was opened by is gone or names
+ * another file now; the mounts where a file that still had its name said 0 are remembered, and their files are not
+ * looked at again (file level: linux.ko adopts them by name) */
+#define NL_VAGUE 8
+static uint32_t nl_vague[NL_VAGUE];
+static uint32_t nl_nvague;
+static int fd_unlinked(int fd, const struct vfs_stat *st)
+{
+    if (st->nlink) return 0;
+    if (proc_fd_ops(fd, 0) == &memfd_ops) return 1;    /* an unlinked /dev/shm object (as before) */
+    if (!S_ISREG(st->mode)) return 0;
+    uint32_t nv = nl_nvague < NL_VAGUE ? nl_nvague : NL_VAGUE;
+    for (uint32_t i = 0; i < nv; i++) if (nl_vague[i] == st->dev) return 0;
+    char *p = kmalloc(VFS_PATH_MAX);
+    if (!p) return 0;
+    struct vfs_stat now;
+    int named = !proc_fd_path(fd, p, VFS_PATH_MAX);
+    int gone = named && (vfs_stat(p, &now) || now.dev != st->dev || now.ino != st->ino);
+    kmfree(p);
+    if (named && !gone) nl_vague[nl_nvague++ % NL_VAGUE] = st->dev;
+    return gone;
+}
+/* fstat of fd for the program: p_fstat, with st_nlink 0 for an unlinked file */
+static int fd_fstat(int fd, struct vfs_stat *st)
+{
+    int r = p_fstat(fd, st);
+    if (!r && fd_unlinked(fd, st)) st->nlink = NL_ZERO;
+    return r;
+}
+
 static void stat_out(uint8_t *o, const struct vfs_stat *s)
 {
     memset(o, 0, 144);
     put64(o + 0, s->dev);
     put64(o + 8, s->ino);
-    put64(o + 16, s->nlink ? s->nlink : 1);
+    put64(o + 16, nl_out(s));
     put32(o + 24, s->mode);
     put32(o + 28, s->uid);
     put32(o + 32, s->gid);
@@ -139,14 +204,37 @@ static long do_read(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t
     if (pin) proc_pfile_put(pin);
     return r;
 }
+/* the bounce buffer, smaller when the kernel's heap is short. Kmalloc(64 KiB) failed with
+ * gigabytes free in pieces, read() said ENOMEM, dv-compositor ended and the desktop with it.  A quarter each time, down to
+ * 4 KiB; *cap: the size had (a read or write then moves less at a time, as it may). Only where moving less
+ * at a time is allowed (split): a smaller buffer would split a datagram's write in several, cut its read, or make
+ * /dev/wm's read of an 8 KiB message fail with EINVAL; those get the usual size or ENOMEM, which their reader tries again */
+static char *io_buf(size_t *cap, int split)
+{
+    for (;;) {
+        char *kb = kmalloc(*cap);
+        if (kb || !split || *cap <= 4096) return kb;
+        *cap = *cap / 4 < 4096 ? 4096 : *cap / 4;
+    }
+}
+/* files, pipes, terminals and stream sockets may move less at a time; devices and sockets of messages not */
+static int may_split(int fd, vfs_file *vf)
+{
+    struct vfs_stat st;
+    if (vf) return proc_fd_kind(fd) == 3 || vfs_fstat(vf, &st) || !S_ISCHR(st.mode);
+    return !ux_sock_whole(fd);
+}
 static long do_read1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off)
 {
+    /* ino-read0: an inotify's read of 0 bytes waits for an event like any other read of it (EAGAIN when O_NONBLOCK), as on Linux.
+     * wireguard-go's UAPI listener (AmneziaWG, Windscribe) lstats its socket and reads 0 bytes from an inotify in a loop */
+    if (!n && off < 0 && proc_fd_ops(fd, 0) == &inotify_ops) { char z; return p_read(fd, &z, 0); }
     if (!n) return proc_fd_kind(fd) ? 0 : -EBADF;
     size_t cap = n > IOBUF ? IOBUF : (size_t)n;
     vfs_file *vf = p_file(fd);
     if (off >= 0 && !vf && proc_fd_ops(fd, 0) != &memfd_ops) return proc_fd_kind(fd) ? -ESPIPE : -EBADF;
     int look = vf && FENCED(t);                         /* is what was read its file's, or a newer one's in its place? */
-    char *who = look ? fence_who(fd) : 0, *kb = kmalloc(cap);
+    char *who = look ? fence_who(fd) : 0, *kb = io_buf(&cap, may_split(fd, vf));
     if (!kb) { kmfree(who); return -ENOMEM; }
     int reg = 0;                                        /* a file: read all of n, as Linux does */
     struct vfs_stat st;
@@ -179,7 +267,7 @@ static long do_read1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_
     return done ? (long)done : res;
 }
 
-static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off);
+static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off, struct smap *sm);
 /* writes to files by path (calls, bytes, time), for /proc/cpustat: what a program's writes cost */
 static struct { char path[56]; uint32_t n; uint64_t bytes, us; } wstat[16];
 static void wstat_add(int fd, uint64_t bytes, uint64_t us)
@@ -217,35 +305,47 @@ static long do_write(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_
     if (proc_fd_kind(fd) == 1) {                        /* a file: count it */
         struct pfile *pin = proc_fd_get(fd);            /* see do_read */
         uint64_t t0 = clock_us();
-        long r = do_write1(t, fd, buf, n, off);
+        struct smap *sm = sm_for_fd(fd, p_file(fd));    /* wine-files: the file's shared pages get the bytes too */
+        long r = do_write1(t, fd, buf, n, off, sm);
+        if (sm) sm_put(&sm->vf);
         if (r > 0) wstat_add(fd, (uint64_t)r, clock_us() - t0);
         if (pin) proc_pfile_put(pin);
         return r;
     }
     struct pfile *pin = proc_fd_get(fd);                /* recv-spin: a socket, pipe or eventfd too: a write that waits keeps */
-    long r = do_write1(t, fd, buf, n, off);             /* what it waits on when another thread closes the fd (see ux_sys_sock) */
+    long r = do_write1(t, fd, buf, n, off, 0);          /* what it waits on when another thread closes the fd (see ux_sys_sock) */
     if (pin) proc_pfile_put(pin);
     return r;
 }
 
-static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off)
+static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_t off, struct smap *sm)
 {
     if (!n) return proc_fd_kind(fd) ? 0 : -EBADF;
     if (FENCED(t) && n > FENCE_ONCE) n = FENCE_ONCE;
     size_t cap = n > IOBUF ? IOBUF : (size_t)n;
-    char *kb = kmalloc(cap);
+    char *kb = io_buf(&cap, may_split(fd, p_file(fd)));
     if (!kb) return -ENOMEM;
     vfs_file *vf = off >= 0 ? p_file(fd) : 0;
     int mfd = off >= 0 && !vf && proc_fd_ops(fd, 0) == &memfd_ops;
     if (off >= 0 && !vf && !mfd) { kmfree(kb); return proc_fd_kind(fd) ? -ESPIPE : -EBADF; }
+    vfs_file *smf = sm ? p_file(fd) : 0;                /* wine-files (linux.c, sm_absorb) */
     uint64_t done = 0;
     long res = 0;
     while (done < n) {
         size_t c = n - done > cap ? cap : (size_t)(n - done);
         if (ucopy_in(MM(t), kb, buf + done, c, 1)) { res = -EFAULT; break; }
+        uint64_t at = 0;
+        if (smf) {                                      /* into the shared pages first: see sm_absorb */
+            at = off >= 0 ? (uint64_t)off + done : sm_place(fd, smf);
+            sm_absorb(sm, at, (const uint8_t *)kb, c);
+        }
         ssize_t w = FENCED(t) ? fence_write(t, fd, vf, kb, c, off < 0 ? -1 : off + (int64_t)done) : NEED;
         if (w == NEED) w = off < 0 ? p_write(fd, kb, c) : vf ? vfs_pwrite(vf, kb, c, (uint64_t)off + done)
                                                       : ux_memfd_pio(fd, (uint64_t)off + done, kb, c, 1);
+        if (smf && w < (ssize_t)c) {
+            size_t ok = w > 0 ? (size_t)w : 0;
+            sm_unabsorb(sm, smf, at + ok, c - ok);
+        }
         if (w < 0) { res = w; break; }
         ux_tee(fd, kb, (size_t)w);
         done += (uint64_t)w;
@@ -327,7 +427,9 @@ static long do_open(struct uthread *t, long dirfd, uint64_t upath, int flags, ui
     }
     if (!strcmp(abs, "/dev/net/tun")) { kmfree(abs); return tun_open(kf, (flags & L_O_CLOEXEC) != 0); }
     if (((kf & O_ACCMODE) != O_RDONLY || (kf & (O_CREAT | O_TRUNC))) && own_guard(abs, 1, 0)) { kmfree(abs); return -EPERM; }
+    uint64_t t0 = clock_ns();
     int fd = p_open(abs, kf, mode);
+    pth_add(PTH_OPEN, t0);
     if (fd == -ENOENT && !strcmp(abs, "/etc/mtab")) { kmfree(abs); return ux_proc_open("/proc/mounts", kf, (flags & L_O_CLOEXEC) != 0); }   /* a link to it on Linux; Java's free-space query */
     {   /* cmdline linux.trace_open=N logs the first N opens of Linux programs */
         static long left = -1;
@@ -371,7 +473,7 @@ static int self_fd(const char *abs)
 static int path_stat(const char *abs, int nofollow, struct vfs_stat *st)
 {
     int sf = self_fd(abs);
-    if (sf >= 0 && !nofollow) return p_fstat(sf, st);
+    if (sf >= 0 && !nofollow) return fd_fstat(sf, st);
     if (sf >= 0) {                                      /* the link itself */
         memset(st, 0, sizeof *st);
         st->mode = S_IFLNK | 0700;
@@ -392,12 +494,16 @@ static int path_stat(const char *abs, int nofollow, struct vfs_stat *st)
     if (r >= 0) {
         long e = proc_fd_kind(r) ? 0 : -ENOENT;
         if (!e && fence_hides()) e = fence_look(UFENCE(ux_cur()->up), r);       /* as fstat */
-        return e ? (int)e : p_fstat(r, st);
+        return e ? (int)e : fd_fstat(r, st);
     }
     r = shm_path_stat(abs, st);
     if (r != -ENOSYS) return r;
+    uint64_t t0 = clock_ns();
     r = nofollow ? vfs_lstat(abs, st) : vfs_stat(abs, st);
-    if (!r && S_ISREG(st->mode) && !st->size && ux_sock_named(abs)) st->mode = S_IFSOCK | (st->mode & 07777);   /* wg-laptop: a bound socket's name */
+    pth_add(PTH_STAT, t0);
+    /* wg-laptop: a bound socket's name; wine-files: or a file bind() made (UX_SOCK_MARK), also once its socket closed */
+    if (!r && S_ISREG(st->mode) && !st->size && ((st->mode & UX_SOCK_MARK) || ux_sock_named(abs)))
+        st->mode = S_IFSOCK | (st->mode & 0777);
     return r;
 }
 
@@ -407,7 +513,7 @@ static long do_statat(struct uthread *t, long dirfd, uint64_t upath, uint64_t us
     char *abs = kmalloc(VFS_PATH_MAX);
     if (!abs) return -ENOMEM;
     int r = at_path(t, dirfd, upath, abs, (flags & AT_EMPTY_PATH) != 0);
-    if (r == 1) r = (int)dirfd == AT_FDCWD ? p_stat(".", &st) : p_fstat((int)dirfd, &st);
+    if (r == 1) r = (int)dirfd == AT_FDCWD ? p_stat(".", &st) : fd_fstat((int)dirfd, &st);
     else if (!r) r = path_stat(abs, flags & AT_SYMLINK_NOFOLLOW, &st);
     kmfree(abs);
     return r ? r : stat_to_user(t, ust, &st);
@@ -420,7 +526,7 @@ static long do_statx(struct uthread *t, long dirfd, uint64_t upath, int flags, u
     char *abs = kmalloc(VFS_PATH_MAX);
     if (!abs) return -ENOMEM;
     int r = at_path(t, dirfd, upath, abs, (flags & AT_EMPTY_PATH) != 0);
-    if (r == 1) r = (int)dirfd == AT_FDCWD ? p_stat(".", &st) : p_fstat((int)dirfd, &st);
+    if (r == 1) r = (int)dirfd == AT_FDCWD ? p_stat(".", &st) : fd_fstat((int)dirfd, &st);
     else if (!r) r = path_stat(abs, flags & AT_SYMLINK_NOFOLLOW, &st);
     kmfree(abs);
     if (r) return r;
@@ -428,7 +534,7 @@ static long do_statx(struct uthread *t, long dirfd, uint64_t upath, int flags, u
     memset(o, 0, sizeof o);
     put32(o + 0, 0x7FF);                                /* STATX_BASIC_STATS */
     put32(o + 4, st.blksize ? st.blksize : 4096);
-    put32(o + 16, st.nlink ? st.nlink : 1);
+    put32(o + 16, nl_out(&st));
     put32(o + 20, st.uid);
     put32(o + 24, st.gid);
     o[28] = (uint8_t)st.mode;
@@ -480,7 +586,12 @@ static long do_path1(struct uthread *t, long dirfd, uint64_t upath, int what, ui
             break;
         case 3: r = p_chdir(abs); break;
         case 4: r = vfs_truncate(abs, arg); break;
-        case 5: r = vfs_chmod(abs, (uint32_t)arg & 07777); break;
+        case 5: {
+            uint32_t m = (uint32_t)arg & 07777;
+            struct vfs_stat ss;                         /* wine-files: a socket's file stays one (UX_SOCK_MARK) */
+            if (!vfs_stat(abs, &ss) && S_ISREG(ss.mode) && !ss.size && (ss.mode & UX_SOCK_MARK)) m = (m & 0777) | UX_SOCK_MARK;
+            r = vfs_chmod(abs, m);
+            break; }
         }
     }
     kmfree(abs);
@@ -637,7 +748,11 @@ static long do_readlink(struct uthread *t, long dirfd, uint64_t upath, uint64_t 
         } else {
             l = self_link(t, a, a + VFS_PATH_MAX, VFS_PATH_MAX);
             if (l >= VFS_PATH_MAX) l = VFS_PATH_MAX - 1;
-            if (l == -ENOSYS) l = vfs_readlink(a, a + VFS_PATH_MAX, VFS_PATH_MAX);
+            if (l == -ENOSYS) {
+                uint64_t t0 = clock_ns();
+                l = vfs_readlink(a, a + VFS_PATH_MAX, VFS_PATH_MAX);
+                pth_add(PTH_LINK, t0);
+            }
         }
     }
     if (l > 0) {
@@ -675,7 +790,9 @@ static long do_getdents64_1(struct uthread *t, int fd, uint64_t ubuf, uint64_t n
     long res = 0;
     for (;;) {
         if (pos && pos + DENT_MAX > cap) break;
+        uint64_t t0 = clock_ns();
         int r = vfs_readdir(vf, de);
+        pth_add(PTH_DIR, t0);
         if (r < 0) { res = r; break; }
         if (r == 0) break;
         size_t nl = strlen(de->name);
@@ -715,6 +832,8 @@ static long do_pipe(struct uthread *t, uint64_t ufds, int flags)
 }
 
 static long flk_fcntl(struct uthread *t, int fd, int cmd, uint64_t arg);      /* ux_lock.c */
+static long flk_flock(struct uthread *t, int fd, int op);                     /* ux_lock.c */
+static void plk_closing(struct uthread *t, int fd);
 static long do_fcntl(struct uthread *t, int fd, int cmd, uint64_t arg)
 {
     (void)t;
@@ -725,11 +844,10 @@ static long do_fcntl(struct uthread *t, int fd, int cmd, uint64_t arg)
     case 2: return proc_fd_cloexec(fd, (int)(arg & FD_CLOEXEC));
     case 3: return proc_fd_getflags(fd);
     case 4: return proc_fd_setflags(fd, (int)arg);
-    case 5: {                                           /* F_GETLK: nobody's in the way, as every lock is granted.
-                                                         * Left as it was, it said "locked": SQLite's WAL (Firefox) tried again for ever */
-        uint16_t un = 2;                                /* F_UNLCK */
-        return proc_fd_kind(fd) ? ucopy_out(MM(t), arg, &un, 2, 1) ? -EFAULT : 0 : -EBADF; }
-    case 6: case 7: return 0;                           /* locks: granted */
+    /* F_GETLK, F_SETLK, F_SETLKW are real (ux_lock.c).  Until then every lock was granted and F_GETLK said F_UNLCK
+     * (one that said "locked" made SQLite's WAL in Firefox try again for ever); now F_GETLK says F_UNLCK when only
+     * the caller's own locks are there, as on Linux */
+    case 5: case 6: case 7: return flk_fcntl(t, fd, cmd, arg);
     case 36: case 37: case 38: return flk_fcntl(t, fd, cmd, arg);    /* F_OFD_GETLK, SETLK, SETLKW (ux_lock.c) */
     case 1033: case 1034: return ux_memfd_fcntl(fd, cmd, arg);   /* F_ADD_SEALS, F_GET_SEALS */
     case 1031: case 1032:                               /* F_SETPIPE_SZ, F_GETPIPE_SZ */
@@ -992,6 +1110,29 @@ static long fd_attr(int fd, int mode, uint64_t val)
     proc_pfile_put(pin);
     return r;
 }
+/* fallocate on a file of the disk.  musl's posix_fallocate passes the call's answer on (glibc writes the
+ * zeros itself), and SQLite counts any answer but EINVAL as a failed write.  Firefox grows its cookie file in steps of 512 KB: every step
+ * failed, Firefox took the file for damaged and rebuilt it, and the cookies not yet on the disk were gone after its next end.  Mode 0
+ * makes the file at least off+len long (the new part reads zeros; no space is set aside first), KEEP_SIZE does nothing; any other mode
+ * is EOPNOTSUPP, as on a Linux file system without it.  Memfds: ux_memfd_fallocate, as before. */
+long ux_fallocate(int fd, int mode, uint64_t off, uint64_t len)
+{
+    long r = ux_memfd_fallocate(fd, mode, off, len);
+    if (r != -EOPNOTSUPP || (mode & ~1)) return r;
+    if ((int64_t)off < 0 || (int64_t)len <= 0 || (int64_t)(off + len) < 0) return -EINVAL;
+    struct pfile *pin = proc_fd_get(fd);
+    vfs_file *vf = p_file(fd);
+    struct vfs_stat st;
+    if (!vf) r = -ENODEV;                                /* a pipe, a socket, a device */
+    else if ((proc_fd_getflags(fd) & O_ACCMODE) == O_RDONLY) r = -EBADF;
+    else if (vfs_fstat(vf, &st)) r = -EIO;
+    else if (S_ISDIR(st.mode)) r = -EISDIR;
+    else if (!S_ISREG(st.mode)) r = -ENODEV;
+    else r = mode || off + len <= st.size ? 0 : vfs_ftruncate(vf, off + len);
+    if (pin) proc_pfile_put(pin);
+    return r;
+}
+
 
 long ux_sys_file(struct uthread *t, long nr)
 {
@@ -1020,20 +1161,13 @@ long ux_sys_file(struct uthread *t, long nr)
     case 2: return do_open(t, AT_FDCWD, a0, (int)a1, (uint32_t)a2);
     case 85: return do_open(t, AT_FDCWD, a0, O_CREAT | O_WRONLY | O_TRUNC, (uint32_t)a1);
     case 257: return do_open(t, (long)(int)a0, a1, (int)a2, (uint32_t)a3);
-    case 3: return p_close(fd);
+    case 3: plk_closing(t, fd); return p_close(fd);     /* the process's locks on that file go */
     case 4: return do_statat(t, AT_FDCWD, a0, a1, 0);
     case 6: return do_statat(t, AT_FDCWD, a0, a1, AT_SYMLINK_NOFOLLOW);
     case 5: {
         struct vfs_stat st;
-        int r = p_fstat(fd, &st);
-        if (r) return r;
-        if (proc_fd_ops(fd, 0) == &memfd_ops) {             /* an unlinked /dev/shm object has 0 links */
-            uint8_t o[144];
-            stat_out(o, &st);
-            put64(o + 16, st.nlink);
-            return ucopy_out(MM(t), a1, o, sizeof o, 1) ? -EFAULT : 0;
-        }
-        return stat_to_user(t, a1, &st); }
+        int r = fd_fstat(fd, &st);                          /* an unlinked file or /dev/shm object has 0 links */
+        return r ? r : stat_to_user(t, a1, &st); }
     case 262: return do_statat(t, (long)(int)a0, a1, a2, (int)a3);
     case 332: return do_statx(t, (long)(int)a0, a1, (int)a2, UARG4(t));
     case 436: {                                         /* close_range */
@@ -1041,7 +1175,7 @@ long ux_sys_file(struct uthread *t, long nr)
         uint32_t hi = (uint32_t)a1 < PROC_FD_LIMIT - 1 ? (uint32_t)a1 : PROC_FD_LIMIT - 1;
         for (uint32_t i = (uint32_t)a0; i <= hi && i < PROC_FD_LIMIT; i++) {
             if (!p_file((int)i) && proc_fd_getflags((int)i) < 0) continue;
-            if (a2 & 4) proc_fd_cloexec((int)i, 1); else p_close((int)i);
+            if (a2 & 4) proc_fd_cloexec((int)i, 1); else { plk_closing(t, (int)i); p_close((int)i); }
         }
         return 0; }
     case 8: return p_lseek(fd, (int64_t)a1, (int)a2);
@@ -1051,9 +1185,12 @@ long ux_sys_file(struct uthread *t, long nr)
     case 22: return do_pipe(t, a0, 0);
     case 293: return do_pipe(t, a0, (int)a1);
     case 32: return p_dup(fd);
-    case 33: return p_dup2(fd, (int)a1);
+    case 33:
+        if (fd != (int)a1 && proc_fd_kind(fd)) plk_closing(t, (int)a1);    /* a1 is closed */
+        return p_dup2(fd, (int)a1);
     case 292: {
         if (fd == (int)a1) return -EINVAL;
+        if (proc_fd_kind(fd)) plk_closing(t, (int)a1);
         int r = p_dup2(fd, (int)a1);
         if (r >= 0 && (a2 & L_O_CLOEXEC)) proc_fd_cloexec(r, 1);
         return r; }
@@ -1104,7 +1241,12 @@ long ux_sys_file(struct uthread *t, long nr)
         if (mr != -ENOSYS) return mr;
         struct pfile *pin = proc_fd_get(fd);            /* see do_read */
         vfs_file *vf = p_file(fd);
+        struct vfs_stat st;
+        struct smap *tm = vf ? sm_for_fd(fd, vf) : 0;   /* wine-files: see sm_truncated */
+        uint64_t old = tm && !vfs_fstat(vf, &st) ? st.size : 0;
+        if (tm) sm_put(&tm->vf);
         long r = vf ? vfs_ftruncate(vf, a1) : proc_fd_kind(fd) ? -EINVAL : -EBADF;
+        if (!r && old > a1) sm_truncated(fd, vf, old, a1);
         if (pin) proc_pfile_put(pin);
         return r; }
     case 74: case 75: {
@@ -1114,7 +1256,8 @@ long ux_sys_file(struct uthread *t, long nr)
         if (pin) proc_pfile_put(pin);
         return r; }
     case 91: return fd_attr(fd, 1, a1);
-    case 92: case 93: case 94: case 260: case 73: return 0;   /* chown, flock */
+    case 92: case 93: case 94: case 260: return 0;      /* chown */
+    case 73: return flk_flock(t, fd, (int)a1);          /* flock (ux_lock.c) */
     case 162: vfs_sync(); return 0;                     /* sync */
     case 306: return proc_fd_kind(fd) ? vfs_sync() : -EBADF;   /* syncfs */
     case 280: {                                         /* utimensat (touch from the ring-3 commands) */
@@ -1141,6 +1284,14 @@ long ux_sys_file(struct uthread *t, long nr)
         if (!b) return -ENOMEM;
         int r = proc_fd_path(fd, b, VFS_PATH_MAX);
         long res = r ? do_statfs(t, "/", a1) : do_statfs(t, b, a1);
+        /* wine-files: a file unlinked while open (or renamed) has no name there any more: the file system its folder is on,
+         * which is the file's (it was -ENOENT, while fstat worked) */
+        for (char *sl; !r && (res == -ENOENT || res == -ENOTDIR) && (sl = strrchr(b, '/')); ) {
+            if (sl == b) sl[1] = 0;
+            else *sl = 0;
+            res = do_statfs(t, b, a1);
+            if (sl == b) break;
+        }
         kmfree(b);
         return res; }
     case 88: case 266: {                                /* symlink, symlinkat (ln -s) */
@@ -1166,12 +1317,13 @@ long ux_sys_file(struct uthread *t, long nr)
             if (off < 0) return -EINVAL;
             if (!vin && proc_fd_ops(in, 0) != &memfd_ops) return proc_fd_kind(in) ? -ESPIPE : -EBADF;
         }
-        char *kb = kmalloc(IOBUF);
+        size_t cap = IOBUF;
+        char *kb = io_buf(&cap, may_split(fd, p_file(fd)));     /* fd is where it goes */
         if (!kb) return -ENOMEM;
         long done = 0;
         uint64_t n = a3;
         while ((uint64_t)done < n) {
-            size_t c = n - (uint64_t)done > IOBUF ? IOBUF : (size_t)(n - (uint64_t)done);
+            size_t c = n - (uint64_t)done > cap ? cap : (size_t)(n - (uint64_t)done);
             ssize_t r = off < 0 ? p_read(in, kb, c) : vin ? vfs_pread(vin, kb, c, (uint64_t)off + (uint64_t)done)
                                                           : ux_memfd_pio(in, (uint64_t)off + (uint64_t)done, kb, c, 0);
             if (r <= 0) { if (!done && r < 0) done = r; break; }
@@ -1193,11 +1345,12 @@ long ux_sys_file(struct uthread *t, long nr)
 /* /etc/resolv.conf for Linux programs, from the interfaces' DHCP (or
  * static) DNS servers.  Without one, musl asks 127.0.0.1 and Firefox found no
  * server at all; dv-netd's resolver (user/netd/net_dns.c) needs no file. */
-static ssize_t resolv_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+/* windscribe-dns: the text is made in one place for read and size.  Without a size the file could not be
+ * sought (vfs_seek: ESPIPE) and stat said 0, and c-ares (Windscribe's tunnel test: "No DNS servers were configured")
+ * takes the file's length from fseek(SEEK_END)/ftell before it reads, so it saw no name servers and the VPN dropped */
+static int resolv_text(char *b, size_t cap)
 {
-    (void)ctx; (void)f;
-    char b[256];
-    int l = ksnprintf(b, sizeof b, "# DeviOS: the network's DNS servers\n");
+    int l = ksnprintf(b, cap, "# DeviOS: the network's DNS servers\n");
     uint32_t seen[4];
     int ns = 0, vpn = 0;
     for (int i = 0; i < net_if_count(); i++) {          /* windscribe: a VPN interface with name servers: those alone */
@@ -1216,15 +1369,28 @@ static ssize_t resolv_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
             seen[ns++] = d;
             char ip[20];
             net_format_ip(d, ip, sizeof ip);
-            l += ksnprintf(b + l, sizeof b - (size_t)l, "nameserver %s\n", ip);
+            l += ksnprintf(b + l, cap - (size_t)l, "nameserver %s\n", ip);
         }
     }
+    return l;
+}
+static ssize_t resolv_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
+{
+    (void)ctx; (void)f;
+    char b[256];
+    int l = resolv_text(b, sizeof b);
     if (off >= (uint64_t)l) return 0;
     size_t r = (size_t)l - (size_t)off < n ? (size_t)l - (size_t)off : n;
     memcpy(buf, b + off, r);
     return (ssize_t)r;
 }
-static const struct vfs_node_ops resolv_ops = { .read = resolv_read };
+static uint64_t resolv_size(void *ctx)
+{
+    (void)ctx;
+    char b[256];
+    return (uint64_t)resolv_text(b, sizeof b);
+}
+static const struct vfs_node_ops resolv_ops = { .read = resolv_read, .size = resolv_size };
 
 void ux_fs_init(void)
 {

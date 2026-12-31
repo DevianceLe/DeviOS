@@ -42,6 +42,12 @@ static void write_all(const uint8_t *b, size_t n)
     while (n) {
         long r = dv_write(comp_wm_fd, b, n);
         if (r == -4) continue;                       /* EINTR */
+        if (r == -12) {                              /* ENOMEM (no byte was taken): the kernel's heap short for a moment */
+            static int said;
+            if (!said) { said = 1; klog(KLOG_WARN, "comp: /dev/wm write: the kernel is short of memory, trying again"); }
+            dv_sleep_ms(20);
+            continue;
+        }
         if (r <= 0) { klog(KLOG_ERR, "comp: /dev/wm write failed (%ld)", r); dv_exit_group(3); }
         b += r;
         n -= (size_t)r;
@@ -538,10 +544,18 @@ static void ev_one(uint32_t op, const uint8_t *p, uint32_t len)
 static void wm_events(void)
 {
     static uint8_t buf[512 * 1024];
+    static int short_said;                            /* ENOMEM said for this stretch */
     for (;;) {
         long n = dv_read(comp_wm_fd, buf, sizeof buf);
         if (n == -11 || n == -4) return;             /* EAGAIN, EINTR */
+        /* The events wait in /dev/wm: a short pause, and the next round reads them */
+        if (n == -12) {
+            if (!short_said) { short_said = 1; klog(KLOG_WARN, "comp: /dev/wm read: the kernel is short of memory, trying again"); }
+            dv_sleep_ms(20);
+            return;
+        }
         if (n <= 0) { klog(KLOG_ERR, "comp: /dev/wm read failed (%ld)", n); dv_exit_group(3); }
+        if (short_said) { short_said = 0; klog(KLOG_INFO, "comp: /dev/wm read again"); }
         uint32_t k = 0;
         while (k + 8 <= (uint32_t)n) {
             uint32_t op = rd32(buf + k), len = rd32(buf + k + 4);

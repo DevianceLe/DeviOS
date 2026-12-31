@@ -8,6 +8,8 @@ DeviOS can run NVIDIA's own open kernel driver, version 620.85.02, as add-ons, f
 - **the compositor's copies** can go to one of the card's copy engines ([gfxaccel.md](gfxaccel.md));
 - `sensors` shows the card's temperatures and fans.
 
+Mesa's NVK (Vulkan, and OpenGL through zink) on these cards is written as nvidia-drm.ko, but not yet tried on a card: [nvidia-drm.md](nvidia-drm.md).
+
 Read this if you have one of the cards below, or want to work on the driver. **None of NVIDIA's files are in DeviOS's repository**: not their source, not
 their firmware, not their libraries. You build the add-ons yourself from NVIDIA's published source and take the firmware and libraries from NVIDIA's own Linux
 driver of the same version, as described below. This is new and has run on a handful of PCs; expect rough edges.
@@ -155,6 +157,40 @@ first look so far ([amdigpu.md](amdigpu.md)).
 
 The firmware leaves such a second chip's memory windows switched off; step 4 then does not read them, and step 8 switches them on.
 
+## Laptops: the firmware's power budget (`nvdv_acpi.c`)
+
+NVIDIA's core asks the machine whether it is a notebook, whether it runs on mains, and the firmware's `_DSM` methods for the card: there a
+laptop keeps its own power budget (NVPCF on `\_SB.NPCF`: the configurable TGP and Dynamic Boost; GPS; NBCI; JT's capabilities). The layer
+answers these as NVIDIA's Linux layer does (`nv-acpi.c`, `nv.c`); the firmware's AML runs in acpi.ko's interpreter (`aml.c`, compiled in) on
+hwfacts.ko's copies of the DSDT and SSDTs:
+- notebook: SMBIOS chassis 9 or 10, or with no SMBIOS the FADT's profile "Mobile"; battery: a `_BIX`/`_BIF` that says rechargeable; power
+  source: `_PSR` of the AC adapter (ACPI0003); `_DSM` on the card's node (found by its PCI address) or `\_SB.NPCF._DSM`; the d3cold `_DSM`
+  on the node above it.
+- **Nothing is written:** a write of the firmware's code to memory, a port or PCI configuration stops that evaluation (the driver gets
+  "failed"); no EmbeddedControl space. And refused by name: JT/NVHG/GPS power control, Optimus's power state (NVOP 0x1A/0x1B), GPS's CPU
+  limits and power modes, NVPCF 2.x function 9 (the CPU's power limit). Every `_DSM` function that would switch the card's power is
+  refused, so a started card stays in D0 (a few watts more at idle than Linux with RTD3).
+- No ACPI events reach DeviOS yet (no SCI), so a change of the power source or an NVPCF notification is seen only when the driver asks again.
+- **The D-notifier.** A notebook's firmware sets the card's level with `Notify(card, 0xD1..0xD5)` (Linux: `rm_acpi_notify`), and the
+  driver answers with GPS 0x13. Without ACPI events the card would never get one, so at the start the layer gives D1 on a notebook on
+  mains whose GPS lists 0x13, as the firmware's first Notify would (`ACPI: D-notifier D1 given at the start ...`; `nvidia.dnotify=0`:
+  not). `echo "dnotify N" > /proc/driver/nvidia/devios` (1 to 5, at step 11, notebooks only) gives Dn by hand; the file's `dnotify`
+  line says what was given.
+- **The configurable TGP.** NVIDIA's core applies a laptop's configurable TGP by itself only when the firmware offers it in GPS
+  (PSHARESTATUS 0x20 bit 20, then PSHAREPARAMS 0x2A with the offset at byte 36), and then sends it to the card's firmware once. Some
+  laptops keep the number in NVPCF but never offer it in GPS. So the layer asks NVPCF function 2 once, on a notebook on mains, reads the
+  offset (signed, 1/8 W; 0 or above 100 W is not believed) and adds the offer to the firmware's GPS answers; every other answer stays
+  the firmware's. It is the firmware's own number: no clock is touched, nothing above what the firmware gives. Dynamic Boost (power moved
+  from the processor's budget) needs NVIDIA's `nvidia-powerd` and is not given. Only at the start. The log says
+  `ACPI: configurable TGP +N W given to the card at the start` or why none was offered; `nvidia.ctgp=0`: not offered.
+- Desktops (SMBIOS chassis desktop/tower..., or the FADT's Desktop/Workstation/server): no namespace at all; not a notebook, no battery,
+  on mains, every `_DSM` "not supported".
+- The log: `nvidia: ACPI: a notebook (...), battery yes; the card ... (_DSM), power source ..., NVPCF ...` once, then one line per `_DSM`
+  function the first time. `nvidia.acpi=0` (command line or `/etc/devios/nvidia.conf`) answers "not supported" to all of it, as before.
+
+**How far it got:** on two RTX 5060 Laptop GPUs (Max-Q, 50 W) both D1 and the configurable TGP (+50 W) were given at the start, but
+the cards still run at about 1,920 MHz and 26 W under load and nvidia-smi still shows a 50 W limit: something else caps them. Open.
+
 ## How it works
 
 `nvidia.ko` is NVIDIA's core (`nv-kernel.o`, built from their source with gcc and NVIDIA's own Makefile) linked with DeviOS's layer below it. The layer gives
@@ -259,7 +295,7 @@ true values only.
 - **No ready package.** You build the add-ons and fetch NVIDIA's files yourself, and do it again for another driver version or a kernel with another ABI.
   Everything is for 620.85.02 only.
 - **Vulkan only, glibc programs only.** No OpenGL or EGL through NVIDIA's driver, and musl programs (Alpine's) cannot load NVIDIA's libraries
-  ([vulkan.md](vulkan.md)).
+  ([vulkan.md](vulkan.md)). Mesa's NVK for musl programs: [nvidia-drm.md](nvidia-drm.md), not yet tried on a card.
 - **The picture at the start.** The desktop's size is the one the firmware's picture had at the start: DeviOS's UEFI loader takes the largest 32-bit mode up to
   1920x1080 that the firmware offers. If no monitor answered the card's firmware at power-on, that may be only 800x600, and it stays so until the next start
   (`\EFI\DeviOS\start.log` on the EFI partition lists the modes: `picture: N modes ...`). Lighting the monitors in their own modes is the monitors' add-on's

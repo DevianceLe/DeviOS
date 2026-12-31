@@ -1,5 +1,5 @@
 Name=DeviBuilder
-Words=undo all full mode ask bypass change devios own kernel protect fence unfenced outside keeper original versions look window terminal
+Words=undo all full mode ask bypass change devios own kernel protect fence unfenced outside keeper original versions look window terminal apps app unfence
 Note=DeviBuilder makes apps with you and changes DeviOS as you like it. It asks before anything is put in, unless Full mode is on.
 [row]
 Type=head
@@ -55,6 +55,12 @@ Label=Run DeviBuilder outside the fence
 Note=Off is right for most people. Outside the fence DeviBuilder's window is an ordinary program: network, files and the graphics card like any app, nothing between it and the system. What changes the computer still asks you. It counts from its next start.
 Button=Change
 Run=/usr/bin/dv-builder --fence
+[row]
+Type=button
+Label=Apps outside the fence
+Note=Apps you make with DeviBuilder run behind a fence: their window, sound and their own files. One you let out on DeviBuilder's card can do whatever your account can. The list shows them, each with Put the fence back.
+Button=Show
+Run=/usr/bin/dv-builder --app-fences
 [row]
 Type=head
 Label=The parts that protect this computer

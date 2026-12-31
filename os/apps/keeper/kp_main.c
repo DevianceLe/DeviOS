@@ -3,8 +3,10 @@
  *   dv-builder               DeviBuilder.  When it runs already: its window comes to the front
  *   dv-builder --original    the one DeviOS came with, this once
  *   dv-builder --protect | --full | --fence | --changes | --versions       the windows for the three switches; the lists (Settings starts these: data/usr/share/settings/devibuilder.page)
+ *   dv-builder --app-fences  the apps the owner let out of the fence, each with "Put the fence back" (kp_ask.c)
  *   dv-builder --undo-all | --undo-back    "Undo all DeviBuilder changes to DeviOS" with its list and question (kp_os.c); that undo taken back
  *   dv-builder --own-ask     a boot job, and after a change of DeviOS went in: is somebody to be asked "Keep it?"        --largest DIR  kp_find.c
+ *   dv-builder --diag NAME [PID] | --watch MINUTES PATTERN    diagnose and watch_log on stdout (kp_diag.c)
  *
  * There is one keeper: dv-session has one process of the app "devibuilder" and passes every further start on to it; whoever starts this file in another
  * way is passed on to dv-session.  The keeper has no window of its own most of the time, so it asks dv-session on a second connection
@@ -111,18 +113,23 @@ static void watch(void)
     if (p[0].fd != in) { if (in >= 0) ui_unwatch_fd(in); if ((in = p[0].fd) >= 0) ui_watch_fd(in, DV_POLLIN, on_pipe, 0); }
     if (p[1].fd != out) { if (out >= 0) ui_unwatch_fd(out); if ((out = p[1].fd) >= 0) ui_watch_fd(out, DV_POLLOUT, on_pipe, 0); }
 }
-int watch_net(void)                                          /* the socket to the model; not read while the window has much to take still */
+int watch_net(void)                                          /* the sockets to the model; not read while the window has much to take still */
 {
-    static int wfd = -1, wev;
-    short ev = 0;
-    int fd = K.bout < KP_MB ? net_fd(&ev) : -1;
-    if (fd != wfd || ev != wev) {
-        if (wfd >= 0) ui_unwatch_fd(wfd);
-        if (fd >= 0) ui_watch_fd(fd, ev, on_pipe, 0);
-        wfd = fd;
-        wev = ev;
+    static struct dv_pollfd w[NET_MAX];
+    static int nw;
+    struct dv_pollfd p[NET_MAX];
+    int n = K.bout < KP_MB ? net_fds(p, NET_MAX) : 0;
+    for (int i = 0; i < nw; i++) {                           /* what is not wanted any more, or wanted for another event */
+        int keep = 0;
+        for (int j = 0; j < n; j++) keep |= p[j].fd == w[i].fd && p[j].events == w[i].events;
+        if (!keep) { ui_unwatch_fd(w[i].fd); w[i--] = w[--nw]; }
     }
-    return fd;
+    for (int j = 0; j < n; j++) {
+        int there = 0;
+        for (int i = 0; i < nw; i++) there |= p[j].fd == w[i].fd;
+        if (!there && nw < NET_MAX) { ui_watch_fd(p[j].fd, p[j].events, on_pipe, 0); w[nw++] = p[j]; }
+    }
+    return n;
 }
 
 static void on_log(int fd, int re, void *arg)                /* what the window prints, and what its fence refused: into the log, not without end */
@@ -411,6 +418,7 @@ static int word(const char *a)
     if (!strcmp(a, "--protect")) os_switch();
     else if (!strcmp(a, "--full")) os_full_switch();
     else if (!strcmp(a, "--fence")) os_fence_switch();
+    else if (!strcmp(a, "--app-fences")) app_fences();
     else if (!strcmp(a, "--changes")) os_list();
     else if (!strcmp(a, "--versions")) ver_list();
     else if (!strcmp(a, "--own-ask")) os_begin();
@@ -539,8 +547,9 @@ int main(int argc, char **argv)
 {
     const char *a = argc > 1 ? argv[1] : "", *id = dv_getenv("DV_APP_ID");
     if (argc == 3 && !strcmp(a, "--largest")) return find_main(argv[2]);
-    if (!strcmp(a, "--own-ask") && !os_begin_needed()) return 0;
-    static const char *const words[] = { "--original", "--protect", "--full", "--fence", "--changes", "--versions", "--own-ask", "--undo-all", "--undo-back" };
+    if (!strcmp(a, "--diag") || !strcmp(a, "--watch")) return diag_main(argc - 1, argv + 1);      /* kp_diag.c: read-only, no desktop */
+    if (!strcmp(a, "--own-ask") && !os_begin_needed()) return 0;          /* the boot job: a "Keep it?" to ask */
+    static const char *const words[] = { "--original", "--protect", "--full", "--fence", "--changes", "--versions", "--own-ask", "--undo-all", "--undo-back", "--app-fences" };
     int known = 0;
     if (!strcmp(a, "--chat")) { kp_chat = 1; a = ""; }       /* the Help chat: nothing else of DeviBuilder's with it */
     for (int i = 0; i < (int)KARRAY_SIZE(words); i++) known |= !strcmp(a, words[i]);
@@ -557,6 +566,7 @@ int main(int argc, char **argv)
     if (r) { klog(KLOG_ERR, "dv-builder: no desktop (%s)", kstrerror(-r)); return 1; }
     session_start();
     act_start();
+    if (!kp_chat) trash_sweep();                             /* projects deleted more than 7 days ago (kp_ask.c) */
     set_pace(1);
     klog(KLOG_INFO, TAG ": up");
     if (!kp_chat) os_begin();

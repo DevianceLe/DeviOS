@@ -72,9 +72,21 @@ void portal_ready(const struct dv_pollfd *q, int n);
 void notif_call(const struct dbm *m, struct dbr *body);     /* dc_notify.c: a call for org.freedesktop.Notifications */
 void notif_tick(void);
 void notif_gone(uint32_t client);
+uint32_t bus_call(uint32_t to, const char *path, const char *iface, const char *member, const char *sig, const struct dbw *body);   /* its serial; 0 */
+/* dc_tray.c: Discord's icon in the taskbar's tray -- the StatusNotifierWatcher on the bus, and dv-compositor's dv_tray_v1 behind it (dvtray.h) */
+int  tray_there(void);                                  /* dv-compositor has a tray for it: the watcher is on the bus */
+void tray_call(const struct dbm *m, struct dbr *body);  /* a call for org.kde.StatusNotifierWatcher */
+void tray_reply(const struct dbm *m, struct dbr *body); /* an answer from a client (only the tray asks them) */
+void tray_signal(const struct dbm *m, struct dbr *body);     /* a signal of a client's */
+void tray_released(uint32_t client, const char *name);  /* it gave a name up: an item's, its icon goes */
+void tray_gone(uint32_t client);
+int  tray_fds(struct dv_pollfd *q, int cap);
+void tray_ready(const struct dv_pollfd *q, int n);
+int  tray_activate(void);                               /* discord-one: Discord shows its window, as after a left click on its icon; 0: it has none */
 
 int  wl_join(void);                                     /* a connection to the desktop with dv_session_v1: its fd, or -1 */
 void wl_leave(void);
 int  wl_ask(int op, const char *sig, ...);              /* a request of dv_session_v1; 0: it is through */
 int  wl_open_event(char *url, size_t cap);              /* what has come: 1 an address, 0 nothing, -1 the desktop is gone */
+int  wl_session_ver(void);                              /* DC_SESSION_V2/V3 builds: the version of dv_session_v1 joined (3: show_fence, 7), 0 none */
 #endif

@@ -81,7 +81,7 @@ The options and why:
 |---|---|
 | `--no-sandbox` | Chrome's sandbox cannot run (above); the fence takes its place |
 | `--ozone-platform=wayland` | DeviOS's compositor speaks Wayland |
-| `--disable-gpu` | the fence has no way to the graphics card: Chrome draws and decodes video with the processor |
+| `--disable-gpu` | left out when a card offers its render node and Debian's Mesa is installed (package lib-debian-gpu): then dv-chrome walks in with `DVFP_GPU` ([gpu-unified.md](gpu-unified.md)). Without them Chrome draws and decodes video with the processor |
 | `--disable-http-cache` | Chromium's network process keeps one file open for each cache entry; this was needed when a program could have only 256 open files |
 | `--password-store=basic` | DeviOS has no keyring service (see Limits) |
 | `--no-default-browser-check` | DeviOS has its own default browser setting |
@@ -134,5 +134,6 @@ profile and your Downloads.
 - **Updates:** Chrome's own updater does not run on Linux; `dv-chrome` does the job. A new Chrome that needs a library `lib-debian` lacks stops at once, and
   `dv-chrome` says so in a notice. The previous version is gone by then.
 - `xdg-open` inside Chrome (show a download in its folder, `mailto:` links) does nothing.
-- **Printing:** only "Save as PDF" (into Downloads). DeviOS has no CUPS.
+- **Printing:** only "Save as PDF" (into Downloads): Chrome's own print dialog was not tried with DeviOS's print service. The saved PDF prints with
+  `dv-print FILE.pdf` or the PDF viewer's Print ([printing.md](printing.md)).
 - **Processor:** Google asks for a 64-bit processor with SSE3. Chrome uses AVX and AVX2 only behind run-time checks, so it runs on processors without AVX.

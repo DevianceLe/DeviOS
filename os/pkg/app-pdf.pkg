@@ -1,0 +1,16 @@
+# pkg/app-pdf.pkg -- a package of DeviOS (docs/packages.md): the PDF Viewer (docs/pdf.md): pages, zoom, go to a page, find
+# text, print through dv-print when the package print is in.  The pages are drawn by MuPDF's mutool (package mupdf-tools)
+# running /usr/share/dv-pdf/pdfworker.js.  It is the program for .pdf files (its desktop entry's X-DeviOS-Extensions).
+name     = app-pdf
+kind     = app
+summary  = PDF Viewer: reads PDF files: pages, zoom, find text, print
+section  = Apps
+required = 0
+default  = 1
+depends  = core sys-linux mupdf-tools
+app      = pdf
+files    = /usr/bin/dv-pdf=build/apps/dv-pdf \
+           /usr/share/dv-pdf/pdfworker.js=data/usr/share/dv-pdf/pdfworker.js \
+           /usr/share/applications/pdf.desktop=data/usr/share/applications/pdf.desktop \
+           /usr/share/icons/hicolor/48x48/apps/pdf-viewer.png=data/usr/share/icons/hicolor/48x48/apps/pdf-viewer.png \
+           /usr/share/icons/hicolor/128x128/apps/pdf-viewer.png=data/usr/share/icons/hicolor/128x128/apps/pdf-viewer.png

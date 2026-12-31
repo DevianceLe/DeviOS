@@ -72,6 +72,11 @@
  * The names in them come from the app: text of a stranger, not of the system.  A reader that is slow or gone holds up
  * nothing; lines are lost then.  The app cannot reach the pipe.  Not reported: a mere look at a file (stat, access), and /proc.
  *
+ * DVFP_GPU (with DVFP_BIG): the render nodes /dev/dri/renderD128..135 (never /dev/dri/cardN), the list of /dev/dri, what
+ *    /sys/dev/char/226:N says of the card (libdrm, Mesa), the render-safe DRM requests (no GEM names, no mode setting) and the
+ *    driver's own (the driver judges those: each file has its own GPU memory space), its dma-bufs (DMA_BUF and sync_file
+ *    requests, mapping them) and passing them to the desktop.  The cards' half: kernel/gpudri.h.
+ *
  * THE COMPOSITOR: DVF_WATCH at start (again after each exec), then for each client DVF_ASK(the pid of SO_PEERCRED).  For a
  * client from inside that is the pid of the process that called ENTER, whichever process of the app connected. */
 #ifndef DV_FENCE_H
@@ -84,8 +89,9 @@ enum { DVF_ENTER = 1,                            /* (const struct dvf_policy *):
        DVF_WATCH = 3,                            /* I ask DVF_ASK about each of my clients: fenced programs may connect to the sockets I listen on */
        DVF_WHO   = 4 };                          /* (pid): the pid of the process that walked in with it, 0 not fenced; an older linux.ko says -EINVAL */
 enum { DVFP_NET = 1, DVFP_SOUND = 2, DVFP_TTY = 4, DVFP_RO_PROJECT = 8, DVFP_WAYLAND = 16,
-       DVFP_BIG = 32 };                          /* a large program from a known maker, of several processes (docs/fence.md, "Large programs"): never for what
+       DVFP_BIG = 32,                            /* a large program from a known maker, of several processes (docs/fence.md, "Large programs"): never for what
                                                   * a model wrote. */
+       DVFP_GPU = 64 };                          /* gpu-unified: with DVFP_BIG only (else -EPERM): the cards' render nodes, to draw with Mesa (docs/fence.md, "The graphics card for drawing").  An older linux.ko says -EINVAL: walk in again without it, and draw with the CPU */
 struct dvf_policy {
     uint32_t size, flags;
     char project[256], data[256], tmp[256];      /* "" = none; read and write below them */

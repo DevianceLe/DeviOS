@@ -12,12 +12,14 @@ It is a hobby system. It works, people have fun with it, and it can still lose y
   On Radeon and Intel graphics [the graphics chip](docs/gfxaccel.md) does the copying. [The desktop](docs/desktop.md).
 - **Accounts:** a sign-in screen and a lock, several accounts with their own looks, text sizes and pictures, a Simple desktop with big buttons,
   and a colour of its own for [each computer](docs/machine-color.md). [Accounts](docs/accounts.md).
-- **Programs of its own:** Files, Editor, Terminal, Settings, Task Manager, Disk Usage, Mixer, Camera, Image Viewer, Screenshot, Software,
+- **Programs of its own:** Files, Editor, Terminal, Settings, Task Manager, Disk Usage, Mixer, Camera, Image Viewer, [PDF Viewer](docs/pdf.md), Screenshot, Software,
   Virtual Machines, Solitaire; a Help chat, which asks your own language model for a change and asks you before it changes anything; and
   [DeviBuilder](docs/devibuilder.md), which writes small apps with that model and keeps them behind a fence. [All of them](docs/programs.md).
 - **Linux programs.** Programs built for 64-bit Linux run on it unchanged, with their threads on all processor cores. It installs packages
   from Alpine Linux's catalog (Firefox and Telegram among them) and has recipes that fetch Google Chrome, Discord, Jellyfin and the
   Windscribe app from their makers and check every file. [How it works](docs/linux-programs.md), [the apps](docs/apps.md).
+- **Printing and sharing:** [printing](docs/printing.md) on network printers without drivers (IPP Everywhere, AirPrint), also from Linux
+  programs through a service that answers like CUPS; folders shared with other computers by [its own SMB server](docs/smbd.md), read only.
 - **Graphics drivers of its own:** Intel Gen9, Radeon Vega 8 with 3D and OpenGL, and NVIDIA's RTX 4060 and 5060 cards, made from NVIDIA's
   open modules, with [Vulkan](docs/vulkan.md) (tried on the RTX 5060 Ti). [Graphics](docs/graphics.md).
 - **A small kernel.** Drivers and most other parts are [add-ons](docs/small-core.md) that can be exchanged while the computer runs.
@@ -33,7 +35,7 @@ A 64-bit PC (no AVX needed) with 2 GB of memory or more; 4 GB is better. **It ha
 |---|---|
 | Start | BIOS; UEFI with [`boot/efi`](boot/efi/README.md), also from an image file on Windows' drive; from memory over the network |
 | Drives | SATA (AHCI), old IDE, USB sticks and card readers; NVMe: DeviOS can live on one ([UEFI only](docs/nvme-root.md)), all others are only read |
-| File systems | ext4 and XFS; FAT on USB sticks; NTFS, read, and written only where you allow it in Settings; other computers' [SMB shares](docs/netmount.md), read only |
+| File systems | ext4 and XFS; FAT on USB sticks; NTFS, read, and written only where you allow it in Settings; other computers' [SMB shares](docs/netmount.md), read only; its own folders shared the same way ([dv-smbd](docs/smbd.md)) |
 | Network | Intel I219 and e1000; Realtek RTL8101 to 8169, RTL8127A (10 Gbit/s) and RTL8152 (USB); [USB adapters that speak NCM or ECM](docs/usb-net.md) (Realtek RTL8157, 8156, 8153); Aquantia AQC113 (10 Gbit/s) |
 | Wi-Fi | Qualcomm QCA9377; Realtek RTL8851BE, which finds networks but can't join one yet |
 | Graphics | any screen the firmware sets up; Intel Gen9, such as the UHD Graphics 630 ([no tearing, no 3D](docs/intel-driver.md)); Radeon Vega 8 (Raven) with 3D; Radeon HD 6000 ([Caicos](docs/radeonhd.md)); NVIDIA RTX 4060, RTX 5060 Ti and the RTX 5060 Laptop GPU, with NVIDIA's own files, which you get from NVIDIA ([how](docs/nvidia.md)) |

@@ -51,6 +51,10 @@
  *   apps/actions  keeper, all of it.   Sounds: none today, dvsnd is open to the window.   Dictation: none today; no microphone in the fence
  *   Chat (dv-chat) is gone; what the window needs instead of chat_net.c is a file of apps/builder.
  *
+ * SEVERAL SESSIONS: the window runs up to 8 talks side by side.  W_MODEL: each has its own question; the keeper sends at most
+ *   `parallel` (chat.conf) at once and lets the others wait in turn (K_LINE "queued N", then "asking").  W_USE before a question about
+ *   another project than the last one: `cur` and the session's name for the cards, nothing else.  A card at a time: the window holds the next
+ *   one back until the one before has its answer.
  * HOW A REQUEST GOES: the window gives each a number (kp_ask), always higher than the last.  The keeper answers with that number: any
  *   K_TEXT, K_LINE, K_PIC, K_ATTACH, K_PROJECTS, K_CARD, K_DATA, K_PARTS, K_CHANGES, and always one K_END, the last one.  -ENOSYS: this keeper
  *   does not know it.  At most KP_OPEN_MAX are open (-EBUSY).  W_DROP ends one early: K_END with -ECANCELED follows.  Numbers the window has forgotten it
@@ -88,6 +92,9 @@
  *               window only hears of it: KH_PROTECT, K_NEWS.  There is no message that turns it on, and there must never be one
  *   unfenced    "Run DeviBuilder outside the fence" (off by default): the same kind of switch, OWN_UNFENCED.  `dv-builder --fence` and W_SHOW KS_FENCE open
  *               the keeper's card; only a click there writes it.  On: the window's next start skips dv_fence(DVF_ENTER).  K_NEWS 6 on, 7 off; KH_UNFENCED
+ *   an app out  "Run NAME outside the fence" (off by default), one for each app the window makes, by its id: OWN_APPS_OUT/ID.  W_CARD KC_OUT (the
+ *               model's ask_outside_fence, the owner's link) and the first "fence refused" of a trial run open the keeper's card; only a click there
+ *               writes it, in Full mode too.  W_INFENCE and `dv-builder --app-fences` put the fence back.  K_PROJECTS ends with the list
  *
  * FULL MODE (docs/keeper.md): the owner has clicked once in the keeper's window that nothing asks them any more.  What is marked C and c above goes on at
  *   once then: K_CARD 2 comes without a K_CARD 1, "Keep it?" is not asked, a trial that runs is kept by itself.  W_FULL 1 only opens that window, as
@@ -133,7 +140,7 @@
 #define KP_ALIVE_MS 5000                 /* K_ALIVE so often, */
 #define KP_DEAD_MS  15000                /* and no W_ALIVE for so long: it hangs */
 #define KP_BAD_MS   60000
-#define KP_OPEN_MAX 16                   /* requests at once */
+#define KP_OPEN_MAX 48                   /* requests at once: up to 8 sessions of the window, each with its model, a tool and an app */
 #define KP_LOG_BURST 65536               /* bytes of the window's prints for the log, and so many a second after that */
 #define KP_LOG_RATE  8192
 
@@ -160,7 +167,7 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     R(W_WRITE,   20, 300 * KP_KB) /* t file, t text: whole or not at all */ \
     R(W_KIT,     21, 16 * KP_KB)  /* u KK_*, t word or build, u n, n times t step -> K_LINE, K_PIC; KK_RUN goes on until the app ends */ \
     R(W_NEW,     22,  1 * KP_KB)  /* C  t name ("": the keeper asks the owner), u python -> K_CARD, K_TEXT its id */ \
-    R(W_CARD,    23,  1 * KP_KB)  /* C  u KC_*, t project -> K_CARD */ \
+    R(W_CARD,    23,  1 * KP_KB)  /* C  u KC_*, t project, (KC_OUT: t why, the model's words, may be "") -> K_CARD; KC_DELETE: K_TEXT ID-TIME */ \
     R(W_NONET,   24,  1 * KP_KB)  /* t project: the internet is taken back, no click */ \
     R(W_ACTS,    25,       64)  /* -> K_TEXT, act_spec() */ \
     R(W_ACT,     26, 300 * KP_KB) /* C  t name, t arguments -> K_CARD, K_TEXT the line, K_TEXT for the model, K_TEXT what it wrote; refused: K_TEXT why */ \
@@ -178,7 +185,9 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     R(W_BRING,   38,       64)  /* devios: u change, 0 all that are behind -> K_TEXT "FILE same|merged|clash" lines; more: how many clash */ \
     R(W_SEARCH,  39,  1 * KP_KB)  /* the open project: u KG_*, t word, t below this folder ("" all), u lines at most -> K_TEXT "FILE:LINE: text" */ \
     R(W_FULL,    40,       64)  /* u 0 turn Full mode off, 1 show the keeper's window for it */ \
-    R(W_DELETE,  41,  1 * KP_KB)  /* t file of the open app's project: it is taken away (/undo of a file the model made); not in the project DeviOS */
+    R(W_DELETE,  41,  1 * KP_KB)  /* t file of the open app's project: it is taken away (/undo of a file the model made); not in the project DeviOS */ \
+    R(W_USE,     42,  1 * KP_KB)  /* t project, "" none; t the session's name, "" one only: what follows is about it, as after W_OPEN, but nothing is read or run */ \
+    R(W_INFENCE, 43,  1 * KP_KB)  /* t project: "Put the fence back" for this app, no click (as W_NONET); the way out is only KC_OUT's card */
 /* Keeper to window; id 0: not an answer */
 #define KP_FROM_KEEPER(X, R) \
     X(K_HELLO,   64,  8 * KP_KB)  /* u KP_CONTRACT, u KP_OLDEST, u KH_*, u its version, t DeviOS's release, t the model's name or "", t say */ \
@@ -194,7 +203,7 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     X(K_LINE,    82,  8 * KP_KB)  /* t one line of the kit's */ \
     X(K_PIC,     83,  6 * KP_MB)  /* t name (the file's, of the line "shot PATH WxH" before it), t PNG: a picture of a look, checked and packed anew */ \
     X(K_ATTACH,  84, 12 * KP_MB)  /* u 1 text 2 PNG 3 JPEG, u screen (struct att), t name, t about, t the bytes, t the front window's title or "" */ \
-    X(K_PROJECTS,85, 64 * KP_KB)  /* u n, n times: t id, t name, u python, u build, u in Start, u internet */ \
+    X(K_PROJECTS,85, 64 * KP_KB)  /* u n, n times: t id, t name, u python, u build, u in Start, u internet; then u m, m times t id: the apps outside the fence */ \
     X(K_CARD,    86,  1 * KP_KB)  /* u 1 waits for the click, 2 the owner said yes and it runs, t title, u KCF_* */ \
     X(K_DATA,    87,  4 * KP_MB)  /* t */ \
     X(K_PARTS,   88, 64 * KP_KB)  /* u n, n times: t PATH ("core"), t plain words ("the taskbar and Start"), u OWN_PROGRAM.., u OWN_F_*, u KB_* */ \
@@ -205,8 +214,10 @@ enum { KP_FROM_WINDOW(KP_ENUM, KP_ENUM) KP_FROM_KEEPER(KP_ENUM, KP_ENUM) };
 enum { KH_CHANGED = 1, KH_TRIAL = 2, KH_NEWER = 4, KH_BEHIND = 8, KH_PROTECT = 16, KH_FULL = 32, KH_UNFENCED = 64 };     /* .., .., .., changes wait for W_BRING, the switch is on, Full mode is on, the window runs outside the fence */
 enum { KM_PROPS = 1, KM_MODELS, KM_CHAT };
 enum { KK_BUILD = 1, KK_LOOK, KK_RUN, KK_LOOKUP, KK_BACK, KK_TRY, KK_GUIDE };      /* KK_GUIDE: K_TEXT, the word "" how apps are written, "devios" the guide to DeviOS's source */
-enum { KC_ADD = 1, KC_REMOVE, KC_NET };
-enum { KF_COMPUTER = 1, KF_LOG, KF_NUMBERS, KF_PROGRAMS, KF_DISKS, KF_FILE, KF_FOLDER, KF_PACKAGES, KF_FIND, KF_LARGEST };
+enum { KC_ADD = 1, KC_REMOVE, KC_NET, KC_OUT, KC_DELETE };  /* KC_OUT: "Run NAME outside the fence?" (own.h, OWN_APPS_OUT); for one that is out already: "Put the fence back".
+                                                 * KC_DELETE: "Delete NAME?", always a card (Full mode too); yes: K_TEXT the trash folder's name, ID-TIME (kp_ask.c) */
+enum { KF_COMPUTER = 1, KF_LOG, KF_NUMBERS, KF_PROGRAMS, KF_DISKS, KF_FILE, KF_FOLDER, KF_PACKAGES, KF_FIND, KF_LARGEST,
+       KF_DIAG, KF_WATCH };     /* KF_DIAG: t "NAME" or "NAME PID" of kp_diag.c's fixed list; KF_WATCH: t the pattern, u lines = minutes (1-30) */
 enum { KS_HISTORY = 1, KS_VERSIONS, KS_CHANGES, KS_FENCE, KS_CARD };     /* KS_FENCE: the card for "Run DeviBuilder outside the fence"; it only opens it.  KS_CARD: the card that waits, once more on top */
 enum { KCF_ALWAYS = 1, KCF_AGAIN = 2 };         /* K_CARD: the card offers "Always"; it went without a card, "Always" was clicked on the same one before */
 enum { KG_TEXT = 1, KG_NAME, KG_DEFINED, KG_USED, KG_DIFF };  /* W_SEARCH: in the text, in file names, where it is defined, who uses it; devios: what a change did, the word is its number, "0" all */

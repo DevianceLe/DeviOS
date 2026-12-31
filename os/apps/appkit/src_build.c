@@ -285,6 +285,16 @@ static int same_files(const char *a, const char *b)
     kmfree(y);
     return r;
 }
+/* an object: the same code and data as DeviOS's, though the compiler's note of the structs it saw may differ (src_obj.c) */
+static int same_objects(const char *a, const char *b)
+{
+    size_t n = 0, m = 0;
+    char *x = is_file(a) ? rd(a, &n) : 0, *y = is_file(b) ? rd(b, &m) : 0;
+    int r = x && y && obj_same(x, n, y, m);
+    kmfree(x);
+    kmfree(y);
+    return r;
+}
 
 static void unit_done(int ui)
 {
@@ -293,7 +303,7 @@ static void unit_done(int ui)
     path_in(a, SRC, ents[u->out].name);
     path_in(b, ORIG, ents[u->out].name);
     if (u->key == 1) u->res = 1;
-    else if ((u->tool == T_CC || u->tool == T_AS) && u->orig >= 0) u->res = same_files(a, b) ? 1 : u->key;
+    else if ((u->tool == T_CC || u->tool == T_AS) && u->orig >= 0) u->res = same_objects(a, b) ? 1 : u->key;
     else u->res = all_same(ui) ? 1 : u->key;
     ents[u->out].key = u->key;
     ents[u->out].res = u->res;
@@ -710,8 +720,10 @@ int src_build(char **only, int n)
                 else { memset(es, 0, (size_t)nents + 1); c |= in_part(now.p[core].ent, u->out, es); }
             }
             if (!c || !a) continue;
-            say("error %s: the kernel's core and its add-ons both read this header and both become other ones, so they only fit each other. Raise the number of KABI_EPOCH in kernel/kexports.c by one (that puts them in together, with a restart), then build again. "
-                "Or make the change without this header", ents[h].name);
+            say("error %s: the kernel's core and its add-ons both use what changed in this header, so they only fit each other. Make the change without it if you can "
+                "(a new field at the end of a struct the core does not use is fine; a struct only programs use belongs in their own header). "
+                "Raising KABI_EPOCH in kernel/kexports.c by one would put the core and every add-on in together with a restart, but add-ons that are not built "
+                "from this source (the NVIDIA card's driver) would not start with that core: such a change is refused on a computer that has them", ents[h].name);
             nerr++;
         }
         if (nerr) return fail("errors=%d", nerr);
@@ -920,6 +932,52 @@ static int patch_make(const char *from, const char *to, const char *out, char *w
     return dvp_build(&h, &o, why, cap);
 }
 
+/* Does DeviOS's core as compiled here (ORIG) run on this computer?  A live patch names the functions and the bytes of the core that RUNS: not
+ * /boot/kernel.bin, where a new core may wait for its restart. `verify core` same as
+ * r412's kernel.bin, and the patch the kit made named core 44f48f20b21a3c2a, the id /proc/modset gave).  The running core: /proc/modset's
+ * "core ID" (as it was loaded), /proc/livepatch's "core: running EFF (base B patches N)" and a line "  FROM -> TO: ..." for each patch.
+ * 1: it runs; 0: why not, in why */
+static int word_after(const char *t, const char *key, char *o, size_t cap)
+{
+    const char *s = t ? strstr(t, key) : 0;
+    size_t k = 0;
+    if (!s) return 0;
+    for (s += strlen(key); *s > ' ' && *s != ')' && k + 1 < cap; s++) o[k++] = *s;
+    o[k] = 0;
+    return k > 0;
+}
+static int core_runs(const char *elf, const char *bin, char *why, size_t cap)
+{
+    struct dvp_host h = { 0, p_alloc, p_free, p_read, p_write, p_log };
+    char mine[40] = "", run[40] = "", eff[40] = "", rel[40] = "", n[12] = "";
+    char *m = rd(root("/proc/modset"), 0), *l = rd(root("/proc/livepatch"), 0), *r = rd(root("/etc/devios-release"), 0);
+    int npatch = -1, nown = 0, ok = 0, waits = same_files(bin, root("/boot/kernel.bin"));
+    if (m && !strncmp(m, "core ", 5)) word_after(m, "core ", run, sizeof run);
+    if (word_after(l, "core: running ", eff, sizeof eff) && word_after(l, " patches ", n, sizeof n)) npatch = (int)kstrtol(n, 0, 10);
+    for (const char *s = l; s && (s = strstr(s, "\n  ")); s += 3) {               /* a core's patch: "  FROM -> TO:"; an add-on's has its name first */
+        const char *a = strstr(s + 3, " -> "), *e = strchr(s + 3, '\n');
+        if (a && (!e || a < e) && !memchr(s + 3, ' ', (size_t)(a - s - 3)) && !strncmp(a + 4, "own", 3)) nown++;
+    }
+    word_after(r, "\ncore=", rel, sizeof rel);
+    if (dvp_core_id(&h, elf, mine, why, cap)) ok = -1;
+    else if (!run[0] || npatch < 0) {                        /* an older kernel that says neither: what is installed is what runs, as before */
+        ok = waits;
+        if (!ok) strlcpy(why, "the core that runs here is not the one DeviOS's source makes (it was compiled with other tools, or another release runs)", cap);
+    } else if (nown) ksnprintf(why, cap, "the core runs with a live patch of an own change (%s): another one goes in with the next start", eff);
+    else if (!npatch) {
+        ok = !strcmp(mine, run);
+        if (!ok && waits) ksnprintf(why, cap, "a new core of DeviOS waits here for its restart (the one that runs is core %s): the change goes in with that restart", run);
+        else if (!ok) ksnprintf(why, cap, "the core that runs (core %s, %s) is not the one DeviOS's source makes here (core %s): another release, or compiled with other tools", run, eff, mine);
+    } else {                                                  /* patched by updates: the patches brought it to the release whose core is installed */
+        ok = rel[0] && !strcmp(eff, rel) && waits;
+        if (!ok) ksnprintf(why, cap, "the core runs patched to %s, and DeviOS's source here makes the core of %s: the change goes in with the next start", eff, rel[0] ? rel : "another release");
+    }
+    kmfree(m);
+    kmfree(l);
+    kmfree(r);
+    return ok == 1;
+}
+
 static int try_core(struct spart *p)
 {
     char a[P_MAX], b[P_MAX], why[300], f[P_MAX], *t;
@@ -956,8 +1014,9 @@ static int try_core(struct spart *p)
     }
     if (core_link(ORIG, 1)) return 1;
     path_in(a, ORIG, "kernel/kernel.bin");
-    if (!same_files(a, root("/boot/kernel.bin"))) {          /* a live patch names functions and bytes of the core that runs */
-        say("try %s restart the core on this computer was compiled on another one, so no live patch made here fits it", p->path);
+    path_in(b, ORIG, "kernel/kernel.elf");
+    if (!core_runs(b, a, why, sizeof why)) {                 /* a live patch names functions and bytes of the core that runs */
+        say("try %s restart %s", p->path, why);
         return 0;
     }
     ksnprintf(f, sizeof f, "%s/.builds/%d/to.dvlp", SRC, no);

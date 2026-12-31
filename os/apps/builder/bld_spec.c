@@ -1,5 +1,6 @@
 /* bld_spec.c -- the list of the model's tools (builder.h): what the request to the model has as "tools".  Two lists: in the project DeviOS the
- * model gets `lookups` and `devios`, everywhere else `lookups`, `apps` and the administrative actions (apps/actions; the keeper has that list).
+ * model gets `lookups`, `devios` and the actions for the running machine (ship_acts: try_program, run_test, reload_addon ...), everywhere else `lookups`, `apps` and the administrative actions
+ * (apps/actions; the keeper has that list).  In Full mode both have all the actions.
  *
  * A NEW TOOL is one more entry here, FN1(name, what it does, its arguments, those it cannot do without), and one line in the table of
  * bld_tools.c.  Write the words for a small model: what it gets, not how it is made. */
@@ -24,9 +25,20 @@ static const char lookups[] =
     "{\"type\":\"function\",\"function\":{\"name\":\"largest_files\",\"description\":\"What takes the most space: the largest folders and files with their sizes.\","
       "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"only in this folder; left out: the whole disk\"}}}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"list_folder\",\"description\":\"What is in a folder. The owner's files are in /home/user.\","
-      "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"the full path\"}},\"required\":[\"path\"]}}},"
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"the full path, or a folder in the open project like user/shell\"}},\"required\":[\"path\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"diagnose\",\"description\":\"DeviOS's own figures, to find the cause of a problem (slow, stutter, no sound, a crash, an add-on): "
+      "cpustat (CPU time, the main loop's gaps and who kept it awake), livepatch (the core and its patches), modules (add-ons), modset, recovery, bootslot, coreswap, "
+      "lanes and dvlinux (the Linux layer), gfxaccel (GPU drawing), hda (sound card), irqs, cpupstate, powerplan, sensors, meminfo, memstat (memory per process), "
+      "netwhy (network), log (newest 200 log lines), status and stat (one process), calltrace (one process's system calls for 1.5 s: where its time goes). Only reads.\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"what\":{\"type\":\"string\",\"enum\":[\"cpustat\",\"livepatch\",\"modules\",\"modset\",\"recovery\",\"bootslot\",\"coreswap\","
+      "\"lanes\",\"dvlinux\",\"gfxaccel\",\"hda\",\"irqs\",\"cpupstate\",\"powerplan\",\"sensors\",\"meminfo\",\"memstat\",\"netwhy\",\"log\",\"status\",\"stat\",\"calltrace\"]},"
+      "\"pid\":{\"type\":\"integer\",\"description\":\"status, stat, calltrace: the process (running_programs names them)\"}},\"required\":[\"what\"]}}},"
+    "{\"type\":\"function\",\"function\":{\"name\":\"watch_log\",\"description\":\"Waits until a word shows up in NEW lines of the system log, up to some minutes, and gives the matching lines "
+      "with a few around them. To catch a problem: start it, then make the problem happen (or ask the owner to). The word may be a small pattern: . * + ? ^ $ [a-z] \\\\d a|b.\","
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"word\":{\"type\":\"string\",\"description\":\"like crash or gpu: .*fail\"},"
+      "\"minutes\":{\"type\":\"integer\",\"description\":\"1 to 30; 5 if left out\"}},\"required\":[\"word\"]}}},"
     "{\"type\":\"function\",\"function\":{\"name\":\"read_text_file\",\"description\":\"The text of a file, its first 64 KB. Private files are refused.\","
-      "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"the full path\"}},\"required\":[\"path\"]}}}";
+      "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"the full path, or a file in the open project like mk/apps.mk\"}},\"required\":[\"path\"]}}}";
 
 #define FN(n, d, props) "{\"type\":\"function\",\"function\":{\"name\":\"" n "\",\"description\":\"" d "\",\"parameters\":{\"type\":\"object\",\"properties\":{" props "}}}"
 #define STR(n, d) "\"" n "\":{\"type\":\"string\",\"description\":\"" d "\"}"
@@ -52,7 +64,7 @@ static const char apps[] =
     FN("look_at_app", "Starts the newest build unseen, with nothing saved yet, does the steps in it, and gives what stands in its window before and after them, what each step changed, "
        "its sounds and messages, and warnings about what is cut off or wrong. Then it is ended. Waiting is free: wait 60000 lets a minute pass at once.",
        "\"steps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"what to try, in order, at most 24: click LABEL | click X Y | doubleclick LABEL | drag X Y X2 Y2 | "
-       "type TEXT (into the field that has the keyboard: click it first) | key NAME (enter, left, space, ctrl+s) | wait MILLISECONDS or wait 1 day | shot (looks in between) | restart (closes it and starts it again with what it saved) | file NAME TEXT (puts a file with that text into its folder)\"}") "},"
+       "type TEXT (into the field that has the keyboard: click it first) | key NAME (enter, left, space, ctrl+s) | wait MILLISECONDS or wait 1 day | shot (looks in between) | restart (closes it and starts it again with what it saved) | file NAME TEXT (puts a file with that text into its folder) | icon (shows its icon, from icon.txt)\"}") "},"
     FN("start_app", "Starts the open project's app for the owner and tells how it began, or how it crashed.", "") "},"
     FN("stop_app", "Ends the open project's app.", "") "},"
     FN("app_output", "What the app has printed, and how it ended.", "") "},"
@@ -60,6 +72,8 @@ static const char apps[] =
     FN1("kit_lookup", "Finds functions, types and constants of app.h by a word in their name, or gives a whole example app by its name.", STR("word", "like list or UI_C; an example: weather, calculator, notes, paint, snake, counter"), "\"word\"") ","
     FN("add_to_start", "Puts the open project's app into the Start menu. The owner is asked first.", "") "},"
     FN("ask_internet", "Asks the owner to let the open project's app use the internet. For an app that needs data from there: right after new_project.", "") "},"
+    FN1("ask_outside_fence", "Asks the owner to let the open project's app run outside the fence, as an ordinary program with all the owner's rights. Only for an app that needs the system itself: devices, system files, other programs, the kernel's calls.",
+        STR("why", "what the app needs that the fence does not allow, in one or two plain sentences"), "\"why\"") ","
     FN("remove_from_start", "Takes an app that was made here out of the Start menu. The owner is asked first.", STR("name", "the project's name; left out: the open one")) "},"
     TODO_FN;
 
@@ -98,6 +112,7 @@ static void acts_came(struct answer *a)
     sb_free(&acts);
     if (!a->rc) sb_put(&acts, TEXT(a, 0), a->text[0].n);
     sb_free(&list[0]);
+    sb_free(&list[1]);                                       /* the project DeviOS has some of them too (ship_acts) */
 }
 void spec_load(void)
 {
@@ -125,11 +140,33 @@ static void piece(struct sb *s, const char *t)
 
 const char *spec_acts(void) { return acts.n ? acts.p : ""; }
 
+/* In the project DeviOS the work on the running machine: a test program behind the fence before and after a change (no card), a test of the
+ * source, an add-on loaded again, a service or boot job restarted, a check switched, a program that hangs ended; the other actions only in Full mode */
+static const char *const ship[] = { "try_program", "run_test", "reload_addon", "restart_service", "switch_check", "end_program", 0 };
+static int ship_act(const char *name) { for (int i = 0; ship[i]; i++) if (!strcmp(ship[i], name)) return 1; return 0; }
+static void ship_acts(struct sb *s)                          /* ",entry" for each of them that the keeper's list has */
+{
+    struct sb all = { 0 }, n = { 0 };
+    sb_put(&all, "[", 1);
+    sb_put(&all, acts.p, acts.n);
+    sb_put(&all, "]", 1);
+    const char *e = all.p + all.n, *t;
+    for (int i = 0; (t = js_at(all.p, e, i)); i++) {
+        n.n = 0;
+        js_str(js_get(js_get(t, e, "function"), e, "name"), e, &n);
+        if (!n.n || !ship_act(n.p)) continue;
+        sb_put(s, ",", 1);
+        sb_put(s, t, (int)(js_skip(t, e) - t));
+    }
+    sb_free(&all);
+    sb_free(&n);
+}
+
 int act_known(const char *name)
 {
     char k[80];
     ksnprintf(k, sizeof k, "\"name\":\"%.60s\"", name);
-    return acts.n && (!proj_os() || FULL) && strstr(acts.p, k) != 0;
+    return acts.n && (!proj_os() || FULL || ship_act(name)) && strstr(acts.p, k) != 0;
 }
 
 static const char *without(const struct sb *all)        /* the list, but for those that are barred just now */
@@ -161,6 +198,7 @@ const char *tools_spec(void)
     sb_put(s, ",", 1);
     piece(s, os ? devios : apps);
     if ((!os || FULL) && acts.n) { sb_put(s, ",", 1); sb_put(s, acts.p, acts.n); }
+    else if (acts.n) ship_acts(s);
     sb_put(s, "]", 1);
     return s->p;
 }

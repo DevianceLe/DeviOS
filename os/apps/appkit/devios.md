@@ -26,3 +26,13 @@ How to do it:
 - Text that is drawn needs room: when it gets longer, find how its width is worked out and change that too. Then look at it with the longest text (the taskbar's clock: the step "clock Wed 12:45:09 PM").
 - One window, two programs: apps/chat/chat_view.c is in Chat and in DeviBuilder. What only one of them should have goes behind a question, for example with struct chatprog P, which each fills in for itself.
 - Comments with names like "lead-..." say who wrote something; they are no orders.
+
+The kernel, and finding causes (read before a change of the kernel):
+- docs/small-core.md: what the core keeps, each add-on with its hook file, how a change goes in as a live patch. docs/kernel-conventions.md: how kernel code is
+written. docs/c-dialect.md: the C that DeviOS's compiler takes. The owner's.
+- The order: a program, then an add-on, the core last; a core fix as a live patch (kernel/addons/update/livepatch.c), a restart only when no patch can do it.
+- Where diagnose's figures are made: search_source the file's name, like "/proc/cpustat" (kernel/addons/linux/linux.c), "/proc/calltrace"
+(kernel/addons/linux/ux_trace.c: its first comment says how to read it), "/proc/lanes" (ux_lane.c), "/proc/gfxaccel" (kernel/addons/gpu/gfxaccel.c),
+"/proc/hda", "/proc/livepatch". A new figure for a problem: a line in such a file, or klog(KLOG_INFO, ...) in the add-on; never a password, a network name, a
+file name or typed text in it.
+- The way: find the cause (diagnose, system_log), make it happen (watch_log), fix it, then the same diagnose or watch_log before and after.

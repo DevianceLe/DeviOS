@@ -269,6 +269,7 @@ static struct offer {
     struct sb sources, what, exact, says;
     char title[160], names[300], window[256];
     int same[OWN_MAXFILE], has_window, nparts, kern, core;   /* same: this file runs already, kept earlier; nparts, kern, core: what becomes another one */
+    int keeper_out;                                          /* the build has a changed keeper, the set has the kernel: the keeper stays DeviOS's (own_keeper_stays) */
 } F;
 static struct job pj;                                        /* own.c at work, in a copy of this process */
 static struct sb pout;
@@ -342,12 +343,36 @@ static const struct own_file *runs_now(const char *path)      /* what the kept c
 
 static const char *next_word(char **p) { char *w = *p; while (*w == ' ') w++; char *e = strchr(w, ' '); if (e) { *e = 0; *p = e + 1; } else *p = w + strlen(w); return w; }
 
+/* one built file into the offer: its copy in sets/G, its SHA, DeviOS's original.  0, or why not */
+static const char *file_in(int kind, int fl, const char *path, const char *from, const char *dir, int *kernel)
+{
+    char p2[200];
+    if (F.s.nfile == OWN_MAXFILE) return "There are too many parts in it.";
+    struct own_file *f = &F.s.file[F.s.nfile];
+    f->kind = kind_of(path);
+    if (f->kind == OWN_BOOT || kind == OWN_BOOT) { F.boot = 1; return 0; }
+    if (!f->kind || strlen(path) >= sizeof f->path) return "One of its parts would go to a place where no part of DeviOS lies.";
+    if (kind != f->kind) klog(KLOG_WARN, TAG ": the build calls %s a thing of kind %d, it is of kind %d", path, kind, f->kind);
+    strlcpy(f->path, path, sizeof f->path);
+    f->flags = flags_of(path, f->kind, fl & (OWN_F_PROTECTS | OWN_F_DISK | OWN_F_RESTART | OWN_F_ABI));
+    *kernel |= f->kind != OWN_PROGRAM;
+    F.s.nfile++;
+    ksnprintf(p2, sizeof p2, "%s/%d", dir, F.s.nfile);
+    if (copy_in(from, p2) || sha_text(p2, f->sha)) return "A built file is not where it should be. Build it again.";
+    if (orig_of(f)) return "DeviOS's own file could not be read.";
+    const struct own_file *is = runs_now(f->path);
+    F.same[F.s.nfile - 1] = is && !strcmp(is->sha, f->sha);
+    if (f->flags & OWN_F_WINDOW) { F.has_window = 1; if (!F.same[F.s.nfile - 1]) strlcpy(F.window, p2, sizeof F.window); }
+    return 0;
+}
+
 /* The kit's record of the build, line by line.  0, or why it cannot be offered */
 static const char *offer_read(char *t)
 {
     char *e, p[200], p2[200];
-    int g = 0, new_protect = 0, disk = 0, kernel = 0;
-    char *to = 0, *back = 0;
+    int g = 0, new_protect = 0, disk = 0, kernel = 0, kp_kind = 0, kp_fl = 0;
+    char *to = 0, *back = 0, *kp_from = 0;
+    const char *why;
     if (own_read(F.o, p, sizeof p)) return "The record of your own changes is damaged. In Recovery, \"Start without my own changes\" puts DeviOS back; the changes' source stays.";
     if (F.o->trial) return "Another change is being tried now. Say first whether it should stay.";
     for (int i = 0; i < F.o->nset; i++) g = KMAX(g, F.o->set[i].id);
@@ -373,27 +398,18 @@ static const char *offer_read(char *t)
             const char *w = next_word(&a);
             for (int i = 0; i < F.s.nfile; i++) if (!strcmp(F.s.file[i].path, w) && plain_text(a, (int)strlen(a), 0)) strlcpy(F.words[i], a, sizeof F.words[i]);
         } else if (!strcmp(k, "file")) {
-            if (F.s.nfile == OWN_MAXFILE) return "There are too many parts in it.";
-            struct own_file *f = &F.s.file[F.s.nfile];
             int kind = (int)kstrtol(next_word(&a), 0, 10), fl = (int)kstrtol(next_word(&a), 0, 10);
             const char *path = next_word(&a);
-            f->kind = kind_of(path);
-            if (f->kind == OWN_BOOT || kind == OWN_BOOT) { F.boot = 1; continue; }
-            if (!f->kind || strlen(path) >= sizeof f->path) return "One of its parts would go to a place where no part of DeviOS lies.";
-            if (kind != f->kind) klog(KLOG_WARN, TAG ": the build calls %s a thing of kind %d, it is of kind %d", path, kind, f->kind);
-            strlcpy(f->path, path, sizeof f->path);
-            f->flags = flags_of(path, f->kind, fl & (OWN_F_PROTECTS | OWN_F_DISK | OWN_F_RESTART | OWN_F_ABI));
-            kernel |= f->kind != OWN_PROGRAM;
-            F.s.nfile++;
-            ksnprintf(p2, sizeof p2, "%s/%d", p, F.s.nfile);
-            if (copy_in(a, p2) || sha_text(p2, f->sha)) return "A built file is not where it should be. Build it again.";
-            if (orig_of(f)) return "DeviOS's own file could not be read.";
-            const struct own_file *is = runs_now(f->path);
-            F.same[F.s.nfile - 1] = is && !strcmp(is->sha, f->sha);
-            if (f->flags & OWN_F_WINDOW) { F.has_window = 1; if (!F.same[F.s.nfile - 1]) strlcpy(F.window, p2, sizeof F.window); }
+            if (!strcmp(path, OWN_KEEPER)) { kp_kind = kind; kp_fl = fl; kp_from = a; continue; }        /* last: whether it goes along depends on the rest */
+            if ((why = file_in(kind, fl, path, a, p, &kernel))) return why;
         }
     }
+    /* The keeper stays DeviOS's then, as with the switch off */
+    if (kp_from && own_keeper_stays(&F.s)) F.keeper_out = 1;
+    else if (kp_from && (why = file_in(kp_kind, kp_fl, OWN_KEEPER, kp_from, p, &kernel))) return why;
     if (F.boot) return "It changes the very first part that starts the computer (boot.asm or anim.asm). That is never put in from here: with a mistake in it the computer would not start at all, and nothing could bring it back by itself.";
+    static char lost[1200];                                  /* the NVIDIA card's) */
+    if (own_abi_lost(&F.s, lost, sizeof lost) > 0) return lost;
     for (int i = 0; i < F.s.nfile; i++) {                    /* what the sources say holds for every part of the kernel, whoever says which it is in */
         struct own_file *f = &F.s.file[i];
         if (disk && f->kind != OWN_PROGRAM) f->flags |= OWN_F_DISK;
@@ -411,6 +427,8 @@ static const char *offer_read(char *t)
     }
     return 0;
 }
+
+#define KEEPER_OUT "DeviBuilder's keeper, which shows its cards and its own window, stays as DeviOS made it, so it keeps its old look until the next release of DeviOS; everything else of the change goes in."
 
 /* the names the owner gave their changes, for the title: "Taller taskbar" */
 static void names_add(int id)
@@ -529,6 +547,7 @@ static void offer_words(void)
     if (shown > MOST) sb_fmt(x, "  and %d more\n", shown - MOST);
     if (stay) sb_fmt(x, "%d part%s of your earlier changes stay%s as %s.\n", stay, stay == 1 ? "" : "s", stay == 1 ? "s" : "", stay == 1 ? "it is" : "they are");
     if (abi) sb_put(x, "All add-ons of the kernel were built anew with it and go in and out together.\n", -1);
+    if (F.keeper_out) sb_fmt(x, "%s\n", KEEPER_OUT);
     if (F.sources.n) { sb_put(x, "Source files that are different from DeviOS's:\n", -1); for (const char *l = F.sources.p; l && *l; l = strchr(l, '\n') ? strchr(l, '\n') + 1 : 0) { const char *z = strchr(l, '\n'); sb_fmt(x, "  %.*s\n", z ? (int)(z - l) : 0, l); } }
     if (!F.s.nfile) sb_put(x, "DeviOS's own files come back; none of yours is left.\n", -1);
     sb_fmt(x, "Build %d of the project DeviOS", F.build);
@@ -537,6 +556,7 @@ static void offer_words(void)
 static void put_in(struct req *r, int how);
 static void offer_show(void)
 {
+    if (F.keeper_out) say("%s", KEEPER_OUT);
     static const char twice[] = "Read this once more: this part writes to the drive. With a mistake in it files can be damaged or lost, also ones that you do not notice today, and no way back mends them. Is there a copy of what matters to you?";
     offer_words();
     int big = F.kern || F.twice;
@@ -733,7 +753,10 @@ static void put_in(struct req *r, int how)
 }
 
 /* ------------------------------------------------------------ "Keep it?" */
-static struct { int g, restart, window, asked, answered, out, full; uint64_t t, last; char name[90]; } T;       /* out: the set is the one before without `name` */
+static struct { int g, restart, window, asked, answered, out, full, fails, stop, over; uint64_t t, last, next; char name[90]; } T;       /* out: the set is the one before without `name` */
+/* Full mode keeps by itself at most
+ * OWN_KEEP_TRIES times, own_keep_gap() apart; then the window hears why once and nothing is tried by itself any more (`stop`).  A set whose changes
+ * dv-recovery gave up is never kept by itself (`over`: it waits for the restart that brings the core before) */
 
 static int new_core(struct own *o, const struct own_set *s)  /* 1: its core is another one than the kept changes have */
 {
@@ -785,16 +808,24 @@ static void news_say(struct own *o, const char *t)           /* as a change's st
 static void kept_over(struct job *j, int rc)
 {
     (void)j; (void)rc;
-    int ok = kit_ok(&pout), restart = kit_num(&pout, "restart=") == 1;
-    char t[400], x[200];
+    int ok = kit_ok(&pout), restart = kit_num(&pout, "restart=") == 1, again = 0;
+    char t[600], x[200];
     struct own *o = kzalloc(sizeof *o);
+    if (!ok) {
+        int gap = T.full ? own_keep_gap(++T.fails) : -1;     /* by itself: a little later, at most OWN_KEEP_TRIES times */
+        again = gap >= 0;
+        if (T.fails <= 1) klog(KLOG_INFO, TAG ": set %d: not kept: %.200s%s", T.g, why_of(&pout), again ? " (tried again by itself, at most twice)" : "");
+        if (T.full && !again) T.stop = 1;
+        T.next = clock_ms() + (uint64_t)KMAX(gap, 0);
+        T.answered = 0;
+    } else klog(KLOG_INFO, TAG ": set %d: kept", T.g);
+    if (again) { kmfree(o); return; }                        /* the window hears it once, at the end */
     if (ok) ksnprintf(t, sizeof t, T.out ? "\"%s\" is taken back.%s" : "\"%s\" stays.%s", T.name, restart ? " A restart is needed for the rest of it." : "");
-    else ksnprintf(t, sizeof t, "\"%s\" could not be kept: %s", T.name, why_of(&pout));
-    klog(KLOG_INFO, TAG ": set %d: %s", T.g, ok ? "kept" : "not kept");
+    else ksnprintf(t, sizeof t, T.stop ? "\"%s\" could not be kept: %s. It is not tried again by itself. Without a Keep what was there before comes back by itself (a changed core with the next restart)." : "\"%s\" could not be kept: %s", T.name, why_of(&pout));
     if (T.full) hist_own(ok ? "done" : "failed", "Kept by itself, it runs", T.name);
     if (o && !own_read(o, x, sizeof x)) states_say(o, T.g, t); else say("%s", t);
     kmfree(o);
-    if (ok) memset(&T, 0, sizeof T); else T.answered = 0;
+    if (ok) memset(&T, 0, sizeof T);
 }
 static void back_over(struct job *j, int rc)
 {
@@ -876,10 +907,21 @@ static void trial_tick(void)
         return;
     }
     struct own_set *s = own_set_of(o, T.g);
-    int asks = 0, core = 0;
+    int asks = 0, core = 0, is = own_trial_is(o, T.g);
     for (int i = 0; s && i < s->nwith; i++) { struct own_change *c = own_change_of(o, s->with[i]); asks |= c && c->state == OWN_ASKING; }
+    if (is == OWN_GIVEN_UP) {                                    /* dv-recovery gave it up; the record keeps `trial` until the restart (own.h) */
+        if (!T.over) {
+            T.over = 1;
+            card_drop(&T);
+            klog(KLOG_INFO, TAG ": set %d: given up, not kept", T.g);
+            ksnprintf(w, sizeof w, new_core(o, s) ? "\"%s\" was given up: it did not run as it should. It is not kept; the next restart brings the core from before." : "\"%s\" was given up: it did not run as it should. It is not kept.", T.name);
+            states_say(o, T.g, w);
+        }
+        kmfree(o);
+        return;
+    }
     core = new_core(o, s);
-    if (T.asked && T.full && !T.window && !T.answered && os_full() && now - T.t > (core && T.restart ? FULL_CORE_MS : FULL_MS)) answered(CARD_YES, 0);
+    if (T.asked && T.full && !T.window && !T.answered && !T.stop && is == OWN_ASKING && now >= T.next && os_full() && now - T.t > (core && T.restart ? FULL_CORE_MS : FULL_MS)) answered(CARD_YES, 0);
     if (!asks || T.asked) { kmfree(o); return; }
     T.asked = 1;
     T.t = now;
@@ -944,7 +986,7 @@ static void update_tick(void)
     kmfree(o);
 }
 
-int os_busy(void) { return pj.pid || F.o || (T.g && !(T.restart && !T.asked)); }
+int os_busy(void) { return pj.pid || F.o || (T.g && !T.over && !(T.restart && !T.asked)); }
 static uint64_t fence_ask_at;                                /* the switch for the fence was turned: "Restart DeviBuilder now?" when no card stands there */
 static void fence_tick(void);
 void os_tick(void) { job_tick(&pj); trial_tick(); update_tick(); fence_tick(); }
@@ -1490,7 +1532,7 @@ void os_fence_switch(void)
     struct kcard on = { .title = "Run DeviBuilder outside the fence?", .strong = 1,
                         .what = "Off is right for most people. Today DeviBuilder's window runs behind a fence: it can do nothing to this computer by itself, and everything that needs a right goes through the part of it that asks you.\n"
                                 "Outside the fence it is an ordinary program: it can use the network, read and write your files, and use the graphics card like any app, and nothing stands between it and the system.",
-                        .exact = "What changes DeviOS or the computer still asks you on a card, unless Full mode is on.\nApps that DeviBuilder makes still run behind their own fence.\nIt counts from DeviBuilder's next start.",
+                        .exact = "What changes DeviOS or the computer still asks you on a card, unless Full mode is on.\nApps that DeviBuilder makes still run behind their own fence, unless you let one out.\nIt counts from DeviBuilder's next start.",
                         .undo = "One click puts the fence back, here or in Settings, DeviBuilder.", .yes = "Run it outside", .no = "Leave the fence", .done = fenced_yes, .arg = &fence_ask_at };
     if (card_open(os_unfenced() ? &off : &on)) klog(KLOG_WARN, TAG ": the switch could not be shown");
 }

@@ -123,7 +123,9 @@ static void build(void)
         if (cs.recording) y += 24;
     }
     body_h = y;
-    int max = sh_work_h - 16 - HEAD - FOOT;
+    struct sh_area a;                               /* multimon-taskbar: the monitor of the taskbar pressed */
+    sh_pop_area(&a);
+    int max = a.foot - a.y - 16 - HEAD - FOOT;
     view_h = body_h < max ? body_h : max;
     H = HEAD + view_h + FOOT;
     if (off > body_h - view_h) off = body_h - view_h;
@@ -256,10 +258,12 @@ static void paint(void)
 /* ------------------------------------------------------------------ open, close, new content */
 static struct ui_layer *layer(void)
 {
+    struct sh_area a;                               /* multimon-taskbar: on the monitor of the taskbar pressed */
+    sh_pop_area(&a);
     int x = btn_x - QS_W / 2;
-    if (x > sh_scr_w - 8 - QS_W) x = sh_scr_w - 8 - QS_W;
-    if (x < 8) x = 8;
-    struct ui_layer *l = wm_layer_new(LK_START, x, sh_work_h - 8 - H, QS_W, H, 0);
+    if (x > a.x + a.w - 8 - QS_W) x = a.x + a.w - 8 - QS_W;
+    if (x < a.x + 8) x = a.x + 8;
+    struct ui_layer *l = wm_layer_new(LK_START, x, a.foot - 8 - H, QS_W, H, 0);
     if (l) { l->radius = UI_START_R; l->shadow = GFX_SH_ACTIVE; l->visible = 1; }
     return l;
 }

@@ -6,7 +6,11 @@
  * PT_INTERP also gets its interpreter (an ET_DYN: glibc's ld.so) mapped where
  * mmap would put it, and starts there (firefox-binary.md).  Each PT_LOAD becomes a VMA with its R/W/X flags; its
  * file bytes are copied in page by page (from the file offset rounded down,
- * so a page two segments share gets both), the rest is zero. */
+ * so a page two segments share gets both), the rest is zero.
+ * p1-exec-vfs: or, for a program that is not fenced, mapped from the page cache (linux.c's exc_cache):
+ * no byte is copied, a page is copied on its first write. The copied bytes go into frames of the program's own (linux.c's
+ * struct ximg), mapped private as from the cache: madvise(DONTNEED) on a segment gives the file's bytes again, as on Linux,
+ * not zeros. */
 #include "uproc.h"
 #include "vfs.h"
 #include "tls.h"
@@ -53,15 +57,49 @@ static int read_at(vfs_file *f, void *buf, size_t n, uint64_t off)
     return 0;
 }
 
+/* the file's bytes [off, end) (off at a page) read into the frames of a new struct ximg (linux.c),
+ * 16 KiB at a time; the rest of its last page stays zero.  *out has one reference; 0 or -errno */
+static int xi_read(vfs_file *f, uint64_t off, uint64_t end, const char *path, uint8_t *buf, uint64_t *t, struct ximg **out)
+{
+    uint64_t np = (end - off + PAGE_SIZE - 1) / PAGE_SIZE;
+    struct ximg *x = kzalloc(sizeof *x + np * sizeof x->pages[0]);
+    if (!x) return -ENOMEM;
+    x->vf.ops = &xi_vops;
+    x->refs = 1;
+    x->first = off / PAGE_SIZE;
+    x->npages = np;
+    size_t pl = strlen(path);
+    strlcpy(x->name, pl < sizeof x->name ? path : path + pl - (sizeof x->name - 1), sizeof x->name);
+    int r = 0;
+    for (uint64_t at = off; at < end && !r; ) {
+        size_t n = end - at > 16384 ? 16384 : (size_t)(end - at);
+        r = read_at(f, buf, n, at);
+        for (size_t k = 0; !r && k < n; k += PAGE_SIZE) {
+            uint64_t pa = pm_alloc(0, 1);                   /* zeroed */
+            if (!pa) { r = -ENOMEM; break; }
+            x->pages[(at + k) / PAGE_SIZE - x->first] = pa;
+            memcpy((void *)(uintptr_t)pa, buf + k, n - k < PAGE_SIZE ? n - k : PAGE_SIZE);
+        }
+        at += n;
+        exp_add(EXP_COPY, t);
+        task_yield();                                       /* a slow disk must not stop the desktop */
+        *t = task_cpu_self_us();
+    }
+    if (r) { xi_put(&x->vf); return r; }
+    *out = x;
+    return 0;
+}
+
 /* map every PT_LOAD of one ELF at base: a VMA per segment with its R/W/X
  * flags, its file bytes copied in from the page start (a page shared with
  * the previous segment gets that segment's bytes from the file too), the rest
  * zero.  *top gets the end of the highest segment, *phdr_va the program
  * headers' address (PT_PHDR, else the segment holding file offset 0). */
 static int elf_map_segs(struct mm *mm, vfs_file *f, const struct ehdr *h, const struct phdr *ph,
-                        uint64_t base, uint8_t *buf, uint64_t *top, uint64_t *phdr_va)
+                        uint64_t base, uint8_t *buf, uint64_t *top, uint64_t *phdr_va, struct fcache *c, const char *path)
 {
     int r;
+    uint64_t t = task_cpu_self_us();
     for (int i = 0; i < h->phnum; i++) {
         const struct phdr *p = &ph[i];
         if (p->type == PT_PHDR) *phdr_va = base + p->vaddr;
@@ -72,35 +110,70 @@ static int elf_map_segs(struct mm *mm, vfs_file *f, const struct ehdr *h, const 
         uint64_t s = va & ~0xFFFull, en = (end + 0xFFF) & ~0xFFFull;
         uint32_t prot = (p->flags & PF_R ? PROT_READ : 0) | (p->flags & PF_W ? PROT_WRITE : 0) |
                         (p->flags & PF_X ? PROT_EXEC : 0);
-        r = mm_map(mm, s, en - s, prot | PROT_WRITE, 0);
-        if (r) return r;
-        uint64_t foff = p->offset & ~0xFFFull, fend = p->offset + p->filesz;
-        uint64_t dst = s;
-        while (foff < fend) {
-            size_t n = fend - foff > 16384 ? 16384 : (size_t)(fend - foff);
-            r = read_at(f, buf, n, foff);
+        uint64_t fe = (va + p->filesz + 0xFFF) & ~0xFFFull;     /* p1-exec-vfs: the end of the pages with file bytes */
+        if (c && p->filesz && (p->memsz == p->filesz || (prot & PROT_WRITE) || !((va + p->filesz) & 0xFFF))) {
+            /* from the page cache: the file's pages private, the rest of the last one zeroed (a write: that page is
+             * copied), the pages after it anonymous.  A segment that is not writable and has zeros in its last file
+             * page is copied below */
+            if (p->filesz > c->size || p->offset > c->size - p->filesz) return -ENOEXEC;    /* the file is shorter */
+            r = exc_fill(c, p->offset >> 12, (p->offset + p->filesz - 1) >> 12);
+            exp_add(EXP_FILL, &t);
             if (r) return r;
-            r = ucopy_out(mm, dst, buf, n, 1);
+            r = mm_map_file(mm, s, fe - s, prot, 0, &c->vf, p->offset >> 12);     /* takes its own reference */
+            if (!r && p->memsz > p->filesz && ((va + p->filesz) & 0xFFF)) r = uzero(mm, va + p->filesz, fe - (va + p->filesz), 1);
+            if (!r && en > fe) r = mm_map(mm, fe, en - fe, prot, 0);
+            exp_add(EXP_MAP, &t);
             if (r) return r;
-            foff += n;
-            dst += n;
-            task_yield();                       /* a slow disk must not stop the desktop */
+            if (!*phdr_va && p->offset == 0) *phdr_va = va + h->phoff;
+            if (en > *top) *top = en;
+            continue;
         }
-        if (!(prot & PROT_WRITE)) {
-            r = mm_protect(mm, s, en - s, prot);
+        /* copied: the pages after them anonymous */
+        uint64_t as = s;
+        if (p->filesz) {
+            struct ximg *x = 0;
+            r = xi_read(f, p->offset & ~0xFFFull, p->offset + p->filesz, path, buf, &t, &x);
             if (r) return r;
+            r = mm_map_file(mm, s, fe - s, prot, 0, &x->vf, p->offset >> 12);     /* takes its own reference */
+            xi_put(&x->vf);
+            if (r) return r;
+            as = fe;
         }
+        if (en > as && (r = mm_map(mm, as, en - as, prot, 0))) return r;
+        exp_add(EXP_MAP, &t);
         if (!*phdr_va && p->offset == 0) *phdr_va = va + h->phoff;
         if (en > *top) *top = en;
     }
     return *top ? 0 : -ENOEXEC;
 }
 
-/* open path and read its ELF header and program headers (x86-64, ELF64 LE) */
-static vfs_file *elf_open(const char *path, struct ehdr *h, struct phdr **ph, int *err)
+/* p1-exec-vfs: a file elf_open opened: as an open file of the process's kind (pf, which the page cache keeps), or not */
+static void elf_close(vfs_file *f, struct pfile *pf)
 {
-    vfs_file *f = vfs_open(path, O_RDONLY, 0, err);
-    if (!f) return 0;
+    if (pf) proc_pfile_put(pf);
+    else if (f) vfs_close(f);
+}
+
+/* open path and read its ELF header and program headers (x86-64, ELF64 LE).  p1-exec-vfs: with pf, opened as the
+ * process's own open file (p_open, the fd closed at once: nothing sleeps in between) for the page cache; *pf stays 0
+ * when there was no fd free, and then it is opened as before */
+static vfs_file *elf_open(const char *path, struct ehdr *h, struct phdr **ph, int *err, struct pfile **pf)
+{
+    vfs_file *f = 0;
+    if (pf) {
+        *pf = 0;
+        int fd = p_open(path, O_RDONLY, 0);
+        if (fd >= 0) {
+            *pf = proc_fd_get(fd);
+            p_close(fd);
+            f = *pf ? proc_pfile_vfs(*pf) : 0;
+            if (!f && *pf) { proc_pfile_put(*pf); *pf = 0; }
+        } else if (fd != -EMFILE && fd != -ENFILE && fd != -ENOMEM && fd != -ENOSYS) {
+            *err = fd;
+            return 0;
+        }
+    }
+    if (!f && !(f = vfs_open(path, O_RDONLY, 0, err))) return 0;
     int r = read_at(f, h, sizeof *h, 0);
     if (!r && (!ux_is_elf((const char *)h->ident, 4) || h->ident[4] != 2 || h->ident[5] != 1 ||
                h->machine != 62 || (h->type != 2 && h->type != 3) || h->phentsize != sizeof(struct phdr) ||
@@ -111,7 +184,12 @@ static vfs_file *elf_open(const char *path, struct ehdr *h, struct phdr **ph, in
         r = *ph ? read_at(f, *ph, sizeof **ph * h->phnum, h->phoff) : -ENOMEM;
         if (r) { kmfree(*ph); *ph = 0; }
     }
-    if (r) { vfs_close(f); *err = r; return 0; }
+    if (r) {
+        elf_close(f, pf ? *pf : 0);
+        if (pf) *pf = 0;
+        *err = r;
+        return 0;
+    }
     return f;
 }
 
@@ -157,8 +235,15 @@ int elf_load(struct mm *mm, const char *path, struct elf_image *img)
     uint8_t *buf = 0;
     char interp[256];
     interp[0] = 0;
-    vfs_file *f = elf_open(path, &h, &ph, &e);
+    uint64_t t = task_cpu_self_us();
+    int lazy = exc_wanted();                    /* p1-exec-vfs: from the page cache */
+    struct pfile *pf = 0, *ipf = 0;
+    struct fcache *c = 0, *ic = 0;
+    vfs_file *f = elf_open(path, &h, &ph, &e, lazy ? &pf : 0);
+    exp_add(EXP_OPEN, &t);
     if (!f) return e;
+    if (pf) c = exc_cache(pf, f, path);
+    exp_add(EXP_CACHE, &t);
     int r = -ENOMEM;
     buf = kmalloc(16384);
     if (!buf) goto out;
@@ -172,9 +257,11 @@ int elf_load(struct mm *mm, const char *path, struct elf_image *img)
             interp_rule(path, interp, sizeof interp);
         }
     if ((r = fence_elf(mm, ph, h.phnum, interp))) goto out;
+    exp_add(EXP_OPEN, &t);                      /* the interpreter's name, /etc/devios/loaders */
     uint64_t base = h.type == 3 ? DYN_BASE : 0;
     uint64_t top = 0, phdr_va = 0;
-    r = elf_map_segs(mm, f, &h, ph, base, buf, &top, &phdr_va);
+    r = elf_map_segs(mm, f, &h, ph, base, buf, &top, &phdr_va, c, path);
+    t = task_cpu_self_us();
     if (r) goto out;
     img->entry = base + h.entry;
     img->phdr = phdr_va;
@@ -184,7 +271,10 @@ int elf_load(struct mm *mm, const char *path, struct elf_image *img)
     img->base = 0;
     mm->brk_start = mm->brk = top;
     if (interp[0]) {
-        fi = elf_open(interp, &ih, &iph, &e);
+        fi = elf_open(interp, &ih, &iph, &e, lazy ? &ipf : 0);
+        exp_add(EXP_OPEN, &t);
+        if (fi && ipf) ic = exc_cache(ipf, fi, interp);
+        exp_add(EXP_CACHE, &t);
         if (!fi) {
             r = e == -ENOENT ? -ENOENT : -ELIBBAD;
             if (!fence_hides()) klog(KLOG_WARN, "elf: %s: interpreter %s: error %d", path, interp, e);
@@ -202,17 +292,21 @@ int elf_load(struct mm *mm, const char *path, struct elf_image *img)
         uint64_t ibase = mm_find_free(mm, (hi + 0xFFF) & ~0xFFFull, 0);
         if (!ibase) { r = -ENOMEM; goto out; }
         uint64_t itop = 0, iphdr = 0;
-        r = elf_map_segs(mm, fi, &ih, iph, ibase, buf, &itop, &iphdr);
+        r = elf_map_segs(mm, fi, &ih, iph, ibase, buf, &itop, &iphdr, ic, interp);
+        t = task_cpu_self_us();
         if (r) goto out;
         img->base = ibase;
     }
     r = fence_hides() && !fence_loaded(f, path) ? -ENOEXEC : 0;     /* behind the fence: not half another file */
 out:
-    if (fi) vfs_close(fi);
+    if (ic) fc_put(&ic->vf);                    /* the mappings hold their own */
+    if (c) fc_put(&c->vf);
+    if (fi) elf_close(fi, ipf);
     kmfree(iph);
     kmfree(ph);
     kmfree(buf);
-    vfs_close(f);
+    elf_close(f, pf);
+    exp_add(EXP_OPEN, &t);
     return r;
 }
 

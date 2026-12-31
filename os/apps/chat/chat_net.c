@@ -1,5 +1,6 @@
-/* chat_net.c -- one HTTP request at a time to the model's server, never blocking (chat.h): the main loop
- * polls net_fd() and calls net_run(), so Stop, typing and scrolling work while an answer comes in.
+/* chat_net.c -- HTTP requests to the model's server, several at once (NET_MAX), never blocking (chat.h): the main loop
+ * polls net_fds() and calls net_run(), so Stop, typing and scrolling work while answers come in.  The keeper's: one for each
+ * session of DeviBuilder that asks the model now (the engine serves them side by side, kp_ask.c says how many).
  * The answer is read as it arrives: with or without chunked encoding, as an event stream ("data: {...}"
  * lines, each handed over at once) or as one piece. */
 #include "chat.h"
@@ -11,16 +12,21 @@
 #define LINE_MAX_ (4 << 20)
 
 enum { S_OFF, S_CONNECT, S_SEND, S_HEAD, S_BODY };
-static struct {
+struct conn {
     int st, fd, pos, http;
     struct sb out, in, line;        /* the request; the answer's head or an unfinished chunk size; a line or the body */
     int chunked, sse, chunk, ctail;  /* chunk: bytes left of this one, -1: its size comes next */
     long length, got;
     int ended;                      /* the answer is complete */
     uint64_t t;
-    void (*data)(const char *p, int n);
-    void (*done)(int err, int http);
-} N = { .fd = -1 };
+    void *u;                        /* the caller's, given to both */
+    void (*data)(void *u, const char *p, int n);
+    void (*done)(void *u, int err, int http);
+};
+static struct conn C_[NET_MAX];
+static struct conn *c_ = C_;        /* the one that is worked on: every function here keeps it as it found it */
+static struct conn *running_;       /* the one net_run() is in: its slot is not given out again until run() has left it */
+#define N (*c_)
 
 struct sain { uint16_t family, port; uint8_t ip[4]; uint8_t pad[8]; };
 
@@ -36,9 +42,9 @@ static int parse_ip(const char *h, uint8_t ip[4])
     return 0;
 }
 
-void net_stop(void)
+static void stop(void)
 {
-    if (N.fd >= 0) dv_close(N.fd);
+    if (N.st != S_OFF && N.fd >= 0) dv_close(N.fd);
     N.fd = -1;
     N.st = S_OFF;
     sb_free(&N.out);
@@ -48,24 +54,26 @@ void net_stop(void)
 
 static void finish(int err)
 {
-    void (*done)(int, int) = N.done;
+    void (*done)(void *, int, int) = N.done;
+    void *u = N.u;
     int http = N.http;
     if (!err && http != 200) err = NE_HTTP;
     if (N.st == S_BODY && (!N.sse || http != 200) && N.line.p) {     /* the whole answer, or what the server says is wrong */
         struct sb b = N.line;
         memset(&N.line, 0, sizeof N.line);
-        N.data(b.p, b.n);
+        N.data(N.u, b.p, b.n);
         sb_free(&b);
     }
-    net_stop();
-    done(err, http);
+    stop();
+    done(u, err, http);
 }
 
-int net_start(const char *host, int port, const char *path, struct sb *body,
-              void (*data)(const char *p, int n), void (*done)(int err, int http))
+static int start(const char *host, int port, const char *path, struct sb *body, void *u,
+                 void (*data)(void *u, const char *p, int n), void (*done)(void *u, int err, int http))
 {
     struct sain sa;
-    net_stop();
+    memset(&N, 0, sizeof N);
+    N.fd = -1;
     memset(&sa, 0, sizeof sa);
     sa.family = 2;
     sa.port = k_htons((uint16_t)port);
@@ -79,30 +87,58 @@ int net_start(const char *host, int port, const char *path, struct sb *body,
         sb_free(body);
         if (bad) N.out.bad = 1;
     } else sb_put(&N.out, "\r\n", 2);
-    if (N.out.bad) { net_stop(); return NE_MEM; }
+    if (N.out.bad) { stop(); return NE_MEM; }
     N.fd = dv_socket(2, DV_SOCK_STREAM | DV_SOCK_NONBLOCK | DV_SOCK_CLOEXEC, 0);
-    if (N.fd < 0) { net_stop(); return NE_NONET; }
+    if (N.fd < 0) { stop(); return NE_NONET; }
     N.pos = N.http = N.chunked = N.sse = N.ctail = N.ended = 0;
     N.chunk = -1;
     N.length = -1;
     N.got = 0;
+    N.u = u;
     N.data = data;
     N.done = done;
     N.st = S_CONNECT;
     N.t = clock_ms();
     long r = dv_connect(N.fd, &sa, sizeof sa);
     if (r < 0 && r != -EINPROGRESS && r != -EAGAIN) {
-        net_stop();
+        stop();
         return r == -ECONNREFUSED ? NE_REFUSED : r == -ENETUNREACH || r == -ENETDOWN ? NE_NONET : NE_NOPC;
     }
     return 0;
 }
 
-int net_fd(short *events)
+int net_go(const char *host, int port, const char *path, struct sb *body, void *u,
+           void (*data)(void *u, const char *p, int n), void (*done)(void *u, int err, int http), int *h)
 {
-    if (N.st == S_OFF) return -1;
-    *events = N.st == S_CONNECT || N.st == S_SEND ? DV_POLLOUT : DV_POLLIN;
-    return N.fd;
+    struct conn *was = c_;
+    int i = 0, e;
+    while (i < NET_MAX && (C_[i].st != S_OFF || &C_[i] == running_)) i++;
+    if (i == NET_MAX) { if (body) sb_free(body); return NE_MEM; }
+    c_ = &C_[i];
+    e = start(host, port, path, body, u, data, done);
+    c_ = was;
+    *h = i;
+    return e;
+}
+
+void net_end(int h)
+{
+    struct conn *was = c_;
+    if (h < 0 || h >= NET_MAX) return;
+    c_ = &C_[h];
+    stop();
+    c_ = was;
+}
+
+int net_fds(struct dv_pollfd *p, int max)
+{
+    int n = 0;
+    for (int i = 0; i < NET_MAX && n < max; i++) if (C_[i].st != S_OFF) {
+        p[n].fd = C_[i].fd;
+        p[n].events = C_[i].st == S_CONNECT || C_[i].st == S_SEND ? DV_POLLOUT : DV_POLLIN;
+        p[n++].revents = 0;
+    }
+    return n;
 }
 
 /* ------------------------------------------------------------ the answer */
@@ -127,7 +163,7 @@ static void body_bytes(const char *p, int n)
             const char *d = l.p + 5;
             while (*d == ' ') d++;
             if (!strcmp(d, "[DONE]")) N.ended = 1;
-            else N.data(d, l.n - (int)(d - l.p));        /* may end in net_stop() */
+            else N.data(N.u, d, l.n - (int)(d - l.p));   /* may end in net_end() */
         }
         sb_free(&l);
     }
@@ -187,7 +223,7 @@ static void head_bytes(const char *p, int n)
     sb_free(&h);
 }
 
-void net_run(void)
+static void run(void)
 {
     if (N.st == S_OFF) return;
     uint64_t now = clock_ms();
@@ -243,4 +279,12 @@ void net_run(void)
         finish(!r && N.st == S_BODY && !N.chunked && N.length < 0 && !N.sse ? NE_NONE : NE_LOST);
         return;
     }
+}
+
+void net_run(void)
+{
+    struct conn *was = c_;
+    for (int i = 0; i < NET_MAX; i++) { c_ = running_ = &C_[i]; run(); }
+    running_ = 0;
+    c_ = was;
 }

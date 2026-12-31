@@ -8,4 +8,5 @@ section  = Commands
 required = 0
 default  = 1
 depends  = core
-files    = /usr/bin/dvnet=build/apps/dvnet $(foreach c,$(NET_CMDS),/usr/bin/$(c)=build/net/bin/$(c))
+files    = /usr/bin/dvnet=build/apps/dvnet $(foreach c,$(NET_CMDS),/usr/bin/$(c)=build/net/bin/$(c)) \
+           /usr/share/devios/boot-jobs.d/netguard=data/usr/share/devios/boot-jobs.d/netguard

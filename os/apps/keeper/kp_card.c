@@ -41,10 +41,10 @@ static struct slot {
     uint8_t key[32];                                         /* what it does, for "Always": taken before its words are measured and cut */
     int keyed;
     char note[160];
+    char who[60];                                            /* the window's session that asks, "" one only */
 } slot[2];
 static int last_no;
 static uint64_t opened[PER_MIN];
-
 int often(void)                                              /* windows of ours that open because the window asks: 20 in a minute are enough for everybody */
 {
     static uint64_t t[20];
@@ -177,6 +177,8 @@ static int open_(const struct kcard *c)
     s->keyed = k.always && !key_of(c->act ? c : &k, s->key);       /* the caller's words, as card_known() sees them */
     s->act = c->act;
     s->made = now;
+    strlcpy(s->who, c->who ? c->who : "", sizeof s->who);
+    s->k.who = 0;
     set(s, 0, &s->k.title, k.title); set(s, 1, &s->k.what, k.what); set(s, 2, &s->k.exact, k.exact); set(s, 3, &s->k.undo, k.undo);
     set(s, 4, &s->k.yes, k.yes); set(s, 5, &s->k.no, k.no ? k.no : "No"); set(s, 6, &s->k.says, k.says); set(s, 7, &s->k.twice, k.twice);
     s->no = ++last_no;
@@ -189,7 +191,10 @@ static int window_for(struct slot *s)
 {
     const struct kcard k = s->k;
     int chat = kp_chat && s->act;                            /* the Help chat's: dv-shell puts it in the middle of the chat (sh_taskbar.c) */
-    struct ui_window_desc d = { .title = chat ? "Help chat asks" : k.keep ? "DeviBuilder: keep it?" : k.band ? "DeviBuilder: Full mode" : k.strong == 2 ? "DeviBuilder asks: a part that protects you" : "DeviBuilder asks", .x = UI_POS_CENTER, .y = UI_POS_CENTER,
+    char tt[140];
+    const char *title = chat ? "Help chat asks" : k.keep ? "DeviBuilder: keep it?" : k.band ? "DeviBuilder: Full mode" : k.strong == 2 ? "DeviBuilder asks: a part that protects you" : "DeviBuilder asks";
+    if (s->who[0] && !chat && !k.keep) { ksnprintf(tt, sizeof tt, "%s (%s)", title, s->who); title = tt; }      /* several sessions: which one asks */
+    struct ui_window_desc d = { .title = title, .x = UI_POS_CENTER, .y = UI_POS_CENTER,
                                 .w = chat ? C_W : W_CARD_W, .h = s->tall, .flags = UI_WIN_DIALOG | UI_WIN_SELF_FILL | (k.keep ? UI_WIN_NO_CLOSE : 0),
                                 .icon = k.strong ? UI_ICON_WARNING : UI_ICON_QUESTION, .on_event = on_event };
     s->w = ui_window_open(&d);
@@ -211,10 +216,12 @@ int card_open(const struct kcard *c)
     return e;
 }
 
-/* Full mode: the owner's click on its switch stands for the one on this card.  act_go() looks at the mode itself */
+/* Full mode: the owner's click on its switch stands for the one on this card.  act_go() looks at the mode itself.  A card that runs behind the fence
+ * and changes nothing (try_program) needs no click in any mode: act_free() looks that it is one */
 int card_none(int act)
 {
-    int e = act_go(act);
+    struct act_card a;
+    int e = !act_card(act, &a) && a.fenced ? act_free(act) : act_go(act);      /* try_program: behind the fence, in any mode */
     if (e == -EBUSY || e == -EPERM) act_no(act);
     return e;
 }
@@ -566,12 +573,9 @@ void hist_own(const char *word, const char *title, const char *exact_)       /* 
 /* Which apps may use the internet: an empty file for each, where neither the model's tools nor an app nor the window can write (act_never.c,
  * docs/fence.md).  No file: no. */
 static void net_path(const char *id, char *p, int cap) { ksnprintf(p, (size_t)cap, "%s/internet/%s", act_dir, id); }
-int act_net_may(const char *id)
+int act_net_may(const char *id)                               /* net-all ("all my apps have to be allowed to use networking"): every app */
 {
-    char p[300];
-    struct vfs_stat st;
-    net_path(id, p, sizeof p);
-    return !vfs_lstat(p, &st) && (st.mode & S_IFMT) == S_IFREG;
+    return id_ok(id);
 }
 void act_net_never(const char *id)
 {

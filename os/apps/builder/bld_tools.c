@@ -112,6 +112,18 @@ static int tool_internet(struct msg *m)
     return p->net ? tool_no(m, "", "It may already.") : card(m, KC_NET, p);
 }
 
+static int tool_outside(struct msg *m)
+{
+    const struct proj *p = proj_cur();
+    struct sb why = { 0 };
+    arg_text(m->lk, "why", &why);
+    if (why.n > 500) { int k = 500; while (k > 0 && ((uint8_t)why.p[k] & 0xC0) == 0x80) k--; why.p[k] = 0; why.n = k; }      /* the keeper takes 600 bytes */
+    set_text(m, p->out ? "%s runs outside the fence already" : "Let %s run outside the fence", p->name);
+    int r = p->out ? tool_no(m, "", "It does already.") : ask_out(p->id, p->name, 1, why.p ? why.p : "") ? 1 : tool_no(m, "Not done", "The keeper takes no more questions now: try again in a moment.");
+    sb_free(&why);
+    return r;
+}
+
 static int tool_remove(struct msg *m)
 {
     struct sb s = { 0 };
@@ -129,17 +141,25 @@ static const struct { const char *name; int (*run)(struct msg *m); int needs; } 
     { "system_log", tool_lookup, ALWAYS },       { "system_numbers", tool_lookup, ALWAYS },   { "running_programs", tool_lookup, ALWAYS },
     { "disk_use", tool_lookup, ALWAYS },         { "installed_packages", tool_lookup, ALWAYS }, { "find_program", tool_lookup, ALWAYS },
     { "largest_files", tool_lookup, ALWAYS },    { "list_folder", tool_lookup, ALWAYS },      { "read_text_file", tool_lookup, ALWAYS },
+    { "diagnose", tool_lookup, ALWAYS },         { "watch_log", tool_lookup, ALWAYS },
     { "change_devios", tool_devios, ALWAYS },   { "new_project", tool_new, ALWAYS },         { "kit_lookup", tool_kit, ALWAYS },          { "remove_from_start", tool_remove, ALWAYS },
     { "write_source", tool_write, PROJECT },     { "edit_source", tool_edit, PROJECT },       { "read_source", tool_read, PROJECT },
     { "search_source", tool_search, PROJECT },   { "build", tool_build, PROJECT },
     { "look_at_app", tool_look, APP },           { "start_app", tool_start, APP },            { "stop_app", tool_stop, APP },
     { "app_output", tool_output, APP },          { "go_back", tool_back, APP },               { "add_to_start", tool_add, APP },
-    { "ask_internet", tool_internet, APP },
+    { "ask_internet", tool_internet, APP },       { "ask_outside_fence", tool_outside, APP },
     { "name_change", tool_name_change, OS },     { "look_at_program", tool_look, OS },        { "offer_change", tool_offer, OS },
     { "what_changed", tool_diff, OS },
     { "take_back", tool_take_back, OS },         { "bring_over", tool_bring, OS },
     { "todo_write", tool_todo, ALWAYS },
 };
+
+static int writes(const char *name)                          /* it changes the project: a claim first (bld_sess.c) */
+{
+    static const char *const w[] = { "write_source", "edit_source", "name_change", "offer_change", "take_back", "bring_over", 0 };
+    for (int i = 0; w[i]; i++) if (!strcmp(name, w[i])) return 1;
+    return proj_os() && !strcmp(name, "build");
+}
 
 static int run(struct msg *m)
 {
@@ -160,6 +180,20 @@ static int run(struct msg *m)
     if (needs != ALWAYS && !proj_cur()) return tool_no(m, "No project is open", "No project is open. Call new_project first.");
     if (needs == OS && !proj_os()) return tool_no(m, "This is no change of DeviOS", "This works only in the project DeviOS: the owner opens it at the left.");
     if (needs == APP && proj_os()) return tool_no(m, "This is no app", "The project DeviOS is open, not an app: here you name a change, write, build and offer it.");
+    if (writes(name)) {                                      /* several sessions: one writes a file at a time; in DeviOS's tree one changes it at a time */
+        struct sb f = { 0 };
+        arg_text(m->lk, "file", &f);
+        const char *who = sess_claim(f.p ? f.p : "");
+        if (who) {
+            char l[200], why[400];
+            ksnprintf(l, sizeof l, "Waits: %s is changing %s", who, proj_os() ? "DeviOS" : f.p ? f.p : "it");
+            ksnprintf(why, sizeof why, "Not done: another session of DeviBuilder (%s) is changing %s right now. Do something else first and try again in a "
+                      "while, or tell the owner and ask what to do.", who, proj_os() ? "DeviOS's source" : "this file");
+            sb_free(&f);
+            return tool_no(m, l, why);
+        }
+        sb_free(&f);
+    }
     steps_compose(m);
     return table[i].run(m);
 }
@@ -243,5 +277,6 @@ void tools_now(struct sb *o)
     for (int i = 0; i < nfiles && i < 24; i++) sb_fmt(o, " %s", files[i].name);
     if (p->build) sb_fmt(o, "; build %d works", p->build);
     else sb_put(o, "; not built yet", -1);
-    sb_fmt(o, "; the app %s; %s the Start menu; the internet is %s]", app_runs() ? "runs" : "does not run", p->start ? "in" : "not in", p->net ? "allowed" : "not allowed");
+    sb_fmt(o, "; the app %s; %s the Start menu; the internet is %s%s]", app_runs() ? "runs" : "does not run", p->start ? "in" : "not in", p->net ? "allowed" : "not allowed",
+           p->out ? "; it runs outside the fence (the owner's choice)" : "");
 }

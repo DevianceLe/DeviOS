@@ -47,6 +47,7 @@
 #define TABS_FILE "/tmp/.dv-shell-tabs"
 #define AUTO_FILE "/var/lib/devios/shell-tiling"
 #define OUTS_CONF "/etc/devios/outputs.conf"
+#define COMP_OUT_LIST 64      /* more monitors than dv-compositor ever sends: no flags word looked for */
 
 enum { Z_NONE, Z_LEFT, Z_RIGHT, Z_TL, Z_TR, Z_BL, Z_BR, Z_MAX, Z_TILE };
 static const char *const zname[] = { "none", "left", "right", "top-left", "top-right", "bottom-left", "bottom-right", "max", "tile" };
@@ -76,6 +77,7 @@ struct tl_out { int x, y, w, h, wx, wy, ww, wh; };
 
 static void outs_changed_from(int nw[][8], int k);
 static int outs_real;                  /* the list came from dv-compositor (SHE_OUTPUTS) */
+static uint32_t outs_flags, outs_gen;  /* multimon-taskbar: the word after the list (SH_OUTS_TASKBARS); a count of the changes */
 static int seen_beyond;                /* no list: a pointer or a window was seen right of or below the shell's screen */
 static const char *outs_from = "dv-compositor";
 
@@ -83,7 +85,9 @@ void tile_ev_outputs(const uint8_t *p, uint32_t len)
 {
     outs_real = 1;
     outs_from = "dv-compositor";
-    uint32_t n = len >= 4 ? t_rd32(p) : 0;
+    uint32_t n = len >= 4 ? t_rd32(p) : 0, fl = 0;
+    if (n <= COMP_OUT_LIST && len >= 4 + n * 32 + 4) fl = t_rd32(p + 4 + n * 32);   /* an older dv-compositor: no word */
+    if (fl != outs_flags) { outs_flags = fl; outs_gen++; }
     if (n > TL_OUTS) n = TL_OUTS;
     if (len < 4 + n * 32) return;
     int nw[TL_OUTS][8], k = 0;
@@ -364,6 +368,21 @@ void tile_work_at(int sx, int sy, struct ui_rect *r)
     r->x = o.wx; r->y = o.wy; r->w = o.ww; r->h = o.wh;
 }
 
+/* multimon-taskbar (sh_taskbar.c): the monitors as dv-compositor said them (the primary first), whether it keeps room for a taskbar
+ * at the foot of each (SH_OUTS_TASKBARS), a monitor's rectangle and the top of its taskbar (logical), the monitor of a window */
+int tile_monitors(void) { return outs_real ? out_count() : 1; }
+int tile_taskbars_ok(void) { return outs_real && nouts > 1 && (outs_flags & SH_OUTS_TASKBARS); }
+uint32_t tile_outs_gen(void) { return outs_gen; }
+void tile_monitor(int i, struct ui_rect *r, int *tb_top)
+{
+    struct tl_out o;
+    out_get(i, &o);
+    r->x = o.x; r->y = o.y; r->w = o.w; r->h = o.h;
+    if (i <= 0 || i >= nouts) { *tb_top = sh_work_h; return; }      /* the primary: the shell's own screen */
+    *tb_top = gfx_lx(outs_raw[i][1] + outs_raw[i][3] - UI_TB_H * gfx_draw_pct / 100);   /* as dv_shell.c's sh_work_h */
+}
+int tile_monitor_of(const struct sh_win *w) { return out_of(w); }
+
 /* "Monitor 2": numbered from the left (then from the top), as they stand */
 static int out_number(int oi)
 {
@@ -472,6 +491,7 @@ static void outs_changed_from(int nw[][8], int k)
     }
     memcpy(outs_raw, nw, sizeof nw[0] * (size_t)k);
     nouts = k;
+    outs_gen++;
     ui_mk("wm: monitors %d (%s)", k, outs_from);
     if (first) return;
     int retile[TL_OUTS];

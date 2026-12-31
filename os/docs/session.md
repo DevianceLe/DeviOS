@@ -22,7 +22,8 @@ Package `pkg-session` (required). Sources: [`user/session/dv_session.c`](../user
   stopped after a problem" with **Reopen** and **Use the previous version**, and a notification says the same. "Use the
   previous version" puts the version before the update back and starts it in the same windows.
 - **A program that does not come back** within ten seconds leaves "*Program* did not come back" with **Reopen**.
-- A DeviOS program that opens no window within ten seconds gets a "Not responding" notification.
+- A DeviOS program that opens no window within ten seconds gets a "Not responding" notification; never one restarted while it had no window,
+  nor one whose entry says `NoDisplay=true` or `X-DeviOS-Windowless=true` (it may run with none).
 
 ## Commands
 
@@ -65,6 +66,7 @@ a few of its own:
 | `X-DeviOS-Instance` | `window` (default) | one process, many windows: a second launch sends `open(ARG)` to the running process |
 | | `single` | one process, one main window: a second launch brings that window up |
 | | `multi` | each launch starts its own process |
+| `X-DeviOS-OpenVia` | `firefox` | one per account: a web address goes to the running Firefox through its add-on "DeviOS links" ([firefox-alpine.md](firefox-alpine.md), "One Firefox") |
 | `X-DeviOS-Restore` | `state` (default) | windows come back by key, with the state the program saved |
 | | `relaunch` | the program is started again and restores itself (a Linux browser, for example); its windows still take the old places |
 | | `none` | not restarted; a notification says it quit |

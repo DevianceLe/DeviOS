@@ -8,7 +8,14 @@
 #include "tls.h"
 
 #define ACT_PATH 1024
-enum { K_PROG = 1, K_WRITE, K_DELETE, K_BACK, K_CLEAN, K_PUT, K_START };             /* K_START: K_PROG, then what became of the program */
+#ifndef DV_CC
+#define DV_CC "/usr/bin/cc"                             /* DeviOS's own compiler (package devtools; musl-dev for the C library): try_program */
+#endif
+#ifndef DV_LIBC
+#define DV_LIBC "/usr/lib/libc.a"                       /* musl-dev's */
+#endif
+enum { K_PROG = 1, K_WRITE, K_DELETE, K_BACK, K_CLEAN, K_PUT, K_START, K_TRY, K_JOB };    /* K_START: K_PROG, then what became of the program;
+                                                     K_TRY: data (C) compiled and run behind the fence in dir; K_JOB: a boot job (path) ended and started again */
 
 struct was { int there; uint32_t mode; uint64_t ino, size; int64_t mtime, ctime; };    /* a file when the card was made */
 struct script { char path[ACT_PATH]; uint8_t sha[32]; };
@@ -40,6 +47,8 @@ struct card {
     struct plan p;
     uint8_t token[16], seal[32];
     int shown, spent, full;                         /* full: it ran without a question, in Full mode */
+    int ask;                                        /* 1: the owner is asked with this card in Full mode too (act_go refuses it) */
+    int fenced;                                     /* 1: it runs behind the fence and changes nothing (try_program): no card (act_free) */
     uint64_t made_ms, shown_ms;
     int pid, code, lost;                            /* the run */
     uint64_t t0, stop_ms, t1;                       /* t1: it ended */

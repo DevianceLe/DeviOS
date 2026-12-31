@@ -52,17 +52,17 @@ static int name_ok(const char *s, int max)                   /* printable, no co
 /* one step as the kit takes it, into o; 0: it is not one.  The kit says what is wrong with the rest of it. */
 static int step_one(char *t, char *o, size_t cap, long *waits)
 {
-    static const char *const kw[] = { "wait", "click", "doubleclick", "drag", "type", "key", "size", "file", "shot", "restart", "clock", "hover", "rightclick" };      /* the last three: the desktop (kit/app_shell.c) */
+    static const char *const kw[] = { "wait", "click", "doubleclick", "drag", "type", "key", "size", "file", "shot", "restart", "clock", "hover", "rightclick", "icon" };      /* clock hover rightclick: the desktop (kit/app_shell.c); icon: the app's icon (appkit's ak_icon.c) */
     int k = 0, l;
     while (k_isspace((uint8_t)*t)) t++;
     for (l = (int)strlen(t); l && k_isspace((uint8_t)t[l - 1]); ) t[--l] = 0;
-    while (k < 13 && (strncmp(t, kw[k], strlen(kw[k])) || (t[strlen(kw[k])] && t[strlen(kw[k])] != ' '))) k++;
-    if (k == 13) return 0;
+    while (k < 14 && (strncmp(t, kw[k], strlen(kw[k])) || (t[strlen(kw[k])] && t[strlen(kw[k])] != ' '))) k++;
+    if (k == 14) return 0;
     char *v = t + strlen(kw[k]);
     while (*v == ' ') v++;
     l = (int)strlen(v);
     if (l > 1 && (*v == '"' || *v == '\'') && v[l - 1] == *v) { v[l - 1] = 0; v++; }
-    if (k == 8 || k == 9) { strlcpy(o, kw[k], cap); return 1; }
+    if (k == 8 || k == 9 || k == 13) { strlcpy(o, kw[k], cap); return 1; }
     if (!name_ok(v, 200)) return 0;
     if (k) { ksnprintf(o, cap, "%s %s", kw[k], v); return 1; }
     char *u;                                                 /* "1500", "90 s", "10 minutes", "1 day"; under 10 it meant seconds */
@@ -318,3 +318,5 @@ int tool_look(struct msg *m)
     going->mine = &going;
     return 1;
 }
+
+void look_vars(varfn v) { SV(going); SV(out); SV(shot); SV(nshot); SV(step); SV(nstep); SV(first_shot); SV(trying); SV(before); SV(rounds); SV(tried); SV(built); SV(looks); }                 /* what is each session's own (bld_sess.c) */

@@ -322,6 +322,18 @@ int cmd_look(struct project *p, char *const *steps, int n, int net)
     int no = list_dir(k->dir, old, 200);
     for (int i = 0; i < no; i++) { ksnprintf(a, sizeof a, "%s/%s", k->dir, old[i]); rm_tree(a); }       /* the look before */
     kmfree(old);
+    char *kept[STEPS_MAX];                               /* the step `icon`: the app's icon as a picture (ak_icon.c), here and not in the app */
+    int m = 0;
+    for (int i = 0; i < n && i < STEPS_MAX; i++) {
+        if (!is_step(steps[i], "icon")) { kept[m++] = steps[i]; continue; }
+        ksnprintf(a, sizeof a, "%s/icon.png", k->dir);
+        icon_check(p->dir);
+        if (icon_file(p, p->dir, 128, a)) say("warning the icon could not be drawn");
+        else say("shot %s 128x128", a);
+        k->shots++;
+    }
+    k->steps = steps = kept;
+    k->n = n = m;
     if (trial_open(&k->t, p, 0, home, look_as, 0)) return 1;
     k->t.most = 80;
     if (net && !net_allowed(p->dir)) return fail("nothing was started: this app may not use the internet. DeviBuilder asks for it with a card");

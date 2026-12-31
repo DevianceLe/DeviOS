@@ -22,6 +22,10 @@
  *                 `dv-builder --protect`, because Settings is a program that can be changed too.  No file, anything else: off
  *   full          the same for Full mode: nothing asks the owner any more (docs/keeper.md).  It has `protect` in it
  *   unfenced      the same for "Run DeviBuilder outside the fence": its window starts as an ordinary program (`dv-builder --fence`)
+ *   unfenced-apps/ID   the same for one app DeviBuilder made (its id in ~/Projects and Start, so later builds keep it): `appkit open` and a trial
+ *                 run start its own program without the fence.  Written by the keeper only, after a click on its card "Run NAME outside the
+ *                 fence?" (own_app_out_set); read with more checks than the others (own_app_out): a plain file of the reader's own, "1\n", not
+ *                 writable by others, in folders that are no links and not writable by others.  Anything else: the app stays behind the fence
  *
  * THE RECORD: text, a line each, fields with a blank between, the free text always last.  Unknown words are skipped.
  *     devios-own 1                                  OWN_FORMAT; a higher one is -EPROTO
@@ -75,6 +79,7 @@
 #define OWN_PROTECT  OWN_DIR "/protect"
 #define OWN_FULL     OWN_DIR "/full"
 #define OWN_UNFENCED OWN_DIR "/unfenced"   /* "1\n": DeviBuilder's own window starts without the fence (written like `protect`, after a click on the keeper's card) */
+#define OWN_APPS_OUT OWN_DIR "/unfenced-apps"     /* a file "1\n" for each app the owner let out of the fence, named by its id (above) */
 #define OWN_CORE_PATH "core"
 #define OWN_UP_MS        20000
 #define OWN_KEEP_MS      60000
@@ -141,6 +146,30 @@ int  own_name_is(const char *const *list, int n, const char *path);      /* 1: t
 int  own_protected_source(const char *path);
 int  own_protected_part(const char *path);
 int  own_disk_source(const char *path);
+/* A set with OWN_F_ABI and the add-ons it would leave behind: one in the running core's folder that the set does not bring, one of a package
+ * elsewhere (/usr/share/devios/<x>/, a package's own) or one that installed.json names, each built for the running core.  How many; `why` the
+ * sentence for the owner ("The NVIDIA card's driver (nvidia.ko, ...) would not start with this change ...").  0: none, or no new ABI */
+int  own_abi_lost(const struct own_set *s, char *why, size_t cap);
+extern const char *own_root;                                 /* "": the files above are the system's; the tests use a folder */
+/* "Keep it?" by itself (Full mode, kp_os.c's trial_tick).  own_trial_is: what set g's changes are now: OWN_ASKING (one runs and waits for the answer,
+ * none is given up: only then it may be kept by itself), OWN_GIVEN_UP (dv-recovery gave it up, none is tried any more: it waits for the restart
+ * that brings the core before, and is never kept), OWN_TRIED (else).  own_keep_gap: after `fails` keeps that failed, how long until the next one
+ * by itself (ms), -1: none any more, the window is told why */
+#define OWN_KEEP_TRIES  3
+#define OWN_KEEP_GAP_MS 5000
+int  own_trial_is(struct own *o, int g);
+int  own_keep_gap(int fails);
+/* 1: a changed keeper (OWN_KEEPER) is left out of this set, which has an add-on or a core: the kernel takes their entries and the core's confirmation
+ * only from the keeper DeviOS came with, so with a changed one the set could never be kept.  The keeper's offer_read leaves it out, as with the switch off */
+int  own_keeper_stays(const struct own_set *s);
+
+/* "Run NAME outside the fence" (docs/keeper.md): one switch for each app DeviBuilder made, by its id.  own_app_out: 1 when it
+ * is on and the file passes every check above; a bad id, a link, a file of somebody else's or one that others may write, other text: 0, the fence.
+ * own_app_out_set: the keeper's card only (on), or "Put the fence back" (off); 0 or -errno.  own_app_out_list: the ids that are on, at most max */
+extern const char *own_apps_out;                             /* OWN_APPS_OUT; the tests use another folder */
+int  own_app_out(const char *id);
+int  own_app_out_set(const char *id, int on);
+int  own_app_out_list(char (*ids)[40], int max);
 
 /* ------------------------------------------------------------ own.c: the doing.  One at a time: DVU_LOCK, as an update; -EBUSY.
  * After an error `why` is a sentence for the card */
@@ -172,13 +201,18 @@ int  own_listed_sha(const char *path, char sha[65]) __attribute__((weak));   /* 
 #define OWN_UNDONE    OWN_DIR "/undone"
 #define OWN_CONF_MAX  256
 #define OWN_CONF_FILE (256u * 1024)
-enum { OWN_CONF_SAME, OWN_CONF_CHANGED, OWN_CONF_MADE, OWN_CONF_GONE };
+/* OWN_CONF/wrote: what DeviBuilder itself wrote, "w SHA|- PATH" (the last line of a PATH counts; "-": it deleted it) and "o - PATH" (someone
+ *   else changed it since). Undo takes back only a file whose content now is what DeviBuilder wrote; named, left as it is. */
+enum { OWN_CONF_SAME, OWN_CONF_CHANGED, OWN_CONF_MADE, OWN_CONF_GONE, OWN_CONF_OTHER };
 struct own_conf_file { char path[160]; char before[65], now[65]; int n, how; };     /* before "": it was not there; now "": it is not there now */
-struct own_conf { int have, nfile; uint64_t since; struct own_conf_file file[OWN_CONF_MAX]; };   /* have: there is a baseline */
+struct own_conf { int have, nfile, nother; uint64_t since; struct own_conf_file file[OWN_CONF_MAX]; };   /* have: there is a baseline; nother: of nfile OWN_CONF_OTHER */
 extern const char *own_conf_etc, *own_conf_dir;              /* /etc/devios, OWN_CONF; the tests use others */
 int  own_conf_snap(void) __attribute__((weak));              /* the baseline, once.  0, -errno.  Weak: own.c calls it where it is linked (the keeper) */
-int  own_conf_look(struct own_conf *c);                      /* the files that differ from it now: how many, -errno */
-int  own_conf_back(const struct own_conf *c, const char *keep, own_prog p, char *why, size_t cap);   /* each back; keep/conf-now first.  How many, -errno */
+/* around what DeviBuilder itself runs (act_run.c: an action, a command): end 0 right before it (what someone else changed since becomes the baseline
+ * and is marked "o"), end 1 when it has ended (each file that changed in between is DeviBuilder's: "w").  0, -errno.  Weak as own_conf_snap */
+int  own_conf_mark(int end) __attribute__((weak));
+int  own_conf_look(struct own_conf *c);                      /* the files that differ from it now and are DeviBuilder's: how many (the others are in c too), -errno */
+int  own_conf_back(const struct own_conf *c, const char *keep, own_prog p, char *why, size_t cap);   /* each of DeviBuilder's back; keep/conf-now first.  How many, -errno */
 int  own_conf_redo(const char *keep, own_prog p, char *why, size_t cap);                            /* keep/conf-now in place again, keep/conf the baseline */
 int  own_copy_tree(const char *from, const char *to);        /* files and folders; 0, -errno */
 void own_rm_tree(const char *path);
