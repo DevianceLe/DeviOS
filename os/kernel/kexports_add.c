@@ -7,6 +7,7 @@
 #include "update.h"
 #include "update_int.h"
 #include "vfs.h"
+int vfs_chown(const char *path, uint32_t uid, uint32_t gid);   /* ext4-chown: vfs.c (not in vfs.h: no KABI change) */
 #include "blk.h"
 #include "bootslot.h"
 #include "browser.h"
@@ -40,6 +41,7 @@
 #include "debug_int.h"                   /* the stacks */
 #include "modlive.h"                     /* mod_addr_format */
 #include "modset.h"                      /* mod_core_id */
+#include "kdbhook.h"                     /* kgdb: the kernel debugger (kgdb.ko) */
 
 #define KXA(s) { #s, (const void *)&s },
 
@@ -88,6 +90,7 @@ static const struct kexport kx_add[] = {
     KXA(ui_notify)
     KXA(utf8_encode)
     KXA(vfs_chmod)
+    KXA(vfs_chown)                        /* ext4-chown: linux.ko's chown calls (by name) */
     KXA(vfs_lstat)
     KXA(vfs_read)
     KXA(vfs_readdir)
@@ -149,6 +152,8 @@ static const struct kexport kx_add[] = {
     KXA(proc_pipe_lane) KXA(proc_pipe_wake)
     /* wine-files: where write(fd) puts its next byte (linux.ko's sm_place) */
     KXA(vfs_seek)
+    /* kgdb: the kernel debugger (kgdb.ko; kdbhook.c, task.c) */
+    KXA(kdb_provide) KXA(kdb_park) KXA(kdb_bps) KXA(kdb_bp_restore) KXA(task_dbg) KXA(task_list)
     { 0, 0 }
 };
 

@@ -18,11 +18,11 @@ DVUI_SRC_diskuse = user/diskuse/diskuse
 DVUI_SRC_pdf = user/pdf/pdf
 DVUI_APPSRCS = $(sort $(foreach a,$(DVUI_APPS),$(DVUI_SRC_$(a))))
 # what only one app links: DVUI_XSRCS the sources, DVUI_X_NAME the objects
-DVUI_XSRCS = kernel/uvc_parse user/libdvui/uvc_ring3 user/vm/vm_conf user/vm/vm_run user/vm/vm_off user/files/fcopy \
+DVUI_XSRCS = kernel/uvc_parse user/libdvui/uvc_ring3 user/vm/vm_conf user/vm/vm_run user/vm/vm_off user/files/fcopy user/files/fextract \
              user/login/login_ask apps/appkit/kit/app_png
 DVUI_X_camera = build/dvui/uvc_parse.o build/dvui/uvc_ring3.o
 DVUI_X_vm = build/dvui/vm_conf.o build/dvui/vm_run.o build/dvui/vm_off.o
-DVUI_X_files = build/dvui/fcopy.o
+DVUI_X_files = build/dvui/fcopy.o build/dvui/fextract.o
 DVUI_X_screenshot = build/dvui/login_ask.o build/dvui/app_png.o
 
 $(call compile,dvui,$(DVUI_XSRCS) $(DVUI_APPSRCS),DVUI)

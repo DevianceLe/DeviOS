@@ -718,6 +718,8 @@ static int fence_path(struct uthread *t, char *abs)
     case 6: case 89: case 267: last = 0; break;                         /* lstat, readlink */
     case 262: last = !(UARG3(t) & AT_SYMLINK_NOFOLLOW); break;
     case 332: last = !(UARG2(t) & AT_SYMLINK_NOFOLLOW); break;
+    case 94: how = HOW_WRITE; last = 0; break;                          /* lchown, the link itself */
+    case 260: how = HOW_WRITE; last = !(UARG4(t) & AT_SYMLINK_NOFOLLOW); break;     /* fchownat */
     case 4: case 21: case 269: case 439: case 80: case 137: break;      /* stat, access, chdir, statfs */
     case 82: case 83: case 84: case 87: case 88: case 258: case 263: case 264: case 266: case 316:
         how = HOW_CHANGE; last = 0; break;

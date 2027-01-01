@@ -8,7 +8,8 @@
 #include "dvsys.h"
 
 #define SNDCTL_DEV   "/dev/snd/dvctl"
-#define SCTL_ABI     2      /* 2 (sounddevs): devices with a default and an order, programs set to a device, SCTL_LIST_ALL.
+#define SCTL_ABI     3      /* 3 (equalizer): SCTLIO_EQ.
+                               2 (sounddevs): devices with a default and an order, programs set to a device, SCTL_LIST_ALL.
                                1 also had SCTLIO_ROUTE from app-audio on; asking it is how to tell */
 #define SCTL_IOC(dir, nr, sz) (((uint32_t)(dir) << 30) | ((uint32_t)(sz) << 16) | ((uint32_t)'C' << 8) | (nr))
 
@@ -128,11 +129,51 @@ struct sctl_route {
  * its peak; nothing is kept or played.  arg: the input's id, 0 stop.  (nr 7: 6 is SCTLIO_ROUTE's) */
 #define SCTLIO_INLEVEL SCTL_IOC(0, 7, 0)
 
+/* abi 3 (equalizer): a 10-band equalizer on everything this computer plays (each output, after the
+ * mix, before its volume), with a preamp and presets: the built-in ones, then the owner's own (at most SCTL_EQ_OWN).
+ * Values are tenths of a dB, -120..120.  Every op answers with the setting as it is now (PRESET: that preset instead).
+ * Errors: -EINVAL (a value, band, index or name that cannot be), -ENOENT (no such preset), -EEXIST (the name is taken),
+ * -EPERM (a built-in preset cannot be deleted, renamed or saved over), -ENOSPC (SCTL_EQ_OWN own presets already).
+ * dv-sound before it: -ENOTTY */
+#define SCTL_EQ_BANDS 10
+#define SCTL_EQ_NAME  32     /* a preset's name: 1..31 bytes, no control characters, not "Custom", not a built-in's */
+#define SCTL_EQ_OWN   32
+#define SCTLEQ_GET    0      /* the setting */
+#define SCTLEQ_ON     1      /* value 1 on, 0 off, -1 the other */
+#define SCTLEQ_BAND   2      /* band index to value */
+#define SCTLEQ_PREAMP 3      /* the preamp to value */
+#define SCTLEQ_SET    4      /* every band (gain[]) and the preamp at once */
+#define SCTLEQ_LOAD   5      /* the preset called name (or, name "", number index); value 1: and on */
+#define SCTLEQ_SAVE   6      /* the setting as an own preset called name (one of that name is replaced) */
+#define SCTLEQ_DELETE 7      /* the own preset called name */
+#define SCTLEQ_RENAME 8      /* the own preset called name is called name2 */
+#define SCTLEQ_PRESET 9      /* preset number index: its name, gain[] and preamp, SCTLEQF_BUILTIN */
+#define SCTLEQF_ON      0x1  /* the equalizer is on */
+#define SCTLEQF_ACTIVE  0x2  /* ... and not flat: it changes what is heard */
+#define SCTLEQF_BUILTIN 0x4  /* PRESET: a built-in one */
+struct sctl_eq {
+    int32_t  op;             /* in: SCTLEQ_* */
+    int32_t  index;          /* in: a band (0..9) or a preset (0..npresets - 1) */
+    int32_t  value;          /* in */
+    uint32_t flags;          /* out: SCTLEQF_* */
+    int32_t  gain[SCTL_EQ_BANDS];   /* in (SET) and out: each band, from 31 Hz up */
+    int32_t  preamp;         /* in (SET) and out */
+    int32_t  npresets, nbuiltin;    /* out: the presets, the built-in ones first */
+    int32_t  preset;         /* out: the preset the setting is now, -1 none ("Custom") */
+    uint32_t rate;           /* out: the rate the filters are made for (Hz) */
+    uint32_t freq[SCTL_EQ_BANDS];   /* out: each band's centre in mHz (31250 .. 16000000) */
+    char     name[SCTL_EQ_NAME];    /* in (LOAD, SAVE, DELETE, RENAME) and out (PRESET; else the preset's, "Custom") */
+    char     name2[SCTL_EQ_NAME];   /* in (RENAME) */
+    uint32_t reserved[3];
+};
+#define SCTLIO_EQ      SCTL_IOC(3, 8, 192)    /* struct sctl_eq in and out */
+
 typedef char sctl_state_size[sizeof(struct sctl_state) == 32 ? 1 : -1];
 typedef char sctl_list_size[sizeof(struct sctl_list) == 1552 ? 1 : -1];
 typedef char sctl_set_size[sizeof(struct sctl_set) == 16 ? 1 : -1];
 typedef char sctl_levels_size[sizeof(struct sctl_levels) == 328 ? 1 : -1];
 typedef char sctl_route_size[sizeof(struct sctl_route) == 128 ? 1 : -1];
+typedef char sctl_eq_size[sizeof(struct sctl_eq) == 192 ? 1 : -1];
 
 /* ---- the client.  Everything returns 0 or more, or -errno (-ENODEV: dv-sound is not there now: close, open again
  * a second later).  poll() for DV_POLLIN: something changed since this file's last STATE. */
@@ -195,6 +236,22 @@ static inline int sctl_get_list(int fd, struct sctl_item *it, int max, uint32_t 
 }
 static inline int sctl_get_items(int fd, struct sctl_item *it, int max) { return sctl_get_list(fd, it, max, 0); }
 static inline int sctl_get_all(int fd, struct sctl_item *it, int max) { return sctl_get_list(fd, it, max, SCTL_LIST_ALL); }
+
+/* abi 3: the equalizer.  op, index, value, and the names (0: ""); e: the answer (may be 0).  0 or -errno */
+static inline long sctl_eq(int fd, int op, int index, int value, const char *name, const char *name2, struct sctl_eq *e)
+{
+    struct sctl_eq x;
+    for (unsigned i = 0; i < sizeof x; i++) ((char *)&x)[i] = 0;
+    x.op = op;
+    x.index = index;
+    x.value = value;
+    if (e && op == SCTLEQ_SET) { for (int k = 0; k < SCTL_EQ_BANDS; k++) x.gain[k] = e->gain[k]; x.preamp = e->preamp; }
+    for (unsigned i = 0; name && name[i] && i < sizeof x.name - 1; i++) x.name[i] = name[i];
+    for (unsigned i = 0; name2 && name2[i] && i < sizeof x.name2 - 1; i++) x.name2[i] = name2[i];
+    long rc = sctl_io(fd, SCTLIO_EQ, &x);
+    if (rc >= 0 && e) *e = x;
+    return rc;
+}
 
 /* a level on a meter 0..100: 0 dB is 100, -50 dB and less 0 (6 dB are 12 steps) */
 static inline int sctl_meter(int peak)

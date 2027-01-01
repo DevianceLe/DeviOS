@@ -60,6 +60,7 @@ struct chatprog {
     void (*plain_mouse)(int kind, int x, int y);
     void (*plain_wheel)(int dy);
     void (*sent)(void);                             /* the input goes out just now (before talk_send) */
+    int  (*take)(const char *t, int n);             /* Enter with words: 1: they were the program's own (a name it asked for), nothing is sent */
 };
 /* a line of a list to pick from (view_pick): Ctrl+P's commands, the sessions, the models; "/" offers the commands by their key */
 struct pick {

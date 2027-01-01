@@ -25,6 +25,7 @@
 #include "livepatch.h"     /* livepatch_step, task_stack_ranges */
 #include "smp.h"
 #include "modlive.h"       /* mod_addr_format */
+#include "kdbhook.h"       /* kgdb: task_dbg */
 
 
 /* always on some task's stack, so a live patch cannot replace them */
@@ -646,6 +647,32 @@ int task_stack_range(uint64_t addr, uint64_t *lo, uint64_t *hi)
             *hi = b + t->stack_bytes;
             return 1;
         }
+    }
+    return 0;
+}
+
+/* kgdb (kdbhook.h): what the kernel debugger may know of a task.  Its saved registers only while no CPU runs it
+ * (the main loop's while CPU 0 runs a task: then t0.rsp is where it switched away). */
+int task_dbg(int tid, struct task_dbg *d)
+{
+    struct task *t = find(tid);
+    if (!t) return -ESRCH;
+    memset(d, 0, sizeof *d);
+    d->tid = t->tid;
+    d->state = t->state;
+    d->self = !on_ap() && t == cur;
+    d->movable = (char)t->movable;
+    d->io_depth = t->io_depth;
+    if (t == &t0) {
+        d->running = curv[0] == &t0;
+        d->rsp = d->running ? 0 : t0.rsp;
+        d->stack_lo = d->rsp;
+        d->stack_hi = (uint64_t)(uintptr_t)__stack_top;
+    } else {
+        d->running = t->run_on != 0 || d->self;
+        d->rsp = d->running || t->state == 'Z' ? 0 : t->rsp;
+        d->stack_lo = (uint64_t)(uintptr_t)t->stack;
+        d->stack_hi = t->stack ? d->stack_lo + t->stack_bytes : 0;
     }
     return 0;
 }

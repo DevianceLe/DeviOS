@@ -88,7 +88,7 @@ static const char said_no[] = "The owner said no. Do not ask for this again; go 
 static void new_ended(struct answer *a)
 {
     char done[200], id[40];
-    if (!a->rc && proj_id(TEXT(a, 0), id)) proj_open(id, a->tool);
+    if (!a->rc && proj_id(TEXT(a, 0), id)) { if (a->tool) proj_open(id, 1); else proj_pick(id); }     /* the model's: this session goes on there; the owner's: a clean one */
     if (!a->tool) {                                          /* the owner typed the name into the keeper's window: its talk is open now, that says enough */
         if (a->rc && a->rc != -EACCES && a->rc != -ECANCELED) view_say(a->why[0] ? a->why : "The project was not made.");
         return;
@@ -107,6 +107,47 @@ int ask_new(struct msg *m, const char *name, int python)
     if (!a) return tool_no(m, "The new app was not made", "The keeper takes no more questions now: try again in a moment.");
     is_card(a, NEWAPP, name, 1);
     return 1;
+}
+
+/* ------------------------------------------------------------ a folder of the owner's as a project (W_FOLDER; the keeper's kp_folders.c, bld_proj.c) */
+static void folder_ended(struct answer *a)
+{
+    char id[40], c[40], done[200];
+    strlcpy(id, TEXT(a, 0), sizeof id);
+    int ok = !a->rc && proj_id(id, c) && !strcmp(c, id);
+    if (!a->tool) {                                          /* the owner chose it in the keeper's window: a clean session in it */
+        if (ok) { proj_known(id); proj_pick(id); proj_refresh(0); }
+        else if (a->rc && a->rc != -ECANCELED && a->rc != -EACCES) view_say(a->why[0] ? a->why : "The folder could not be opened.");
+        return;
+    }
+    if (ok) proj_open(id, 1);                                /* the model asked: this session goes on in it, with its talk */
+    ksnprintf(done, sizeof done, "Opened the folder \"%.80s\" as this session's project", a->name);
+    over(a, done, "The folder is this session's project now. list_folder with . shows what is in it; read_source, edit_source, write_source and search_source "
+                  "take names from the folder on, like src/main.c; compile and run_command run in it.",
+         "The owner said no: the folder stays shut. Do not ask for it again; ask the owner what they want.");
+}
+
+void proj_open_folder(void)                                  /* "Open folder...": the owner chooses it in the keeper's window */
+{
+    struct kp_w w = { 0 };
+    kp_u(&w, KD_PICK);
+    kp_t(&w, "", 0);
+    if (!ask_keeper(W_FOLDER, &w, folder_ended)) view_say("The keeper takes no more questions now: try again in a moment.");
+}
+
+int tool_open_folder(struct msg *m)                          /* the model's, for a folder the owner named: the keeper asks on its card */
+{
+    struct sb p = { 0 };
+    struct kp_w w = { 0 };
+    arg_text(m->lk, "path", &p);
+    if (!p.n) { sb_free(&p); return tool_no(m, "No folder was named", "Give the folder's path, like ~/Documents/myproject."); }
+    kp_u(&w, KD_PATH);
+    kp_t(&w, p.p, p.n);
+    set_text(m, "Open the folder \"%.80s\" as the project", p.p);
+    struct answer *a = ask_tool(W_FOLDER, &w, folder_ended);
+    if (a) is_card(a, OTHER, p.p, 1);
+    sb_free(&p);
+    return a ? 1 : tool_no(m, "The folder was not opened", "The keeper takes no more questions now: try again in a moment.");
 }
 
 void new_owner(void)

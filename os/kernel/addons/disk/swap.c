@@ -737,16 +737,27 @@ static int top_apps_text(struct papp *t, int n, char *b, size_t cap, int max)
  * (the kernel); when only the foreground app is left, its biggest child (a
  * Firefox content process: one tab) goes.  One at a time: while the last
  * one is still ending (up to 3 s), nothing more. */
+/* the program that waited for a frame was ended
+ * instead (its fault, linux.c), and it was the language model.  Now the table is here from the start; one handler at a time
+ * (a second one while the first walks the programs only waits for the next round) */
+static struct papp oom_tab[PT_MAX];
+static int oom_busy;
+static void oom_kill_in(struct papp *t);
 void oom_kill(void)
+{
+    if (oom_busy) return;
+    oom_busy = 1;
+    oom_kill_in(oom_tab);
+    oom_busy = 0;
+}
+static void oom_kill_in(struct papp *t)
 {
     static uint64_t last_ms;
     static int last_pid;
     uint64_t now = clock_ms();
-    struct papp *t = kmalloc(sizeof *t * PT_MAX);
-    if (!t) return;
     int n = ptab_build(t, PT_MAX, 1);
     for (int i = 0; i < n; i++)
-        if (t[i].pid == last_pid && (t[i].up->oom || t[i].up->exiting) && now - last_ms < 3000) { kmfree(t); return; }
+        if (t[i].pid == last_pid && (t[i].up->oom || t[i].up->exiting) && now - last_ms < 3000) return;
     int best = -1;
     for (int pass = 0; pass < 2 && best < 0; pass++) {
         for (int i = 0; i < n; i++) {
@@ -759,7 +770,6 @@ void oom_kill(void)
     if (best < 0) {
         static uint64_t said;
         if (now - said > 10000) { said = now; klog(KLOG_ERR, "oom: out of memory; only the foreground program is left: not ending it"); }
-        kmfree(t);
         return;
     }
     struct papp *b = &t[best];
@@ -774,7 +784,6 @@ void oom_kill(void)
     human((b->u.priv + b->u.swapped) * 4096, h, sizeof h);
     ksnprintf(body, sizeof body, "%s (%s) was ended to free memory: RAM and swap were full.", b->name, h);
     proc_kill(b->pid, SIGKILL);
-    kmfree(t);
     ui_notify("Out of memory", body, UI_ICON_ERROR);
 }
 

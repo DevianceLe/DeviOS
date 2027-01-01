@@ -5,5 +5,5 @@ Comment=The volume of every program, the speaker, the headphones and the microph
 Exec=/usr/bin/dv-mixer
 Icon=dvmixer
 Categories=Settings;
-X-DeviOS-Instance=single
+X-DeviOS-Instance=window
 X-DeviOS-Restore=relaunch

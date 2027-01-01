@@ -1245,6 +1245,7 @@ static int text(char *b, size_t cap)
         if (nc || ic_never) n = cat(b, cap, n, "\n");
     }
     if (rapl_mw >= 0) n = cat(b, cap, n, "CPU power  %d.%d W\n", rapl_mw / 1000, rapl_mw % 1000 / 100);
+    if (fan_src == SRC_ASUS) { int m = asus_power_text(b, cap, n); if (m > n) n = cat(b, cap, m, "\n"); }
     for (int i = 0; i < ndt; i++) {          /* a sensor the BIOS gives no type for is not "Other" (Linux leaves its label out): its number */
         if (dt_val[i] < 0) continue;
         if (dt_type[i] >= 0) n = cat(b, cap, n, "%s (Dell)  %d" DEG "C\n", dt_name(dt_type[i]), dt_val[i] / 1000);
@@ -1465,6 +1466,17 @@ static int sensors_main(int argc, char **argv)
 
 static int lights_main(int argc, char **argv)
 {
+    if (argc >= 2 && (!strcmp(argv[1], "rgb") || !strcmp(argv[1], "fx"))) {
+        int (*fn)(int, char **) = (int (*)(int, char **))(uintptr_t)mod_symbol("lights_usb_command");
+        if (fn) return fn(argc, argv);
+        p_printf("lights: the native USB lighting add-on is not loaded\n");
+        return 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "kbd")) {
+        int (*has)(void) = (int (*)(void))(uintptr_t)mod_symbol("lights_usb_has_kbd");
+        int (*fn)(int, char **) = (int (*)(int, char **))(uintptr_t)mod_symbol("lights_usb_command");
+        if (has && has() && fn) return fn(argc, argv);
+    }
     int r = 0;
     if (!kbd) { p_printf("lights: this laptop has no backlit keyboard the BIOS reports (Dell SMBIOS class 4 select 11)\n"); return 1; }
     if (argc == 3 && !strcmp(argv[1], "kbd")) r = kbd_set((int)kstrtol(argv[2], 0, 10), -1);

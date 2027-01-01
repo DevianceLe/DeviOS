@@ -801,9 +801,21 @@ static void check_errexit(struct sh *sh, struct sh_node *n)
     if ((sh->opts & OPT_E) && sh->status && !sh->cond_depth && sh->ctl == CTL_NONE && !(n->type == N_PIPE && n->bang))
         sh_exit(sh, sh->status);
 }
+/* A function, eval, source or $(...) that calls itself without end: before
+ * the stack runs out (SIGSEGV), say so and unwind to the top.  The command
+ * line (or the script: a shell that is not interactive ends) stops there
+ * with status 2; an interactive shell goes on with the next line. */
+static int too_deep(struct sh *sh)
+{
+    sh_err(sh, "maximum nesting level exceeded (a function, eval, source or $(...) that calls itself?)");
+    sh->status = 2;
+    sh->ctl = CTL_ABORT;
+    return 2;
+}
 int sh_exec(struct sh *sh, struct sh_node *n)
 {
     if (!n || sh->ctl != CTL_NONE) return sh->status;
+    if (p_stack_left() < SH_STACK_RESERVE) return too_deep(sh);
     int st = 0;
     struct rsave sv[RSAVE_MAX];
     int nsv = 0;
@@ -1178,6 +1190,7 @@ static void interactive_loop(struct sh *sh)
         char *h = kstrndup(src.s, (size_t)(src.n > 0 ? src.n - 1 : 0));
         sh_hist_add(sh, h);
         kmfree(h);
+        if (sh->ctl == CTL_ABORT) sh->ctl = CTL_NONE;   /* left over from a profile */
         sh_run_string(sh, src.s, src.n, lineno);
         for (int i = 0; i < src.n; i++) if (src.s[i] == '\n') lineno++;
         kmfree(src.s);

@@ -368,16 +368,18 @@ static int check(void)
 }
 
 /* ------------------------------------------------------------ boot: the boot job */
+/* /run outlives a restart, so the pid file can name a process of this start: at boot a low pid is often a kernel
+ * task, which has no cmdline. Only a readable cmdline that names smbd counts as the server running. */
 static int alive_smbd(long pid)
 {
     char path[64], b[256];
     if (pid <= 0 || dv_kill((int)pid, 0)) return 0;
     ksnprintf(path, sizeof path, "/proc/%ld/cmdline", pid);
     int fd = dv_open(path, 0, 0);
-    if (fd < 0) return 1;
+    if (fd < 0) return 0;
     long n = dv_read(fd, b, sizeof b - 1);
     dv_close(fd);
-    if (n <= 0) return 1;
+    if (n <= 0) return 0;
     b[n] = 0;
     return strstr(b, "smbd") != 0;
 }

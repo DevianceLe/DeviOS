@@ -232,6 +232,13 @@ struct pkg_tree {
 };
 /* drop: the packages `pkg remove` was given, whose folders go; one that leaves with an update leaves its files */
 int  pkg_trees_sync(struct uctx *c, const struct pkg_tree *t, int n, char (*drop)[48], int ndrop) __attribute__((weak));
+/* src-ship (lib/pkg/srcdir.c, in dv-software only; docs/packages.md "The source, readable"): PKG_SRC_TAR (package src) unpacked
+ * whole to PKG_SRC_DIR after a run, when it is not the archive last unpacked.  sha: the archive's SHA-256 in the installed
+ * manifest, "" when no installed package has it (the copy goes); force: `pkg install` named its package (unpacked again).  It never
+ * fails the run (weak: Recovery has no srcdir.c and leaves the copy as it is) */
+#define PKG_SRC_TAR "/usr/src/devios.tar"
+#define PKG_SRC_DIR "/usr/src/devios"
+void pkg_src_sync(struct uctx *c, const char *sha, int force) __attribute__((weak));
 /* efi-update (lib/pkg/efi.c, in dv-software only): the release's /boot/devios.efi onto the EFI partition this start came
  * from, through nvme.ko (nvmeinfo efi install), when it is not the one last put there; after every run and when the daemon starts */
 void pkg_efi_after(void) __attribute__((weak));

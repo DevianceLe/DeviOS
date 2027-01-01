@@ -56,8 +56,10 @@ that are worth knowing:
 | `wget` | GNU wget (DeviOS's own `wget` and `curl` fetch files too) |
 
 Alpine's files never replace one of DeviOS's; where both have a command, DeviOS's stays on PATH and Alpine's goes to `/usr/alpine/bin`
-([unix-tools.md](unix-tools.md)). Some programs cannot run yet on DeviOS's Linux layer, among them `htop`, `tmux`, `strace` and `gdb`
-([unix-tools.md](unix-tools.md), "What does not run yet").
+([unix-tools.md](unix-tools.md)). Some programs cannot run yet on DeviOS's Linux layer, among them `htop` and `tmux`
+([unix-tools.md](unix-tools.md), "What does not run yet"). `gdb` and `strace` run: `pkg install dev-debug` brings both, and `cc -g`
+writes the debug information gdb reads. The running kernel itself is debugged with gdb through kgdb (`pkg install kgdb`, then
+`dv-kgdb on`; off until then, and only until the next restart).
 
 ## git
 

@@ -388,33 +388,130 @@ static void usb_mod_gone(struct module *m, int handover)
 
 static void usb_detach(struct usb_dev *d, int log);
 
-static int usb_attach(struct xhci *hc, struct usb_dev *parent, int port, int speed)
+/* ------------------------------------------------------------ usb-address: Linux's way of addressing a device
+ * Linux's hub_port_connect and hub_port_init (drivers/usb/core/hub.c) try a device that was plugged in 4 times, every
+ * try after a port reset and 50 ms of reset recovery (TRSTRCY 10 ms and 40 more), in two ways ("schemes"):
+ *   - the new scheme (Windows' order; the first two tries, never SuperSpeed): Address Device with BSR=1 sets the slot
+ *     up and sends nothing; GET_DESCRIPTOR(64) at address 0 gives bMaxPacketSize0; the port is reset again; then
+ *     SET_ADDRESS (Address Device, BSR=0);
+ *   - the old scheme (the last two tries): SET_ADDRESS first (a second time 200 ms later), 10 ms, GET_DESCRIPTOR(8).
+ * A failed try disables the port (the device loses whatever address it got), halfway through the port's power is
+ * switched off and on, and the next try resets it again. "Address Device failed: transaction error" at every try,
+ * every boot). Here the first try is the way of before (every device that enumerated still does it the same way); a
+ * failed one switches a USB 2 root port off, so the next try resets it, with 50 ms of recovery; tries 2 and 3 are the
+ * new scheme, try 4 the old one again.  The tries take turns with the other waiting ports (100 ms apart,
+ * cand_attach), so a device that never answers holds no other device up; after the 4th the port's backoff (bo_failed)
+ * goes on as before. No power cycle.  usb_attach is one try. */
+#define ENUM_TRIES 4
+int  xhci_dev_address(struct usb_dev *d, int bsr);     /* xhci.c: 0, -errno, -(1000 + completion code) */
+void xhci_port_disable(struct xhci *hc, int port);
+
+static int addr_err(int r) { return r <= -1000 ? -EIO : r; }
+static const char *addr_str(int r) { return r <= -1000 ? xhci_cc_name(-r - 1000) : kstrerror(r); }
+
+/* GET_DESCRIPTOR(DEVICE, len) at the device's address (0 before SET_ADDRESS): bMaxPacketSize0 (9 for SuperSpeed's
+ * exponent) or -errno; tried 3 times as Linux's get_bMaxPacketSize0, which takes only a device descriptor's type
+ * and a valid size (a timeout ends it at once, as Linux's first read of a high-speed device) */
+static int get_mps0(struct usb_dev *d, uint8_t *b, uint16_t len)
+{
+    int r = -EIO;
+    for (int i = 0; i < 3; i++) {
+        b[1] = b[7] = 0;
+        r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_DEVICE << 8, 0, b, len, 1000);
+        if (r == -ENODEV || r == -ETIMEDOUT) return r;      /* a device that does not answer is not asked 3 s long */
+        if (r >= 8 && b[1] == USB_DT_DEVICE && (b[7] == 8 || b[7] == 16 || b[7] == 32 || b[7] == 64 || b[7] == 9))
+            return b[7];
+        if (r >= 0) r = -EPROTO;
+    }
+    return r;
+}
+
+/* GET_DESCRIPTOR as Linux's usb_get_descriptor: up to 3 times when it fails (not after a timeout), and only the
+ * descriptor of the type asked for */
+static int get_desc(struct usb_dev *d, int type, void *buf, uint16_t len)
+{
+    int r = -EIO;
+    for (int i = 0; i < 3; i++) {
+        memset(buf, 0, len);
+        r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, (uint16_t)(type << 8), 0, buf, len, 1000);
+        if (r == -ENODEV || r == -ETIMEDOUT) return r;
+        if (r <= 0) continue;
+        if (r > 1 && ((uint8_t *)buf)[1] != type) { r = -ENODATA; continue; }
+        return r;
+    }
+    return r;
+}
+
+static int hub_port_reset(struct usb_dev *h, int port, int *speed);
+
+/* the port of d reset again (the new scheme's second reset), 50 ms of recovery; -EIO when its speed changed */
+static int port_reset_again(struct usb_dev *d)
+{
+    int speed = d->speed, r;
+    if (d->parent) r = hub_port_reset(d->parent, d->port, &speed);
+    else {
+        r = xhci_port_reset(d->hc, d->port, 0);
+        if (!r) speed = (int)(xhci_portsc(d->hc, d->port) >> 10) & 15;
+    }
+    if (r) return r;
+    usb_sleep(50);
+    return speed == d->speed ? 0 : -EIO;
+}
+
+static int usb_attach(struct xhci *hc, struct usb_dev *parent, int port, int speed, int tryn)
 {
     struct usb_dev *d = dev_new(hc, parent, port, speed);
     if (!d) return -ENOMEM;
     if (!parent) hc->port_dev[port - 1] = d;
     else parent->child[port] = d;
-    uint8_t b[16];
+    uint8_t b[64];
+    int newscheme = speed < USB_SPEED_SS && (tryn == 1 || tryn == 2), mps0 = -EIO, r;
     const char *what = "address";
-    int r = xhci_dev_setup(d);
+    /* ep0's first guess: the first try's as before; then Linux's, 64 for full speed too (the 64-byte read takes any
+     * bMaxPacketSize0) */
+    d->ep[1].mps = speed >= USB_SPEED_SS ? 512 : speed == USB_SPEED_HS || (tryn && speed != USB_SPEED_LS) ? 64 : 8;
+    if (newscheme) {
+        r = xhci_dev_address(d, 1);
+        if (r) { what = "address (the slot, BSR=1)"; goto fail; }
+        what = "device descriptor at address 0";
+        for (int i = 0; i < 2; i++) {
+            if (i) usb_sleep(100);
+            mps0 = get_mps0(d, b, 64);
+            if (mps0 == -ENODEV) { r = mps0; goto fail; }
+            r = port_reset_again(d);
+            if (r) { what = "second port reset"; goto fail; }
+            if (mps0 > 0) break;
+        }
+        if (mps0 < 0) { r = mps0; goto fail; }
+        what = "address";
+    }
+    for (int i = 0; i < 2; i++) {
+        if (i) usb_sleep(200);
+        r = xhci_dev_address(d, 0);
+        if (!r || r == -ENODEV) break;
+    }
     if (r) goto fail;
+    usb_sleep(10);                              /* SET_ADDRESS settles */
+    if (!newscheme) {
+        what = "device descriptor";
+        mps0 = get_mps0(d, b, 8);
+        if (mps0 < 0 && mps0 != -ENODEV) { usb_sleep(100); mps0 = get_mps0(d, b, 8); }
+        if (mps0 < 0) { r = mps0; goto fail; }
+    }
     what = "device descriptor";
-    r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_DEVICE << 8, 0, b, 8, 1000);
-    if (r < 8) { usb_sleep(20); r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_DEVICE << 8, 0, b, 8, 1000); }
-    if (r < 8) goto fail;
-    int mps0 = speed >= USB_SPEED_SS ? 1 << (b[7] & 15) : b[7];
+    mps0 = speed >= USB_SPEED_SS ? 1 << (mps0 & 15) : mps0;
     if (mps0 >= 8 && mps0 != d->ep[1].mps && (r = xhci_set_mps0(d, mps0))) goto fail;
-    r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_DEVICE << 8, 0, d->dd, 18, 1000);
+    r = get_desc(d, USB_DT_DEVICE, d->dd, 18);
     if (r < 18) goto fail;
     what = "configuration";
-    r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_CONFIG << 8, 0, b, 9, 1000);
+    r = get_desc(d, USB_DT_CONFIG, b, 9);
     if (r < 9) goto fail;
     uint16_t total = get_le16(b + 2);
     if (total > 4096) total = 4096;
     if (total < 9) { r = -EIO; goto fail; }
     d->config = kmalloc(total);
     if (!d->config) { r = -ENOMEM; goto fail; }
-    r = usb_control(d, 0x80, USB_REQ_GET_DESCRIPTOR, USB_DT_CONFIG << 8, 0, d->config, total, 1000);
+    r = get_desc(d, USB_DT_CONFIG, d->config, total);
     if (r < 9) goto fail;
     d->config_len = (uint16_t)r;
     d->config_value = b[5];
@@ -451,9 +548,11 @@ static int usb_attach(struct xhci *hc, struct usb_dev *parent, int port, int spe
     }
     return 0;
 fail:
-    klog(KLOG_WARN, "usb: %s enumeration failed at the %s (%s)", d->name, what, kstrerror(r < 0 ? r : -EIO));
+    klog(KLOG_WARN, "usb: %s try %d of %d (%s scheme) failed at the %s (%s)", d->name, tryn + 1, ENUM_TRIES,
+         speed >= USB_SPEED_SS ? "SuperSpeed" : newscheme ? "Linux's new" : "Linux's old", what,
+         r < 0 ? addr_str(r) : "too short");
     usb_detach(d, 0);
-    return r < 0 ? r : -EIO;
+    return r < 0 ? addr_err(r) : -EIO;
 }
 
 /* The device is gone (or failed): children first, then cancel its
@@ -547,11 +646,35 @@ static void cand_drop(struct xhci *hc, struct usb_dev *hub, int port)
     int i = cand_find(hc, hub, port);
     if (i >= 0) cand_del(i);
 }
+/* usb-address: how many tries a port has had (usb_attach's tryn); a side table, struct usb_cand keeps its form */
+#define ETRY_MAX 16
+static struct { struct xhci *hc; struct usb_dev *hub; uint8_t port, n; } etry[ETRY_MAX];
+static int etry_get(struct xhci *hc, struct usb_dev *hub, int port)
+{
+    for (int i = 0; i < ETRY_MAX; i++)
+        if (etry[i].hc == hc && etry[i].hub == hub && etry[i].port == port) return etry[i].n;
+    return 0;
+}
+/* n 0: forget the port.  -ENOSPC when the table is full (then it has no more quick tries, as before) */
+static int etry_set(struct xhci *hc, struct usb_dev *hub, int port, int n)
+{
+    for (int i = 0; i < ETRY_MAX; i++)
+        if (etry[i].hc == hc && etry[i].hub == hub && etry[i].port == port) {
+            if (n) etry[i].n = (uint8_t)n;
+            else etry[i].hc = 0, etry[i].hub = 0, etry[i].port = 0, etry[i].n = 0;
+            return 0;
+        }
+    if (!n) return 0;
+    for (int i = 0; i < ETRY_MAX; i++)
+        if (!etry[i].hc) { etry[i].hc = hc; etry[i].hub = hub; etry[i].port = (uint8_t)port; etry[i].n = (uint8_t)n; return 0; }
+    return -ENOSPC;
+}
 static void cand_drop_hub(struct usb_dev *hub)
 {
     for (int i = 0; i < usb_ncand;)
         if (usb_cand[i].hub == hub) cand_del(i);
         else i++;
+    for (int i = 0; i < ETRY_MAX; i++) if (etry[i].hub == hub) etry[i].hc = 0, etry[i].hub = 0, etry[i].n = 0;
 }
 /* 0 it waits now (again: its debounce starts over), 1 it waited already, -ENOSPC */
 static int cand_add(struct xhci *hc, struct usb_dev *hub, int port, int usb3, int again)
@@ -616,6 +739,7 @@ static void root_port_look(struct xhci *hc, int port)
     if (d && (!conn || again)) { usb_detach(d, 1); d = 0; }
     struct port_bo *b = bo_of(hc, port);
     if (b && (!conn || again)) memset(b, 0, sizeof *b);    /* unplugged, or plugged in again: from the start */
+    if (!conn || again) etry_set(hc, 0, port, 0);
     if (!conn || d) { cand_drop(hc, 0, port); return; }
     if (b && (b->step >= 3 || (b->step && clock_ms() < b->next))) return;  /* backing off: a rescan came too early */
     int usb3 = hc->port_proto[port - 1] == 3;
@@ -627,7 +751,7 @@ static void root_port_look(struct xhci *hc, int port)
 }
 
 /* its debounce is over: reset (unless enabled), address, enumerate.  0 also when it went meanwhile */
-static int root_port_attach(struct xhci *hc, int port, int usb3)
+static int root_port_attach(struct xhci *hc, int port, int usb3, int tryn)
 {
     uint32_t sc = xhci_portsc(hc, port);
     if (hc->port_dev[port - 1]) return 0;
@@ -652,11 +776,13 @@ static int root_port_attach(struct xhci *hc, int port, int usb3)
                      xhci_portsc(hc, port));
                 return r;
             }
-            usb_sleep(10);                      /* reset recovery */
+            usb_sleep(tryn ? 50 : 10);          /* reset recovery (TRSTRCY, and Linux's 40 ms more after a failed try) */
         }
     }
     sc = xhci_portsc(hc, port);
-    return usb_attach(hc, 0, port, (sc >> 10) & 15);
+    int r = usb_attach(hc, 0, port, (sc >> 10) & 15, tryn);
+    if (r && !usb3) xhci_port_disable(hc, port);   /* the device loses what address it took: the next try resets it */
+    return r;
 }
 
 /* ------------------------------------------------------------------- hubs */
@@ -762,28 +888,22 @@ static void hub_port_look(struct usb_dev *h, int port)
         if (pc & (1 << b)) usb_control(h, 0x23, USB_REQ_CLEAR_FEATURE, feat[b], (uint16_t)port, 0, 0, 1000);
     struct usb_dev *c = h->child[port];
     int conn = ps & 1;
+    if (!conn || (pc & 1)) etry_set(h->hc, h, port, 0);
     if (c && (!conn || (pc & 1))) { usb_detach(c, 1); c = 0; }
     if (!conn || c) { cand_drop(h->hc, h, port); return; }
     if (cand_add(h->hc, h, port, 0, pc & 1) < 0)
         klog(KLOG_WARN, "usb: %s.%d: more than %d ports wait at once: this one is left out until it is plugged in again", h->name, port, CAND_MAX);
 }
 
-/* its debounce is over: reset, address, enumerate */
-static void hub_port_attach(struct usb_dev *h, int port)
+/* a hub's port reset: 0 and *speed, -ENODEV the hub does not answer, -EIO */
+static int hub_port_reset(struct usb_dev *h, int port, int *speed)
 {
-    uint16_t ps, pc;
-    if (h->gone || h->child[port] || hub_status(h, port, &ps, &pc)) return;
-    if (!(ps & 1)) return;                      /* gone during the debounce */
-    if (pc & 1) {                               /* it bounced: the debounce starts over */
-        usb_control(h, 0x23, USB_REQ_CLEAR_FEATURE, 16 /* C_PORT_CONNECTION */, (uint16_t)port, 0, 0, 1000);
-        cand_add(h->hc, h, port, 0, 1);
-        return;
-    }
+    uint16_t ps = 0, pc = 0;
     usb_control(h, 0x23, USB_REQ_SET_FEATURE, 4 /* PORT_RESET */, (uint16_t)port, 0, 0, 1000);
     uint64_t t0 = clock_ms();
     usb_sleep(10);
     for (;;) {
-        if (hub_status(h, port, &ps, &pc)) return;
+        if (hub_status(h, port, &ps, &pc)) return -ENODEV;
         if ((pc & 0x10) || !(ps & 0x10)) break;
         if (clock_ms() - t0 > 500) break;
         usb_sleep(5);
@@ -791,11 +911,27 @@ static void hub_port_attach(struct usb_dev *h, int port)
     usb_control(h, 0x23, USB_REQ_CLEAR_FEATURE, 20 /* C_PORT_RESET */, (uint16_t)port, 0, 0, 1000);
     if (!(ps & 1) || !(ps & 2)) {
         klog(KLOG_WARN, "usb: %s.%d port reset failed (status %04x)", h->name, port, ps);
-        return;
+        return -EIO;
     }
-    int speed = h->speed >= USB_SPEED_SS ? USB_SPEED_SS : ps & 0x200 ? USB_SPEED_LS : ps & 0x400 ? USB_SPEED_HS : USB_SPEED_FS;
-    usb_sleep(10);
-    usb_attach(h->hc, h, port, speed);
+    *speed = h->speed >= USB_SPEED_SS ? USB_SPEED_SS : ps & 0x200 ? USB_SPEED_LS : ps & 0x400 ? USB_SPEED_HS : USB_SPEED_FS;
+    return 0;
+}
+
+/* its debounce is over: reset, address, enumerate (try tryn); 0 also when it went meanwhile */
+static int hub_port_attach(struct usb_dev *h, int port, int tryn)
+{
+    uint16_t ps, pc;
+    if (h->gone || h->child[port] || hub_status(h, port, &ps, &pc)) return 0;
+    if (!(ps & 1)) return 0;                    /* gone during the debounce */
+    if (pc & 1) {                               /* it bounced: the debounce starts over */
+        usb_control(h, 0x23, USB_REQ_CLEAR_FEATURE, 16 /* C_PORT_CONNECTION */, (uint16_t)port, 0, 0, 1000);
+        cand_add(h->hc, h, port, 0, 1);
+        return 0;
+    }
+    int speed = 0, r = hub_port_reset(h, port, &speed);
+    if (r) return r;
+    usb_sleep(tryn ? 50 : 10);
+    return usb_attach(h->hc, h, port, speed, tryn);
 }
 
 static void hub_service(struct usb_dev *d, struct usb_intf *in)
@@ -813,14 +949,21 @@ static void hub_service(struct usb_dev *d, struct usb_intf *in)
     hub_arm(h);
 }
 
-/* bootsettle: a port's debounce is over (usb_task): the next device */
+/* bootsettle: a port's debounce is over (usb_task): the next device.  usb-address: a failed try (not a USB 3 root port)
+ * waits for its next one as a new turn, ENUM_TRIES in all; then the root port's backoff as before */
 static void cand_attach(int k)
 {
     struct usb_cand c = usb_cand[k];
     cand_del(k);
-    if (c.hub) { hub_port_attach(c.hub, c.port); return; }
+    int n = etry_get(c.hc, c.hub, c.port), r;
+    if (c.hub) r = hub_port_attach(c.hub, c.port, n);
+    else r = root_port_attach(c.hc, c.port, c.usb3, n);
+    if (r && r != -ENODEV && r != -ENOMEM && !c.usb3 && n + 1 < ENUM_TRIES && !etry_set(c.hc, c.hub, c.port, n + 1)) {
+        if (!cand_add(c.hc, c.hub, c.port, 0, 1)) return;
+    }
+    etry_set(c.hc, c.hub, c.port, 0);
+    if (c.hub) return;
     struct port_bo *b = bo_of(c.hc, c.port);
-    int r = root_port_attach(c.hc, c.port, c.usb3);
     if (b && r) bo_failed(c.hc, c.port, b);
     else if (b) memset(b, 0, sizeof *b);
 }

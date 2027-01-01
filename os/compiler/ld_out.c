@@ -336,9 +336,11 @@ static void apply_one(ISec *s, const u8 *r)
         if (sym->shndx == SHN_ABS) S = sym->value;
         else if (sym->sec) {
             if (!placed(sym->sec)) {
-                /* the frame entry of a function another file has too: it starts at 0, the C++ unwinder skips it */
-                if (!ld_program || xstrcmp(s->name, ".eh_frame")) { reloc_error(s, off, xstrcat3("refers to the discarded section ", sym->sec->name, "")); return; }
+                /* the frame entry of a function another file has too: it starts at 0, the C++ unwinder skips it;
+                 * (cc-dwarf) so does debug information about it */
+                if ((!ld_program || xstrcmp(s->name, ".eh_frame")) && !s->out->dbg) { reloc_error(s, off, xstrcat3("refers to the discarded section ", sym->sec->name, "")); return; }
                 A = 0;
+                if (s->out->dbg && (!xstrcmp(s->name, ".debug_ranges") || !xstrcmp(s->name, ".debug_loc"))) S = 1;   /* 0, 0 would end the list */
             } else if (sym->type == STT_SECTION && sym->sec->mg) {
                 ISec *rp = sym->sec;
                 u64 m = merge_offset(&rp, sym->value + (u64)A);
@@ -350,14 +352,14 @@ static void apply_one(ISec *s, const u8 *r)
     } else {
         GSym *g = sym->g;
         if (!g->defined) {
-            if (g->bind != STB_WEAK) { reloc_error(s, off, xstrcat3("undefined symbol `", g->name, "'")); return; }
+            if (g->bind != STB_WEAK && !s->out->dbg) { reloc_error(s, off, xstrcat3("undefined symbol `", g->name, "'")); return; }
             S = 0;
         } else {
             if (g->defined == 1 && g->sec && !placed(g->sec)) {
-                reloc_error(s, off, xstrcat3("`", g->name, "' is in a discarded section"));
-                return;
-            }
-            S = lsym_gaddr(g);
+                if (!s->out->dbg) { reloc_error(s, off, xstrcat3("`", g->name, "' is in a discarded section")); return; }
+                S = 0;
+                A = 0;
+            } else S = lsym_gaddr(g);
         }
         symsize = g->size;
     }
@@ -1067,12 +1069,12 @@ void write_elf(const char *path)
     for (i = 0; i < ld_nosecs; i++) if (ld_osecs[i]->used) names[i] = st_add(&shstr, ld_osecs[i]->name);
     st_finish(&shstr);
 
-    /* non-allocated output sections (none in practice) after the contents */
+    /* non-allocated output sections (the debug information) after the contents */
     for (i = 0; i < ld_nosecs; i++) {
         OSec *o = ld_osecs[i];
         if (!o->used || o->nobits || (o->flags & SHF_ALLOC)) continue;
-        o->fileoff = pos;
-        pos += o->size;
+        o->fileoff = align_up(pos, o->align);
+        pos = o->fileoff + o->size;
     }
     symsize = (u64)nosyms * 24;
     symoff = align_up(pos, 8);

@@ -7,6 +7,8 @@
  *   s5prep.c  _TTS, _PTS and the network cards' _PRW before S5, the boot check
  *   powerd.c  /dev/dvpower and /proc/powerplan for the ring-3 daemon dv-power,
  *             its supervision
+ *   osmode.c  the OS mode (acpi.osmode=1, off by default): ACPI mode at the
+ *             start, the embedded controller's _REG, _PSR and events
  * The core's side is devhook.c: power_request, power_reboot, and the plain
  * shutdown for a machine where this module is missing or crashed.
  *
@@ -23,9 +25,12 @@
 #include "module.h"
 #include "modlive.h"
 static struct module *ac_self;
+#define AML_WITH_EC 1               /* osmode.c: the embedded controller's space, Notify to the host; off unless set */
+#define AML_WITH_NOTIFY 1
 #include "aml.c"
 #include "power.c"
 #include "powerd.c"
+#include "osmode.c"
 
 static const struct power_ops acpi_ko_ops = {
     .version = DEVHOOK_VERSION, .size = sizeof(struct power_ops), .run = pw_run, .off = pw_off,
@@ -48,6 +53,8 @@ static int ac_init(struct module *self)
     vfs_synth_node_mod(POWERD_DEV, S_IFCHR | 0600, (10u << 8) | 212, &pd_ops, 0, self);
     vfs_synth_node_mod("/proc/powerplan", S_IFREG | 0644, 0, &pp_ops, 0, self);
     mod_task_spawn(self, "power-aml", s5_probe, 0, 0);     /* s5prep.c: what the power-off's AML will do, read-only */
+    mod_poller_add(self, osm_poll, 0);                    /* osmode.c: nothing unless the OS mode is on */
+    osm_init(how);
     if (how) return 0;
     last_in = clock_ms();
     power_last_shutdown();
@@ -70,6 +77,9 @@ static const struct mod_hook ac_hooks[] = { { "busy", (const void *)ac_busy }, {
 MOD_EXPORT(powerd_post)
 MOD_EXPORT(powerd_daemon_up)
 MOD_EXPORT(power_machines)               /* devupd.c */
+/* sensors.ko: around each of its own transactions with the embedded controller (osmode.c) */
+MOD_EXPORT(acpi_ec_lock)
+MOD_EXPORT(acpi_ec_unlock)
 
 #ifndef ACPIKO_VERSION
 #define ACPIKO_VERSION "1.0"             /* test builds: -DACPIKO_VERSION='"1.1"' */

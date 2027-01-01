@@ -23,7 +23,8 @@
  *    holds their pixels in buffers the compositor maps (WME_KWIN); their
  *    windows survive a compositor restart.
  *  - Buffers both sides map (dv-shell's layers and title bars, dvsession
- *    surfaces) are kernel pages: mmap(/dev/wm, id << WM_BUF_SHIFT). */
+ *    surfaces) are kernel pages: mmap(/dev/wm, id << WM_BUF_SHIFT).  They
+ *    are not in a row (desk-scatter): nothing reads them by physical address. */
 #ifndef DEVWM_H
 #define DEVWM_H
 #include <stdint.h>
@@ -170,9 +171,11 @@ int  devwm_wl_listening(void);   /* the Wayland socket is up (WMQ_LISTEN) */
 int  devwm_wl_clients(void);     /* Wayland programs connected to dv-compositor */
 void devwm_tick(void);                          /* the kernel loop */
 void devwm_suspend(int on);                     /* the rescue display takes the screen */
-int  devwm_buf_new(uint64_t bytes, uint32_t **px);   /* id (> 0) or -errno */
+int  devwm_buf_new(uint64_t bytes);              /* id (> 0) or -errno; zeroed frames, not in a row (desk-scatter) */
 void devwm_buf_free(int id);
-int  devwm_buf_pages(int id, uint64_t *pa, uint64_t *np);
+int  devwm_buf_list(int id, uint64_t n, uint64_t **pages);   /* its first n frames, kmalloc'd (an mmap's list) */
+int  devwm_buf_write(int id, uint64_t off, const void *src, uint64_t n);   /* the kernel's copies: 0 or -EINVAL */
+int  devwm_buf_read(int id, uint64_t off, void *dst, uint64_t n);
 /* dv-shell's window requests and its events */
 void devwm_shell_state(int state, uint32_t proto);
 void devwm_shell_req(uint32_t op, const void *p, uint32_t len, int buf);

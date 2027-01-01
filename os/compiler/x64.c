@@ -130,13 +130,20 @@ static void cond_false(Node *c, int lab)
     jcc_to(CC_E, lab);
 }
 
+/* (cc-dwarf) -g: a row of the line program where this code starts */
+static void dline(Node *n) { if (cc_debug && n) dw_row(here(), n->file, n->line); }
+
 void gen_stmt(Node *n)
 {
     if (!n) return;
+    if (n->kind != N_block) dline(n);
     switch (n->kind) {
-    case N_block:
+    case N_block: {
+        uint32_t lo = here();
         for (Node *s = n->decls; s; s = s->next) gen_stmt(s);
+        if (cc_debug) dw_blk_code(n, lo, here());
         return;
+    }
     case N_vardecl:
         if (n->sym && n->sym->kind == SK_LOCAL) gen_local_init(n);
         return;
@@ -194,6 +201,7 @@ void gen_stmt(Node *n)
     case N_while: {
         int lc = new_label(), lb = new_label();
         place(lc);
+        dline(n->a);
         cond_false(n->a, lb);
         brk_st[nbrk++] = lb; cont_st[ncont++] = lc;
         gen_stmt(n->b);
@@ -209,6 +217,7 @@ void gen_stmt(Node *n)
         gen_stmt(n->b);
         nbrk--; ncont--;
         place(lc);
+        dline(n->a);
         gen_expr(n->a);
         test_rax(n->a->type);
         jcc_to(CC_NE, lt);
@@ -217,16 +226,20 @@ void gen_stmt(Node *n)
     }
     case N_for: {
         int lt = new_label(), lc = new_label(), lb = new_label();
+        uint32_t lo = here();                       /* (cc-dwarf) the scope of what its first clause declares */
         for (Node *s = n->decls; s; s = s->next) gen_stmt(s);
         place(lt);
+        dline(n->a);
         if (n->a) cond_false(n->a, lb);
         brk_st[nbrk++] = lb; cont_st[ncont++] = lc;
         gen_stmt(n->c);
         nbrk--; ncont--;
         place(lc);
+        dline(n->b);
         if (n->b) gen_expr(n->b);
         jmp_to(lt);
         place(lb);
+        if (cc_debug) dw_blk_code(n, lo, here());
         return;
     }
     case N_switch: {
@@ -541,14 +554,17 @@ static void gen_func(Node *fn)
     /* -O1 / -O2 try the optimizing back end first (opt_*.c); it writes
      * nothing and returns 0 for a function it does not handle */
     eh_begin();
+    if (cc_debug) dw_fn_begin(fn);
     if (cc_opt_level > 0 && opt_func(fn, cs)) {
         int obind = s->is_static ? OBJ_LOCAL : s->is_weak ? OBJ_WEAK : OBJ_GLOBAL;
         obj_symbol_define(sym_get(s), obind, OBJ_FUNC, cs, start, here() - start);
         define_also(s, start);
+        if (cc_debug) dw_fn_end(fn, cs, start, here() - start, 1, 0);
         for (Node *v = fn->decls; v; v = v->next) emit_object(v->sym);
         return;
     }
     eh_begin();
+    if (cc_debug) { dw_fn_begin(fn); dw_row(start, fn->file, fn->line); }
     fn_frame = fn->ival;
     fn_stackop = 0;
     nlab = 0;
@@ -603,6 +619,7 @@ static void gen_func(Node *fn)
             for (int k = 0; k < 8; k++) { e8(0x66); e8(0x0F); e8(0xD6); modrm_mem(k, RBP, sa + 48 + 16 * k); }
     }
     gen_stmt(fn->a);
+    if (cc_debug && fn->a) dw_row(here(), fn->a->file, dw_blk_eline(fn->a));   /* the closing brace: the way out */
     if (p_is_main(s)) op_rr(0, 0x31, RAX, RAX);
     place(ret_lab);
     e8(0xC9);                                          /* leave */
@@ -617,6 +634,11 @@ static void gen_func(Node *fn)
     obj_symbol_define(sym_get(s), bind, OBJ_FUNC, cs, start, here() - start);
     define_also(s, start);
     eh_end(s, cs, start, here() - start, body, 0, 0, fn_realign != 0, lab_at);
+    if (cc_debug) {
+        uint32_t ret = here() - start - 1;                  /* leave; [leave;] ret: the last byte */
+        dw_frame(cs, start, here() - start, body, 0, 0, fn_realign != 0, &ret, 1);
+        dw_fn_end(fn, cs, start, here() - start, 0, fn_realign != 0);
+    }
     for (Node *v = fn->decls; v; v = v->next) emit_object(v->sym);
 }
 
@@ -707,6 +729,7 @@ uint8_t *codegen_obj(Node *prog, uint32_t *size)
 
     if (cc_cxx) cc_unwind = 1;
     eh_unit();
+    if (cc_debug) dw_unit();
     gas_begin(1);
     gas_csym = x64_gas_csym;
     /* an alias's target is referenced: a static target is emitted */
@@ -747,5 +770,6 @@ uint8_t *codegen_obj(Node *prog, uint32_t *size)
         const char *u = obj_undefined_local();
         if (u) { cc_error(cc_src_name, 1, "internal error: '", u, "' was never written"); return 0; }
     }
+    if (cc_debug) dw_finish();                     /* (cc-dwarf) the .debug_* sections: not allocated, the last ones */
     return obj_write(size);
 }

@@ -6,7 +6,9 @@
  *   ctl.c       a volume for each program and output, mixer.conf, /dev/snd/dvctl
  *   cap.c       recording: one input for several programs
  *   alsa.c      the ALSA card for Linux programs (/dev/snd/controlC0 and
- *               pcmC0D0p): was the kernel's ux_snd.c */
+ *               pcmC0D0p): was the kernel's ux_snd.c
+ *   eq.c        the equalizer's filters; eqctl.c its
+ *               setting, presets and SCTLIO_EQ */
 #ifndef DVS_H
 #define DVS_H
 #include <stdint.h>
@@ -101,6 +103,17 @@ void dvs_master(int *volume, int *muted);
 void dvs_master_set(int volume, int muted);                  /* and the balance (ctl_balance) */
 int  dvs_ready(void);
 void dvs_test_sound(void);                                   /* sounddevs: a short sound (Settings' "Test" of an output) */
+
+/* ---- eqctl.c (equalizer): the equalizer's setting and presets, SCTLIO_EQ, its mixer.conf lines */
+struct eq_setting;
+void eqc_conf_begin(void);
+int  eqc_conf_line(const char *l);                           /* 1: it was an "eq" or "eqpreset" line */
+void eqc_conf_done(void);                                    /* and the filters are made (mx_eq) */
+int  eqc_conf_put(char *b, int cap);
+long eqc_ioctl(struct dvs_req *r);
+/* dv_sound.c, for it */
+void mx_eq(const struct eq_setting *s);                      /* every output's filters glide to s, heard 5 ms from now */
+uint32_t mx_rate(void);                                      /* the mix's rate (Hz) */
 
 /* ---- devs.c (sounddevs): every output and input a device with a key that stays, the default, the order */
 #define DS_OUT 0

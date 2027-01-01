@@ -616,7 +616,7 @@ static int wb_data(struct e4_fs *fs, int mode)
     if (!rc) for (uint32_t i = 0; i < nv; i++) set_state(xc, v[i], ES_COLD);
     if (!xc->cnt[ES_DATA]) xc->data_t = 0;
     kmfree(v);
-    if (rc) klog(KLOG_ERR, "ext4: %s: writing file data failed: %s", fs->dev->name, kstrerror(rc));
+    if (rc && rc != -ENOMEM) klog(KLOG_ERR, "ext4: %s: writing file data failed: %s", fs->dev->name, kstrerror(rc));   /* ENOMEM is tried again (commit) */
     return rc;
 }
 
@@ -659,6 +659,9 @@ static uint32_t j_need(struct e4_fs *fs)
 #ifndef E4_ON_TRANS
 #define E4_ON_TRANS(fs, seq)
 #define E4_ON_COMMIT(fs, seq)
+#endif
+#ifndef E4_COMMITTING
+#define E4_COMMITTING(fs, on)                         /* which task's allocations are the commit's */
 #endif
 
 struct jw { struct e4_fs *fs; uint32_t pos, n; uint64_t start; uint32_t ns; int rc; };
@@ -704,6 +707,27 @@ static int jwrite(struct e4_fs *fs, uint32_t *cpos)
     uint32_t nv = 0;
     for (struct e4_page *p = xc->head[ES_META].next; p != &xc->head[ES_META]; p = p->next) v[nv++] = p;
     kqsort(v, nv, sizeof *v, pcmp);
+    /* what the bookkeeping after the write needs (ckv's room, a committed copy for each page) is had before
+     * anything is written.  No memory is then a transaction that did not happen (commit tries again), never half of one */
+    uint32_t nck = 0, kck = 0;
+    for (uint32_t i = 0; i < nv; i++) if (!v[i]->ck) nck++;
+    if (xc->nckv + nv > xc->capckv) {
+        uint32_t c = xc->capckv ? xc->capckv : 256;
+        while (c < xc->nckv + nv) c *= 2;
+        struct e4_page **a = krealloc(xc->ckv, c * sizeof *a);
+        if (!a) { kmfree(v); return -ENOMEM; }
+        xc->ckv = a; xc->capckv = c;
+    }
+    uint8_t **pre = nck ? kmalloc(nck * sizeof *pre) : 0;
+    if (nck && !pre) { kmfree(v); return -ENOMEM; }
+    for (uint32_t i = 0; i < nck; i++)
+        if (!(pre[i] = buf_get(xc))) {
+            int cap = !xc->nbufs && xc->nchunks >= xc->maxchunks;   /* the cache's own limit, not the kernel's memory */
+            while (i) buf_put(xc, pre[--i]);
+            kmfree(pre);
+            kmfree(v);
+            return cap ? -ENOBUFS : -ENOMEM;
+        }
     struct jw w = { fs, xc->jhead, 0, 0, 0, 0 };
     for (uint32_t done = 0; done < xc->nrev && !w.rc;) {
         uint32_t k = xc->nrev - done < pr ? xc->nrev - done : pr, rs = xc->jinc & JI_64BIT ? 8 : 4;
@@ -719,7 +743,12 @@ static int jwrite(struct e4_fs *fs, uint32_t *cpos)
         done += k;
     }
     uint8_t *desc = kmalloc(fs->bs);
-    if (!desc) { kmfree(v); return -ENOMEM; }
+    if (!desc) {
+        while (nck) buf_put(xc, pre[--nck]);
+        kmfree(pre);
+        kmfree(v);
+        return -ENOMEM;
+    }
     uint8_t sq[4];
     put_be32(sq, xc->seq);
     uint32_t sseed = e4_crc(xc->jseed, sq, 4);
@@ -777,27 +806,37 @@ static int jwrite(struct e4_fs *fs, uint32_t *cpos)
                 xc->ckv[xc->nckv++] = p;
                 p->flags |= EP_INCKV;
             }
-            if (!p->ck && !(p->ck = buf_get(xc))) { rc = -ENOMEM; break; }
+            if (!p->ck) p->ck = kck < nck ? pre[kck++] : buf_get(xc);   /* taken above */
+            if (!p->ck) { rc = -ENOMEM; break; }
             memcpy(p->ck, p->d, fs->bs);
             set_state(xc, p, ES_CLEAN);
         }
         xc->meta_t = 0;
     }
+    while (kck < nck) buf_put(xc, pre[--nck]);         /* not used (a write failed) */
+    kmfree(pre);
     kmfree(v);
     return rc;
 }
-static int commit_block(struct e4_fs *fs, uint32_t pos, uint32_t seq)
+/* the commit block in b (fs->bs bytes, had before the transaction was written) */
+static int commit_block_in(struct e4_fs *fs, uint32_t pos, uint32_t seq, uint8_t *b)
 {
     struct e4_cache *xc = fs->xc;
-    uint8_t *b = kzalloc(fs->bs);
-    if (!b) return -ENOMEM;
+    memset(b, 0, fs->bs);
     jhdr(b, JB_COMMIT, seq);
     put_be64(b + 48, (uint64_t)clock_time());
     if (jcsum(xc)) put_be32(b + 16, e4_crc(xc->jseed, b, fs->bs));
     int rc = blk_write(fs->dev, jmap(xc, pos) * fs->spb, fs->spb, b);
-    kmfree(b);
     xc->unflushed = 1;
     if (!rc) E4_ON_COMMIT(fs, seq);
+    return rc;
+}
+static int commit_block(struct e4_fs *fs, uint32_t pos, uint32_t seq)
+{
+    uint8_t *b = kzalloc(fs->bs);
+    if (!b) return -ENOMEM;
+    int rc = commit_block_in(fs, pos, seq, b);
+    kmfree(b);
     return rc;
 }
 
@@ -829,6 +868,30 @@ static void release(struct e4_fs *fs, struct blist *l)       /* oplk held */
 }
 
 /* ------------------------------------------------------------- commit */
+/* a commit that had no memory before its commit block was written did not happen: what it was to write
+ * stays dirty and the next commit writes it all. Nothing is written to it any more", / read-only until a restart).
+ * The one who commits waits a little longer each time (10 ms, doubling to 1 s) so fsync and the daemon do not spin;
+ * said once */
+static struct e4_fs *jfs[8];                          /* (a tentative definition: the variable is the one further down) */
+static uint8_t e4_said[8];                            /* by jfs slot: "no memory" was said for that mount (ec_live clears it) */
+static void nomem_said(struct e4_fs *fs, int short_now)
+{
+    for (int i = 0; i < 8; i++) {
+        if (jfs[i] != fs) continue;
+        if (short_now && !__atomic_exchange_n(&e4_said[i], 1, __ATOMIC_RELAXED))
+            klog(KLOG_WARN, "ext4: %s: no memory for a commit: it is tried again", fs->dev->name);
+        else if (!short_now && __atomic_exchange_n(&e4_said[i], 0, __ATOMIC_RELAXED))
+            klog(KLOG_INFO, "ext4: %s: commits again", fs->dev->name);
+        return;
+    }
+}
+/* the wait before the next try of whoever waits for a commit (commit_retry, ec_fsync; never the daemon, which gives memory
+ * back): *ms is that caller's own, 10 ms doubling to 1 s.  The main loop does not sleep */
+static void nomem_wait(uint32_t *ms)
+{
+    *ms = !*ms ? 10 : *ms >= 500 ? 1000 : *ms * 2;
+    if (!task_in_main()) task_sleep_ms(*ms);
+}
 static int no_commit(void *a) { return !((struct e4_cache *)a)->committing; }
 static void wait_no_commit(struct e4_cache *xc)
 {
@@ -903,8 +966,10 @@ static int commit(struct e4_fs *fs, int all, int hard, int ckpt)
     } else wait_no_commit(xc);
     if (fs->dead) return -EIO;
     xc->committing = 1;
-    int rc = 0;
+    E4_COMMITTING(fs, 1);
+    int rc = 0, capped = 0;
     uint32_t cpos = 0, size = xc->jlast - xc->jfirst;
+again:
     for (int tries = 0;; tries++) {
         e4_oplock(fs);
         xc->opn++;
@@ -934,16 +999,35 @@ static int commit(struct e4_fs *fs, int all, int hard, int ckpt)
         e4_opunlock(fs);
         if ((rc = checkpoint(fs))) goto out;
     }
+    /* the commit block's buffer, had before anything is written; only when there is something to journal
+     * (jwrite's test), so a commit with nothing dirty never fails for memory */
+    uint8_t *cb = xc->cnt[ES_META] || xc->nrev ? kmalloc(fs->bs) : 0;
+    if (!cb && (xc->cnt[ES_META] || xc->nrev)) { rc = -ENOMEM; e4_opunlock(fs); goto out; }
     uint64_t gen = ++xc->gen_start;
+    int want_at = xc->want_at != 0;
     if (xc->nreq || xc->want_at) hard = 1;
     xc->want_at = 0;
     uint64_t t0 = clock_us();
     rc = wb_data(fs, all || xc->nreq == 32 ? WB_ALL : WB_ORDERED);
-    if (!rc) xc->nreq = 0;
     uint64_t t1 = clock_us();
     uint32_t seq = xc->seq;
     if (!rc) rc = jwrite(fs, &cpos);
-    if (rc) { die(fs, "a commit", rc); e4_opunlock(fs); goto out; }
+    if (!rc) xc->nreq = 0;                            /* after the journal, so a retry is still hard for fsync */
+    if (rc == -ENOMEM) {                              /* nothing of this transaction counts; the next one does it */
+        if (want_at) xc->want_at = clock_ms() + 100;
+        kmfree(cb);
+        e4_opunlock(fs);
+        goto out;
+    }
+    if (rc == -ENOBUFS && !capped) {                  /* the cache's limit on committed copies, not the kernel's */
+        capped = 1;                                   /* memory: a checkpoint frees them, then this commit once more */
+        if (want_at) xc->want_at = clock_ms();
+        kmfree(cb);
+        e4_opunlock(fs);
+        if ((rc = checkpoint(fs))) goto out;
+        goto again;
+    }
+    if (rc) { kmfree(cb); die(fs, "a commit", rc); e4_opunlock(fs); goto out; }   /* -ENOBUFS twice: as before, the end */
     struct blist cz = { 0, 0, 0 };
     if (cpos) { cz = xc->pf; memset(&xc->pf, 0, sizeof xc->pf); xc->seq++; }
     uint64_t t2 = clock_us();
@@ -959,7 +1043,7 @@ static int commit(struct e4_fs *fs, int all, int hard, int ckpt)
         }
     }
     if (!rc && cpos) {
-        if (!(rc = commit_block(fs, cpos, seq))) {
+        if (!(rc = cb ? commit_block_in(fs, cpos, seq, cb) : commit_block(fs, cpos, seq))) {
             xc->cun = 1;
             kmfree(xc->bz.v);
             xc->bz = cz;
@@ -976,6 +1060,7 @@ static int commit(struct e4_fs *fs, int all, int hard, int ckpt)
         }
     }
     kmfree(cz.v);
+    kmfree(cb);
     if (rc) die(fs, "a commit", rc);
     if (!rc && cpos) xc->commits++;
     xc->gen_rc = rc;
@@ -989,8 +1074,27 @@ static int commit(struct e4_fs *fs, int all, int hard, int ckpt)
              (unsigned long long)xc->ckpts, (unsigned long long)(xc->t_ck / 1000));
     if (!rc && ckpt && xc->nckv) rc = checkpoint(fs);
 out:
-    if (rc && !fs->dead) klog(KLOG_ERR, "ext4: %s: commit failed: %s", fs->dev->name, kstrerror(rc));
+    if (rc && !fs->dead && rc != -ENOMEM) klog(KLOG_ERR, "ext4: %s: commit failed: %s", fs->dev->name, kstrerror(rc));
+    E4_COMMITTING(fs, 0);
     xc->committing = 0;
+    if (rc == -ENOMEM && !fs->dead) nomem_said(fs, 1);   /* never a sleep here (the daemon commits too) */
+    else if (!rc) nomem_said(fs, 0);
+    return rc;
+}
+
+/* a commit that an operation waits for (sync, fsync, room for a write, unmount, freeze): no memory is tried
+ * again, nomem_wait's back-off between the tries and not after the last (10 ms doubling: 8 tries, about 1.3 s of waits);
+ * twice in the main loop, which cannot sleep.  The operation sees -ENOMEM only when memory stays short that long; what it
+ * changed stays in the cache and the next commit takes it.  The daemon calls commit() itself: it never waits here */
+#define E4_NOMEM_TRIES 8
+static int commit_retry(struct e4_fs *fs, int all, int hard, int ckpt)
+{
+    uint32_t ms = 0;
+    int rc = commit(fs, all, hard, ckpt);
+    for (int k = 1; rc == -ENOMEM && !fs->dead && k < (task_in_main() ? 2 : E4_NOMEM_TRIES); k++) {
+        nomem_wait(&ms);
+        rc = commit(fs, all, hard, ckpt);
+    }
     return rc;
 }
 
@@ -1011,7 +1115,7 @@ int ec_wbegin(struct e4_fs *fs, uint64_t blocks)
         int room = fs->npend && fs->free < blocks + fs->rsv + fs->npend;
         if ((!over && !room) || t >= 2 || task_in_main()) return 0;
         e4_opunlock(fs);
-        commit(fs, 0, room, 0);
+        if (commit_retry(fs, 0, room, 0) == -ENOMEM) t = 2;   /* one round of tries, then the operation goes on */
     }
 }
 
@@ -1033,17 +1137,24 @@ int ec_fsync(struct e4_fs *fs, uint32_t ino, int wait)
     if (!wait && !xc->want_at) xc->want_at = clock_ms() + 1000;
     e4_opunlock(fs);
     if (!wait) return 0;
-    for (;;) {
+    uint32_t ms = 0;
+    for (int shortn = 0;;) {
         if (xc->gen_done >= target) return xc->gen_rc;
         if (fs->dead) return -EIO;
-        if (!xc->committing) { commit(fs, 0, 1, 0); continue; }
+        if (!xc->committing) {                        /* no memory is tried again (as commit_retry), not for ever */
+            if (commit(fs, 0, 1, 0) == -ENOMEM) {
+                if (++shortn >= (task_in_main() ? 2 : E4_NOMEM_TRIES)) return -ENOMEM;
+                nomem_wait(&ms);
+            }
+            continue;
+        }
         struct fsw w = { xc, target };
         if (!task_in_main()) { if (task_io_wait(fsync_cond, &w, 0)) task_yield(); }
         else if (smp_cpu_index() == 0) return 0;      /* the main loop cannot wait (rare: no programs run there) */
         else __asm__ volatile ("pause");
     }
 }
-int ec_sync(struct e4_fs *fs) { return commit(fs, 1, 1, 0); }
+int ec_sync(struct e4_fs *fs) { return commit_retry(fs, 1, 1, 0); }   /* commit_retry */
 
 /* --------------------------------------------------------- the daemon */
 static uint64_t frames_back(struct e4_cache *xc, uint64_t want)       /* oplk held */
@@ -1422,7 +1533,7 @@ int ec_open(struct e4_fs *fs)
 /* the mount is there: the daemon looks after it (a read-only one too: it gives RAM back) */
 void ec_live(struct e4_fs *fs)
 {
-    for (int i = 0; i < 8; i++) if (!jfs[i]) { jfs[i] = fs; break; }
+    for (int i = 0; i < 8; i++) if (!jfs[i]) { jfs[i] = fs; e4_said[i] = 0; break; }      /* e4_said */
     if (!e4d_up && ec_task() >= 0) e4d_up = 1;
     klog(KLOG_INFO, "ext4: %s: cache up to %llu MiB, %s", fs->dev->name, (unsigned long long)(fs->xc->max >> 8),
          fs->xc->jon ? "written through the journal" : "read-only");
@@ -1466,7 +1577,7 @@ void ec_close(struct e4_fs *fs)
     if (xc->jon && !fs->dead) {
         int rc = 0;
         for (int i = 0; i < 4 && !rc && (!i || xc->cnt[ES_META] || xc->cnt[ES_DATA] || xc->nckv || fs->ndi || fs->ndg || xc->pf.n); i++)
-            rc = commit(fs, 1, 1, 1);
+            rc = commit_retry(fs, 1, 1, 1);
         if (!task_in_main()) wait_no_commit(xc);
         if (!rc) rc = jsb_write(fs, 0, xc->seq);
         if (!rc) rc = blk_flush(fs->dev);
@@ -1487,7 +1598,7 @@ int ec_frozen(struct e4_fs *fs, int on)
     if (!xc || !xc->jon || fs->dead) return 0;
     if (on) {
         for (int i = 0; i < 4 && !rc && (!i || xc->cnt[ES_META] || xc->cnt[ES_DATA] || xc->nckv || fs->ndi || fs->ndg || xc->pf.n); i++)
-            rc = commit(fs, 1, 1, 1);
+            rc = commit_retry(fs, 1, 1, 1);
         if (!task_in_main()) wait_no_commit(xc);
     }
     if (!rc) rc = jsb_write(fs, on ? 0 : xc->jhead, xc->seq);

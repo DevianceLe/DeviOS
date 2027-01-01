@@ -4,8 +4,16 @@
  * The pattern compiles to a tree; matching is backtracking with a step
  * budget.  rx_exec finds the leftmost match; with `longest` (the default
  * unless RX_NOSUB) it keeps exploring alternatives at that position and
- * returns the longest one, as POSIX wants. */
+ * returns the longest one, as POSIX wants.
+ *
+ * The stack: matching recurses for each node it passes, so a repetition of
+ * one character (".*", "[^,]*", "a\{2,\}") is a loop, not a frame for each
+ * character (a long line under ".*" overflowed dvsh's 8 MiB stack:  What still recurses (a
+ * repeated group over a long line, a huge pattern) stops when less than RX_STACK_RESERVE of the
+ * stack is left: rx_exec answers no match and rx_too_deep() says so, and
+ * grep, sed and expr report it. */
 #include "r3apps.h"
+#include "dvsh.h"
 
 enum { R_CHAR = 1, R_ANY, R_SET, R_BOL, R_EOL, R_GROUP, R_BREF, R_ALT, R_CAT, R_REP, R_WORDB, R_NWORDB, R_WBEG, R_WEND, R_EMPTY };
 struct rnode {
@@ -20,6 +28,8 @@ struct regex {
     int flags, ngroups;
 };
 static const char *rx_err;
+static int rx_deep;                 /* rx_exec gave up: too deep for the stack */
+int rx_too_deep(void) { int d = rx_deep; rx_deep = 0; return d; }
 const char *rx_error(void) { return rx_err ? rx_err : "Invalid regular expression"; }
 
 struct rc { const char *p; int ere, icase, ngroups, err; };
@@ -31,10 +41,12 @@ static struct rnode *rnew(int t)
 }
 static void rfree(struct rnode *n)
 {
-    if (!n) return;
-    rfree(n->a);
-    rfree(n->b);
-    kmfree(n);
+    while (n) {                     /* a chain of CATs or ALTs grows on the a side: a loop there */
+        struct rnode *a = n->a;
+        rfree(n->b);
+        kmfree(n);
+        n = a;
+    }
 }
 static void set_add(uint8_t *s, int c) { s[(uint8_t)c >> 3] |= (uint8_t)(1 << (c & 7)); }
 static int set_has(const uint8_t *s, int c) { return s[(uint8_t)c >> 3] >> (c & 7) & 1; }
@@ -203,6 +215,7 @@ static struct rnode *parse_cat(struct rc *r, int depth)
 }
 static struct rnode *parse_alt(struct rc *r, int depth)
 {
+    if (p_stack_left() < RX_STACK_RESERVE) { r->err = 1; rx_err = "Regular expression too big"; return 0; }
     struct rnode *a = parse_cat(r, depth);
     while (!r->err && (r->ere ? *r->p == '|' : (r->p[0] == '\\' && r->p[1] == '|'))) {
         r->p += r->ere ? 1 : 2;
@@ -244,7 +257,7 @@ void rx_free(struct regex *r) { if (r) { rfree(r->root); kmfree(r); } }
 /* ------------------------------------------------------------ matching */
 struct mx {
     const char *s;
-    int n, notbol, icase, longest;
+    int n, notbol, icase, longest, deep;
     long steps;
     int best;                      /* longest end so far, -1 none */
     struct rx_match cap[10], bestcap[10];
@@ -279,22 +292,26 @@ static int next(struct mx *x, int pos, const struct cont *k)
     }
     return m(x, k->node, pos, k->next);
 }
+/* does the one-character node n (R_CHAR, R_ANY, R_SET) take s[pos]? */
+static int one(const struct mx *x, const struct rnode *n, int pos)
+{
+    const char *s = x->s;
+    if (pos >= x->n) return 0;
+    if (n->type == R_CHAR) return (uint8_t)s[pos] == n->ch || (x->icase && k_tolower((uint8_t)s[pos]) == k_tolower(n->ch));
+    if (n->type == R_ANY) return s[pos] != '\n';
+    return (set_has(n->set, (uint8_t)s[pos]) ^ n->neg) && !(n->neg && s[pos] == '\n');
+}
 static int m(struct mx *x, struct rnode *n, int pos, const struct cont *k)
 {
+    if (x->deep) return 0;
     if (++x->steps > 2000000) return x->best >= 0;
     if (x->steps % 4096 == 0) task_yield();
+    if (p_stack_left() < RX_STACK_RESERVE) { x->deep = 1; return 0; }
     const char *s = x->s;
     switch (n->type) {
     case R_EMPTY: return next(x, pos, k);
-    case R_CHAR:
-        if (pos < x->n && ((uint8_t)s[pos] == n->ch || (x->icase && k_tolower((uint8_t)s[pos]) == k_tolower(n->ch)))) return next(x, pos + 1, k);
-        return 0;
-    case R_ANY:
-        if (pos < x->n && s[pos] != '\n') return next(x, pos + 1, k);
-        return 0;
-    case R_SET:
-        if (pos < x->n && (set_has(n->set, (uint8_t)s[pos]) ^ n->neg) && !(n->neg && s[pos] == '\n')) return next(x, pos + 1, k);
-        return 0;
+    case R_CHAR: case R_ANY: case R_SET:
+        return one(x, n, pos) ? next(x, pos + 1, k) : 0;
     case R_BOL: return (pos == 0 && !x->notbol) || (pos > 0 && s[pos - 1] == '\n' && 0) ? next(x, pos, k) : 0;
     case R_EOL: return pos == x->n ? next(x, pos, k) : 0;
     case R_WORDB: case R_NWORDB: case R_WBEG: case R_WEND: {
@@ -321,6 +338,21 @@ static int m(struct mx *x, struct rnode *n, int pos, const struct cont *k)
         struct cont c = { .grp = n->grp, .grpstart = pos, .next = k };
         return m(x, n->a, pos, &c); }
     case R_REP: {
+        struct rnode *a = n->a;
+        if (a->type == R_CHAR || a->type == R_ANY || a->type == R_SET) {
+            /* one character an iteration: count how many it takes, then leave
+             * after the most first and after fewer down to min (the order the
+             * general case below tries them in), with no frame per character */
+            int lim = x->n - pos, c = 0;
+            if (n->max >= 0 && n->max < lim) lim = n->max;
+            while (c < lim && one(x, a, pos + c)) c++;
+            x->steps += c;
+            for (; c >= n->min; c--) {
+                if (next(x, pos + c, k)) return 1;
+                if (x->deep) return 0;
+            }
+            return 0;
+        }
         struct cont c = { .rep = n, .repcount = 0, .repstart = -1, .next = k };
         return next(x, pos, &c); }
     }
@@ -337,7 +369,9 @@ int rx_exec(const struct regex *r, const char *s, int n, int from, int notbol, s
         x.notbol = notbol || st > 0;
         /* R_BOL checks pos == 0 relative to the line: use the original start */
         x.notbol = notbol;
+        x.deep = 0;
         m(&x, r->root, st, 0);
+        if (x.deep && x.best < 0) { rx_deep = 1; return 0; }   /* the next start would go as deep */
         if (x.best >= 0) {
             if (mt && nm > 0) {
                 mt[0].so = st;

@@ -87,8 +87,8 @@ struct dvs {
     struct dvc *c;                   /* 0: the client is gone, the window waits for the session */
     uint32_t id;
     ui_window *win;                  /* a devwm.c handle (the window is dv-compositor's) */
-    uint32_t *px;                    /* a devwm.c buffer: the compositor maps the same pages */
-    int buf;
+    uint32_t *px;                    /* desk-scatter: unused (0; a version before kept the buffer's run here) */
+    int buf;                         /* a devwm.c buffer: the compositor maps the same pages, the kernel copies in (devwm_buf_write) */
     int pw, ph;
     int shown;
     int last_btn;
@@ -199,16 +199,22 @@ static int dvs_size(struct dvs *s, int w, int h)
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     if (w > 4096 || h > 4096) return -EINVAL;
-    if (w == s->pw && h == s->ph && s->px) return 0;
-    uint32_t *n = 0;
-    int buf = devwm_buf_new((uint64_t)w * (uint64_t)h * 4, &n);
-    if (buf < 0) return buf;
-    for (int y = 0; y < h; y++)
-        for (int x = 0; x < w; x++)
-            n[(size_t)y * (size_t)w + (size_t)x] = s->px && x < s->pw && y < s->ph ? s->px[(size_t)y * (size_t)s->pw + (size_t)x]
-                                                                                  : 0x00F4F1F8;
+    if (w == s->pw && h == s->ph && s->buf > 0) return 0;
+    /* desk-scatter: the buffer's frames are not in a row: row by row, what the old one had, the rest the background */
+    uint32_t *row = kmalloc((size_t)w * 4);
+    if (!row) return -ENOMEM;
+    int buf = devwm_buf_new((uint64_t)w * (uint64_t)h * 4);
+    if (buf < 0) { kmfree(row); return buf; }
+    int keep = s->buf > 0 ? (w < s->pw ? w : s->pw) : 0;
+    for (int y = 0; y < h; y++) {
+        int k = y < s->ph ? keep : 0;
+        if (k && devwm_buf_read(s->buf, (uint64_t)y * (uint64_t)s->pw * 4, row, (uint64_t)k * 4)) k = 0;
+        for (int x = k; x < w; x++) row[x] = 0x00F4F1F8;
+        devwm_buf_write(buf, (uint64_t)y * (uint64_t)w * 4, row, (uint64_t)w * 4);
+    }
+    kmfree(row);
     devwm_buf_free(s->buf);
-    s->px = n;
+    s->px = 0;
     s->buf = buf;
     s->pw = w;
     s->ph = h;
@@ -366,7 +372,7 @@ static void rq_commit_begin(struct dvc *c, const uint8_t *p)
 static void rq_commit_pixels(struct dvc *c, const uint8_t *b, uint32_t off, uint32_t n)
 {
     struct dvs *s = c->cs;
-    if (!s || !s->px || !c->cw) return;
+    if (!s || s->buf <= 0 || !c->cw) return;
     while (n >= 4 || (off & 3)) {
         if (off & 3) {                              /* the client split a pixel: skip it (writes come in 64 KiB pieces) */
             uint32_t k = 4 - (off & 3);
@@ -375,15 +381,14 @@ static void rq_commit_pixels(struct dvc *c, const uint8_t *b, uint32_t off, uint
             continue;
         }
         uint32_t i = off / 4;
-        int x = c->cx + (int)(i % (uint32_t)c->cw), y = c->cy + (int)(i / (uint32_t)c->cw);
-        /* a run on this row */
+        int64_t x = (int64_t)c->cx + (int64_t)(i % (uint32_t)c->cw), y = (int64_t)c->cy + (int64_t)(i / (uint32_t)c->cw);
+        /* a run on this row, cut to the buffer (desk-scatter: one copy, page by page) */
         uint32_t run = (uint32_t)c->cw - i % (uint32_t)c->cw;
         if (run > n / 4) run = n / 4;
-        if (y >= 0 && y < s->ph)
-            for (uint32_t k = 0; k < run; k++) {
-                int xx = x + (int)k;
-                if (xx >= 0 && xx < s->pw) s->px[(size_t)y * (size_t)s->pw + (size_t)xx] = rd32(b + k * 4);
-            }
+        int64_t x0 = x < 0 ? 0 : x, x1 = x + (int64_t)run;
+        if (x1 > s->pw) x1 = s->pw;
+        if (y >= 0 && y < s->ph && x1 > x0)
+            devwm_buf_write(s->buf, ((uint64_t)y * (uint64_t)s->pw + (uint64_t)x0) * 4, b + (x0 - x) * 4, (uint64_t)(x1 - x0) * 4);
         b += run * 4;
         off += run * 4;
         n -= run * 4;

@@ -12,7 +12,7 @@
  * of the one before: it never starts louder.  A program can be set to an output and an input of its own (out,
  * in): its recordings come from that input (cap.c); its sound plays apart on its output where sound.ko can (app-audio: another
  * output of a USB device, a side ring; docs/sound-routes.md), else on the one in use.
- * KEPT in /etc/devios/mixer.conf, 1.5 s after the last change.
+ * KEPT in /etc/devios/mixer.conf, 1.5 s after the last change (with the equalizer's lines: eqctl.c).
  * The log gets a program's file name only. */
 #include "snd.h"
 #include "sound.h"
@@ -646,11 +646,13 @@ static void conf_load(void)
     size_t len;
     if (vfs_read_all(MIXER_CONF, (void **)&b, &len, 65536) < 0) return;
     ds_conf_begin();
+    eqc_conf_begin();
     for (char *l = b; l && *l; ) {
         char *nl = strchr(l, '\n');
         if (nl) *nl++ = 0;
         int v[3];
         if (ds_conf_line(l)) { }
+        else if (eqc_conf_line(l)) { }                                         /* equalizer: "eq", "eqpreset" */
         else if (!strncmp(l, "app ", 4)) {
             const char *key = nums(l + 4, v, 2);
             struct prog *p = ok_line(v[0], v[1]) && *key ? prog_get(key) : 0;
@@ -703,6 +705,7 @@ static void conf_load(void)
         l = nl;
     }
     ds_conf_done();
+    eqc_conf_done();
     kmfree(b);
 }
 
@@ -710,7 +713,7 @@ static int kept_prog(const struct prog *p) { return p->used && (p->volume != 100
 
 static void conf_save(void)
 {
-    static char b[24576];
+    static char b[32768];                                                      /* equalizer: + its 33 lines (< 2.5 KB) */
     int n = ksnprintf(b, sizeof b, "last %s\nevents %d %d\n", cur >= 0 ? ds_dev[DS_OUT][cur].key : "", evprog.volume, evprog.muted);
     for (int i = 1; i <= 3; i++) {                                             /* for an older dv-sound: the card's outputs as it had them */
         struct sdev *d = ds_find(DS_OUT, card_key[i]);
@@ -718,6 +721,7 @@ static void conf_save(void)
     }
     n += cap_conf_put(b + n, (int)sizeof b - n);
     n += ds_conf_put(b + n, (int)sizeof b - n);
+    n += eqc_conf_put(b + n, (int)sizeof b - n);
     uint32_t from = 0;                                                         /* the 64 used last, oldest first */
     int cnt = 0;
     for (int i = 0; i < NPROG; i++) cnt += kept_prog(&progs[i]);
@@ -1067,6 +1071,7 @@ long ctl_ioctl(void *fp, struct dvs_req *r)
     case SCTLIO_MICTEST: return r->arg ? cap_test_start(f, r->pid) : (cap_test_stop(f), 0);
     case SCTLIO_INLEVEL: return cap_level(f, r->pid, (uint32_t)r->arg);
     case SCTLIO_ROUTE: return route_io(r);
+    case SCTLIO_EQ: return eqc_ioctl(r);                                       /* abi 3: the equalizer (eqctl.c) */
     }
     return -ENOTTY;
 }

@@ -389,8 +389,10 @@ int elf_stack(struct mm *mm, struct elf_image *img, char *const argv[], char *co
         AT_BASE, img->base, AT_FLAGS, 0, AT_ENTRY, img->entry, AT_UID, 0, AT_EUID, 0, AT_GID, 0,
         AT_EGID, 0, AT_SECURE, 0, AT_RANDOM, rnd, AT_HWCAP, d, AT_HWCAP2, 0, AT_CLKTCK, 100,
         AT_PLATFORM, plat, AT_EXECFN, fn, AT_MINSIGSTKSZ, 2048, AT_NULL, 0 };
+    uint64_t aux_at = sp + 8 * (uint64_t)k;             /* /proc/PID/auxv reads it there (ux_ptrace.c) */
     for (int i = 0; i < NAUX * 2; i++) w[k++] = aux[i];
     r = ucopy_out(mm, sp, blk, total, 1);
+    if (!r) ux_auxv_note(mm, aux_at);
     kmfree(blk);
     if (r) return r;
     if (img->base) {                    /* start in the interpreter (AT_BASE) */

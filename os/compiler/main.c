@@ -8,9 +8,10 @@
  *
  *   The gcc flags the Makefile passes (-m64 -ffreestanding -nostdlib
  *   -nostdinc -fno-* -mcmodel=small -mno-red-zone -mgeneral-regs-only -W*
- *   -std=* -g) are accepted and ignored, except -ffunction-sections,
+ *   -std=*) are accepted and ignored, except -ffunction-sections,
  *   -fdata-sections, their -fno- forms and -f[no-]dvlayout, which take
- *   effect as in hostcc (cc.h section 7).  Errors go to stderr as
+ *   effect as in hostcc (cc.h section 7).  (cc-dwarf) -g writes DWARF debug information
+ *   as hostcc's does (dwarf.c); the code stays the same. Errors go to stderr as
  *   "cc: error: file:line: message"; the exit status is 0 or 1.  The output is
  *   an ELF64 relocatable object (compiler/elf64.c), byte for byte what hostcc
  *   makes on the PC from the same source. -D, -U, -include, -I, -isystem and -idirafter go to the
@@ -26,7 +27,8 @@
  *   (cc-hosted) ordinary C with no flags: a compile against the C library (neither -nostdinc nor -ffreestanding) has
  *   long double as 8 bytes, as DeviOS's musl (-mlong-double-80 turns it off), and __STDC_HOSTED__ 1; -M, -MM, -MD,
  *   -MMD, -MF, -MT, -MQ, -MP write make's dependencies; -dumpmachine, -dumpversion, -print-prog-name=, -print-file-name=
- *   answer build scripts; -pie and ld's strip options are taken and change nothing.  docs/devtools.md, "Compiling".
+ *   answer build scripts; -pie is taken and changes nothing; ld's strip options (-s, -S, -Wl,--strip-all ...) leave
+ *   the debug information out of the program, which keeps its symbols (cc-dwarf).  docs/devtools.md, "Compiling".
  *   Built with runtime.c and rt.h (the system calls) and linked by
  *   compiler/linker.ld into a flat program at 0x01000000. */
 #include "cc.h"
@@ -143,7 +145,7 @@ static int value_opt(const char *a)      /* options whose value is the next argu
     return 0;
 }
 
-/* (cc-hosted) ld's "strip" options, which ld does not know: the program keeps its symbols */
+/* (cc-hosted) the "strip" options: ld takes them as --strip-debug (cc-dwarf), the program keeps its symbols */
 static int strip_opt(const char *a)
 {
     return !rt_strcmp(a, "-s") || !rt_strcmp(a, "-S") || !rt_strcmp(a, "--strip-all") || !rt_strcmp(a, "--strip-debug");
@@ -316,7 +318,8 @@ static int driver(int *pargc, char ***pargv)
         }
         if (!rt_strcmp(a, "-l") || !rt_strcmp(a, "-L")) { if (i + 1 < argc) { lda[nl++] = argv[i]; lda[nl++] = argv[++i]; } continue; }
         if (!rt_strcmp(a, "-z") || !rt_strcmp(a, "-e")) { if (i + 1 < argc) { lda[nl++] = argv[i]; lda[nl++] = argv[++i]; } continue; }
-        if (!rt_strcmp(a, "-Xlinker")) { if (i + 1 < argc && !strip_opt(argv[i + 1])) lda[nl++] = argv[i + 1]; i++; continue; }
+        if (!rt_strcmp(a, "-Xlinker")) { if (i + 1 < argc) lda[nl++] = strip_opt(argv[i + 1]) ? "--strip-debug" : argv[i + 1]; i++; continue; }
+        if (strip_opt(a)) { lda[nl++] = "--strip-debug"; continue; }
         if (p_prefix(a, "-l") || p_prefix(a, "-L") || (p_prefix(a, "-z") && a[2]) || (p_prefix(a, "-e") && a[2])) { lda[nl++] = argv[i]; continue; }
         if (p_prefix(a, "-Wl,")) {                     /* -Wl,a,b: each comma-separated piece */
             char *w = dup_n(a + 4, rt_strlen(a + 4));
@@ -327,7 +330,7 @@ static int driver(int *pargc, char ***pargv)
                 while (*q && *q != ',') q++;
                 int last = !*q;
                 *q = 0;
-                if (*p && !strip_opt(p)) lda[nl++] = p;
+                if (*p) lda[nl++] = strip_opt(p) ? "--strip-debug" : p;
                 if (last || nl >= cap - 8) break;
                 p = q + 1;
             }
@@ -575,6 +578,7 @@ int main(int argc, char **argv)
         else if (!rt_strcmp(a, "-fexceptions")) { cc_cxx_noexc = 0; cc_unwind = 1; }      /* C too: exceptions pass through */
         else if (!rt_strcmp(a, "-fno-rtti")) cc_cxx_nortti = 1;
         else if (!rt_strcmp(a, "-frtti")) cc_cxx_nortti = 0;
+        else if (cc_g_option(a) >= 0) cc_debug = cc_g_option(a);     /* (cc-dwarf) -g: DWARF */
         else if (p_prefix(a, "-std=") && cxx_std(a + 5)) {
             cxxstd = cxx_std(a + 5);
             if (cxxstd < 0) { say("unknown language standard '", a + 5, "'"); return usage(); }
@@ -648,6 +652,11 @@ int main(int argc, char **argv)
     cc_builtin_inc = CC_DEFAULT_INC;
     cc_src_inc = dir;
     cc_src_name = src;
+    if (cc_debug) {                                  /* (cc-dwarf) DW_AT_comp_dir: the working directory */
+        static char cwd[4096];
+        long l = rt_readlink("/proc/self/cwd", cwd, sizeof cwd);
+        if (l > 0 && l < (long)sizeof cwd) { cwd[l] = 0; cc_comp_dir = cwd; }
+    }
 
     if (lang) {
         /* assembly: the AT&T assembler (gas.c) */

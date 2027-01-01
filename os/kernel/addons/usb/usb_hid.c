@@ -41,6 +41,7 @@
 #include "input.h"
 #include "vga.h"
 #include "clock.h"
+#include "lights_proto.c"
 
 #define HID_KBD 1
 #define HID_PTR 2
@@ -89,6 +90,9 @@ struct hid {
     struct usb_xfer lx;
     uint8_t feat_rid[FEAT_MAX], nfeat;
     uint16_t feat_len[FEAT_MAX];    /* bytes after the ID byte */
+    /* native USB lighting (lights_native.inc) */
+    uint8_t light_kind, light_mode, light_level, light_ready;
+    uint8_t light_rgb[3];
     /* pointer */
     struct hfield fx, fy, fw, fh, fb;
     uint8_t nbtn;
@@ -457,11 +461,34 @@ static void kbd_report(struct hid *h, uint8_t rid, const uint8_t *r, int n)
     if (h->leds != h->led_sent) led_send(h);
 }
 
+/* the input layer keeps one button
+ * state for the computer, and each pointer's report set it to that device's own buttons.  With two pointers (a gaming mouse and
+ * a Razer mouse mat that is also a "mouse", or a mouse's second interface) a button held on one was let go by every report of
+ * the other and pressed again by the next of its own: a click each time.  So each pointer's buttons are kept here, by device,
+ * and the input layer gets them all together.  A table of its own (not in struct hid, which a live swap keeps the same size). */
+#define PTR_BTN_MAX 16
+static struct { const struct hid *h; uint8_t btn; } ptr_btns[PTR_BTN_MAX];
+static uint8_t ptr_merge(const struct hid *h, uint8_t btn, int gone)
+{
+    int at = -1, free_at = -1;
+    for (int i = 0; i < PTR_BTN_MAX; i++) {
+        if (ptr_btns[i].h == h) at = i;
+        else if (!ptr_btns[i].h && free_at < 0) free_at = i;
+    }
+    if (gone) { if (at >= 0) { ptr_btns[at].h = 0; ptr_btns[at].btn = 0; } }
+    else if (at >= 0) ptr_btns[at].btn = btn;
+    else if (free_at >= 0) { ptr_btns[free_at].h = h; ptr_btns[free_at].btn = btn; }
+    else return btn;                                    /* more pointers than the table: as before */
+    uint8_t all = 0;
+    for (int i = 0; i < PTR_BTN_MAX; i++) if (ptr_btns[i].h) all |= ptr_btns[i].btn;
+    return all;
+}
+
 static void ptr_report(struct hid *h, uint8_t rid, const uint8_t *r, int n)
 {
     if (h->boot) {
         if (n < 3) return;
-        input_push_mouse_rel((int8_t)r[1], (int8_t)r[2], n > 3 ? (int8_t)r[3] : 0, 0, r[0] & 7, INPUT_SRC_USB);
+        input_push_mouse_rel((int8_t)r[1], (int8_t)r[2], n > 3 ? (int8_t)r[3] : 0, 0, ptr_merge(h, r[0] & 7, 0), INPUT_SRC_USB);
         return;
     }
     if (h->has_rid && rid != h->rid) return;
@@ -472,6 +499,7 @@ static void ptr_report(struct hid *h, uint8_t rid, const uint8_t *r, int n)
         f.lmin = 0;
         if (getf(r, n, &f)) btn |= (uint8_t)(1 << b);
     }
+    uint8_t all = ptr_merge(h, btn, 0);                 /* click-burst: every pointer's buttons together */
     int32_t x = getf(r, n, &h->fx), y = getf(r, n, &h->fy);
     int32_t w = getf(r, n, &h->fw), hw = getf(r, n, &h->fh);
     if (h->abs) {
@@ -480,9 +508,9 @@ static void ptr_report(struct hid *h, uint8_t rid, const uint8_t *r, int n)
         int sx = (int)((int64_t)(x - h->fx.lmin) * vga_w / rx), sy = (int)((int64_t)(y - h->fy.lmin) * vga_h / ry);
         if (h->touch && !btn) { sx = h->tx; sy = h->ty; }
         else { h->tx = (int16_t)sx; h->ty = (int16_t)sy; }
-        input_push_mouse_abs(KCLAMP(sx, 0, vga_w - 1), KCLAMP(sy, 0, vga_h - 1), w, btn, INPUT_SRC_USB);
+        input_push_mouse_abs(KCLAMP(sx, 0, vga_w - 1), KCLAMP(sy, 0, vga_h - 1), w, all, INPUT_SRC_USB);
     } else {
-        input_push_mouse_rel(x, y, w, hw, btn, INPUT_SRC_USB);
+        input_push_mouse_rel(x, y, w, hw, all, INPUT_SRC_USB);
     }
 }
 
@@ -707,15 +735,29 @@ static void asus_greet(struct hid *h)
     }
 }
 
+#include "lights_native.inc"
+
 static int hid_probe(struct usb_dev *d, struct usb_intf *in)
 {
-    if (in->cls != 3) return -ENODEV;
+    int light_kind = light_kind_for(d, in);
+    if (in->cls != 3 && !(light_kind == LIGHT_AURA && in->cls == 0xff)) return -ENODEV;
     struct usb_ep *ep = usb_find_ep(d, in, 3, 1);
-    if (!ep || !ep->mps) return -ENODEV;
+    if (!ep || !ep->mps) {
+        if (light_kind == LIGHT_AURA && in->cls == 0xff) {
+            struct hid *h = kzalloc(sizeof *h);
+            if (!h) return -ENOMEM;
+            h->d = d; h->in = in; h->light_kind = light_kind;
+            in->priv = h;
+            light_init(h);
+            return 0;
+        }
+        return -ENODEV;
+    }
     struct hid *h = kzalloc(sizeof *h);
     if (!h) return -ENOMEM;
     in->priv = h;
     h->d = d; h->in = in; h->ep = ep;
+    h->light_kind = light_kind;
     h->blen = ep->mps > 64 ? 64 : ep->mps;
     h->buf = usb_dma(64);
     h->ledbuf = usb_dma(8);
@@ -755,6 +797,10 @@ static int hid_probe(struct usb_dev *d, struct usb_intf *in)
              * Every start where that request went out had no key, every start without it had keys. */
             h->mode = MODE_REPORT;
         } else if (inputs == 0) {
+            if (light_kind) {
+                light_init(h);
+                return 0;
+            }
             klog(KLOG_INFO, "usb: %s HID interface %u: no input reports (lighting or settings only): left alone",
                  d->name, in->num);
             return -ENODEV;
@@ -786,6 +832,7 @@ static int hid_probe(struct usb_dev *d, struct usb_intf *in)
              h->boot ? "boot protocol" : h->abs ? "absolute" : "relative", h->fw.size ? ", wheel" : "",
              h->fh.size ? ", pan" : "", h->boot ? 3 : h->nbtn);
     if (h->kind & HID_KBD) asus_greet(h);
+    light_init(h);
     hid_arm(h);
     if ((h->kind & HID_KBD) && d->tt_slot) tt_start(h);
     return 0;
@@ -838,6 +885,8 @@ static void hid_detach(struct usb_dev *d, struct usb_intf *in)
     }
     for (int i = 0; i < h->nheld; i++) input_push_key((uint16_t)(h->held[i] & 0xFFFF), 0, INPUT_SRC_USB);
     h->nheld = 0;
+    if (h->kind & HID_PTR)                              /* click-burst: its buttons leave the others' (none stays held) */
+        input_push_mouse_rel(0, 0, 0, 0, ptr_merge(h, 0, 1), INPUT_SRC_USB);   /* nothing is sent when nothing changes */
 }
 
 static void hid_release(struct usb_dev *d, struct usb_intf *in)
@@ -857,7 +906,9 @@ const struct usb_driver usb_hid_driver = { "usbhid", hid_probe, hid_detach, hid_
 #ifdef MODULE
 #include "module.h"
 #include "drvmod.h"
-static int hid_init(struct module *self) { usb_add_driver_mod(&usb_hid_driver, self); return 0; }
+MOD_EXPORT(lights_usb_command)
+MOD_EXPORT(lights_usb_has_kbd)
+static int hid_init(struct module *self) { ptext_add(&lights_file, self); usb_add_driver_mod(&usb_hid_driver, self); return 0; }
 static void hid_exit(struct module *self, int handover) { (void)self; (void)handover; usb_del_driver(&usb_hid_driver); }
 MOD_INFO_BEGIN("usb-hid", "1.1", "USB keyboards, mice, tablets and touchscreens (HID)")
     .depends = "usbcore",                /* the USB core is a module */

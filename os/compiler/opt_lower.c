@@ -538,9 +538,17 @@ static void lloop_body(Node *body, int lb, int lc_)
     ncont--;
 }
 
+/* (cc-dwarf) -g: the instructions made from here on come from n's line (in the function itself; an inlined
+ * function's code counts as the line of its call) */
+static void dline(Node *n)
+{
+    if (cc_debug && n && n->line > 0 && nframes == 1) { opt_dline = n->line; opt_dfile = n->file; }
+}
+
 void ls(Node *n)
 {
     if (!n || ofailed) return;
+    if (n->kind != N_block) dline(n);
     switch (n->kind) {
     case N_block:
         for (Node *s = n->decls; s && !ofailed; s = s->next) ls(s);
@@ -594,6 +602,7 @@ void ls(Node *n)
         lloop_body(n->b, lb, lcn);
         start(lcn);
         cur_loop++;
+        dline(n->a);
         lc(n->a, body, lb);
         cur_loop--;
         start(lb);
@@ -608,6 +617,7 @@ void ls(Node *n)
         lloop_body(n->b, lb, lcn);
         start(lcn);
         cur_loop++;
+        dline(n->a);
         lc(n->a, body, lb);
         cur_loop--;
         start(lb);
@@ -619,12 +629,15 @@ void ls(Node *n)
         cur_loop++;
         int body = onew_block(), lcn = onew_block();
         cur_loop--;
+        dline(n->a);
         if (n->a) lc(n->a, body, lb);
         start(body);
         lloop_body(n->c, lb, lcn);
         start(lcn);
         cur_loop++;
+        dline(n->b);
         if (n->b) ll(n->b);
+        dline(n->a);
         if (n->a) lc(n->a, body, lb);
         else jmp(body);
         cur_loop--;
@@ -717,6 +730,7 @@ int olower(Node *fn)
 
     int entry = onew_block();
     start(entry);
+    dline(fn);
     /* the parameters */
     int np = 0;
     for (Node *p = fn->params; p; p = p->next) np++;
@@ -789,6 +803,7 @@ int olower(Node *fn)
     ls(fn->a);
     if (ofailed) return 0;
     if (cur >= 0 && !is_terminated(cur)) {
+        if (cc_debug && fn->a && dw_blk_eline(fn->a) > 0) { opt_dline = dw_blk_eline(fn->a); opt_dfile = fn->a->file; }
         OIns *r = emit(I_RET);
         if (p_is_main(s)) r->a = li(0, 4);
     }
@@ -797,6 +812,24 @@ int olower(Node *fn)
 }
 
 static int opt_func1(Node *fn, int sec);
+
+/* (cc-dwarf) -g: where a local of the function just written lives.  1 (and *off, from rbp) when it is in a
+ * frame slot the code still uses: then the slot is its home for the whole function (stores to memory stay).
+ * 0 when it lives in registers, was split into them (sra) or is never used: no location, gdb says so. */
+int opt_local_home(CcSym *s, int32_t *off)
+{
+    int v;
+    if (!s || !map_get(&locals, s, 0, &v) || v >= -1) return 0;
+    int k = -(v + 2);
+    if (k < 0 || k >= of.nslot) return 0;
+    int used = 0;
+    for (int i = 0; i < of.norder && !used; i++)
+        for (OIns *x = of.blk[of.order[i]].first; x; x = x->next)
+            if (x->op != I_PMOV && x->m.slot == k) { used = 1; break; }
+    if (!used) return 0;
+    *off = of.slot[k].off;
+    return 1;
+}
 
 /* ------------------------------------------------------------------ */
 /* the entry point */
@@ -837,7 +870,10 @@ static int opt_func1(Node *fn, int sec)
     ofailed = 0;
     ofail_why = 0;
     int nerr0 = cc_nerrors;
-    if (!olower(fn) || ofailed) return 0;
+    int lowered = olower(fn);
+    opt_dline = 0;                         /* (cc-dwarf) what the passes make has no line of its own */
+    opt_dfile = 0;
+    if (!lowered || ofailed) return 0;
     if (opt_debug) odump("lowered");
     opt_passes();
     if (ofailed) return 0;

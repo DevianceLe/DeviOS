@@ -79,7 +79,6 @@ void win_after(void)
         ui_quit();
     }
     sess_tick();                                             /* each session's app; then the shown one is loaded again */
-    if (FULL && os_wish_ready()) os_wish();                  /* nobody has to click "Change DeviOS" */
     link_watch();
     if (!W) return;
     int want = view_animating() || card_on() || proj_loading() || sess_working() ? 200 : app_runs() ? 500 : 0;
@@ -102,6 +101,7 @@ const struct chatprog P = {
     .question = tools_question, .forget = attach_forget, .head = side_bar, .hello = ideas, .draw = tools_draw, .side = side_draw, .press = tools_press, .wheel = side_wheel,
     .step = steps_look, .away = away, .cmds = cmds_list, .cmd = cmds_run, .enter = cmds_enter, .save = sess_state_save, .load = sess_state_load, .attach = attach_list,
     .plain = chat_draw, .plain_mouse = chat_mouse, .plain_wheel = chat_wheel, .sent = chat_sent,
+    .take = cmds_take,
 };
 
 /* ------------------------------------------------------------ the window */

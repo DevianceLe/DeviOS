@@ -10,7 +10,7 @@ yet. The details are in the reference documents linked from each section.
 | Works | Not yet |
 |---|---|
 | static and dynamic x86-64 programs (musl and glibc) | 32-bit Linux programs |
-| processes, threads on every CPU, signals, shared memory | `ptrace` (no `strace`, no `gdb`) |
+| processes, threads on every CPU, signals, shared memory, `ptrace` (`strace`, `gdb`) | |
 | files on ext4, XFS, FAT and NTFS; `/proc` and some of `/sys` | `exec` from a program with several threads |
 | local sockets, TCP, UDP, ICMP, the routing part of netlink | IPv6 off the computer; packet sockets |
 | Wayland programs (GTK, Qt, Firefox, Chrome, Electron apps) on DeviOS's desktop | X11 programs |
@@ -123,7 +123,6 @@ folders and what they need, and they cannot change the system ([fence.md](fence.
 
 | Missing | What it means |
 |---|---|
-| `ptrace` | no `strace`, `gdb`, `ltrace` |
 | `execve` from a program with several threads | answers `ENOSYS`; most programs exec from a fresh fork and are not affected |
 | pseudo-terminals for Linux programs | `tmux`, `screen`, `script` and other `forkpty` users fail (DeviOS's own Terminal has its own) |
 | packet sockets (`AF_PACKET`), `SIOCETHTOOL` | no `tcpdump`, `ethtool` |

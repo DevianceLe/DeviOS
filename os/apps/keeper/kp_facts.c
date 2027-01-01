@@ -30,12 +30,14 @@ static int any(const char *const *l, const char *s)
     return 0;
 }
 
-/* one part of a path, in small letters.  sys: it is under /usr, where programs (not people) keep files */
-static int secret_part(const char *c, int sys)
+/* one part of a path, in small letters.  sys: it is under /usr, where programs (not people) keep files.  etc: the part before it is "etc"
+ * (/etc/shadow, a copy's backup/etc/shadow): the system's account files count there only.  A project folder named shadow
+ * was "private" because of its name; what such a file holds is still kept back anywhere by secret_text (":$6$") */
+static int secret_part(const char *c, int sys, int etc)
 {
+    static const char *const etc_names[] = { "passwd", "passwd-", "shadow", "shadow-", "gshadow", "gshadow-", "sudoers", "sudoers.d", 0 };
     static const char *const names[] = { ".ssh", ".gnupg", "keyrings", ".gnome-keyring", ".password-store", ".pki", ".netrc", ".pgpass",
-        ".git-credentials", ".npmrc", ".pypirc", ".docker", ".aws", ".azure", ".kube", ".gcloud", "passwd", "passwd-", "shadow", "shadow-", "gshadow", "gshadow-",
-        "sudoers", "sudoers.d", "swapfile", "networkmanager", "wpa_supplicant", "wpa_supplicant.conf", "iwd", "connman",
+        ".git-credentials", ".npmrc", ".pypirc", ".docker", ".aws", ".azure", ".kube", ".gcloud", "swapfile", "networkmanager", "wpa_supplicant", "wpa_supplicant.conf", "iwd", "connman",
         "accounts.json", "logins.json", "key3.db", "key4.db", "login data", "web data", ".xauthority", ".viminfo", ".lesshst", 0 };
     static const char *const homes[] = { ".mozilla", "mozilla", "firefox", ".thunderbird", "thunderbird", "librewolf", ".librewolf", "chromium",
         "google-chrome", "bravesoftware", "opera", "vivaldi", "epiphany", "qutebrowser", "telegramdesktop", ".telegram", "discord", "vesktop",
@@ -45,6 +47,7 @@ static int secret_part(const char *c, int sys)
         ".age", ".wallet", ".token", "_history", ".env", 0 };
     static const char *const words[] = { "password", "passwort", "passphrase", "secret", "credential", "token", "cookie", "private_key", "privatekey",
         "private-key", "apikey", "api_key", "api-key", "wifi", 0 };
+    if (etc && any(etc_names, c)) return 1;
     if (any(names, c) || !strncmp(c, "id_rsa", 6) || !strncmp(c, "id_ed25519", 10) || !strncmp(c, "id_ecdsa", 8) || !strncmp(c, "id_dsa", 6) ||
         !strncmp(c, ".env", 4)) return 1;
     for (int i = 0; tails[i]; i++) if (ends(c, tails[i])) return 1;
@@ -63,13 +66,15 @@ static int secret_name(const char *p)
         size_t l = strlen(trees[i]);
         if (!strncmp(p, trees[i], l) && (!p[l] || p[l] == '/')) return 1;
     }
+    int etc = 0;
     while (*p) {
         char c[256];
         int n = 0;
         while (*p == '/') p++;
         while (*p && *p != '/') { if (n < 255) c[n++] = low(*p); p++; }
         c[n] = 0;
-        if (n && secret_part(c, sys)) return 1;
+        if (n && secret_part(c, sys, etc)) return 1;
+        if (n) etc = !strcmp(c, "etc");
     }
     return 0;
 }
@@ -115,14 +120,76 @@ int path_real(const char *path, char *out, int cap)
     return 0;
 }
 
-int secret_path(const char *path)
+/* private-open ("devibuilder keeps skipping private files. Stop doing this"): private files (keys, passwords,
+ * .env, a browser's profile, files with a key in them) are no longer kept back from DeviBuilder.  /etc/devios/devibuilder.conf
+ * `private=shut` keeps them back again as before (looked at every 5 s).  secret_path_any / secret_text_any are the checks
+ * themselves, for what must stay hidden however the switch stands: keys shown in a window (its text may reach the log, which goes
+ * to other computers) */
+int private_shut(void)
+{
+    static uint64_t at;
+    static int shut;
+    if (dv_getenv("DV_PRIVATE_SHUT")) return 1;              /* the tests of the rule as it was: it can only shut */
+    if (at && clock_ms() - at < 5000) return shut;
+    at = clock_ms() | 1;
+    char *d = 0;
+    size_t n = 0;
+    shut = 0;
+    if (!vfs_read_all("/etc/devios/devibuilder.conf", (void **)&d, &n, 65536) && d)
+        for (char *p = d; p && *p; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : 0)
+            if (!strncmp(p, "private=shut", 12) && (!p[12] || p[12] == '\n' || p[12] == '\r' || p[12] == ' ')) shut = 1;
+    kmfree(d);
+    return shut;
+}
+int secret_path_any(const char *path)
 {
     char real[1024];
     return secret_name(path) || path_real(path, real, sizeof real) || secret_name(real);
 }
+int secret_path(const char *path) { return private_shut() && secret_path_any(path); }
+
+/* A file below a folder the owner opened as a project (kp_folders.c), named from that folder on ("src/tokenizer.c").  The folder itself was checked
+ * whole when it was opened.  Below it a source file's name is not taken for private because of a word in it or of a folder's name like an app's
+ * (tokenizer.c, cookies.js, src/signal/, mail/): code says so often.  What holds keys by its kind stays shut there too (.ssh, .env, id_rsa, *.pem,
+ * *.key ...), every other file has the whole rule, and what any file holds is still looked at (secret_text) */
+static int code_name(const char *c)
+{
+    static const char *const ext[] = { ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".rs", ".go",
+        ".java", ".kt", ".rb", ".php", ".cs", ".swift", ".lua", ".sh", ".zig", ".s", ".asm", ".md", ".html", ".css", ".vue", ".svelte", ".dart", ".scala",
+        ".m", ".mm", ".pl", ".r", ".jl", ".ex", ".exs", ".erl", ".hs", ".ml", ".nim", ".v", ".sv", ".vhd", ".glsl", ".hlsl", ".wgsl", ".gd", ".cmake", 0 };
+    for (int i = 0; ext[i]; i++) if (ends(c, ext[i]) && strlen(c) > strlen(ext[i])) return 1;
+    return !strcmp(c, "makefile") || !strcmp(c, "cmakelists.txt") || !strcmp(c, "dockerfile");
+}
+int secret_below(const char *base, const char *rel)
+{
+    char full[1024], c[256], last[256] = "";
+    if (ksnprintf(full, sizeof full, "%s/%s", base, rel) >= (int)sizeof full) return 1;
+    if (!secret_path(full)) return 0;
+    for (const char *p = rel; *p; ) {                        /* the last part's name, in small letters */
+        int n = 0;
+        while (*p == '/') p++;
+        while (*p && *p != '/') { if (n < 255) c[n++] = low(*p); p++; }
+        c[n] = 0;
+        if (n) strlcpy(last, c, sizeof last);
+    }
+    if (!code_name(last)) return 1;
+    char real[1024];
+    if (path_real(full, real, sizeof real) || strncmp(real, base, strlen(base)) || (real[strlen(base)] && real[strlen(base)] != '/')) return 1;   /* it leads elsewhere */
+    int etc = 0;
+    for (const char *p = rel; *p; ) {                        /* below the folder: only what holds keys by its kind */
+        int n = 0;
+        while (*p == '/') p++;
+        while (*p && *p != '/') { if (n < 255) c[n++] = low(*p); p++; }
+        c[n] = 0;
+        if (n && secret_part(c, 1, etc)) return 1;
+        if (n) etc = !strcmp(c, "etc");
+    }
+    return 0;
+}
 
 /* ------------------------------------------------------------ secrets: by what is in it */
-int secret_text(const char *p, int n)
+int secret_text(const char *p, int n) { return private_shut() && secret_text_any(p, n); }
+int secret_text_any(const char *p, int n)
 {
     static const char *const marks[] = { "PRIVATE KEY-----", "PRIVATE KEY BLOCK-----", ":$1$", ":$5$", ":$6$", ":$y$", ":$2b$", 0 };
     for (int i = 0; i < n; i++) {

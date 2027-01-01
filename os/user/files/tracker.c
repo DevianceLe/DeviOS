@@ -17,7 +17,11 @@
  *   - the sidebar: Home and its usual folders (Desktop, Documents, Downloads, Music, Pictures, Videos) where they are,
  *     the computer, the Trash, folders pinned with File > Pin to the sidebar (~/.config/devios/files-pins), the drives;
  *   - Properties (Alt+Enter): what an item is, how big, when changed, where (a window whose text is painted, so the log,
- *     which goes to the PC, gets no file names), Copy path, Empty the Trash (asked first).
+ *     which goes to the PC, gets no file names), Copy path, Empty the Trash (asked first);
+ *   - Extract here (files-extract): archives (.zip, .tar and its compressed forms, single .gz .xz .bz2 .zst)
+ *     unpacked beside themselves by Alpine's tools on a worker thread (fextract.c); one item moves up, more become a
+ *     folder named after the archive, a name that is taken gets " (2)".  The status line is painted (a canvas, not a
+ *     label: the log lists labels with their text) since it names the archive while it is unpacked.
  * The view, the order and the hidden files are the window's state with its folder (UI_EV_SAVE_STATE). */
 #pragma GCC optimize ("Os", "no-tree-loop-distribute-patterns")
 #include "ui_priv.h"
@@ -27,6 +31,7 @@
 #include "dvsys.h"              /* ring 3: the state file's fd */
 #endif
 #include "fcopy.h"
+#include "fextract.h"
 
 #define HOME "/home/user"
 #define TRASH HOME "/.trash"
@@ -48,7 +53,7 @@ enum { C_BACK = 1, C_FWD, C_UP, C_PATH, C_NEWDIR, C_DELETE, C_LIST, C_PLACES, C_
        C_HOME, C_DLG_NEWDIR, C_DLG_RENAME, C_REFRESH, C_COPY, C_CUT, C_PASTE, C_DLG_SAME, C_DLG_SAME_DIR,
        C_SELALL, C_HIDDEN, C_V_DETAILS, C_V_ICONS, C_S_NAME, C_S_SIZE, C_S_TYPE, C_S_DATE, C_S_DESC, C_SEARCH,
        C_FIND, C_LOCATION, C_PROPS, C_COPYPATH, C_PIN, C_UNPIN, C_EMPTY_TRASH, C_DLG_EMPTY, C_DLG_MULTI, C_NEWFILE,
-       C_DLG_NEWFILE, C_DLG_PURGE, C_OPEN_NEW, C_PROPS_CLOSE };
+       C_DLG_NEWFILE, C_DLG_PURGE, C_OPEN_NEW, C_PROPS_CLOSE, C_EXTRACT, C_XMSG_CLOSE };
 enum { V_DETAILS, V_ICONS };
 enum { S_NAME, S_SIZE, S_TYPE, S_DATE };
 
@@ -88,6 +93,8 @@ struct files {
     int npurge;
     struct { int x, w, len; } crumb[24];
     int ncrumbs;
+    char status_text[240];      /* the status line (painted: it may name the archive being unpacked) */
+    int can_extract;            /* File > Extract here is enabled (-1: not set yet) */
 };
 static struct files *all_wins;
 static int holds_swap(const char *p);
@@ -96,6 +103,9 @@ static void load(struct files *f);
 static void relist(struct files *f, int keep);
 static void status_update(struct files *f);
 static void pq_next(void);
+static void status_set(struct files *f, const char *t);
+static int extract_state(struct files *f, const char **ending);
+static int extracting(void);
 
 static void nice_size(uint64_t n, char *out, size_t cap);
 
@@ -103,6 +113,7 @@ static void nice_size(uint64_t n, char *out, size_t cap);
 static const struct ui_menu_item file_items[] = {
     { "Open", C_OPEN, 0, KEY_ENTER, 0, 0, 0 },
     { "Open in a new window", C_OPEN_NEW, 0, 0, 0, 0, 0 },
+    { "Extract here", C_EXTRACT, 0, 0, 0, 0, 0 },
     { 0, 0, 0, 0, 0, 0, 0 },
     { "New folder", C_NEWDIR, MOD_LCTRL | MOD_LSHIFT, KEY_N, 0, 0, 0 },
     { "New text file", C_NEWFILE, 0, 0, 0, 0, 0 },
@@ -149,7 +160,7 @@ static const struct ui_menu_item go_items[] = {
     { "Type a location", C_LOCATION, MOD_LCTRL, KEY_L, 0, 0, 0 },
 };
 static const struct ui_menu files_menus[] = {
-    { "File", file_items, 13 },
+    { "File", file_items, 14 },
     { "Edit", edit_items, 6 },
     { "View", view_items, 7 },
     { "Go", go_items, 6 },
@@ -356,7 +367,7 @@ static void load(struct files *f)
     if (n < 0) {
         char b[96];
         ksnprintf(b, sizeof b, "This folder can't be opened (%s).", kstrerror(n));
-        ui_widget_set_text(f->status, b);
+        status_set(f, b);
         n = 0;
     }
     f->nents = n;
@@ -417,15 +428,41 @@ static int go(struct files *f, const char *path, int push)
     return 0;
 }
 
-/* ------------------------------------------------------------------ the status line */
+/* ------------------------------------------------------------------ the status line
+ * A canvas that paints its text, not a label: the log lists labels with their text (it goes to the PC), and the line names
+ * the archive that is being unpacked. */
+static int status_event(const struct ui_event *ev)
+{
+    struct files *f = ui_widget_user(ev->widget);
+    if (!f || ev->type != UI_EV_PAINT) return 0;
+    struct ui_rect r = ui_widget_rect(ev->widget);
+    ui_fill(ev->paint.gc, 0, 0, r.w, r.h, ui_color_of(UI_C_WINDOW));
+    ui_text_box(ev->paint.gc, ui_font(UI_FONT_BODY), (struct ui_rect){ 0, 0, r.w, r.h }, f->status_text,
+                ui_color_of(UI_C_TEXT_DIM), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+    return 1;
+}
+
+static void status_set(struct files *f, const char *t)
+{
+    strlcpy(f->status_text, t, sizeof f->status_text);
+    if (f->status) ui_canvas_invalidate(f->status, 0, 0, -1, -1);
+}
+
+static const char *extract_now(int *i, int *n);
 static int dir_free(const char *dir, uint64_t *out);
 static void status_update(struct files *f)
 {
-    char b[200], s[24], fr[24];
+    char b[320], s[24], fr[24];
     uint64_t bytes, room;
-    int n = sel_count(f, &bytes), hid = 0;
+    int n = sel_count(f, &bytes), hid = 0, k = 0, xi, xn;
     for (int i = 0; i < f->nents; i++) hid += f->ents[i].name[0] == '.';
-    int k = ksnprintf(b, sizeof b, "%d item%s", f->nvis, f->nvis == 1 ? "" : "s");
+    const char *xname = extract_now(&xi, &xn);
+    if (xname) {                                            /* an archive is being unpacked: first that */
+        k = ksnprintf(b, sizeof b, "Extracting %.*s", 120, xname);
+        if (xn > 1) k += ksnprintf(b + k, sizeof b - (size_t)k, " (%d of %d)", xi, xn);
+        k += ksnprintf(b + k, sizeof b - (size_t)k, "...   |   ");
+    }
+    k += ksnprintf(b + k, sizeof b - (size_t)k, "%d item%s", f->nvis, f->nvis == 1 ? "" : "s");
     if (f->filter[0]) k += ksnprintf(b + k, sizeof b - (size_t)k, " found");
     else if (!f->hidden && hid) k += ksnprintf(b + k, sizeof b - (size_t)k, " (%d hidden)", hid);
     if (n) {
@@ -436,7 +473,9 @@ static void status_update(struct files *f)
         nice_size(room, fr, sizeof fr);
         ksnprintf(b + k, sizeof b - (size_t)k, "   |   %s free", fr);
     }
-    ui_widget_set_text(f->status, b);
+    status_set(f, b);
+    int can = extract_state(f, 0) == 1;                     /* File > Extract here: only when every item picked is an archive */
+    if (can != f->can_extract) { f->can_extract = can; ui_menu_set_flags(f->win, C_EXTRACT, can ? 0 : UI_MI_DISABLED); }
 }
 
 /* ------------------------------------------------------------------ the folder view: geometry */
@@ -879,7 +918,7 @@ static void find_begin(struct files *f)
     }
     ui_widget_focus(f->search);
     ui_textfield_select_all(f->search);
-    ui_widget_set_text(f->status, "Type a part of the name. Esc shows the whole folder again.");
+    status_set(f, "Type a part of the name. Esc shows the whole folder again.");
 }
 
 static void find_end(struct files *f, int focus_view)
@@ -1644,7 +1683,7 @@ static void job_done(void *arg)
           c->j.skipped || c->j.kept ? ", some left out" : "");
     if (c->win) ui_window_close(c->win);
     c->win = 0;
-    ui_app_set_unsaved(0);
+    ui_app_set_unsaved(extracting());                         /* an archive being unpacked holds an update too */
     ui_window *w = some_win(c->owner);
     if (!e && c->j.move) clip_forget(c->j.src);
     int more = !e && pq.i < pq.n;
@@ -1765,7 +1804,7 @@ static void clip_set(struct files *f, int cut)
 {
     int n;
     char **v = picked(f, &n);
-    if (!n) { ui_widget_set_text(f->status, "First click a file or folder, then choose Copy or Cut."); return; }
+    if (!n) { status_set(f, "First click a file or folder, then choose Copy or Cut."); return; }
     int got = n;
     if (n > CLIP_MAX) n = CLIP_MAX;
     clip_clear();
@@ -1782,7 +1821,7 @@ static void clip_set(struct files *f, int cut)
     if (clip.n == 1) strlcpy(b, cut ? "Cut. Now open the folder where it should go and choose Paste."
                                     : "Copied. Now open the folder where the copy should go and choose Paste.", sizeof b);
     else ksnprintf(b, sizeof b, "%d items %s. Now open the folder where they should go and choose Paste.", clip.n, cut ? "cut" : "copied");
-    ui_widget_set_text(f->status, b);
+    status_set(f, b);
     ui_mk("files: %s picked", cut ? "cut" : "copy");
 }
 
@@ -1841,7 +1880,7 @@ static void paste(struct files *f)
 {
     struct vfs_stat st, dt;
     char dst[VFS_PATH_MAX];
-    if (!clip.n) { ui_widget_set_text(f->status, "Nothing to paste yet: click a file or folder and choose Copy first."); return; }
+    if (!clip.n) { status_set(f, "Nothing to paste yet: click a file or folder and choose Copy first."); return; }
     if (cj.busy || pq.src) {
         ui_message_box(f->win, "Files", "Files is still copying. Please wait until that is done, then paste again.", UI_ICON_INFO, 0, 0, 0);
         return;
@@ -1873,7 +1912,7 @@ static void paste(struct files *f)
     size_t l = strlen(src);
     ui_path_join(dst, sizeof dst, f->dir, name);
     if (!strcmp(dst, src)) {                                    /* its own folder: a copy gets "NAME (copy)" */
-        if (clip.cut) { ui_widget_set_text(f->status, "It is already in this folder."); return; }
+        if (clip.cut) { status_set(f, "It is already in this folder."); return; }
         if (copy_name(f->dir, name, S_ISDIR(st.mode), 0, dst, sizeof dst)) { copy_error(f->win, -ENAMETOOLONG, FC_W_WRITE, 0); return; }
         paste_to(f, src, dst, 0, 0);
         return;
@@ -1916,6 +1955,251 @@ static void paste_answer(struct files *f, int keep, int replace)
     f->pend_src[0] = 0;
 }
 
+/* ------------------------------------------------------------------ Extract here (files-extract)
+ * The archives picked are unpacked one after the other on a worker thread of their own (fextract.c runs Alpine's tar,
+ * unzip, gzip, xz, bzip2 or zstd as a child process), so Files keeps drawing and a copy can go on meanwhile.  The status
+ * line says "Extracting NAME..." (painted, never logged); a message that quotes the tool is a window whose text is
+ * painted too (the log lists dialogs with their text, and a tool's line names what is inside the archive).  The log gets
+ * the results as numbers only. */
+struct xjob {
+    struct fx_job j;
+    int busy;
+    char name[VFS_NAME_MAX + 1], dir[VFS_PATH_MAX];
+};
+static struct xjob xj;                  /* one archive at a time */
+static volatile int xj_go;              /* the extract worker's futex word: 1 while it unpacks xj */
+static int xworker_up;
+static struct { char **src; int n, i, cnt; ui_window *owner; } xq;   /* the archives waiting, as whole paths (cnt held) */
+
+static void xq_next(void);
+
+/* the archive being unpacked (its name), which of how many; 0 none */
+static const char *extract_now(int *i, int *n)
+{
+    if (!xj.busy) return 0;
+    *i = xq.i;
+    *n = xq.n;
+    return xj.name;
+}
+
+static void status_all(void) { for (struct files *w = all_wins; w; w = w->next) status_update(w); }
+static int extracting(void) { return xj.busy; }
+
+/* the picked items: 1 every one is an archive Files can unpack, 2 one is a .7z or .rar (*ending: which), 0 else */
+static int extract_state(struct files *f, const char **ending)
+{
+    int n = 0, notool = 0;
+    for (int i = 0; i < f->nvis; i++) {
+        int k = f->vis[i], ext = 0;
+        if (!f->meta[k].sel) continue;
+        if (f->ents[k].dir) return 0;
+        int kind = fx_kind(f->ents[k].name, &ext);
+        if (kind == FX_NONE) return 0;
+        if (kind == FX_NOTOOL && !notool++ && ending) *ending = f->ents[k].name + strlen(f->ents[k].name) - ext;
+        n++;
+    }
+    return !n ? 0 : notool ? 2 : 1;
+}
+
+/* ".tar.gz" of a name, lower case */
+static void ending_of(const char *name, char *out, size_t cap)
+{
+    int ext = 0;
+    fx_kind(name, &ext);
+    const char *e = name + strlen(name) - ext;
+    size_t i = 0;
+    for (; e[i] && i + 1 < cap; i++) out[i] = (char)lower((unsigned char)e[i]);
+    out[i] = 0;
+}
+
+static void missing_msg(ui_window *w, const char *name, const char *tool)
+{
+    char e[16], b[200];
+    ending_of(name, e, sizeof e);
+    ksnprintf(b, sizeof b, "Extracting %s files needs %s from the Unix tools: install \"Unix tools\" in Software.", e, tool);
+    ui_message_box(w, "Files", b, UI_ICON_INFO, 0, 0, 0);
+}
+
+/* a message whose text is painted: what the tool said names things inside the archive, and the log lists dialogs */
+struct xmsg { ui_window *win; int icon, th; char head[200], body[FX_LINE + 40]; };
+
+static int xmsg_event(const struct ui_event *ev)
+{
+    struct xmsg *m = ui_window_user(ev->win);
+    if (!m) return 0;
+    switch (ev->type) {
+    case UI_EV_PAINT: {
+        int cw, ch;
+        ui_window_size(ev->win, &cw, &ch);
+        const struct font *fb = ui_font(UI_FONT_BOLD), *fn = ui_font(UI_FONT_BODY);
+        ui_icon(ev->paint.gc, m->icon, 48, 24, 22);
+        ui_text_box(ev->paint.gc, fb, (struct ui_rect){ 88, 24, cw - 112, m->th }, m->head, ui_color_of(UI_C_TEXT), UI_TEXT_WRAP);
+        if (m->body[0])
+            ui_text_box(ev->paint.gc, fn, (struct ui_rect){ 88, 24 + m->th + 10, cw - 112, ch - m->th - 120 }, m->body,
+                        ui_color_of(UI_C_TEXT_DIM), UI_TEXT_WRAP);
+        return 0;
+    }
+    case UI_EV_COMMAND: if (ev->command.id == C_XMSG_CLOSE) ui_window_close(m->win); return 1;
+    case UI_EV_DESTROY: kmfree(m); return 1;
+    }
+    return 0;
+}
+
+static void xmsg_open(ui_window *owner, int icon, const char *head, const char *line)
+{
+    struct xmsg *m = kzalloc(sizeof *m);
+    if (!m) return;
+    m->icon = icon;
+    strlcpy(m->head, head, sizeof m->head);
+    if (line && line[0]) ksnprintf(m->body, sizeof m->body, "The tool said: %s", line);
+    const struct font *fb = ui_font(UI_FONT_BOLD), *fn = ui_font(UI_FONT_BODY);
+    struct ui_rect box = { 0, 0, 408, 0 };
+    m->th = ui_text_box(0, fb, box, m->head, 0, UI_TEXT_WRAP);
+    int bh = m->body[0] ? ui_text_box(0, fn, box, m->body, 0, UI_TEXT_WRAP) + 10 : 0;
+    int h = 24 + (m->th + bh > 48 ? m->th + bh : 48) + 24 + 32 + 20;
+    struct ui_window_desc d = { "Files", UI_POS_CENTER, 0, 520, h, 0, 0, UI_WIN_DIALOG | (owner ? UI_WIN_MODAL | UI_WIN_NO_TASKBAR : 0),
+                                icon, owner, xmsg_event, m, 0 };       /* as the toolkit's message boxes */
+    if (!(m->win = ui_window_open(&d))) { kmfree(m); return; }
+    ui_widget *b = ui_button(m->win, 520 - 24 - 96, h - 20 - 32, 96, 32, "OK", C_XMSG_CLOSE);
+    ui_button_set_style(b, UI_BUTTON_DEFAULT);
+    ui_widget_focus(b);
+}
+
+/* the result of one archive, on the UI thread */
+static void xj_done(void *arg)
+{
+    struct xjob *x = arg;
+    struct fx_job *j = &x->j;
+    int e = j->err;
+    x->busy = 0;
+    ui_app_set_unsaved(cj.busy);
+    ui_mk("files: extract %d of %d: %s, tool status %d%s", xq.i, xq.n, !e ? "done" : e == FX_E_TOOL ? "the tool failed" :
+          e == FX_E_EMPTY ? "empty" : e == FX_E_NOTOOL ? "tool missing" : "failed", j->status, j->warned ? ", it warned" : "");
+    if (e && e != FX_E_TOOL && e != FX_E_EMPTY && e != FX_E_NOTOOL) ui_mk("files: extract error %d", e);
+    ui_window *w = some_win(xq.owner);
+    char made[VFS_NAME_MAX + 1] = "";
+    if (!e) strlcpy(made, ui_basename(j->made), sizeof made);
+    if (!e && j->warned)
+        xmsg_open(w, UI_ICON_WARNING, "The archive was unpacked, but the tool warned that some of it may be missing or was "
+                  "changed to stay inside the folder.", j->line);
+    else if (e == FX_E_NOTOOL) missing_msg(w, x->name, j->tool ? j->tool : "a program");
+    else if (e == FX_E_EMPTY) ui_message_box(w, "Files", "There was nothing in this archive to unpack.", UI_ICON_INFO, 0, 0, 0);
+    else if (e == -ENOSPC) ui_message_box(w, "Files", "The drive is full, so the archive could not be unpacked. Nothing "
+                                          "half-unpacked was left behind.", UI_ICON_ERROR, 0, 0, 0);
+    else if (e == FX_E_TOOL) {
+        int pw = strstr(j->line, "password") != 0;
+        xmsg_open(w, UI_ICON_ERROR, pw ? "This archive is protected with a password, and Files can't unpack such archives yet. "
+                                         "Nothing half-unpacked was left behind."
+                                       : "The archive could not be unpacked: it may be damaged or not what its name says. "
+                                         "Nothing half-unpacked was left behind.", j->line);
+    } else if (e == -EROFS || e == -EACCES || e == -EPERM)
+        ui_message_box(w, "Files", "Nothing can be put here: this place can only be read, not changed.", UI_ICON_ERROR, 0, 0, 0);
+    else if (e == -ENAMETOOLONG) ui_message_box(w, "Files", "A name is too long for this place.", UI_ICON_ERROR, 0, 0, 0);
+    else if (e == -ENOENT) ui_message_box(w, "Files", "The archive is not there any more.", UI_ICON_ERROR, 0, 0, 0);
+    else if (e) {
+        char b[120];
+        ksnprintf(b, sizeof b, "The archive could not be unpacked (error %d).", -e);
+        ui_message_box(w, "Files", b, UI_ICON_ERROR, 0, 0, 0);
+    }
+    char dir[VFS_PATH_MAX], name[VFS_NAME_MAX + 1];
+    strlcpy(dir, x->dir, sizeof dir);
+    strlcpy(name, x->name, sizeof name);
+    refresh_dirs(dir, 0, made[0] ? made : 0);
+    xq_next();                                              /* the next one, or the status lines without "Extracting" */
+    if (made[0] && !xj.busy)
+        for (struct files *f = all_wins; f; f = f->next)
+            if (!strcmp(f->dir, dir)) {
+                char b[VFS_NAME_MAX * 2 + 40];
+                ksnprintf(b, sizeof b, "%s was unpacked to %s.", name, made);
+                status_set(f, b);
+            }
+}
+
+/* the extract worker: one for the program's life, as the copy's */
+static void xworker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        while (!__atomic_load_n(&xj_go, __ATOMIC_ACQUIRE)) dv_futex_wait(&xj_go, 0, -1);
+        fx_run(&xj.j);
+        __atomic_store_n(&xj_go, 0, __ATOMIC_RELEASE);
+        ui_post(xj_done, &xj);
+    }
+}
+
+static void xq_next(void)
+{
+    while (xq.src && xq.i < xq.n && !xj.busy) {
+        const char *src = xq.src[xq.i++];
+        struct vfs_stat st;
+        if (!src || vfs_lstat(src, &st) || !S_ISREG(st.mode)) continue;
+        const char *tool = fx_missing(fx_kind(ui_basename(src), 0));
+        if (tool) { missing_msg(some_win(xq.owner), ui_basename(src), tool); continue; }
+        if (!xworker_up) {
+            if (ui_task_spawn(xworker, 0) < 0) {
+                ui_message_box(some_win(xq.owner), "Files", "There is not enough memory free for this. Close a program, then try again.",
+                               UI_ICON_ERROR, 0, 0, 0);
+                xq.n = xq.i;
+                break;
+            }
+            xworker_up = 1;
+        }
+        memset(&xj, 0, sizeof xj);
+        strlcpy(xj.j.src, src, sizeof xj.j.src);
+        strlcpy(xj.name, ui_basename(src), sizeof xj.name);
+        ui_path_parent(xj.dir, sizeof xj.dir, src);
+        xj.busy = 1;
+        ui_app_set_unsaved(1);                              /* an update waits until it is done */
+        ui_mk("files: extract %d of %d started", xq.i, xq.n);
+        __atomic_store_n(&xj_go, 1, __ATOMIC_RELEASE);
+        dv_futex_wake(&xj_go, 1);
+        status_all();
+        return;
+    }
+    if (xq.src && !xj.busy) {
+        names_free(xq.src, xq.cnt);
+        memset(&xq, 0, sizeof xq);
+        status_all();
+    }
+}
+
+/* File > Extract here: every picked archive, after the ones that wait already */
+static void extract_sel(struct files *f)
+{
+    const char *ending = 0;
+    int st = extract_state(f, &ending);
+    if (st == 2) {
+        char b[160], e[12];
+        size_t i = 0;
+        for (; ending && ending[i] && i + 1 < sizeof e; i++) e[i] = (char)lower((unsigned char)ending[i]);
+        e[i] = 0;
+        ksnprintf(b, sizeof b, "Files can't unpack %s archives: DeviOS has no program for them.", e);
+        ui_message_box(f->win, "Files", b, UI_ICON_INFO, 0, 0, 0);
+        return;
+    }
+    if (st != 1) { status_set(f, "Extract here unpacks archives: .zip, .tar, .tar.gz, .tar.xz, .tar.bz2, .tar.zst, .gz, .xz, .bz2, .zst."); return; }
+    int n;
+    char **v = picked(f, &n);
+    if (!n) return;
+    for (int i = 0; i < n; i++) {                           /* a missing tool: said once, before anything starts */
+        const char *tool = fx_missing(fx_kind(v[i], 0));
+        if (tool) { missing_msg(f->win, v[i], tool); names_free(v, n); return; }
+    }
+    char **nv = krealloc(xq.src, sizeof(char *) * (size_t)(xq.cnt + n));
+    if (!nv) { names_free(v, n); return; }
+    xq.src = nv;
+    if (xq.n < xq.cnt) { for (int i = xq.n; i < xq.cnt; i++) kmfree(xq.src[i]); xq.cnt = xq.n; }   /* cut short before */
+    for (int i = 0; i < n; i++) {
+        char p[VFS_PATH_MAX];
+        ui_path_join(p, sizeof p, f->dir, v[i]);
+        xq.src[xq.cnt++] = kstrdup(p);
+    }
+    xq.n = xq.cnt;
+    names_free(v, n);
+    xq.owner = f->win;
+    xq_next();
+}
+
 /* a text field has the keyboard: Ctrl+C/X/V/A and Delete are its own (the menu bar's keys come first) */
 static int field_key(struct files *f, int code, uint32_t ch)
 {
@@ -1948,7 +2232,7 @@ static void copy_path(struct files *f)
         k += (size_t)ksnprintf(b + k, cap - k, "%s%s", i ? "\n" : "", p);
     }
     ui_clipboard_set(b, k);
-    ui_widget_set_text(f->status, n > 1 ? "The paths are copied." : "The path is copied.");
+    status_set(f, n > 1 ? "The paths are copied." : "The path is copied.");
     ui_mk("files: path copied");
     kmfree(b);
     names_free(v, n);
@@ -1961,7 +2245,25 @@ static void view_menu(struct files *f, int cx, int cy, int on_item)
     int sx, sy;
     ui_canvas_scroll(f->view, &sx, &sy);
     int x = vr.x + cx - sx, y = vr.y + cy - sy;
-    if (on_item) { ui_popup_menu(f->win, x, y, ctx_items, 13); return; }
+    if (on_item) {                                              /* archives picked: Extract here after the Open items */
+        static struct ui_menu_item ctx[14];
+        static char no[64];
+        const char *ending = 0;
+        int st = extract_state(f, &ending), k = 0;
+        for (int i = 0; i < 13; i++) {
+            ctx[k++] = ctx_items[i];
+            if (i != 1 || !st) continue;
+            if (st == 1) ctx[k++] = (struct ui_menu_item){ "Extract here", C_EXTRACT, 0, 0, 0, 0, 0 };
+            else {
+                ksnprintf(no, sizeof no, "Extract here (no program for %s)", ending ? ending : "it");
+                for (char *q = no; *q; q++) *q = (char)lower((unsigned char)*q);
+                no[0] = 'E';
+                ctx[k++] = (struct ui_menu_item){ no, C_EXTRACT, 0, 0, UI_MI_DISABLED, 0, 0 };
+            }
+        }
+        ui_popup_menu(f->win, x, y, ctx, k);
+        return;
+    }
     int n = 0;
     bg_items[n++] = (struct ui_menu_item){ "New folder", C_NEWDIR, 0, 0, 0, 0, 0 };
     bg_items[n++] = (struct ui_menu_item){ "New text file", C_NEWFILE, 0, 0, 0, 0, 0 };
@@ -2191,6 +2493,7 @@ static int files_event(const struct ui_event *ev)
             return 1;
         case C_LIST: case C_OPEN: if (!ev->widget && field_key(f, KEY_ENTER, 0)) return 1; open_sel(f, 0); return 1;
         case C_OPEN_NEW: open_sel(f, 1); return 1;
+        case C_EXTRACT: extract_sel(f); return 1;
         case C_PLACES: return 1;
         case C_NEWDIR: ui_input_dialog(f->win, "New folder", "Name of the new folder:", "New folder", C_DLG_NEWDIR); return 1;
         case C_NEWFILE: ui_input_dialog(f->win, "New text file", "Name of the new file:", "New text file.txt", C_DLG_NEWFILE); return 1;
@@ -2359,7 +2662,8 @@ int files_open(const char *path)
     ui_widget_set_anchor(f->places, UI_ANCHOR_LEFT | UI_ANCHOR_TOP | UI_ANCHOR_BOTTOM);
     f->view = ui_canvas(w, 220, 56, cw - 232, ch - 56 - 40, UI_CANVAS_VSCROLL | UI_CANVAS_FOCUSABLE, view_event, f);
     ui_widget_set_anchor(f->view, UI_ANCHOR_LEFT | UI_ANCHOR_RIGHT | UI_ANCHOR_TOP | UI_ANCHOR_BOTTOM);
-    f->status = ui_label(w, 16, ch - 32, cw - 32, 24, "", UI_VALIGN_MIDDLE | 0x40000);
+    f->can_extract = -1;
+    f->status = ui_canvas(w, 16, ch - 32, cw - 32, 24, 0, status_event, f);
     ui_widget_set_anchor(f->status, UI_ANCHOR_LEFT | UI_ANCHOR_RIGHT | UI_ANCHOR_BOTTOM);
     ui_window_set_menubar(w, files_menus, 4);
     menu_marks(f);
@@ -2387,7 +2691,8 @@ int main(int argc, char **argv)
     for (int i = 0; i < n; i++) files_open("/");        /* its state moves it to its folder before the first paint */
     if (!n || argc > 1) files_open(argc > 1 ? argv[1] : 0);
     int r = ui_run();
-    while (__atomic_load_n(&cj_go, __ATOMIC_ACQUIRE)) dv_sleep_ms(50);   /* the last window closed during a short copy: it ends first */
+    while (__atomic_load_n(&cj_go, __ATOMIC_ACQUIRE) || __atomic_load_n(&xj_go, __ATOMIC_ACQUIRE))
+        dv_sleep_ms(50);                                /* the last window closed during a copy or an unpacking: it ends first */
     return r;
 }
 #endif

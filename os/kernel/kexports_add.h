@@ -76,4 +76,7 @@ long proc_pipe_lane(struct pfile *f, int wr, size_t n, int all, int (*copy)(void
                     int kw_ok, int *kw);
 void proc_pipe_wake(struct pfile *f);
 
+/* kgdb: the kernel debugger (kgdb.ko): kdb_provide, kdb_park, kdb_bps, kdb_bp_restore, task_dbg (kdbhook.h) and task_list
+ * (task.h): declared there already */
+
 #endif /* KEXPORTS_ADD_H */

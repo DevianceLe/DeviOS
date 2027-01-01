@@ -48,6 +48,9 @@ struct st {
     uint64_t wr, rd;                                    /* bytes since the start */
     uint32_t q, aim, played;                            /* discord-fix: frames the card held at the last look, what it is to hold, it has played */
     uint64_t calm_t, hold_t;                            /* discord-delay: since when no dry-out (the aim comes down); since when an idle card waits to start */
+    uint32_t drys, dry_n;                               /* watch: how many times the card ran dry under it, and how many since the last line */
+    uint64_t gave_ns, dry_ns;                           /* watch: when it last gave the card samples, when the last dry-out line was */
+    uint64_t quiet_ns;                                  /* watch: a recording stream -- when the card last gave it anything */
     uint32_t frac; int16_t a[2], b[2];                  /* between two frames, when the rates differ */
     char dkey[64];                                      /* sounddevs: the device it asked for, "" the default */
 };
@@ -60,6 +63,14 @@ static int lfd = -1;
  * raises its watermark; it was always 30 ms in a buffer of 40. Pid P closed ...: 116736 frames, 114 underruns"): Discord's calls stuttered.  What Discord
  * is told about the delay (C_PLAY_LATENCY) is the card's queue, so its echo cancelling and its own buffer follow it */
 enum { PCM_PERIOD = 480, PCM_BUF = 12480, PCM_AIM = 4800, PCM_AIM_STEP = 960, PCM_AIM_MAX = 9600, PCM_CAPBUF = 7680 };
+/* discord-room (calls on this PC, watch-snd and watch-discord): the watermark reached its ceiling of 200 ms and the
+ * card still ran dry three times a second -- 87 dry-outs in 26 s, each about 65 ms of silence, and every dry-out said "Discord
+ * gave samples 30 to 55 ms ago".  So the shortfall is not a few milliseconds of jitter: Discord's samples come in bursts, and a
+ * card of 260 ms with 200 ms of it aimed has only 60 ms to spare, which a burst lands outside.  The card is now 520 ms and the
+ * ceiling 400 ms, so a burst has somewhere to land.  The delay Discord is told (C_PLAY_LATENCY) is the card's own queue, so its
+ * echo cancelling and its own buffer follow this up by themselves. */
+#define PCM_BUF_BIG   ((uint32_t)(48000ull * 520 / 1000))
+#define PCM_AIM_BIG   ((uint32_t)(48000ull * 400 / 1000))
 /* the aim only ever grew, so a call that ran dry a few times early (right after a start,
  * when the machine is busiest) kept ~200 ms of delay for its whole length; PulseAudio lowers its watermark again.  Now it is PCM_AIM_STEP less
  * after PCM_CALM_MS without a dry-out, never below PCM_AIM.  And an idle card (a stream's start, or after a dry-out) starts only once the aim is
@@ -80,12 +91,12 @@ static int pcm_open(int cap, int sub)                   /* sub: the card's subde
     memset(sw, 0, sizeof sw);
     hp[1] = 1u << 3; hp[9] = 1u << 2; hp[17] = 1;       /* read and written, signed 16 bits, plain */
     for (int p = 8; p < 20; p++) iv(hp, p, 0, NONE);
-    iv(hp, 10, 2, 2); iv(hp, 11, 48000, 48000); iv(hp, 13, PCM_PERIOD, PCM_PERIOD); iv(hp, 17, cap ? PCM_CAPBUF : PCM_BUF, cap ? PCM_CAPBUF : PCM_BUF);
+    iv(hp, 10, 2, 2); iv(hp, 11, 48000, 48000); iv(hp, 13, PCM_PERIOD, PCM_PERIOD); iv(hp, 17, cap ? PCM_CAPBUF : PCM_BUF_BIG, cap ? PCM_CAPBUF : PCM_BUF_BIG);
     hp[128] = NONE;
     long r = dv_syscall(NR_ioctl, fd, 0xC2604111, (long)hp, 0, 0, 0);
     ((uint32_t *)sw)[1] = 1;
     sw[2] = PCM_PERIOD; sw[3] = 1; sw[4] = PCM_PERIOD; sw[5] = 1ull << 62;      /* wakes, starts by itself; it stops when dry by itself */
-    if (!cap) sw[5] = PCM_BUF;
+    if (!cap) sw[5] = PCM_BUF_BIG;
     if (r >= 0) r = dv_syscall(NR_ioctl, fd, 0xC0884113, (long)sw, 0, 0, 0);
     if (r >= 0) r = dv_syscall(NR_ioctl, fd, 0x4140, 0, 0, 0, 0);
     if (r < 0) { dv_close(fd); return (int)r; }
@@ -305,6 +316,10 @@ static void w_end(struct cl *c) { if (w.full) c->bad = 1; else queue(c, NONE, w.
  * makes and the connections that end, in the app's log.  Numbers and the device's key only: no names Discord gives, no text */
 static uint32_t cur_cmd, n_said;
 #define SAY(...) do { if (n_said < 200) { n_said++; klog(KLOG_INFO, __VA_ARGS__); } } while (0)
+/* watch-discord: the sound's own story, on its own budget.  SAY's 200 lines are spent on connections and refusals, so a long
+ * call that stutters said nothing about the stutter; these lines have their own 400 and are about the card and the watermark. */
+static uint32_t n_watch;
+#define WATCH(...) do { if (n_watch < 400) { n_watch++; klog(KLOG_INFO, __VA_ARGS__); } } while (0)
 static void fail(struct cl *c, uint32_t tag, uint32_t why)
 {
     SAY("discord: pulse: connection %d: command %u refused (error %u)", (int)(c - cls), cur_cmd, why);
@@ -359,6 +374,9 @@ static int16_t between(int a, int b, uint32_t frac) { return (int16_t)(a + (int)
 /* ------------------------------------------------------------ streams */
 static void st_free(struct st *s)
 {
+    if (s->used && !s->cap)                             /* watch: what a stream did while it lived */
+        WATCH("discord: pulse: stream %u ends: %llu frames written, %u dry-outs, the card held %u ms at the end",
+              (uint32_t)(s - sts), (unsigned long long)(s->fsz ? s->wr / s->fsz : 0), s->drys, s->aim * 1000 / 48000);
     if (s->pcm >= 0) pcm_close(s->pcm);
     kmfree(s->ring);
     memset(s, 0, sizeof *s);
@@ -392,7 +410,7 @@ static void ask_more(struct st *s, int now)
 
 static void play(struct st *s)
 {
-    static int16_t o[2 * PCM_BUF];
+    static int16_t o[2 * PCM_BUF_BIG];
     if (s->filling && !s->corked && s->len >= s->fsz && (s->len >= s->preb || s->draining)) { s->filling = 0; tell(s, C_STARTED, 0, 0); }
     if (s->draining && s->filling && s->len < s->fsz) { s->draining = 0; done(s->c, s->drain_tag); }
     if (s->corked || s->filling) { ask_more(s, 0); return; }
@@ -402,9 +420,19 @@ static void play(struct st *s)
     uint64_t now = clock_ms();
     if (!q && s->played) {                              /* it ran dry: hold more from now on, once a dry */
         s->played = 0;
-        if (s->aim < PCM_AIM_MAX) s->aim += PCM_AIM_STEP;
+        s->drys++;
+        if (s->aim < PCM_AIM_BIG) s->aim += PCM_AIM_STEP;
         s->calm_t = now;
-    } else if (s->aim > PCM_AIM && now - s->calm_t >= PCM_CALM_MS) { s->aim -= PCM_AIM_STEP; s->calm_t = now; }   /* calm: back down */
+        if (s->drys <= 5 || now - s->dry_ns >= 1000) {  /* watch: the first few, then at most one a second with the rest counted */
+            uint64_t ago = s->gave_ns ? now - s->gave_ns : 0;
+            WATCH("discord: pulse: stream %u ran dry (%u times, %u since the last line): the card holds %u ms now, Discord gave samples %llu ms ago",
+                  (uint32_t)(s - sts), s->drys, s->drys - s->dry_n, s->aim * 1000 / 48000, (unsigned long long)ago);
+            s->dry_ns = now; s->dry_n = s->drys;
+        }
+    } else if (s->aim > PCM_AIM && now - s->calm_t >= PCM_CALM_MS) {
+        s->aim -= PCM_AIM_STEP; s->calm_t = now;        /* calm: back down */
+        WATCH("discord: pulse: stream %u is calm: the card holds %u ms now", (uint32_t)(s - sts), s->aim * 1000 / 48000);
+    }
     if (!q && !s->played && !s->draining) {             /* an idle card starts with the aim queued, or after PCM_HOLD_MS */
         uint32_t want = (uint32_t)((uint64_t)s->aim * s->rate / 48000) * s->fsz;
         if (s->len < want) {
@@ -428,6 +456,7 @@ static void play(struct st *s)
         at += (uint32_t)r;
         s->q += (uint32_t)r;
         s->played = 1;
+        s->gave_ns = now;                               /* watch: when the card last got samples from here */
     }
     if (!n && !q && s->len < s->fsz) {                  /* dry */
         if (s->draining) { s->draining = 0; done(s->c, s->drain_tag); }
@@ -456,11 +485,19 @@ static void record(struct st *s)
     static int16_t in[2 * 960];
     if (s->corked) return;
     if (s->pcm < 0 && (s->pcm = pcm_open(1, sub_of(s))) < 0) { st_kill(s, s->pcm); return; }
+    uint64_t now = clock_ms();                          /* watch: a stream that is open and not corked but hears nothing */
+    if (!s->quiet_ns) s->quiet_ns = now;
+    else if (now - s->quiet_ns > 1000) {
+        WATCH("discord: pulse: stream %u records, but the card gave it nothing for %llu ms", (uint32_t)(s - sts),
+              (unsigned long long)(now - s->quiet_ns));
+        s->quiet_ns = now;
+    }
     uint32_t step = (uint32_t)(48000ull * 65536 / s->rate);
     for (int turn = 0; turn < 4; turn++) {
         long n = pcm_move(s->pcm, 1, in, 960);
         if (n == -EPIPE && pcm_again(s->pcm) >= 0) return;
         if (n < 0) { st_kill(s, n); return; }
+        if (n > 0) s->quiet_ns = clock_ms();
         for (long i = 0; i < n; i++) {
             s->a[0] = s->b[0]; s->a[1] = s->b[1]; s->b[0] = in[2 * i]; s->b[1] = in[2 * i + 1];
             for (; s->frac < 65536; s->frac += step) { int16_t f[2] = { between(s->a[0], s->b[0], s->frac), between(s->a[1], s->b[1], s->frac) }; rec_put(s, f); }

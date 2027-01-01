@@ -49,6 +49,7 @@ int xhci_nctl;
 #define TRB_IOC  (1u << 5)
 #define TRB_IDT  (1u << 6)
 #define TRB_DIR_IN (1u << 16)
+#define TRB_BSR    (1u << 9)        /* Address Device: Block Set Address Request */
 #define TRB_SIA    (1u << 31)       /* Isoch: start as soon as possible */
 /* completion codes */
 #define CC_SUCCESS 1
@@ -592,35 +593,48 @@ static int max_dci(struct usb_dev *d, uint32_t except)
     return m;
 }
 
-int xhci_dev_setup(struct usb_dev *d)
+/* usb-address: Address Device the way Linux's xhci_setup_device (drivers/usb/host/xhci.c) does it.  bsr 1 only sets
+ * the slot up (Default state: nothing goes to the device, it stays at address 0, where Linux's "new scheme" asks it for
+ * its descriptor first); bsr 0 sends SET_ADDRESS (from the Enabled or the Default state).  A slot that is not enabled
+ * yet is enabled first, ep0's max packet is the caller's guess (by the speed when 0).  ep0's dequeue pointer is where
+ * its ring stands now, so the second Address Device after the first one's GET_DESCRIPTOR starts on a clean ring.
+ * A Transaction Error (the device did not answer the SET_ADDRESS) disables the slot, as Linux: the next call takes a
+ * new one.  Nothing is logged here.  0, -errno, or -(1000 + completion code) (xhci_cc_name(-r - 1000)). */
+int xhci_dev_address(struct usb_dev *d, int bsr)
 {
     struct xhci *hc = d->hc;
-    uint8_t slot = 0;
-    int stype = d->root_port ? hc->port_slot_type[d->root_port - 1] : 0;
-    int r = xhci_cmd(hc, 0, TRB_ENABLE_SLOT << 10 | (uint32_t)stype << 16, &slot);
-    if (r || !slot) {
-        klog(KLOG_ERR, "usb: %s Enable Slot failed: %s", d->name, cmd_str(r));
-        return cmd_err(r ? r : -EIO);
-    }
-    d->slot = slot;
-    hc->slot_dev[slot] = d;
-    d->out_ctx = usb_dma(32 * (size_t)hc->csz);
-    d->in_ctx = usb_dma(33 * (size_t)hc->csz);
     struct usb_ep *ep0 = &d->ep[1];
-    ep0->dci = 1;
-    ep0->type = 0;
-    ep0->mps = d->speed >= USB_SPEED_SS ? 512 : d->speed == USB_SPEED_HS ? 64 : 8;
-    if (!d->out_ctx || !d->in_ctx || xhci_ep_init(ep0)) return -ENOMEM;
-    hc->dcbaa[slot] = phys(d->out_ctx);
+    if (d->gone || hc->dead) return -ENODEV;
+    if (!d->slot) {
+        uint8_t slot = 0;
+        int stype = d->root_port ? hc->port_slot_type[d->root_port - 1] : 0;
+        int r = xhci_cmd(hc, 0, TRB_ENABLE_SLOT << 10 | (uint32_t)stype << 16, &slot);
+        if (r || !slot) return r ? r : -EIO;
+        if (!d->out_ctx) d->out_ctx = usb_dma(32 * (size_t)hc->csz);
+        if (!d->in_ctx) d->in_ctx = usb_dma(33 * (size_t)hc->csz);
+        ep0->dci = 1;
+        ep0->type = 0;
+        if (!ep0->mps) ep0->mps = d->speed >= USB_SPEED_SS ? 512 : d->speed == USB_SPEED_HS ? 64 : 8;
+        d->slot = slot;
+        hc->slot_dev[slot] = d;
+        if (!d->out_ctx || !d->in_ctx || xhci_ep_init(ep0)) { xhci_dev_disable(d); return -ENOMEM; }
+        memset(d->out_ctx, 0, 32 * (size_t)hc->csz);
+        hc->dcbaa[slot] = phys(d->out_ctx);
+    }
+    memset(d->in_ctx, 0, 33 * (size_t)hc->csz);
     ctx(d->in_ctx, 0, hc->csz)[1] = 3;
     fill_slot(d, ctx(d->in_ctx, 1, hc->csz), 1);
     fill_ep(ep0, ctx(d->in_ctx, 2, hc->csz));
-    r = xhci_cmd(hc, phys(d->in_ctx), TRB_ADDRESS_DEV << 10 | (uint32_t)slot << 24, 0);
-    if (r) {
-        klog(KLOG_ERR, "usb: %s Address Device failed: %s", d->name, cmd_str(r));
-        return cmd_err(r);
-    }
-    return 0;
+    int r = xhci_cmd(hc, phys(d->in_ctx), TRB_ADDRESS_DEV << 10 | (bsr ? TRB_BSR : 0) | (uint32_t)d->slot << 24, 0);
+    if (r == -(1000 + CC_TRANSACTION)) xhci_dev_disable(d);
+    return r;
+}
+
+int xhci_dev_setup(struct usb_dev *d)
+{
+    int r = xhci_dev_address(d, 0);
+    if (r) klog(KLOG_ERR, "usb: %s Address Device failed: %s", d->name, cmd_str(r));
+    return cmd_err(r);
 }
 
 int xhci_set_mps0(struct usb_dev *d, int mps)
@@ -722,6 +736,16 @@ int xhci_port_reset(struct xhci *hc, int port, int warm)
     }
     port_wr(hc, port, PORT_PRC | PORT_WRC);
     return xhci_portsc(hc, port) & PORT_PED ? 0 : -EIO;
+}
+
+/* usb-address: a USB 2 root port whose device failed is disabled (PED written 1), as Linux's hub_port_disable
+ * (xhci-hub.c's xhci_disable_port: never a USB 3 port): the device loses the address it may have got, and the next
+ * try finds the port off and resets it */
+void xhci_port_disable(struct xhci *hc, int port)
+{
+    if (hc->dead || hc->port_proto[port - 1] == 3) return;
+    uint32_t v = xhci_portsc(hc, port);
+    if (v != 0xFFFFFFFFu && (v & PORT_PED)) port_wr(hc, port, PORT_PED);
 }
 
 /* ------------------------------------------------------------- bring-up */

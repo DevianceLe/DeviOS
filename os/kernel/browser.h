@@ -69,15 +69,34 @@ struct br_resp {
 #define BR_FETCH_RAWBODY  0x8     /* don't undo Content-Encoding */
 #define BR_FETCH_SINK     0x10    /* o is a struct br_fetch_sink: the body is streamed */
 #define BR_FETCH_RANGE    0x20    /* with SINK: ask from byte s.from on (206 Partial Content) */
+#define BR_FETCH_REQ      0x40    /* o->req says the method, the body, headers and the time limit (curl) */
 #define BR_MAX_BODY       (16u << 20)
 #define BR_TIMEOUT_MS     30000
 /* progress: called with bytes so far and the expected total (0 = unknown) */
 typedef void (*br_progress_fn)(void *arg, size_t got, size_t total);
+/* BR_FETCH_REQ (curl): what the request is besides a GET.  headers: lines "Name: value\r\n"; a name given here takes the
+ * place of the fetcher's own header of that name (Host, User-Agent, Accept, Accept-Language, Accept-Encoding, Connection),
+ * "Name:" with nothing after it only removes the fetcher's, "Name;" sends it empty.  Authorization and Cookie (auth too) go
+ * only to the first address's host: a redirect to another host drops them.  A redirect 303, or 301/302 after a POST, goes on
+ * as a GET without the body; 307/308 keep both.  timeout_ms: the whole fetch, redirects included (0: none but each
+ * step's own BR_TIMEOUT_MS); trace: the request's and the response's header blocks as they go ('>' and '<'). */
+struct br_req {
+    const char *method;             /* 0: GET, or HEAD with BR_FETCH_HEAD; "HEAD" reads no body */
+    const void *body;               /* sent with Content-Length (0 bytes for a POST or PUT without one) */
+    size_t body_len;
+    const char *headers;
+    const char *auth;               /* "Basic ..." for Authorization, or 0 */
+    uint32_t timeout_ms, connect_ms;   /* 0: BR_TIMEOUT_MS for the connection */
+    int max_redirs;                 /* 0: 5; -1: none */
+    void (*trace)(void *arg, char dir, const char *text, size_t n);
+    void *trace_arg;
+};
 struct br_fetch_opts {
     int flags;
     br_progress_fn progress;
     void *progress_arg;
     size_t max_body;        /* 0 = BR_MAX_BODY */
+    const struct br_req *req;       /* read only with BR_FETCH_REQ */
 };
 /* the body handed to fn as it arrives instead of kept in
  * memory (r->body comes back empty, r->len counts what fn took).  fn returns

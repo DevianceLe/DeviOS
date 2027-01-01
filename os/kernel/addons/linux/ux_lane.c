@@ -318,7 +318,10 @@ static long ln_pipe(struct uthread *t, long nr, int fd, uint64_t ubuf, uint64_t 
     ln_pipe_fn fn = ln_pipe_lane;
     if (!fn || !n) return NEED;
     if (FENCED(t) && n > FENCE_ONCE) return NEED;               /* the fence cuts what it writes into pieces: the old way's */
-    if (n > LN_HOLD) n = LN_HOLD;                               /* at most so much per call: the rest is a short answer */
+    if (n > LN_HOLD) {
+        if (nr) return NEED;                                    /* a write that may wait between its parts */
+        n = LN_HOLD;                                            /* a read: what is there, at most so much */
+    }
     struct ln_pcp x = { t, ubuf, nr == 1 };
     struct uthread *w = 0;
     long res;
@@ -330,7 +333,7 @@ static long ln_pipe(struct uthread *t, long nr, int fd, uint64_t ubuf, uint64_t 
     int room = ln_dq_room(), kt = ko ? ln_ktask(ko) : 0;
     if (!ko || (kt && !room)) res = NEED;
     else {
-        res = fn(f, nr == 1, (size_t)n, 0, ln_pcopy, &x, room, &kw);
+        res = fn(f, nr == 1, (size_t)n, nr == 1 && !l->nonblock, ln_pcopy, &x, room, &kw);
         if (res > 0) {
             w = ln_kick(ko);
             if (kt || kw) first = ln_defer(f, 3);
@@ -445,7 +448,7 @@ static void ln_set(int on)
 }
 static ssize_t lnf_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
 {
-    char b[2500];                                       /* eight lines of up to 20-digit counts */
+    char b[3200];                                       /* ten lines of up to 20-digit counts */
     (void)ctx; (void)f;
     size_t l = (size_t)ksnprintf(b, sizeof b, "%d\nsent %llu received %llu empty %llu eventfd %llu polls %llu parked %llu woken %llu old way %llu\n"
                                  "tcp (%s): sent %llu received %llu empty %llu parked %llu kicks %llu old way %llu\n"
@@ -457,7 +460,10 @@ static ssize_t lnf_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
                                  "non-blocking ended short %llu, ended short with no place to hand over %llu\n"
                                  "one send at a time a socket: old-way sends that waited %llu, non-blocking turned away %llu, "
                                  "lane sends sent the old way %llu, table full %llu, left by a call %llu\n"
-                                 "tcp polls that do not wait, off the fast way: sockets found empty without a lock %llu, polls answered so %llu\n",
+                                 "tcp polls that do not wait, off the fast way: sockets found empty without a lock %llu, polls answered so %llu\n"
+                                 "tcp sends that waited for room on the lane: waits %llu, pieces sent after one %llu, waits that ran out %llu\n"
+                                 "tcp reads in more than one piece: calls %llu, pieces after the first %llu; waitall over 32 KB on the lane %llu; "
+                                 "reads that waited for another reader %llu\n",
                                  ln_on ? 1 + ln_big : 0,
                                  (unsigned long long)ln_did[0], (unsigned long long)ln_did[1], (unsigned long long)ln_did[2], (unsigned long long)ln_did[3],
                                  (unsigned long long)ln_did[4], (unsigned long long)ln_did[5], (unsigned long long)ln_did[6], (unsigned long long)ln_did[7],
@@ -473,7 +479,9 @@ static ssize_t lnf_read(void *ctx, void *buf, size_t n, uint64_t off, int f)
                                  (unsigned long long)ln_tsp[3], (unsigned long long)ln_tsp[4], (unsigned long long)ln_tsp[5],   /* smp-net 2 */
                                  (unsigned long long)ln_sod[0], (unsigned long long)ln_sod[1], (unsigned long long)ln_sod[2],
                                  (unsigned long long)ln_sod[3], (unsigned long long)ln_sod[4],    /* smp-net 3 */
-                                 (unsigned long long)ln_p0[0], (unsigned long long)ln_p0[1]);     /* engine-poll0 */
+                                 (unsigned long long)ln_p0[0], (unsigned long long)ln_p0[1],      /* engine-poll0 */
+                                 (unsigned long long)ln_tw[0], (unsigned long long)ln_tw[1], (unsigned long long)ln_tw[2],     /* net-10g */
+                                 (unsigned long long)ln_trn[0], (unsigned long long)ln_trn[1], (unsigned long long)ln_trn[2], (unsigned long long)ln_trn[3]);
     size_t r = off < l ? (l - off < n ? l - (size_t)off : n) : 0;
     if (r) memcpy(buf, b + off, r);
     return (ssize_t)r;
@@ -513,6 +521,7 @@ static void ln_nf_put(void)                             /* (never below 0: a res
 /* net.ko, with its lock: something changed for socket ns */
 static void ln_nf_kick(int ns)
 {
+    __atomic_add_fetch(&ln_tkick[(unsigned)ns & 1023], 1, __ATOMIC_RELEASE);        /* net-10g: a send waiting for room looks */
     uint64_t at = __atomic_load_n(&ln_tpark[(unsigned)ns & 1023], __ATOMIC_SEQ_CST);
     if (!at || (int64_t)(clock_ns() - at) > (int64_t)(2 * LN_LOOK_NS)) return;       /* (signed: another CPU's clock wrote at) */
     if (!__atomic_load_n(&ln_parked, __ATOMIC_SEQ_CST) && !__atomic_load_n(&ln_bparked, __ATOMIC_SEQ_CST)) return;   /* smp-linux's big waits too */
@@ -591,6 +600,41 @@ static int ln_uprobe(struct uthread *t, uint64_t a, uint64_t n)
     }
     return 0;
 }
+/* net-10g: c bytes of the call's pieces from offset at on: probe them (0, or -1: a page not in), or copy b out to them */
+static int ln_iov_go(struct uthread *t, const uint64_t *iov, int cnt, uint64_t at, const uint8_t *b, uint64_t c)
+{
+    for (int i = 0; i < cnt && c; i++) {
+        uint64_t len = iov[2 * i + 1];
+        if (at >= len) { at -= len; continue; }
+        uint64_t k = len - at < c ? len - at : c;
+        if (b ? ucopy_out(MM(t), iov[2 * i] + at, b, (size_t)k, 0) != 0 : ln_uprobe(t, iov[2 * i] + at, k) != 0) return -1;
+        if (b) b += k;
+        c -= k;
+        at = 0;
+    }
+    return 0;
+}
+/* net-10g: the mark of the socket's lane reader (ln_trd): take it, waiting while another reader holds it.  0 once it is
+ * taken, -1 after LN_TRD_NS (the old way does the call) */
+static int ln_trd_get(int ns)
+{
+    volatile uint64_t *m = &ln_trd[(unsigned)ns & 1023];
+    uint64_t t0 = 0;
+    for (;;) {
+        uint64_t v = __atomic_load_n(m, __ATOMIC_ACQUIRE);
+        if (!v && __atomic_compare_exchange_n(m, &v, clock_ns() | 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 0;
+        if (!v) continue;
+        uint64_t now = clock_ns();
+        if ((int64_t)(now - v) > (int64_t)LN_TRD_OLD) {         /* (signed: another CPU's clock wrote it) nobody's any more */
+            __atomic_compare_exchange_n(m, &v, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            continue;
+        }
+        if (!t0) { t0 = now; ln_trn[3]++; }
+        if (now - t0 > LN_TRD_NS) return -1;
+        for (int k = 0; k < 64; k++) __asm__ volatile ("pause");
+    }
+}
+static void ln_trd_put(int ns) { __atomic_store_n(&ln_trd[(unsigned)ns & 1023], 0, __ATOMIC_RELEASE); }
 /* recv, read, recvmsg (umsg: its msghdr, whose msg_flags is written) into cnt pieces */
 static long ln_trecv_v(struct uthread *t, long nr, int fd, const uint64_t *iov, int cnt, int flags, uint64_t umsg)
 {
@@ -599,8 +643,9 @@ static long ln_trecv_v(struct uthread *t, long nr, int fd, const uint64_t *iov, 
     if (flags & ~(0x40 | 0x100 | 0x4000)) return NEED;                  /* DONTWAIT, WAITALL, NOSIGNAL; PEEK, OOB ...: the old way */
     for (int i = 0; i < cnt; i++) n += iov[2 * i + 1];
     int all = (flags & 0x100) != 0;
-    if (!n || (all && n > LN_TBUF)) return NEED;
+    if (!n || (all && n > LN_TRMAX)) return NEED;
     uint64_t want = n;                                          /* asked for: less taken may leave more there (the re-arm below) */
+    uint64_t cap = n > LN_TRMAX ? LN_TRMAX : n;                 /* net-10g: what this call may take, in pieces of LN_TBUF */
     if (n > LN_TBUF) n = LN_TBUF;
     struct usock *s = ln_tcp_lane(t, fd, 1, &ns, &id, &nb);
     if (!s) return NEED;
@@ -612,31 +657,47 @@ static long ln_trecv_v(struct uthread *t, long nr, int fd, const uint64_t *iov, 
         if (f0) ln_nf_put();
         if (none) { ln_trearm(t, fd, s, NET_POLLIN); ln_tdid[2]++; return -EAGAIN; }
     }
-    uint64_t left = n;
+    int big = all && cap > LN_TBUF;                             /* net-10g: a WAITALL of more than one piece: all there now, or the old way */
+    uint64_t left = big ? cap : n;
     for (int i = 0; i < cnt && left; i++) {                     /* a page to bring in: the old way may wait for it */
         uint64_t l = iov[2 * i + 1] < left ? iov[2 * i + 1] : left;
         if (l && ln_uprobe(t, iov[2 * i], l)) return NEED;
         left -= l;
     }
+    int mk = cap > LN_TBUF;                                     /* net-10g: it may take more than one piece */
+    if (ln_trd_get(ns)) return NEED;                            /* one reader of the socket at a time: a call's bytes in one run */
     const struct netp_fast *f = ln_nf_get();
-    if (!f) return NEED;
+    if (!f) { ln_trd_put(ns); return NEED; }
+    if (big && f->will(ns, id, (size_t)cap) != 1) { ln_nf_put(); ln_trd_put(ns); return NEED; }
     uint8_t *b = ln_tbuf[smp_cpu_index() & (SMP_MAX_CPUS - 1)];
-    long r = f->recv(ns, id, b, (size_t)n, all);
-    if (r == -EAGAIN && f->rx_now()) r = f->recv(ns, id, b, (size_t)n, all);       /* it may stand in the card's ring */
+    long r = f->recv(ns, id, b, (size_t)n, big ? 0 : all);
+    if (r == -EAGAIN && f->rx_now()) r = f->recv(ns, id, b, (size_t)n, big ? 0 : all);       /* it may stand in the card's ring */
     if (r > 0) {
         ln_nf_put();
-        uint64_t at = 0;
-        for (int i = 0; i < cnt && at < (uint64_t)r; i++) {     /* (taken from the socket: a bad buffer now is -EFAULT, as Linux) */
-            uint64_t l = iov[2 * i + 1] < (uint64_t)r - at ? iov[2 * i + 1] : (uint64_t)r - at;
-            if (l && ucopy_out(MM(t), iov[2 * i], b + at, (size_t)l, 0)) return -EFAULT;
-            at += l;
+        uint64_t got = (uint64_t)r;                             /* (taken from the socket: a bad buffer now is -EFAULT, as Linux) */
+        int bad = ln_iov_go(t, iov, cnt, 0, b, got), more = 0;
+        while (!bad && mk && got < cap && r == (long)n) {       /* net-10g: a full piece: the next one, while they come */
+            n = cap - got < LN_TBUF ? cap - got : LN_TBUF;
+            if (!big && ln_iov_go(t, iov, cnt, got, 0, n)) break;
+            if (!(f = ln_nf_get())) break;
+            r = f->recv(ns, id, b, (size_t)n, 0);
+            ln_nf_put();
+            if (r <= 0) break;
+            bad = ln_iov_go(t, iov, cnt, got, b, (uint64_t)r);
+            got += (uint64_t)r;
+            more++;
         }
+        ln_trd_put(ns);
+        if (bad) return -EFAULT;
+        if (more) { ln_trn[0]++; ln_trn[1] += (uint64_t)more; }
+        if (big) ln_trn[2]++;
         if (umsg) { uint32_t z = 0; if (ucopy_out(MM(t), umsg + 48, &z, 4, 0)) return -EFAULT; }      /* msg_flags */
-        if ((uint64_t)r < want) ln_trearm(t, fd, s, NET_POLLIN);
+        if (got < want) ln_trearm(t, fd, s, NET_POLLIN);
         ln_tdid[1]++;
-        return r;
+        return (long)got;
     }
-    if (r != -EAGAIN) { ln_nf_put(); ln_tdid[5]++; return NEED; }
+    ln_trd_put(ns);
+    if (r != -EAGAIN || big) { ln_nf_put(); ln_tdid[5]++; return NEED; }
     ln_trearm(t, fd, s, NET_POLLIN);
     if (nb) { ln_nf_put(); ln_tdid[2]++; return -EAGAIN; }
     const void *o = LN_NSKEY(ns);
@@ -686,6 +747,20 @@ static int ln_iov_in(struct uthread *t, const uint64_t *iov, int cnt, uint64_t a
     }
     return c ? -1 : 0;
 }
+/* net-10g: a blocking lane send's piece found no room (the kicks were k0 before it asked): wait for the socket's next kick, or
+ * LN_TLOOK_NS, without any lock.  1: try the piece again; 0: LN_TWAIT_NS went by since the last piece (*w0) */
+static int ln_troom(int ns, uint32_t k0, uint64_t *w0)
+{
+    uint64_t now = clock_ns();
+    if (!*w0) { *w0 = now; ln_tw[0]++; }
+    if (now - *w0 > LN_TWAIT_NS) { ln_tw[2]++; return 0; }
+    const volatile uint32_t *k = &ln_tkick[(unsigned)ns & 1023];
+    for (int i = 0; __atomic_load_n(k, __ATOMIC_ACQUIRE) == k0; i++) {
+        __asm__ volatile ("pause");
+        if ((i & 63) == 63 && clock_ns() - now > LN_TLOOK_NS) break;
+    }
+    return 1;
+}
 /* send, write, sendmsg (nr 44, 1, 46) on a TCP lane.  Up to LN_TBUF at once as before; more in pieces of LN_TPIECE, in order,
  * from this thread alone (smp-net 2).  Blocking: each piece whole or not at all (the room in the send ring).  Nothing went
  * yet: as before (the old way, or EAGAIN when it may not wait).  A part went: a non-blocking send whose ring is full ends
@@ -702,17 +777,22 @@ static long ln_tsend(struct uthread *t, long nr, int fd, const uint64_t *iov, in
     if (!s) return NEED;
     nb |= (flags & 0x40) != 0;
     uint8_t *b = ln_tbuf[smp_cpu_index() & (SMP_MAX_CPUS - 1)];
-    uint64_t piece = n > LN_TBUF ? LN_TPIECE : n, done = 0;
+    uint64_t piece = n > LN_TBUF ? LN_TPIECE : n, done = 0, w0 = 0;
     long r = 0;
     int pieces = 0;
     while (done < n) {
         uint64_t c = n - done < piece ? n - done : piece;
         if (ln_iov_in(t, iov, cnt, done, b, c)) { r = NF_BUSY; break; }        /* a page to bring in: the old way may wait for it */
-        const struct netp_fast *f = ln_nf_get();
-        if (!f) { r = NF_BUSY; break; }
-        r = f->send(ns, id, b, (size_t)c, !nb);
-        ln_nf_put();
+        for (;;) {                                              /* net-10g: no room, blocking: wait for it here (ln_troom) */
+            const struct netp_fast *f = ln_nf_get();
+            if (!f) { r = NF_BUSY; break; }
+            uint32_t k0 = __atomic_load_n(&ln_tkick[(unsigned)ns & 1023], __ATOMIC_ACQUIRE);
+            r = f->send(ns, id, b, (size_t)c, !nb);
+            ln_nf_put();
+            if (r != -EAGAIN || nb || !ln_troom(ns, k0, &w0)) break;
+        }
         if (r <= 0) break;
+        if (w0) { w0 = 0; ln_tw[1]++; }
         pieces++;
         done += (uint64_t)r;
         if ((uint64_t)r < c) break;                             /* a part of the piece (non-blocking): the ring is full */

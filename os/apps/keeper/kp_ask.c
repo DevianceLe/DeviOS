@@ -307,6 +307,15 @@ static void projects_send(struct req *r)
     int m = own_app_out_list(out, (int)KARRAY_SIZE(out));
     kp_u(&w, (uint32_t)m);
     for (int i = 0; i < m; i++) kp_t(&w, out[i], -1);
+    int k = kp_chat ? 0 : folder_count();                    /* then the folders the owner opened (kp_folders.c), the newest first */
+    kp_u(&w, (uint32_t)k);
+    for (int i = 0; i < k; i++) {
+        char sh[420];
+        folder_shown_at(i, sh, sizeof sh);
+        kp_t(&w, folder_id_at(i), -1);
+        kp_t(&w, plain_text(folder_name_at(i), (int)strlen(folder_name_at(i)), 0) ? folder_name_at(i) : "folder", -1);
+        kp_t(&w, plain_text(sh, (int)strlen(sh), 0) ? sh : "", -1);
+    }
     if (r->id) kp_send(&K, K_PROJECTS, r->id, &w); else kmfree(w.p);
 }
 static void projects_got(struct req *r, int rc)
@@ -357,7 +366,7 @@ static void safe_line(struct req *r, char *l)
 {
     struct sb o = { 0 };
     if (key_on) { if (strstr(l, "-----END")) key_on = 0; return; }
-    if (secret_text(l, (int)strlen(l))) { req_line(r, "(not shown: a private key is in it)"); key_on = strstr(l, "-----BEGIN") != 0; return; }
+    if (secret_text_any(l, (int)strlen(l))) { req_line(r, "(not shown: a private key is in it)");   /* shown in a window: hidden whatever private_shut says */ key_on = strstr(l, "-----BEGIN") != 0; return; }
     redact(&o, l, (int)strlen(l), 1);
     while (o.n && o.p[o.n - 1] == '\n') o.p[--o.n] = 0;
     req_line(r, o.p ? o.p : "");
@@ -590,7 +599,7 @@ static int new_set(struct req *r, const char *name, int python)
     strlcpy(base, new_id, sizeof base);
     base[21] = 0;
     for (int l = (int)strlen(base); l && base[l - 1] == '-'; l--) base[l - 1] = 0;
-    for (int j = 2; (proj_of(new_id) || !strcmp(new_id, KP_DEVIOS)) && j < 100; j++) {
+    for (int j = 2; (proj_of(new_id) || !strcmp(new_id, KP_DEVIOS) || folder_path(new_id)) && j < 100; j++) {
         ksnprintf(new_id, sizeof r->proj, "%s-%d", base, j);
         ksnprintf(new_name, 64, "%.56s %d", t, j);
     }
@@ -936,7 +945,9 @@ static void act_ask(struct req *r, struct kp_r *f)
     strlcpy(name, kp_gt(f, 79, 0), sizeof name);
     const char *args = kp_gt(f, 300 * KP_KB, &n);
     if (f->bad || !act_known(name)) { req_end(r, -EPERM, 0, "There is no such action."); return; }
-    if (r->proj[0] && id_ok(r->proj) && !kp_chat) ksnprintf(act_here, sizeof act_here, PROJECTS "/%s", r->proj);       /* the asking session's project (W_USE) */
+    if (r->proj[0] && id_ok(r->proj) && !kp_chat && folder_path(r->proj))                  /* a folder the owner opened; one too long for it: none */
+        strlcpy(act_here, strlen(folder_path(r->proj)) < sizeof act_here ? folder_path(r->proj) : "", sizeof act_here);
+    else if (r->proj[0] && id_ok(r->proj) && !kp_chat) ksnprintf(act_here, sizeof act_here, PROJECTS "/%s", r->proj);       /* the asking session's project (W_USE) */
     else act_here[0] = 0;
     int id = act_propose(name, args, (int)n, &why);
     if (id <= 0) {
@@ -1326,6 +1337,13 @@ static int fact_path(struct req *r, struct sb *o)
     const char *t = r->s;
     if (r->op != KF_FILE && r->op != KF_FOLDER && r->op != KF_LARGEST) return 0;
     if (!*t || *t == '/') return 0;
+    if (r->proj[0] && folder_path(r->proj)) {               /* a folder the owner opened: from there */
+        while (t[0] == '.' && t[1] == '/') t += 2;
+        if (!strcmp(t, ".")) t = "";
+        if (ksnprintf(p, sizeof p, "%s%s%s", folder_path(r->proj), *t ? "/" : "", t) >= (int)sizeof p) { sb_put(o, "That path is too long.", -1); return -EINVAL; }
+        strlcpy(r->s, p, sizeof r->s);
+        return 0;
+    }
     if (!r->proj[0] || !id_ok(r->proj) || (strcmp(r->proj, KP_DEVIOS) && !proj_of(r->proj))) {
         sb_put(o, "That is no full path, and no project is open to start it from. Give it from the start, like /home/user/Documents.", -1);
         return -EINVAL;
@@ -1444,9 +1462,11 @@ void ask_drop_all(void)
     pic_forget();
 }
 
+static ui_window *dw;                                        /* the owner chooses a folder in our window (folder_ask) */
+static struct req *dr;
 int ask_busy(void)
 {
-    int n = shot_at || clip || nw || pw || cw;
+    int n = shot_at || clip || nw || pw || cw || dw;
     for (int i = 0; i < (int)KARRAY_SIZE(R); i++) n += R[i].busy;
     return n != 0;
 }
@@ -1465,6 +1485,95 @@ void ask_tick(void)
     }
 }
 
+/* ------------------------------------------------------------ folders as projects (kp_folders.c */
+static void searched(struct req *r, int rc)
+{
+    req_text(r, r->out.p ? r->out.p : "", r->out.n);
+    req_end(r, rc ? -EIO : 0, 0, rc ? "The search did not end well." : "");
+}
+static void folder_search(struct req *r, struct kp_r *f)
+{
+    const char *why;
+    char word[200], sub[300];
+    int op = (int)kp_gu(f);
+    strlcpy(word, kp_gt(f, 199, 0), sizeof word);
+    strlcpy(sub, kp_gt(f, 299, 0), sizeof sub);
+    int most = number(f, 200);
+    if (f->bad || folder_search_set(r->proj, op, word, sub, most ? most : 40, &why)) { req_end(r, -EINVAL, 0, f->bad ? "That is no search." : why); return; }
+    req_fork(r, folder_search_fn, 30000, searched);
+}
+
+static int folder_take(struct req *r, const char *path)      /* checked, in the list: K_TEXT its id.  1: it was ended here */
+{
+    char real[1024], app[40], id[40];
+    const char *why;
+    if (folder_check(path, real, sizeof real, app, &why)) { req_end(r, -EPERM, 0, why); return 1; }
+    if (app[0]) {                                            /* an app's folder, or DeviOS's: a project already */
+        if (strcmp(app, KP_DEVIOS) ? !proj_name(app) : !os_there()) { req_end(r, -ENOENT, 0, "That folder in Projects is no project yet."); return 1; }
+        req_text(r, app, (int)strlen(app));
+        req_end(r, 0, 0, "");
+        return 1;
+    }
+    if (folder_add(real, id)) { req_end(r, -EIO, 0, "The list of folders could not be written."); return 1; }
+    req_text(r, id, (int)strlen(id));
+    req_end(r, 0, 0, "");
+    return 1;
+}
+static int folder_event(const struct ui_event *ev)
+{
+    if (ev->win != dw) return 0;
+    struct req *r = dr;
+    if (ev->type == UI_EV_DESTROY) { dw = 0; dr = 0; if (r) req_end(r, -ECANCELED, 0, ""); return 1; }
+    if (ev->type != UI_EV_COMMAND) return 0;
+    const char *path = ev->command.value >= 0 && ev->command.text ? ev->command.text : "";
+    dr = 0;
+    if (r && *path) folder_take(r, path);
+    else if (r) req_end(r, -ECANCELED, 0, "");
+    ui_window_close(dw);
+    return 1;
+}
+static void folder_yes(struct req *r, int how) { (void)how; folder_take(r, r->s); }
+static void folder_ask(struct req *r, struct kp_r *f)
+{
+    int op = (int)kp_gu(f);
+    const char *t = kp_gt(f, 1000, 0), *why;
+    char path[1024], real[1024], app[40];
+    if (f->bad || kp_chat) { req_end(r, -EINVAL, 0, ""); return; }
+    if (op == KD_FORGET) {                                   /* the safe way: out of the list, no click; the files stay */
+        int e = id_ok(t) ? folder_forget(t) : -ENOENT;
+        req_end(r, e, 0, e ? "That folder is not in the list." : "");
+        return;
+    }
+    if (op == KD_PICK) {
+        if (dw) { req_end(r, -EBUSY, 0, "The window to choose a folder is open already."); return; }
+        struct ui_window_desc d = { .title = "A folder for DeviBuilder", .x = UI_POS_CENTER, .y = UI_POS_CENTER, .w = 420, .h = 96, .flags = UI_WIN_DIALOG, .icon = UI_ICON_FILE, .on_event = folder_event };
+        if (!(dw = ui_window_open(&d))) { req_end(r, -ENOMEM, 0, "No window could be opened."); return; }
+        dr = r;
+        ui_label(dw, 20, 16, 380, 64, private_shut() ? "The folder you choose becomes a project: DeviBuilder may read, change and search its files and run commands in it. Private files stay shut."
+                                                     : "The folder you choose becomes a project: DeviBuilder may read, change and search its files, private ones too, and run commands in it.", UI_TEXT_WRAP);
+        const char *h = dv_getenv("HOME");
+        ui_file_dialog(dw, UI_FD_DIR | UI_FD_PRIVATE, "Open a folder as a project", h && h[0] == '/' ? h : "/home/user", 0, 1);
+        return;
+    }
+    if (op != KD_PATH || !*t) { req_end(r, -EINVAL, 0, ""); return; }
+    const char *h = dv_getenv("HOME");                       /* the owner's words: "~/Documents/myproject" */
+    if (t[0] == '~' && (t[1] == '/' || !t[1]) && h && h[0] == '/') ksnprintf(path, sizeof path, "%s%s", h, t + 1);
+    else strlcpy(path, t, sizeof path);
+    if (folder_check(path, real, sizeof real, app, &why)) { req_end(r, -EPERM, 0, why); return; }
+    for (int i = 0, k = folder_count(); i < k; i++) if (!strcmp(folder_path(folder_id_at(i)), real)) { folder_take(r, real); return; }   /* opened before: the owner's already */
+    if (app[0]) { folder_take(r, real); return; }
+    static char w[800], x[1100];
+    strlcpy(r->s, real, sizeof r->s);
+    const char *b = strrchr(real, '/');
+    ksnprintf(w, sizeof w, "DeviBuilder asks to work in the folder \"%.60s\" (below). It may then read, change and search the files in it and the folders in it, and run commands there.%s "
+              "Each session of the project starts clean. \"Forget this folder\" at the project takes it out of "
+              "the list again; its files stay.", b && b[1] && plain_text(b + 1, (int)strlen(b + 1), 0) ? b + 1 : "folder",
+              private_shut() ? " Private files (keys, passwords, a browser's profile) stay shut." : " Private files too (keys, passwords, .env).");
+    strlcpy(x, plain_text(real, (int)strlen(real), 0) ? real : "(a folder whose name cannot be shown)", sizeof x);
+    struct kcard k = { .title = "Open a folder as a project?", .what = w, .exact = x, .yes = "Open it", .owner_only = 1 };      /* the title says no name: it goes to the log */
+    req_ask(r, &k, folder_yes);
+}
+
 void ask(struct kp_msg *m)
 {
     struct kp_r f = kp_fields(m);
@@ -1476,19 +1585,19 @@ void ask(struct kp_msg *m)
     if (m->type == W_DROP) { drop(kp_gu(&f)); return; }
     act_full = os_full();                                    /* what the actions refuse, and what they say of themselves to the model */
     if (!m->id || !(r = req_new(m->id, (int)m->type))) return;
-    int os = !strcmp(cur, KP_DEVIOS);
+    int os = !strcmp(cur, KP_DEVIOS), fold = !os && folder_path(cur) != 0;
     struct kp_r peek = f;
     int card_again_ = m->type == W_SHOW && kp_gu(&peek) == KS_CARD && !peek.bad;
     if (kp_chat && m->type != W_MODEL && m->type != W_ACTS && m->type != W_ACT && m->type != W_FORGET && !card_again_) {   /* the Help chat: the model, its few actions, its question once more on top */
         req_end(r, -EPERM, 0, "Not from the Help chat.");
         return;
     }
-    if ((m->type == W_SHOW || m->type == W_PICK || m->type == W_CLIP || m->type == W_SCREEN || m->type == W_NEW) && often()) { req_end(r, -EBUSY, 0, "That was asked too often: wait a moment."); return; }
+    if ((m->type == W_SHOW || m->type == W_PICK || m->type == W_CLIP || m->type == W_SCREEN || m->type == W_NEW || m->type == W_FOLDER) && often()) { req_end(r, -EBUSY, 0, "That was asked too often: wait a moment."); return; }
     switch (m->type) {
     case W_MODEL: model_ask(r, &f); return;
     case W_USE:                                              /* what follows is about this project and comes from this session: nothing is read or run */
         t = kp_gt(&f, 39, 0);
-        if (f.bad || (*t && strcmp(t, KP_DEVIOS) && !proj_of(t)) || (!strcmp(t, KP_DEVIOS) && !os_there())) { req_end(r, -ENOENT, 0, "There is no such project."); return; }
+        if (f.bad || (*t && strcmp(t, KP_DEVIOS) && !folder_path(t) && !proj_of(t)) || (!strcmp(t, KP_DEVIOS) && !os_there())) { req_end(r, -ENOENT, 0, "There is no such project."); return; }
         strlcpy(cur, t, sizeof cur);
         t = kp_gt(&f, 200, &l);
         strlcpy(who, !f.bad && name_plain(t, 59) ? t : "", sizeof who);
@@ -1497,19 +1606,30 @@ void ask(struct kp_msg *m)
     case W_PROJECTS: { char *av[] = { (char *)KIT, (char *)"projects", 0 }; req_job(r, av, 10000, projects_got); return; }
     case W_OPEN:
         t = kp_gt(&f, 39, 0);
-        if (f.bad || (*t && strcmp(t, KP_DEVIOS) && !proj_of(t)) || (!strcmp(t, KP_DEVIOS) && !os_there())) { req_end(r, -ENOENT, 0, "There is no such project."); return; }
+        if (f.bad || (*t && strcmp(t, KP_DEVIOS) && !folder_path(t) && !proj_of(t)) || (!strcmp(t, KP_DEVIOS) && !os_there())) { req_end(r, -ENOENT, 0, "There is no such project."); return; }
         strlcpy(cur, t, sizeof cur);
         strlcpy(r->proj, cur, sizeof r->proj);
         if (!*cur) { req_end(r, 0, 0, ""); return; }
+        if (folder_path(cur)) {                              /* a folder the owner opened: what is at its top */
+            struct sb o = { 0 };
+            folder_used(cur);
+            folder_files(cur, &o);
+            req_text(r, o.p ? o.p : "", o.n);
+            sb_free(&o);
+            req_end(r, 0, 0, "");
+            return;
+        }
         if (!strcmp(cur, KP_DEVIOS)) { os_open(r); return; }
         { char *av[] = { (char *)KIT, (char *)"builds", r->proj, 0 }; req_job(r, av, 10000, opened); return; }
     case W_READ:
         t = kp_gt(&f, 200, 0);
         if (f.bad) { req_end(r, -EINVAL, 0, "That is no file's name."); return; }
         if (os) { if (os_file(t, &why)) ksnprintf(path, sizeof path, PROJECTS "/" KP_DEVIOS "/%s", t); }
+        else if (fold) folder_file(cur, t, path, sizeof path, &why, 0);
         else proj_file(t, path, sizeof path, &why);
         if (why) { req_end(r, -EINVAL, 0, why); return; }
-        if (vfs_read_all(path, (void **)&d, &n, os ? 2 * KP_MB - 4096 : FILE_MAX) || !d) { req_end(r, -ENOENT, 0, "There is no such file in the project, or it is too large."); kmfree(d); return; }
+        if (vfs_read_all(path, (void **)&d, &n, os || fold ? 2 * KP_MB - 4096 : FILE_MAX) || !d) { req_end(r, -ENOENT, 0, "There is no such file in the project, or it is too large."); kmfree(d); return; }
+        if (fold && (memchr(d, 0, n) || secret_text(d, (int)n))) { kmfree(d); req_end(r, -EPERM, 0, "That file is no text, or a key or a password is in it: it is not read."); return; }
         req_text(r, d, (int)n);
         kmfree(d);
         req_end(r, 0, 0, "");
@@ -1521,7 +1641,7 @@ void ask(struct kp_msg *m)
         if (f.bad || !l || l > FILE_MAX) { req_end(r, -EINVAL, 0, l > FILE_MAX ? "That is too long: 256 KB at most." : "The name or the text is missing."); return; }
         if (memchr(t, 0, l)) { req_end(r, -EINVAL, 0, "That is not a text."); return; }
         if (os) { os_write(r, name, t, l); return; }
-        if (!proj_file(name, path, sizeof path, &why)) { req_end(r, -EINVAL, 0, why); return; }
+        if (fold ? folder_file(cur, name, path, sizeof path, &why, 1) != 0 : !proj_file(name, path, sizeof path, &why)) { req_end(r, -EINVAL, 0, why); return; }
         int e = put_file(path, t, l);
         char b[120];
         ksnprintf(b, sizeof b, "The file could not be written: %s", kstrerror(-e));
@@ -1582,7 +1702,7 @@ void ask(struct kp_msg *m)
         strlcpy(name, kp_gt(&f, 199, 0), sizeof name);
         if (f.bad || !*name) { req_end(r, -EINVAL, 0, "The name is missing."); return; }
         if (os) { req_end(r, -EPERM, 0, "Files of DeviOS's source are taken back with their change, not one by one."); return; }
-        if (!proj_file(name, path, sizeof path, &why)) { req_end(r, -EINVAL, 0, why); return; }
+        if (fold ? folder_file(cur, name, path, sizeof path, &why, 1) != 0 : !proj_file(name, path, sizeof path, &why)) { req_end(r, -EINVAL, 0, why); return; }
         int e = dv_unlink(path);
         char b[120];
         ksnprintf(b, sizeof b, "The file could not be taken away: %s", kstrerror(-e));
@@ -1601,6 +1721,11 @@ void ask(struct kp_msg *m)
         }
         req_end(r, l >= KS_HISTORY && l <= KS_CARD ? 0 : -EINVAL, 0, "");
         return;
+    case W_SEARCH:
+        if (fold) { folder_search(r, &f); return; }
+        if (!os_ask(r, &f)) req_end(r, -ENOSYS, 0, "");
+        return;
+    case W_FOLDER: folder_ask(r, &f); return;
     default: if (!os_ask(r, &f)) req_end(r, -ENOSYS, 0, "This DeviBuilder is newer than the part of it that does things. Update DeviOS.");
     }
 }

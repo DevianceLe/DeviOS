@@ -112,6 +112,30 @@ static volatile int ln_tcn;                             /* ln_lock: entries in u
 /* /proc/lanes: TCP sends over LN_TBUF: calls, pieces, bytes the lane sent in them, calls whose rest the old way did, non-blocking
  * ones that ended short (the ring full), and ones that ended short because ln_tcs had no room (never expected) */
 static uint64_t ln_tsp[6];
+/* net-10g (docs/smp-net.md part 7): a blocking send on a TCP lane whose next piece finds no room in the send ring
+ * waits for it on the lane (ln_troom): it watches the socket's kicks (ln_tkick, counted by ln_nf_kick for every segment that
+ * comes for the socket, an ACK too) without any lock and tries again when one came, or every LN_TLOOK_NS.  Only after
+ * LN_TWAIT_NS with no piece sent does it hand the rest to the old way as before (or, nothing sent yet, let the old way do the
+ * call).  Ln_tw: /proc/lanes' ninth line (waits, pieces sent after a wait,
+ * waits that ran out).  New variables only */
+#define LN_TWAIT_NS 5000000ull
+#define LN_TLOOK_NS 50000ull
+static volatile uint32_t ln_tkick[1024];
+static uint64_t ln_tw[3];
+/* net-10g: a recv, read or recvmsg on a TCP lane takes up to LN_TRMAX in one call, in pieces of LN_TBUF while full ones
+ * come (each piece under the network's lock once, as one call took before; the window opens for the sender piece by piece).
+ * The receiver's 512 KB ring stood full the whole time).  A MSG_WAITALL of more than LN_TBUF (up to LN_TRMAX) stays on the
+ * lane when all of it is there already (else the old way, as before).  While a lane call reads the socket, ln_trd[ns & 1023]
+ * holds the time it began: the socket's other lane readers wait for it (up to LN_TRD_NS, else the old way), so one call's
+ * bytes stay in one run (the old way's readers do not look: two threads that read one stream both ways at once never had
+ * that); a mark older than LN_TRD_OLD is nobody's.  ln_trn: /proc/lanes' tenth line (calls that took more than one piece,
+ * the pieces after the first, WAITALL calls over LN_TBUF done on the lane, readers that waited for another).  New variables
+ * only */
+#define LN_TRMAX   262144u
+#define LN_TRD_NS  200000ull
+#define LN_TRD_OLD 10000000ull
+static volatile uint64_t ln_trd[1024];
+static uint64_t ln_trn[4];
 static long ln_tc_run(struct uthread *t, long nr);
 static void ln_tc_sig(struct uthread *t);
 static void ln_tc_drop(struct uthread *t);
@@ -376,6 +400,7 @@ static void ln_intr(struct uthread *t)
     t->regs.rip += 2;
     t->regs.rax = (uint64_t)-EINTR;
     t->restart_nr = call_restarts(nr) ? nr : -1;            /* whoever sends the signal runs this; a socket with a limit never parks */
+    if (t->restart_nr < 0 && ptr_n) ptr_cut(t, nr);          /* traced: a poll restarts unless a handler runs (ux_ptrace.c) */
 }
 
 /* smp-linux: poll and epoll without the kernel's lock (ux_lane_poll.c).  Two more kinds of lanes: 3 the read or write

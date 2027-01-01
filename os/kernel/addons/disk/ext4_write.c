@@ -802,10 +802,24 @@ static int w_rename(struct e4_fs *fs, uint64_t sdir, const char *sn, size_t sl, 
     return rc;
 }
 
+/* ext4-chown: vfs.c's vfs_chown: the owner, uid in `mode`, gid in `mtime`, (uint32_t)-1 leaves one as it is */
+#ifndef VFS_SET_OWNER
+#define VFS_SET_OWNER 4
+#endif
 static int w_setattr(struct e4_fs *fs, struct e4_ino *ip, int what, uint32_t mode, int64_t mtime)
 {
     if (!links(ip) && !ip->orphan) return -ENOENT;
     if (fixed(ip, 1)) return -EPERM;
+    if (what & VFS_SET_OWNER) {
+        uint32_t uid = mode, gid = (uint32_t)mtime, m = e4_mode(ip);
+        if (uid != 0xFFFFFFFFu) { put_le16(ip->raw + I_UID, (uint16_t)uid); put_le16(ip->raw + I_UIDHI, (uint16_t)(uid >> 16)); }
+        if (gid != 0xFFFFFFFFu) { put_le16(ip->raw + I_GID, (uint16_t)gid); put_le16(ip->raw + I_GIDHI, (uint16_t)(gid >> 16)); }
+        /* as Linux: a new owner of a file that is not a folder drops set-user-ID, and set-group-ID when the group may run it */
+        if (!S_ISDIR(m) && (m & 06000))
+            put_le16(ip->raw + I_MODE, (uint16_t)(m & ~(04000u | ((m & 0010) ? 02000u : 0))));
+        touch(fs, ip, 0);
+        return 0;                                     /* touch: the inode is dirty, so it goes to the disk in the next commit */
+    }
     if (what & VFS_SET_MODE) put_le16(ip->raw + I_MODE, (uint16_t)((e4_mode(ip) & S_IFMT) | (mode & 07777)));
     if (what & VFS_SET_MTIME) put_time(fs, ip->raw, I_MTIME, I_MTIMEX, mtime);
     touch(fs, ip, 0);

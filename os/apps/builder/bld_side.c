@@ -1,6 +1,6 @@
 /* bld_side.c -- the Terminal look's sidebar at the right of the talk and the row over it (builder.h); the Window look's are in bld_gui.c.  The sidebar says what this talk is (its title),
  * how much of the model's context it uses, the files with the lines written and taken out in this talk, the changes of DeviOS, the sessions (the
- * projects; each has its own talk), and at its foot Full mode, the fence and DeviBuilder's record.  Its x runs from win_w (where the talk ends) to
+ * projects with the shown one's sessions), and at its foot Full mode, the fence and DeviBuilder's record.  Its x runs from win_w (where the talk ends) to
  * win_w + SIDE_W; a narrow window has none, and the row over the talk says the title instead. */
 #include "builder.h"
 
@@ -202,6 +202,7 @@ void side_draw(void)
     y += KMIN(ui_text_box(0, view_font(UI_FONT_BOLD), (struct ui_rect){ 0, 0, SWI, 400 }, title, 0, UI_TEXT_WRAP), 2 * CH);
     if (p && proj_os()) { if (!os_build_at(t, sizeof t) && !t[0]) strlcpy(t, "DeviOS's own source", sizeof t); }
     else if (p && p->build) ksnprintf(t, sizeof t, "version %d%s%s", p->build, p->start ? " \xC2\xB7 in Start" : "", app_runs() ? " \xC2\xB7 running" : "");
+    else if (p && p->folder) strlcpy(t, p->path[0] ? p->path : "a folder of yours", sizeof t);
     else if (p) strlcpy(t, "not built yet", sizeof t);
     else strlcpy(t, "no project open", sizeof t);
     y = side_text(y, t, UI_FONT_BODY, UI_C_TEXT_DIM);
@@ -221,19 +222,39 @@ void side_draw(void)
     } else y = side_text(y, "nothing sent yet", UI_FONT_BODY, UI_C_TEXT_DIM);
     y += CH / 2;
     if (ntodo) y = todo_part(y);
-    if (p && !proj_os()) y = app_part(y, p);
+    if (p && !proj_os() && !p->folder) y = app_part(y, p);
+    if (p && p->folder) { y = heading(y, "Project"); y = side_link(y, "forget this folder (its files stay)", B_FORGET, 0); y += CH / 2; }
     if (p) y = files_part(y);
     if (p && proj_os()) { y = heading(y, "Changes"); y = os_side(y); }
-    /* the sessions: each project has its own talk */
-    y = heading(y, "Sessions");
+    /* the projects, then the sessions of the shown one's */
+    y = heading(y, "Projects");
     y = side_row(y, "Just talk", B_TALK, 0, !proj_open_id[0]);
-    for (int os = 1; os >= 0; os--) for (int i = 0; i < nproj; i++) {        /* DeviOS first, then the apps */
-        int on = !strcmp(proj[i].id, proj_open_id);
-        if (!strcmp(proj[i].id, DEVIOS) != os) continue;
+    for (int k = 2; k >= 0; k--) for (int i = 0; i < nproj; i++) {         /* DeviOS first, then the apps, then the folders the owner opened */
+        int os = !strcmp(proj[i].id, DEVIOS), on = !strcmp(proj[i].id, proj_open_id);
+        if ((os ? 2 : proj[i].folder ? 0 : 1) != k) continue;
         y = side_row(y, os ? "DeviOS" : proj[i].name, B_PROJ, i, on);
-        if (!on && os && os_build_at(t, sizeof t)) y = side_text(y, t, UI_FONT_BODY, UI_C_ACCENT);     /* it goes on while another project is open */
+        if (!on && os && os_build_at(t, sizeof t)) y = side_note(y, t, UI_FONT_BODY, UI_C_ACCENT);     /* it goes on while another project is open */
+        if (k == 0 && proj[i].path[0]) y = side_note(y, proj[i].path, UI_FONT_BODY, UI_C_TEXT_DIM);
     }
     y = side_link(y, "+ new app", B_NEWAPP, 0);
+    y = side_link(y, "+ open folder", B_OPENDIR, 0);
+    y += CH / 2;
+    int ns = sess_count();
+    ksnprintf(t, sizeof t, "Sessions \xC2\xB7 %s", title);
+    y = heading(y, t);
+    y = side_link(y, "+ new session here", B_NEWIN, 0);
+    if (sess_armed >= ns || (hot_id != B_SESSDEL && hot_id != B_OLD)) sess_armed = -1;
+    for (int i = 0; i < ns; i++) {
+        int tab = sess_tab(i), arm = sess_armed == i;
+        int ry = y;
+        y = side_row(y, sess_title(i), B_OLD, i, tab >= 0 && tab == sess_shown);
+        y = side_note(y, arm ? "x again deletes it" : sess_when(i), UI_FONT_BODY, arm ? UI_C_ACCENT : UI_C_TEXT_DIM);
+        if (whole(ry)) {                                     /* x: to DeviBuilder's trash, at the second click */
+            int hot = (hot_id == B_OLD || hot_id == B_SESSDEL) && hot_arg == i, xh = hot_id == B_SESSDEL && hot_arg == i;
+            if (hot || arm) ui_text_box(&view_gc, view_font(UI_FONT_BOLD), (struct ui_rect){ X0 + SIDE_W - 3 * CW, ry, 2 * CW, CH }, "x", xh || arm ? view_col(VC_BAD) : view_col(VC_DIM), UI_VALIGN_MIDDLE);
+            view_hit(X0 + SIDE_W - 3 * CW, ry, 2 * CW, CH, B_SESSDEL, i);
+        }
+    }
     doc_h = y + top + CH;
     view_gc = keep;
     foot();
@@ -291,7 +312,8 @@ int side_bar(int y)
 int side_wheel(int dy)
 {
     if (view_look == LOOK_WINDOW) return gui_wheel(dy);
-    if (hot_id != B_PROJ && hot_id != B_TALK && hot_id != B_SRC && hot_id != B_CHANGE && hot_id != B_NEWAPP && hot_id != B_NEW) return 0;
+    if (hot_id != B_PROJ && hot_id != B_TALK && hot_id != B_SRC && hot_id != B_CHANGE && hot_id != B_NEWAPP && hot_id != B_NEW && hot_id != B_OLD &&
+        hot_id != B_SESSDEL && hot_id != B_NEWIN && hot_id != B_OPENDIR && hot_id != B_FORGET) return 0;
     top -= dy * 3 * CH;
     view_dirty = 1;
     return 1;
@@ -361,13 +383,11 @@ static void outside(const struct proj *p)
     proj_refresh(0);
 }
 
-static void project(const char *to)                          /* a click on one of them */
+static void project(const char *to)                          /* a click on one of them: a clean session in it (bld_proj.c) */
 {
     char t[40];
-    if (!strcmp(to, proj_open_id)) return;
     strlcpy(t, to, sizeof t);
-    if (talk_busy) view_say("The model is still answering here. Wait for it, or press Stop.");
-    else proj_open(t, 0);
+    proj_pick(t);
 }
 
 int side_press(int id, int arg)

@@ -17,7 +17,8 @@
 #include "netfast.h"
 
 #define NF_DQ     256                    /* frames that wait for the main loop */
-#define NF_BATCH  64                     /* frames per hold of the lock */
+#define NF_BATCH  16                     /* frames per hold of the lock (net-10g: 64 before; a program's recv or send waits for
+                                          * at most one round, see nf_yield) */
 #define NF_SPIN_US 150                   /* how long a call tries before it gives up for the old way, which costs far more (the
                                           * main loop holds the lock for one pass of net_poll, tens of microseconds) */
 #define NF_TOUCH  16                     /* sockets that got frames in one round: their ACKs at its end */
@@ -46,6 +47,19 @@ enum { NF_RX, NF_RXTCP, NF_RXICMP, NF_DEFER, NF_DROP, NF_ROUNDS, NF_ACKS, NF_REC
 static uint64_t nf_slow_at[NSOCK], nf_slow_id[NSOCK];
 static uint64_t nf_n2[2];
 enum { NF2_SLOW, NF2_EMPTYONLY };
+/* net-10g (docs/smp-net.md part 7).  The network's CPU alone takes the frames of the fast cards while it runs: the
+ * main loop took a third of a 10 Gbit/s stream's frames itself (under the kernel's lock, holding the network's lock for up to
+ * 512 frames a pass), so programs' fast calls found the lock taken and went the old way.  nf_live: when the CPU last went
+ * round (it writes it every 64 rounds; the main loop reads the cards again when it is older than NF_LIVE_MS).  nf_want: fast
+ * callers spinning for the lock now; after a round with frames the CPU waits for them (nf_yield), as its own try otherwise
+ * wins the lock again nanoseconds after letting go.  nf_n3: main-loop passes that left a fast card to the CPU, rounds after
+ * which the CPU let a waiting call in, calls that got the lock only by waiting.  (New variables: a live swap adopts by name) */
+#define NF_LIVE_MS 50
+#define NF_YIELD_US 30
+static volatile uint64_t nf_live;
+static volatile int nf_want;
+static uint64_t nf_n3[3];
+enum { NF3_LEFT, NF3_YIELD, NF3_WAITED };
 
 /* ---------------------------------------------------------- the lock, from a CPU without the kernel's lock */
 static int nf_lock_n(int spins, uint64_t us)           /* spins tries, or us microseconds (0: spins only) */
@@ -54,12 +68,17 @@ static int nf_lock_n(int spins, uint64_t us)           /* spins tries, or us mic
 #ifdef DEBUG
     if (nl_bkl && nl_bkl_mine()) klog(KLOG_ERR, "net: LOCK ORDER: a fast call on CPU %d with the kernel's lock (it must use nl_enter)", c);
 #endif
+    if (nl_try()) { __atomic_store_n(&nl_owner, c, __ATOMIC_RELEASE); return 1; }
+    __atomic_add_fetch(&nf_want, 1, __ATOMIC_SEQ_CST);          /* net-10g: the network's CPU lets us in after its round */
     uint64_t t0 = us ? clock_us() : 0;
+    int got = 0;
     for (int i = 0;; i++) {
-        if (nl_try()) { __atomic_store_n(&nl_owner, c, __ATOMIC_RELEASE); return 1; }
         __asm__ volatile ("pause");
+        if (nl_try()) { got = 1; break; }
         if (us ? (i & 63) == 63 && clock_us() - t0 > us : i >= spins) break;
     }
+    __atomic_sub_fetch(&nf_want, 1, __ATOMIC_SEQ_CST);
+    if (got) { __atomic_store_n(&nl_owner, c, __ATOMIC_RELEASE); nf_n3[NF3_WAITED]++; return 1; }
     nf_n[NF_LOCKED]++;
     return 0;
 }
@@ -83,6 +102,16 @@ static int nf_card_ok(const struct netp_if *n)
 }
 /* nothing on this computer sends through a VPN or a bridge: those wake linux.ko's readers, which is the kernel-task world's */
 static int nf_plain(void) { return nf_on == 1 && nf_lockful && !nl_broken && nl_bkl && !br_if && !vpn_open_count() && !vpn_kill; }
+/* net-10g: the main loop leaves card n to the network's CPU, which is going round (nf_live) and takes its frames (nf_round) */
+static int nf_owns(const struct netp_if *n)
+{
+    if (nf_on != 1 || !__atomic_load_n(&nf_cpu_up, __ATOMIC_ACQUIRE) || !nf_card_ok(n) || !nf_plain()) return 0;
+    if (nf_dq_w - nf_dq_r > NF_DQ / 2) return 0;      /* many frames for the main loop (a UDP stream ...): it reads the card too */
+    uint64_t at = __atomic_load_n(&nf_live, __ATOMIC_ACQUIRE);
+    if (!at || (int64_t)(clock_ms() - at) > NF_LIVE_MS) return 0;              /* (signed: the CPU's clock wrote it) */
+    nf_n3[NF3_LEFT]++;
+    return 1;
+}
 /* what goes to address to leaves through a card of the fast list (an ACK, an echo's reply: no other driver is called) */
 static int nf_out_ok(uint32_t to)
 {
@@ -241,6 +270,19 @@ static int nf_ready(void)
     return 0;
 }
 
+/* net-10g: a fast call spins for the lock (nf_want): let it in before the next round, up to NF_YIELD_US, until it (or the main
+ * loop's ticket) has taken the lock */
+static void nf_yield(void)
+{
+    nf_n3[NF3_YIELD]++;
+    uint64_t t0 = clock_us();
+    for (int i = 0; __atomic_load_n(&nf_want, __ATOMIC_ACQUIRE); i++) {
+        uint32_t v = __atomic_load_n(&nl_word, __ATOMIC_ACQUIRE);
+        if ((v & 0xFFFFu) != v >> 16) return;                 /* taken */
+        __asm__ volatile ("pause");
+        if ((i & 15) == 15 && clock_us() - t0 > NF_YIELD_US) return;
+    }
+}
 /* the network's CPU: never returns while the fast way is on */
 static void nf_cpu_main(void *arg)
 {
@@ -251,13 +293,16 @@ static void nf_cpu_main(void *arg)
         int got = 0;
         /* the main loop no longer polls this version (it crashed, or went back to one that knows nothing of this CPU) */
         if (!(k & 4095) && (int64_t)(clock_ms() - __atomic_load_n(&nf_beat, __ATOMIC_ACQUIRE)) > 2000) break;     /* (CPU 0's clock wrote it) */
+        if (!(k & 63)) __atomic_store_n(&nf_live, clock_ms() | 1, __ATOMIC_RELEASE);    /* net-10g: it goes round (nf_owns) */
         if (nl_try()) {                                      /* about once a microsecond when nothing comes */
             __atomic_store_n(&nl_owner, c, __ATOMIC_RELEASE);
             if (nf_ready()) got = nf_round();
             nf_unlock();
+            if (got && __atomic_load_n(&nf_want, __ATOMIC_ACQUIRE)) nf_yield();
         }
         if (!got) for (int i = 0; i < 16; i++) __asm__ volatile ("pause");
     }
+    __atomic_store_n(&nf_live, 0, __ATOMIC_RELEASE);        /* the main loop reads the cards again at once */
     __atomic_store_n(&nf_cpu_up, 0, __ATOMIC_RELEASE);
 }
 /* the main loop, twice a second: the CPU when it should run and does not */
@@ -412,6 +457,10 @@ static void nf_text(struct ptext *t)
                  (unsigned long long)nl_spins);
     ptext_printf(t, "connections through other cards: %llu with an id (\"nothing yet\" answered without a lock), calls sent the "
                  "old way without a look %llu\n", (unsigned long long)nf_n2[NF2_EMPTYONLY], (unsigned long long)nf_n2[NF2_SLOW]);
+    ptext_printf(t, "net-10g: main-loop looks that left a fast card to the network's CPU %llu, rounds after which it let a waiting call in "
+                 "%llu, calls that got the lock by waiting %llu; connections found from the last one %llu of %llu\n",
+                 (unsigned long long)nf_n3[NF3_LEFT], (unsigned long long)nf_n3[NF3_YIELD], (unsigned long long)nf_n3[NF3_WAITED],
+                 (unsigned long long)find_hits[0], (unsigned long long)find_hits[1]);
 }
 static int nf_cmd(struct ptext *t, char *s)
 {

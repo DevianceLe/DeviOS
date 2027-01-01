@@ -83,7 +83,8 @@ static struct sock *nf_hit;                                  /* smp-net: the soc
  * struct sock like ssw */
 static uint32_t sock_mark[NSOCK];
 
-#define TX_FAST 4
+#define TX_FAST 6                                            /* net-10g: 2 MB (it was 4, 512 KB); tx_grow falls back to TX_FAST0 */
+#define TX_FAST0 4
 /* a card that had no room for a segment (cdc-ncm's send blocks full: -ENOBUFS) */
 static uint8_t tx_stalled[NSOCK];
 static int tx_busy(int rc) { return rc == -ENOBUFS || rc == -EBUSY || rc == -EAGAIN; }
@@ -410,13 +411,27 @@ static void data_in(struct sock *s, uint32_t seq, const uint8_t *d, uint32_t len
     if (s->rcv_nxt - s->ack_seq >= 16u * s->mss) tcp_seg(s, s->snd_nxt, F_ACK, 0, 0);   /* a long burst: keep the sender going */
 }
 
+/* net-10g: the connection find() found last, tried first (a stream's frames come one after another, and each is looked up
+ * twice: net_fast.c's nf_frame_ok and netp_tcp_input).  A slot's memory is never given back, so the pointer stays safe; a slot
+ * that is another connection now does not match.  find_hits: answered so, and all lookups for a connection (/proc/netfast) */
+static struct sock *find_last;
+static uint64_t find_hits[2];
+static int find_is(const struct sock *s, uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp)
+{
+    return s->used && s->type == NET_TCP && s->state != LISTEN && s->state != CLOSED && s->lport == dp && s->rport == sp &&
+           s->raddr == src && s->laddr == dst;
+}
 static struct sock *find(uint32_t src, uint32_t dst, uint16_t sp, uint16_t dp, int listen)
 {
+    struct sock *h = find_last;
+    if (!listen) {
+        find_hits[1]++;
+        if (h && find_is(h, src, dst, sp, dp)) { find_hits[0]++; return h; }
+    }
     for (int i = 0; i < NSOCKS; i++) {
         struct sock *s = SK(i);
         if (!s->used || s->type != NET_TCP) continue;
-        if (!listen && s->state != LISTEN && s->state != CLOSED && s->lport == dp && s->rport == sp && s->raddr == src && s->laddr == dst)
-            return s;
+        if (!listen && find_is(s, src, dst, sp, dp)) { find_last = s; return s; }
         if (listen && s->state == LISTEN && s->lport == dp && (!s->laddr || s->laddr == dst)) return s;
     }
     return 0;
@@ -739,15 +754,17 @@ static int tx_grow(struct sock *s)
     struct netp_if *n;
     uint32_t hop, src;
     if (*SHIFT(s) || s->state != ESTAB || clock_ms() < tx_from || netp_route(s->raddr, &n, &hop, &src) || n->i.mbps < 2500) return 0;
-    uint8_t *t = kmalloc(TXCAP << TX_FAST);
+    uint8_t sh = TX_FAST;
+    uint8_t *t = kmalloc(TXCAP << sh);
+    if (!t) t = kmalloc(TXCAP << (sh = TX_FAST0));
     if (!t) return 0;
     uint32_t a = s->tx_head & (TXCAP - 1), k = TXCAP - a;    /* it is full: all of it, from its head on */
-    ring_w(t, TXCAP << TX_FAST, s->tx_head, s->tx + a, k);
-    ring_w(t, TXCAP << TX_FAST, s->tx_head + k, s->tx, a);
+    ring_w(t, TXCAP << sh, s->tx_head, s->tx + a, k);
+    ring_w(t, TXCAP << sh, s->tx_head + k, s->tx, a);
     kmfree(s->tx);
     s->tx = t;
-    *SHIFT(s) = TX_FAST;
-    if (!s->retransmits) s->ssthresh = TXCAP << TX_FAST;     /* nothing was lost yet: it may open quickly */
+    *SHIFT(s) = sh;
+    if (!s->retransmits) s->ssthresh = TXCAP << sh;          /* nothing was lost yet: it may open quickly */
     return 1;
 }
 /* room for a program that waits: a long ring wakes it for a quarter, not for each answer */
@@ -814,7 +831,10 @@ ssize_t net_recvfrom(net_sock h, void *buf, size_t n, int flags, uint32_t timeou
         s->rx_len -= k;
         uint32_t now_w = rcv_wnd(s);
         if (now_w > before && (now_w - before >= 2u * s->mss || (before < s->mss && now_w >= s->mss))) {   /* window update */
-            if (now_w - before >= RXCAP / 4 && (s->state == ESTAB || s->state == FIN_WAIT1 || s->state == FIN_WAIT2))
+            /* a big one now, not at the next poll; net-10g: also 16 segments' worth when the sender saw under a quarter (a
+             * reader that keeps up in 32 KB pieces behind a full ring: its sender waited for the main loop's next pass) */
+            if ((now_w - before >= RXCAP / 4 || (before < RXCAP / 4 && now_w - before >= 16u * s->mss)) &&
+                (s->state == ESTAB || s->state == FIN_WAIT1 || s->state == FIN_WAIT2))
                 tcp_seg(s, s->snd_nxt, F_ACK, 0, 0);                /* a big one: now, not at the next poll */
             else s->ack_now = 1;
         }

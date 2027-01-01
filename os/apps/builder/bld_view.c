@@ -59,18 +59,12 @@ static int buttons(int bottom)                               /* one line: what c
     if (WIN) {                                               /* the attach buttons are in the composer: here only what is ready */
         int x = LX, y = bottom - view_bh, any = 0;
         if (mend_ready()) { int w = view_button_w("Let it be mended", 1); view_button(x, y, w, view_bh, "Let it be mended", B_MEND, 0, 1); x += w + 8; any = 1; }
-        if (os_wish_ready()) { int w = view_button_w("Change DeviOS", 1); view_button(x, y, w, view_bh, "Change DeviOS", B_WISH, 0, 1); any = 1; }
         return any ? y - 8 : bottom;
     }
     int y = bottom - CH, x = VIEW_PAD;
     if (mend_ready()) {
         int w = view_button_w("Let it be mended", 1);
         view_button(x, y, w, CH, "Let it be mended", B_MEND, 0, 1);
-        x += w + CW;
-    }
-    if (os_wish_ready()) {
-        int w = view_button_w("Change DeviOS", 1);
-        view_button(x, y, w, CH, "Change DeviOS", B_WISH, 0, 1);
         x += w + CW;
     }
     for (int i = 0; i < (int)KARRAY_SIZE(b); i++) {
@@ -204,7 +198,6 @@ int tools_press(int id, int arg)
     if (id == B_STOP) { card_drop(); return 0; }              /* the talk does the rest */
     if (id == B_ALLOW || id == B_ALWAYS) { ask_show(KS_CARD); return 1; }        /* the yes is a click on the keeper's card, never here */
     if (id == B_MEND) mend();
-    else if (id == B_WISH) os_wish();
     else if (id == B_IDEA) talk_send(idea[arg].say, (int)strlen(idea[arg].say));
     else if (id == B_SCREEN || id == B_FILE || id == B_COMPUTER || id == B_CLIP) attach_ask(id);
     else if (id == B_CHIP) {

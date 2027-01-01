@@ -9,7 +9,7 @@
  *         (every program's volume, the outputs and inputs, through dv-sound's /dev/snd/dvctl)
  *   mixer devices | default output|input NAME | app NAME output|input DEVICE|default | switchnew on|off
  *         (sounddevs: the order of the devices, the default, a program's own devices; app-audio: it plays apart
- *         where it can, docs/sound-routes.md; "auto" is "default"; a program not seen yet by its file, /usr/bin/...) */
+ *         where it can, docs/sound-routes.md; "auto" is "default"; dv-sound's 10-band equalizer, SCTLIO_EQ) */
 #include "snd.h"
 #include "sndctl.h"
 #include "klib.h"
@@ -23,10 +23,14 @@
               "       mixer output|input auto\n" \
               "       mixer app NAME|/path/to/program [volume 0-100 | mute on|off | output DEVICE|default | input DEVICE|default]\n" \
               "       mixer sounds [volume 0-100 | mute on|off]\n" \
-              "       mixer switchnew on|off\n"
+              "       mixer switchnew on|off\n" \
+              "       mixer eq [show | on | off | presets | preset NAME | set BAND DB | preamp DB | reset |\n" \
+              "                 save NAME | delete NAME | rename OLD NEW]\n"
+/* a long text whole (snd_printf stops at 511 bytes) */
+static void put(int fd, const char *s) { dv_write(fd, s, strlen(s)); }
 static int usage(void)
 {
-    snd_printf(2, "%s", USAGE);
+    put(2, USAGE);
     return 2;
 }
 
@@ -231,12 +235,135 @@ bad:
     return 1;
 }
 
+/* ---- equalizer: dv-sound's 10-band equalizer */
+static const char *const eq_hz[SCTL_EQ_BANDS] = { "31 Hz", "62 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz" };
+static const char *const eq_word[SCTL_EQ_BANDS] = { "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k" };
+static const int eq_whole[SCTL_EQ_BANDS] = { 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };     /* Hz */
+
+/* "-3.5", "+6", "2.25dB": tenths of a dB (rounded); 0: not a number */
+static int eq_db(const char *s, int *tenths)
+{
+    int neg = 0, v = 0, d = 0, frac = 0, any = 0;
+    if (*s == '+' || *s == '-') neg = *s++ == '-';
+    for (; *s >= '0' && *s <= '9'; s++, any = 1) { v = v * 10 + (*s - '0'); if (v > 1000) return 0; }
+    if (*s == '.' || *s == ',') {
+        s++;
+        for (int i = 0; *s >= '0' && *s <= '9'; s++, i++, any = 1) {
+            if (i == 0) frac = *s - '0';
+            else if (i == 1) d = *s - '0';
+        }
+    }
+    if (*s == 'd' || *s == 'D') s += (s[1] == 'b' || s[1] == 'B') ? 2 : 1;
+    if (!any || *s) return 0;
+    int t = v * 10 + frac + (d >= 5);
+    *tenths = neg ? -t : t;
+    return 1;
+}
+/* a band: 1..10, or its frequency ("31", "1k", "1000", "16 kHz" as "16k", "16khz") */
+static int eq_band(const char *s)
+{
+    char w[16];
+    size_t n = 0;
+    for (; *s && n < sizeof w - 1; s++) if (*s != ' ') w[n++] = (char)k_tolower(*s);
+    w[n] = 0;
+    if (n > 2 && !strcmp(w + n - 2, "hz")) w[n -= 2] = 0;
+    char *e;
+    long v = kstrtol(w, &e, 10);
+    if (*w && !*e && v >= 1 && v <= 10) return (int)v - 1;
+    for (int k = 0; k < SCTL_EQ_BANDS; k++) {
+        if (!strcmp(w, eq_word[k])) return k;
+        if (*w && !*e && (v == eq_whole[k] || (k < 2 && v == eq_whole[k] + 1))) return k;     /* 31 (32), 62 (63), 125 ... 16000 */
+    }
+    return -1;
+}
+static void eq_put(int fd, int t)
+{
+    int a = t < 0 ? -t : t;
+    snd_printf(fd, "%c%d.%d dB", t < 0 ? '-' : t > 0 ? '+' : ' ', a / 10, a % 10);
+}
+static void eq_show(const struct sctl_eq *e)
+{
+    snd_printf(1, "equalizer %s, %s%s", e->flags & SCTLEQF_ON ? "on" : "off", e->preset >= 0 ? "preset " : "", e->name);
+    if (e->rate) snd_printf(1, " (%u Hz)", e->rate);
+    snd_printf(1, "\n");
+    snd_printf(1, "  preamp  ");
+    eq_put(1, e->preamp);
+    snd_printf(1, "\n");
+    for (int k = 0; k < SCTL_EQ_BANDS; k++) {
+        snd_printf(1, "  %6s  ", eq_hz[k]);
+        eq_put(1, e->gain[k]);
+        snd_printf(1, "\n");
+    }
+}
+/* the words from i on, with one space between (a preset's name may have spaces); 0: longer than a name can be */
+static int eq_words(char *b, size_t cap, int argc, char **argv, int i)
+{
+    b[0] = 0;
+    for (; i < argc; i++) {
+        if (b[0]) strlcat(b, " ", cap);
+        strlcat(b, argv[i], cap);
+    }
+    if (strlen(b) < SCTL_EQ_NAME) return 1;
+    snd_printf(2, "mixer: a preset's name is at most %d letters\n", SCTL_EQ_NAME - 1);
+    return 0;
+}
+static int eq_cmd(int argc, char **argv)
+{
+    int fd = sctl_open();
+    if (fd < 0) { snd_printf(2, "mixer: the sound service is not running\n"); return 1; }
+    const char *w = argc > 2 ? argv[2] : "show";
+    struct sctl_eq e;
+    char name[SCTL_EQ_NAME * 2], name2[SCTL_EQ_NAME * 2];
+    long r;
+    memset(&e, 0, sizeof e);
+    if (!strcmp(w, "show") && argc <= 3) r = sctl_eq(fd, SCTLEQ_GET, 0, 0, 0, 0, &e);
+    else if ((!strcmp(w, "on") || !strcmp(w, "off")) && argc == 3) r = sctl_eq(fd, SCTLEQ_ON, 0, w[1] == 'n', 0, 0, &e);
+    else if (!strcmp(w, "presets") && argc == 3) {
+        if ((r = sctl_eq(fd, SCTLEQ_GET, 0, 0, 0, 0, &e)) < 0) goto bad;
+        for (int i = 0; i < e.npresets; i++) {
+            struct sctl_eq p;
+            if (sctl_eq(fd, SCTLEQ_PRESET, i, 0, 0, 0, &p) < 0) continue;
+            snd_printf(1, "%c %-24s %s\n", i == e.preset ? '*' : ' ', p.name, p.flags & SCTLEQF_BUILTIN ? "" : "(own)");
+        }
+        return 0;
+    } else if (!strcmp(w, "preset") && argc >= 4) {
+        if (!eq_words(name, sizeof name, argc, argv, 3)) return 1;
+        r = sctl_eq(fd, SCTLEQ_LOAD, 0, 1, name, 0, &e);                        /* and on */
+    } else if (!strcmp(w, "set") && argc == 5) {
+        int k = eq_band(argv[3]), t;
+        if (k < 0 || !eq_db(argv[4], &t)) return usage();
+        r = sctl_eq(fd, SCTLEQ_BAND, k, t, 0, 0, &e);
+    } else if (!strcmp(w, "preamp") && argc == 4) {
+        int t;
+        if (!eq_db(argv[3], &t)) return usage();
+        r = sctl_eq(fd, SCTLEQ_PREAMP, 0, t, 0, 0, &e);
+    } else if (!strcmp(w, "reset") && argc == 3) r = sctl_eq(fd, SCTLEQ_SET, 0, 0, 0, 0, &e);    /* e: all 0 */
+    else if ((!strcmp(w, "save") || !strcmp(w, "delete")) && argc >= 4) {
+        if (!eq_words(name, sizeof name, argc, argv, 3)) return 1;
+        r = sctl_eq(fd, w[0] == 's' ? SCTLEQ_SAVE : SCTLEQ_DELETE, 0, 0, name, 0, &e);
+    } else if (!strcmp(w, "rename") && argc == 5) {
+        if (!eq_words(name, sizeof name, 4, argv, 3) || !eq_words(name2, sizeof name2, 5, argv, 4)) return 1;
+        r = sctl_eq(fd, SCTLEQ_RENAME, 0, 0, name, name2, &e);
+    } else return usage();
+    if (r < 0) goto bad;
+    eq_show(&e);
+    return 0;
+bad:
+    if (r == -ENOSPC) { snd_printf(2, "mixer: %d own presets already: delete one first\n", SCTL_EQ_OWN); return 1; }
+    snd_printf(2, "mixer: %s\n", r == -ENOTTY ? "this dv-sound has no equalizer (an older one)" :
+               r == -ENODEV ? "the sound service is not running" : r == -ENOENT ? "no such preset" :
+               r == -EPERM ? "a built-in preset cannot be changed, deleted or renamed" : r == -EEXIST ? "there is a preset of that name" :
+               r == -EINVAL ? "not a value the equalizer takes (bands -12..+12 dB; a name of 1..31 letters, not a built-in one's)" :
+               kstrerror((int)r));
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     struct sndhw_info in;
     if (argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
-        snd_printf(1, "%s"
-                      "Without arguments, print the sound device, output, volume and mute state.\n"
+        put(1, USAGE);
+        put(1,        "Without arguments, print the sound device, output, volume and mute state.\n"
                       "startup on|off: the chime when the desktop appears.  events on|off: the event sounds at all;\n"
                       "sounds: their volume.  list: every output, input and program with sound.\n"
                       "devices: the outputs and inputs in their order, also those not connected; the first is the default.\n"
@@ -244,9 +371,13 @@ int main(int argc, char **argv)
                       "in the order.  never on: not used by itself while another one is there.  test: a short sound on it.\n"
                       "app NAME output|input DEVICE: the output it is heard on and the input it records from, beside the ones\n"
                       "in use (another output of a USB headset, an input on another device; else the one in use meanwhile);\n"
-                      "default (or auto): the ones in use.  switchnew: a device plugged in for the first time becomes the default.\n", USAGE);
+                      "default (or auto): the ones in use.  switchnew: a device plugged in for the first time becomes the default.\n"
+                      "eq: the 10-band equalizer on everything played (31 Hz .. 16 kHz, -12..+12 dB, a preamp): preset NAME\n"
+                      "loads one and turns it on; set BAND DB (BAND 1-10 or 31, 62, 125 ... 1k ... 16k; DB like -3.5); reset: flat;\n"
+                      "save NAME keeps the setting as an own preset (quote a name with spaces).\n");
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "eq")) return eq_cmd(argc, argv);
     if (argc > 1)
         for (const char *const *k = (const char *const[]){ "list", "devices", "default", "switchnew", "levels", "reset", "app", "output", "input", "sounds", 0 }; *k; k++)
             if (!strcmp(argv[1], *k)) return control(argc, argv);

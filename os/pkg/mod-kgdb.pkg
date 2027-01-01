@@ -1,0 +1,11 @@
+# pkg/mod-kgdb.pkg -- a package of DeviOS (docs/packages.md): the kernel debugger's add-on (kernel/addons/debug).
+# Nothing loads it by itself: dv-kgdb (package kgdb) does when it is turned on, and unloads it when turned off.
+name     = mod-kgdb
+kind     = module
+summary  = The kernel debugger: gdb on another computer debugs the running kernel (module)
+section  = System
+required = 0
+default  = 0
+depends  = core
+module   = kgdb
+files    = /lib/modules/$(KABI_HASH)/kgdb.ko=kernel/mod/kgdb.ko

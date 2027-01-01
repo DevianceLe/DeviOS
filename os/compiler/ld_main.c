@@ -936,6 +936,8 @@ int main(int argc, char **argv)
             buf_str(&defsyms, ";\n");
         }
         else if (!xstrcmp(a, "-melf_x86_64") || !xstrcmp(a, "-Bdynamic")) { }
+        /* (cc-dwarf) no debug information in the output; the symbol table stays */
+        else if (!xstrcmp(a, "-S") || !xstrcmp(a, "--strip-debug") || !xstrcmp(a, "-s") || !xstrcmp(a, "--strip-all")) ld_strip_debug = 1;
         else if (!xstrcmp(a, "-call_shared") || !xstrcmp(a, "-shared") || !xstrcmp(a, "-Bshareable") ||
                  !xstrcmp(a, "-pie") || !xstrcmp(a, "--pie") || !xstrcmp(a, "-r") || !xstrcmp(a, "--relocatable")) {
             ld_error("unsupported option ", a, " (only static executables)");
@@ -985,6 +987,7 @@ int main(int argc, char **argv)
     script_layout();
     check_undefined();
     if (ld_errors) aio_exit(1);
+    script_place_debug();
     build_contents();
     apply_relocs();
     if (ld_errors) aio_exit(1);

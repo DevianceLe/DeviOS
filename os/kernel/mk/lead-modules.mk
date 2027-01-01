@@ -51,6 +51,7 @@ LM_DEPS_ath10k := $(addprefix addons/wifi/,ath10k_fwfile.c wlan_scan.c ath10k_pc
 LM_SRC_rtw89 := addons/wifi/rtw89.c
 LM_DEPS_rtw89 := $(addprefix addons/wifi/,rtw89_pci.c rtw89_mac.c rtw89_phy.c rtw89_fw.c rtw89_8851b.c rtw89_8851b_rfk.c rtw89_glue.c wlan_scan.c)
 LM_SRC_usb-hid := addons/usb/usb_hid.c
+LM_DEPS_usb-hid := addons/usb/lights_proto.c addons/usb/lights_proto.h addons/usb/lights_native.inc
 LM_SRC_usb-storage := addons/usb/usb_msc.c
 # webcams; the Camera app (user/camera) has uvc_parse.c too
 LM_SRC_uvcvideo := addons/usb/uvcvideo.c
@@ -134,7 +135,7 @@ LM_SRC_livepatch := addons/update/livepatch.c
 # ALSA's shared pages, fences, the settings channel (devctl.c), the services (svc.c)
 LM_MODULES += linux
 LM_SRC_linux := addons/linux/linux_mod.c
-LM_DEPS_linux := $(addprefix addons/linux/,linux.c ux_bigmap.c ux_trace.c ux_lane.h ux_lane.c ux_lane_poll.c linux_fs.c ux_lock.c elf.c ux_event.c ux_memfd.c ux_sock.c ux_netlink.c net_linux.c net_tun.c dvseat.c ux_pcm.c ux_itimer.c ux_cage.c ux_cage.h ux_fence.c \
+LM_DEPS_linux := $(addprefix addons/linux/,linux.c ux_ptrace.c ux_bigmap.c ux_trace.c ux_lane.h ux_lane.c ux_lane_poll.c linux_fs.c ux_lock.c elf.c ux_event.c ux_memfd.c ux_sock.c ux_netlink.c net_linux.c net_tun.c dvseat.c ux_pcm.c ux_itimer.c ux_cage.c ux_cage.h ux_fence.c \
                  ux_fence.h devctl.c svc.c) ../user/include/fence.h netfast.h
 # devices and power; module.c's autoload loads them first, devhook.c is the core's side (devhook.h)
 LM_MODULES += hwfacts sound swap acpi
@@ -144,11 +145,16 @@ LM_DEPS_sound := addons/sound/sound.c addons/sound/uchr.c addons/sound/snddev.h
 LM_SRC_swap := addons/disk/swap_mod.c
 LM_DEPS_swap := addons/disk/swap.c
 LM_SRC_acpi := addons/power/acpi_mod.c
-LM_DEPS_acpi := addons/power/power.c addons/power/powerd.c addons/power/aml.c addons/power/aml.h addons/power/s5prep.c
+LM_DEPS_acpi := addons/power/power.c addons/power/powerd.c addons/power/aml.c addons/power/aml.h addons/power/s5prep.c addons/power/osmode.c
 # virtual machines at the processor's speed: /dev/kvm, Intel VT-x and AMD-V (kernel/addons/kvm/kvm_int.h)
 LM_MODULES += kvm
 LM_SRC_kvm := addons/kvm/kvm_mod.c
 LM_DEPS_kvm := $(addprefix addons/kvm/,kvm_main.c kvm_lapic.c kvm_clock.c kvm_emul.c kvm_vmx.c kvm_svm.c)
+# the kernel debugger: gdb on another machine debugs the running kernel (the core's side:
+# kernel/kdbhook.c); loaded only when dv-kgdb asks for it
+LM_MODULES += kgdb
+LM_SRC_kgdb := addons/debug/kgdb_mod.c
+LM_DEPS_kgdb := addons/debug/kgdb_core.c addons/debug/kgdb_insn.c
 
 LM_KOS := $(addprefix kernel/mod/,$(addsuffix .ko,$(LM_MODULES)))
 # -I.: the headers of kernel/ for the files in kernel/addons/GROUP/
@@ -167,7 +173,7 @@ kernel/panic_art.c: tools/art/panic.png tools/art/mkpanicart.py
 	python3 tools/art/mkpanicart.py tools/art/panic.png $@
 
 # every core symbol these import must be in an export table: a missing one would show at the start only
-LM_CHECKED := $(BOOT_MODULES) net install update desktop livepatch linux hwfacts sound swap acpi kvm ntfs i2c-dw gpio-amd i2c-hid
+LM_CHECKED := $(BOOT_MODULES) net install update desktop livepatch linux hwfacts sound swap acpi kvm ntfs i2c-dw gpio-amd i2c-hid kgdb
 LM_IMPORTS := $(addprefix kernel/mod/,$(addsuffix .imports,$(LM_CHECKED)))
 $(LM_IMPORTS): kernel/mod/%.imports: kernel/mod/%.ko kernel/kexports.c kernel/kexports_add.c kernel/kexports_ux.c tools/lkimports.py
 	python3 tools/lkimports.py $< $@

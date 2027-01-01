@@ -1890,6 +1890,14 @@ static void paste(void)
 
 static void send(void)
 {
+    if (P.take && in.n && P.take(in.p, in.n)) {             /* the words were for the program itself */
+        struct sb s = in;
+        memset(&in, 0, sizeof in);
+        in_car = in_sel = in_top = 0;
+        sb_free(&s);
+        view_dirty = 1;
+        return;
+    }
     if (talk_busy && !talk_can_join()) return;
     if (view_plain && !in.n) return;
     if (view_plain && P.sent) P.sent();

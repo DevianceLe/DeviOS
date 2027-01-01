@@ -13,6 +13,8 @@
 static int lines_of(const char *p, int n) { int k = n && p[n - 1] != '\n'; for (int i = 0; i < n; i++) k += p[i] == '\n'; return k; }
 static int line_at(const char *t, const char *at) { int k = 1; while (t < at) k += *t++ == '\n'; return k; }
 static const char *busy = "The keeper takes no more questions now: try again in a moment.";
+static const char *big = "The file would be larger than 300 KB, more than DeviBuilder writes in one file: keep it smaller or split it into several files.";
+static int write_big;                                        /* the last ask_write was larger than a W_WRITE may be (keeper.h: 300 KB), so it was never asked */
 
 static struct answer *ask_read(const char *file, void (*end)(struct answer *a))
 {
@@ -83,6 +85,8 @@ static struct answer *ask_write(const char *file, const struct sb *text, void (*
     struct kp_w w = { 0 };
     kp_t(&w, file, -1);
     kp_t(&w, text->p ? text->p : "", text->n);
+    write_big = w.n > 300 * KP_KB;                           /* kp_send would say -EMSGSIZE, and "try again" would only make the model try again */
+    if (write_big) { kmfree(w.p); return 0; }
     struct answer *a = ask_tool(W_WRITE, &w, end);
     if (a) strlcpy(a->name, file, sizeof a->name);
     return a;
@@ -107,7 +111,7 @@ static void write_was(struct answer *a)                      /* what stands ther
             q->keep = text;
             return;
         }
-        tool_no(m, "Not written", busy);
+        tool_no(m, "Not written", write_big ? big : busy);
         talk_tool_done();
     }
     sb_free(&text);
@@ -194,7 +198,7 @@ static void edit_was(struct answer *a)
         sb_put(&o, at + old.n, -1);
         struct answer *q = o.bad ? 0 : ask_write(a->name, &o, edit_ended);
         if (q) { q->n = line_at(t, at); undo_before(a->name, t, a->text[0].n, 1, o.p, o.n); }
-        else sb_put(&why, busy, -1);
+        else sb_put(&why, !o.bad && write_big ? big : busy, -1);
     }
     if (why.n) {
         char l[100];
@@ -343,7 +347,7 @@ int tool_search(struct msg *m)
     struct sb word = { 0 }, what = { 0 }, folder = { 0 };
     struct kp_w w = { 0 };
     arg_text(m->lk, "word", &word);
-    if (!proj_os()) {
+    if (!proj_os() && !proj_folder()) {
         char t[200];
         strlcpy(t, word.p ? word.p : "", sizeof t);
         sb_free(&word);
@@ -355,7 +359,7 @@ int tool_search(struct msg *m)
     arg_text(m->lk, "what", &what);
     arg_text(m->lk, "folder", &folder);
     const char *k = what.p ? what.p : "";
-    kp_u(&w, !strcmp(k, "file names") ? KG_NAME : !strcmp(k, "definition") ? KG_DEFINED : !strcmp(k, "uses") ? KG_USED : KG_TEXT);
+    kp_u(&w, !strcmp(k, "file names") ? KG_NAME : !strcmp(k, "definition") || !strcmp(k, "any case") ? KG_DEFINED : !strcmp(k, "uses") ? KG_USED : KG_TEXT);
     kp_t(&w, word.p ? word.p : "", word.n);
     kp_t(&w, folder.p ? folder.p : "", folder.n);
     kp_u(&w, (uint32_t)KCLAMP(arg_num(m->lk, "lines", 40), 1L, 200L));

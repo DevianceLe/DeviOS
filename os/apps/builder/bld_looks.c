@@ -31,11 +31,14 @@ const char *looks_words(int which)
     if (win_chat) return which == WD_HEAD ? "Help chat" : which == WD_HINT ? "Write your message here" : which == WD_HELLO ? "Hello! How can I help?" : 0;
     if (which == WD_HEAD) return os ? "DeviOS itself" : p ? p->name : "The language model on your PC";
     if (which == WD_HINT) return os ? "What should be different in DeviOS?" : p ? "What should change?" : "Write a message";
-    if (which == WD_HELLO) return os ? "What should be different in DeviOS?" : !p ? "Hello! What shall we build?" : p->build ? "What should change?" : "What should it do?";
+    if (which == WD_HELLO) return os ? "What should be different in DeviOS?" : !p ? "Hello! What shall we build?" : p->folder ? "What shall we do in this folder?" : p->build ? "What should change?" : "What should it do?";
     if (which == WD_HELLO2 && os && FULL) return "Say what you want: a taller taskbar, a clock with seconds, another color for DeviBuilder's buttons. DeviBuilder changes DeviOS's own source, builds it and tries it. "
         "Full mode is on: it goes in without a question, and comes back by itself when it breaks.";
     if (which == WD_HELLO2) return os ? "Say what you want: a taller taskbar, a clock with seconds, another color for DeviBuilder's buttons. DeviBuilder changes DeviOS's own source, builds it and tries it. "
         "Nothing goes in before you click Yes, and it goes back by itself unless you keep it." :
+        p && p->folder ? (bld_private_shut() ? "This session works in your folder: DeviBuilder reads its files, changes them, builds and runs what is in it, and asks you before a command runs. "
+        "Private files (keys, passwords) stay shut. Nothing of your other sessions is in this one." : "This session works in your folder: DeviBuilder reads its files, changes them, builds and runs what is in it, and asks you before a command runs. "
+        "Private files too. Nothing of your other sessions is in this one.") :
         p ? "Say what the app should do and look like. DeviBuilder writes it, builds it on this computer, tries it and starts it." :
         "Say what app you want, what should be different in DeviOS, or ask about this computer. The answers come from the language model on your own PC. Nothing leaves your home network.";
     return p ? "Enter sends, Shift+Enter starts a new line." : "Or begin with one of these:";

@@ -120,6 +120,7 @@ static int scan_bq(struct sh_parser *p, struct sbuf *w)
 /* $( ... ), $(( ... )), ${ ... } or a plain $ */
 static int scan_dollar(struct sh_parser *p, struct sbuf *w)
 {
+    if (p_stack_left() < SH_STACK_RESERVE) { perr(p, 1, "$( or ${ nested too deeply", 0, 0); return -1; }
     int c = peekc(p, 1);
     if (c != '(' && c != '{') { sb_ch(w, '$'); p->pos++; return 0; }
     int s = p->pos;
@@ -594,6 +595,7 @@ static struct sh_node *parse_command(struct sh_parser *p)
     struct tok *t = peek(p);
     int line = p->lineno;
     if (p->err) return 0;
+    if (p_stack_left() < SH_STACK_RESERVE) { perr(p, 1, "commands nested too deeply", 0, 0); return 0; }
     struct sh_node *n = 0;
     if (t->type == T_LPAREN) {
         consume(p, 0);

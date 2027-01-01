@@ -442,7 +442,8 @@ static NV_STATUS na_dsm(struct aml_node *dev, const uint8_t *guid, NvU32 rev, Nv
  * A notebook's firmware gives the card's power budget above its base in NVPCF (\_SB.NPCF): the configurable TGP (cTGP) and
  * Dynamic Boost.  NVIDIA's core does not apply NVPCF's numbers by itself: under Linux nvidia-powerd does, which DeviOS does not
  * have.  It applies a cTGP itself only when the firmware offers one in GPS (nvdv_ctgp.h: PSHARESTATUS bit 20, then PSHAREPARAMS
- * with the offset), and then sends it to the card's firmware once, at the start. Byte 36 of 0x2A stays 0), and its NVPCF
+ * with the offset; bit 22 asks for the mode to be on), and then sends it to the card's firmware once, at the start. Byte 36 of
+ * 0x2A stays 0), and its NVPCF
  * gives +50 W on mains (ACBT 400 in 1/8 W): base 50 + 50 = 100 W of the card's 115 W maximum.  So on a notebook on mains whose
  * NVPCF gives a positive offset there, the layer adds that offer to the firmware's GPS answers: "I'm ok with that adjustment to
  * the laptops").  No clock is touched.  Dynamic Boost (+15 W more, shifted from the processor) needs nvidia-powerd's loop and

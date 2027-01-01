@@ -144,10 +144,15 @@ int onew_slot(uint32_t size, uint32_t align)
     return s;
 }
 
+int opt_dline;
+const char *opt_dfile;
+
 OIns *onew_ins(int op)
 {
     OIns *i = (OIns *)oalloc((uint32_t)sizeof(OIns));
     i->op = op;
+    i->dline = opt_dline;
+    i->dfile = opt_dfile;
     i->d = -1;
     i->a = -1;
     i->b = -1;

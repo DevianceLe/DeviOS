@@ -8,6 +8,7 @@
  *   kp_facts.c   what may be said about this computer, and what is kept back
  *   kp_find.c    two lookups that take their time      kp_pic.c  pictures      kp_job.c  programs that run for it
  *   kp_diag.c    diagnose and watch_log: a fixed list of DeviOS's own figures, a wait for the log (kp_match.h); dv-builder --diag, --watch
+ *   kp_folders.c folders the owner opened as projects (W_FOLDER): the list, which name is a file of one, the search in one
  * The rule for all of it: what comes through the pipe is a stranger's text.  A name, a number, an order that the keeper has not looked at itself
  * does nothing. */
 #ifndef KP_INT_H
@@ -37,9 +38,13 @@ void pic_forget(void);
 int  pic_bytes(const struct att *a, struct sb *o);           /* the picture itself, out of its data: URL; 2 PNG, 3 JPEG, 0 none */
 
 /* ----------------------------------------------------------- kp_facts.c */
-int  secret_path(const char *path);                          /* 1: holds or may hold passwords, keys, private data */
+int  secret_path(const char *path);                          /* 1: holds or may hold passwords, keys, private data (0 while private files are open: private_shut) */
+int  secret_path_any(const char *path);                      /* the same, whatever the switch says */
+int  private_shut(void);                                     /* 1: devibuilder.conf private=shut (open by default) */
+int  secret_below(const char *base, const char *rel);        /* the same for a file of a folder the owner opened as a project: a source file's name may say token or mail */
 int  path_real(const char *path, char *out, int cap);        /* every link followed (vfs_realpath follows none in a program); 0 or -errno */
-int  secret_text(const char *p, int n);                      /* 1: a private key or the like is in it */
+int  secret_text(const char *p, int n);                      /* 1: a private key or the like is in it (0 while private files are open) */
+int  secret_text_any(const char *p, int n);                  /* the same, whatever the switch says: for what a window shows */
 void redact(struct sb *out, const char *p, int n, int keys); /* Wi-Fi names and addresses out; keys: "password = x" too */
 int  file_open_read(const char *path, struct sb *bytes, int max, char *why, int cap);
 int  file_attach(struct att *a, const char *path, char *why, int cap);
@@ -193,6 +198,22 @@ static inline int number(struct kp_r *f, uint32_t most) { uint32_t v = kp_gu(f);
 void model_name(char *o, int cap);
 const char *proj_name(const char *id);                       /* 0: there is no such project */
 void trash_sweep(void);                                      /* deleted projects (KC_DELETE) older than 7 days go for good: at the start, after a delete */
+
+/* -------------------------------------------------------------- kp_folders.c: folders the owner opened as projects */
+const char *folder_path(const char *id);                     /* the folder of project id, 0: it is none of the opened folders */
+int  folder_check(const char *path, char *real, int cap, char *app, const char **why);    /* 0: it may be opened (app: it is that project already); else why */
+int  folder_add(const char *real, char id[40]);              /* the owner opened it: its id */
+int  folder_forget(const char *id);                          /* out of the list; its files stay */
+void folder_used(const char *id);                            /* the newest first in the list */
+void folders_reload(void);
+int  folder_count(void);                                     /* the newest first: */
+const char *folder_id_at(int i);
+const char *folder_name_at(int i);
+void folder_shown_at(int i, char *o, int cap);               /* "~/Documents/myproject" */
+int  folder_file(const char *id, const char *name, char *path, int cap, const char **why, int write);     /* "src/main.c" below it: 0 and the path */
+void folder_files(const char *id, struct sb *o);             /* W_OPEN's lines */
+int  folder_search_set(const char *id, int op, const char *word, const char *sub, int most, const char **why);
+int  folder_search_fn(void *arg);                            /* in a copy of the keeper (req_fork) */
 
 /* -------------------------------------------------------------- kp_os.c */
 int  os_there(void);

@@ -94,7 +94,6 @@ These tools are not in the packages because they cannot work on DeviOS's Linux l
 | `lsof` | shows only the program file | `/proc/PID/fd`, `cwd` and `root` of other programs |
 | `tcpdump` | no capture | packet sockets (`AF_PACKET`) |
 | `ethtool` | "Cannot get device settings" | `SIOCETHTOOL` |
-| `strace`, `gdb` | `PTRACE_TRACEME: Function not implemented` | `ptrace` |
 | `tmux`, `screen`, `script` | "fork failed: Invalid argument" | pseudo-terminals for Linux programs (`forkpty`) |
 | `lsusb` from usbutils | "unable to initialize libusb: -99" | `/sys/bus/usb` or `/dev/bus/usb` (DeviOS's own `lsusb` works) |
 | `chrt` | `sched_getscheduler: Function not implemented` | the scheduler policy calls |

@@ -64,40 +64,92 @@ static void ev_put2(uint32_t op, const void *a, uint32_t alen, const void *b, ui
 }
 static void wm_ev_put(uint32_t op, const void *p, uint32_t len) { ev_put2(op, p, len, 0, 0); }
 
-/* ------------------------------------------------------------------ buffers */
+/* ------------------------------------------------------------------ buffers
+ * desk-scatter: a buffer's frames need not lie in a row, and since this version they do not.  Nothing reads one by
+ * its physical address: dv-shell and dv-compositor map it page by page (VFS_IOC_MMAP's list, devwm_buf_list),
+ * session_dev.c copies into it with devwm_buf_write, and the graphics engine copies only from its own pool
+ * (comp_gxa.c). "vm: no 1894 pages in a row", then "shell: layer 7: no memory for 1908x1016" nine times;
+ * and a run that is found costs moving program pages with the kernel lock held (15 ms there).  So the frames come
+ * one by one (pm_alloc) and wb_pg lists them.
+ *
+ * bufs keeps its form for the live swap (modlive.h): a buffer of a version before this one is a run (wb_pg 0: pa,
+ * np); one made here has its frames in wb_pg[i] (wb_np[i] of them), and bufs[i] shows an older version (after a
+ * rollback) its first frame only (np 1), so that it maps no more than that and frees that one: the others are lost
+ * then, nothing is freed or mapped that is not the buffer's. */
 static struct wbuf { int used; uint64_t pa, np; } bufs[WM_BUF_MAX];
+static uint64_t *wb_pg[WM_BUF_MAX];
+static uint64_t wb_np[WM_BUF_MAX];
 
-int devwm_buf_new(uint64_t bytes, uint32_t **px)
+static int wb_ok(int id) { return id > 0 && id < WM_BUF_MAX && bufs[id].used; }
+static uint64_t wb_pages(int id) { return wb_pg[id] ? wb_np[id] : bufs[id].np; }
+static uint64_t wb_page(int id, uint64_t k) { return wb_pg[id] ? wb_pg[id][k] : bufs[id].pa + (k << 12); }
+
+int devwm_buf_new(uint64_t bytes)
 {
     uint64_t np = (bytes + 4095) >> 12;
     if (!np || np > (1ull << (WM_BUF_SHIFT - 12))) return -EINVAL;
-    for (int i = 1; i < WM_BUF_MAX; i++) {
-        if (bufs[i].used) continue;
-        uint64_t pa = pm_alloc_row(np);
-        if (!pa) return -ENOMEM;
-        bufs[i].used = 1;
-        bufs[i].pa = pa;
-        bufs[i].np = np;
-        if (px) *px = (uint32_t *)(uintptr_t)pa;
-        return i;
+    int i = 1;
+    while (i < WM_BUF_MAX && bufs[i].used) i++;
+    if (i == WM_BUF_MAX) return -ENOSPC;
+    uint64_t *pg = kmalloc((size_t)np * sizeof *pg);
+    if (!pg) return -ENOMEM;
+    for (uint64_t k = 0; k < np; k++) {
+        pg[k] = pm_alloc(0, 0);                          /* zeroed; a frame that stays where it is; never waits */
+        if (!pg[k]) {
+            while (k) pm_free(pg[--k]);
+            kmfree(pg);
+            klog(KLOG_WARN, "wm: no memory for a buffer of %llu pages", (unsigned long long)np);
+            return -ENOMEM;
+        }
     }
-    return -ENOSPC;
+    bufs[i].used = 1;
+    bufs[i].pa = pg[0];
+    bufs[i].np = 1;
+    wb_pg[i] = pg;
+    wb_np[i] = np;
+    return i;
 }
 
 void devwm_buf_free(int id)
 {
-    if (id <= 0 || id >= WM_BUF_MAX || !bufs[id].used) return;
-    for (uint64_t i = 0; i < bufs[id].np; i++) pm_free(bufs[id].pa + (i << 12));   /* a mapping keeps its own references */
+    if (!wb_ok(id)) return;
+    uint64_t *pg = wb_pg[id], n = wb_pages(id);
+    for (uint64_t k = 0; k < n; k++) pm_free(pg ? pg[k] : bufs[id].pa + (k << 12));   /* a mapping keeps its own references */
+    kmfree(pg);
+    wb_pg[id] = 0;
+    wb_np[id] = 0;
     memset(&bufs[id], 0, sizeof bufs[id]);
 }
 
-int devwm_buf_pages(int id, uint64_t *pa, uint64_t *np)
+/* the first n frames of buffer id, for an mmap (VFS_IOC_MMAP: the ABI frees the list) */
+int devwm_buf_list(int id, uint64_t n, uint64_t **pages)
 {
-    if (id <= 0 || id >= WM_BUF_MAX || !bufs[id].used) return -ENOENT;
-    *pa = bufs[id].pa;
-    *np = bufs[id].np;
+    if (!wb_ok(id) || !n || n > wb_pages(id)) return -ENXIO;
+    uint64_t *p = kmalloc((size_t)n * 8);
+    if (!p) return -ENOMEM;
+    for (uint64_t k = 0; k < n; k++) p[k] = wb_page(id, k);
+    *pages = p;
     return 0;
 }
+
+/* bytes [off, off + n) of buffer id from or to the kernel's p, page by page (the kernel's RAM is identity-mapped) */
+static int wb_copy(int id, uint64_t off, uint8_t *p, uint64_t n, int to_buf)
+{
+    if (!wb_ok(id) || off + n < off || off + n > wb_pages(id) << 12) return -EINVAL;
+    while (n) {
+        uint64_t in = off & 4095, take = 4096 - in;
+        if (take > n) take = n;
+        uint8_t *q = (uint8_t *)(uintptr_t)(wb_page(id, off >> 12) + in);
+        if (to_buf) memcpy(q, p, (size_t)take);
+        else memcpy(p, q, (size_t)take);
+        p += take;
+        off += take;
+        n -= take;
+    }
+    return 0;
+}
+int devwm_buf_write(int id, uint64_t off, const void *src, uint64_t n) { return wb_copy(id, off, (uint8_t *)(uintptr_t)src, n, 1); }
+int devwm_buf_read(int id, uint64_t off, void *dst, uint64_t n) { return wb_copy(id, off, dst, n, 0); }
 
 /* ------------------------------------------------------------------ the mirror */
 struct mrec { int used; uint32_t h; int z, top, deco_rev; uint32_t gseq; int hidden; char cls[48]; int cls_icon; };
@@ -840,11 +892,9 @@ static int wm_ioctl(void *ctx, uint32_t req, void *arg)
     if (req == VFS_IOC_MMAP) {
         struct vfs_mmap *m = arg;
         int id = (int)(m->off >> WM_BUF_SHIFT);
-        uint64_t pa, np, n = (m->len + 4095) >> 12;
-        if (c != wm_cur || (m->off & ((1ull << WM_BUF_SHIFT) - 1)) || devwm_buf_pages(id, &pa, &np) || !n || n > np) { m->err = -ENXIO; return 0; }
-        m->pages = kmalloc((size_t)n * 8);
-        if (!m->pages) { m->err = -ENOMEM; return 0; }
-        for (uint64_t i = 0; i < n; i++) m->pages[i] = pa + (i << 12);
+        uint64_t n = (m->len + 4095) >> 12;
+        if (c != wm_cur || (m->off & ((1ull << WM_BUF_SHIFT) - 1))) { m->err = -ENXIO; return 0; }
+        m->err = devwm_buf_list(id, n, &m->pages);       /* desk-scatter: the buffer's frames, not a run */
         return 0;
     }
     if (req != VFS_IOC_LINUX) return -ENOTTY;

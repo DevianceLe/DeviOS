@@ -1,5 +1,5 @@
 /* http.c -- fetching for the browser, curl and wget: http: and https:
- * (HTTP/1.1 GET/HEAD, Content-Length, chunked and close-delimited bodies,
+ * (HTTP/1.1 GET/HEAD, and for curl any method with a body, its own headers and a time limit (BR_FETCH_REQ); Content-Length, chunked and close-delimited bodies,
  * gzip/deflate, up to 5 redirects, timeouts, cancel), file: (with folder
  * listings), data: and about:.  The transport is br_net: net.h + tls.h in
  * the OS, sockets + OpenSSL in the host harness. */
@@ -341,6 +341,7 @@ static int fetch_data(const char *url, struct br_resp *r)
 /* ------------------------------------------------------------ HTTP */
 struct rd {
     struct br_conn *c;
+    uint64_t deadline;         /* BR_FETCH_REQ's time limit (clock_ms), 0 none */
     uint8_t buf[8192];
     int pos, len, eof;
     int err;
@@ -362,7 +363,13 @@ static int rd_fill(struct rd *d)
 #ifndef BR_HOST
     if (task_stop_requested()) { d->err = -EINTR; return -EINTR; }
 #endif
-    long n = br_net->read(d->c, d->buf, sizeof d->buf, BR_TIMEOUT_MS);
+    uint32_t tmo = BR_TIMEOUT_MS;
+    if (d->deadline) {
+        uint64_t now = clock_ms();
+        if (now >= d->deadline) { d->err = -ETIMEDOUT; return -ETIMEDOUT; }
+        if (d->deadline - now < tmo) tmo = (uint32_t)(d->deadline - now);
+    }
+    long n = br_net->read(d->c, d->buf, sizeof d->buf, tmo);
     if (n < 0) { d->err = (int)n; return (int)n; }
     if (n == 0) { d->eof = 1; return 0; }
     d->pos = 0;
@@ -491,10 +498,49 @@ static int rd_body_chunked(struct rd *d, struct br_buf *b, size_t max, const str
 
 static int is_redirect(int st) { return st == 301 || st == 302 || st == 303 || st == 307 || st == 308; }
 
+/* BR_FETCH_REQ: is header `name` among the caller's lines (hl, "Name: value\r\n" each)? */
+static int req_has(const char *hl, const char *name)
+{
+    size_t n = strlen(name);
+    for (const char *l = hl; l && *l; ) {
+        if (!strncasecmp(l, name, n) && (l[n] == ':' || l[n] == ';')) return 1;
+        const char *e = strchr(l, '\n');
+        if (!e) break;
+        l = e + 1;
+    }
+    return 0;
+}
+
+/* the caller's header lines into the request: "Name:" alone only removed ours, "Name;" goes empty; foreign: Authorization
+ * and Cookie stay back (a redirect to another host) */
+static void req_put_headers(struct br_buf *q, const char *hl, int foreign)
+{
+    for (const char *l = hl; l && *l; ) {
+        const char *e = strchr(l, '\n'), *end = e ? e : l + strlen(l);
+        const char *c = end;
+        while (c > l && (c[-1] == '\r' || c[-1] == ' ' || c[-1] == '\t')) c--;
+        size_t len = (size_t)(c - l);
+        const char *colon = memchr(l, ':', len), *semi = memchr(l, ';', len);
+        int skip = !len || (foreign && (!strncasecmp(l, "authorization:", 14) || !strncasecmp(l, "cookie:", 7)));
+        if (!skip && colon) {
+            const char *v = colon + 1;
+            while (v < c && (*v == ' ' || *v == '\t')) v++;
+            if (v < c) { br_buf_put(q, l, len); br_buf_puts(q, "\r\n"); }
+        } else if (!skip && semi && semi + 1 == c) {
+            br_buf_put(q, l, (size_t)(semi - l));
+            br_buf_puts(q, ":\r\n");
+        }
+        if (!e) break;
+        l = e + 1;
+    }
+}
+
 static int fetch_http(const struct br_url *u, const struct br_fetch_opts *o, struct br_resp *r, char *location,
-                      size_t loccap)
+                      size_t loccap, const struct br_req *rq, uint64_t deadline, int foreign)
 {
     int flags = o ? o->flags : 0;
+    const char *hl = rq ? rq->headers : 0;
+    int head = (flags & BR_FETCH_HEAD) || (rq && rq->method && !strcasecmp(rq->method, "HEAD"));
     size_t max = o && o->max_body ? o->max_body : BR_MAX_BODY;
     int tls = !strcmp(u->scheme, "https");
     int port = u->port ? u->port : tls ? 443 : 80;
@@ -503,37 +549,78 @@ static int fetch_http(const struct br_url *u, const struct br_fetch_opts *o, str
     if (!br_net) { set_reason(r, "no network"); return -ENETUNREACH; }
     struct br_conn *c = 0;
     char why[96] = "";
-    int e = br_net->connect(&c, u->host, port, tls, !(flags & BR_FETCH_INSECURE), BR_TIMEOUT_MS, why, sizeof why);
+    uint32_t ctmo = rq && rq->connect_ms ? rq->connect_ms : BR_TIMEOUT_MS;
+    if (deadline) {
+        if (t0 >= deadline) { set_reason(r, br_strerror(-ETIMEDOUT)); return -ETIMEDOUT; }
+        if (deadline - t0 < ctmo) ctmo = (uint32_t)(deadline - t0);
+    }
+    if (rq && rq->trace) {
+        char tb[300];
+        int n = ksnprintf(tb, sizeof tb, "Connecting to %s port %d%s\n", u->host, port, tls ? " (TLS)" : "");
+        rq->trace(rq->trace_arg, '*', tb, (size_t)n);
+    }
+    int e = br_net->connect(&c, u->host, port, tls, !(flags & BR_FETCH_INSECURE), ctmo, why, sizeof why);
     if (e) {
+        if (e == -ETIMEDOUT && deadline && clock_ms() >= deadline) { set_reason(r, "the time limit (curl -m) ran out"); return e; }
         set_reason(r, why[0] ? why : br_strerror(e));
         return e;
     }
     /* the request */
     struct br_buf q = { 0 };
-    br_buf_puts(&q, flags & BR_FETCH_HEAD ? "HEAD " : "GET ");
+    if (rq && rq->method && rq->method[0]) { br_buf_puts(&q, rq->method); br_buf_putc(&q, ' '); }
+    else br_buf_puts(&q, head ? "HEAD " : "GET ");
     br_buf_puts(&q, u->path[0] ? u->path : "/");
     if (u->has_query) { br_buf_putc(&q, '?'); br_buf_puts(&q, u->query); }
-    br_buf_puts(&q, " HTTP/1.1\r\nHost: ");
-    br_buf_puts(&q, u->host);
-    if (u->port) { char pb[12]; ksnprintf(pb, sizeof pb, ":%d", u->port); br_buf_puts(&q, pb); }
-    br_buf_puts(&q, "\r\nUser-Agent: " UA "\r\nAccept: text/html,application/xhtml+xml,image/png,image/jpeg,image/gif,*/*;q=0.8\r\n"
-                    "Accept-Language: en\r\n");
-    if (!(flags & BR_FETCH_RAWBODY)) br_buf_puts(&q, "Accept-Encoding: gzip, deflate\r\n");
+    br_buf_puts(&q, " HTTP/1.1\r\n");
+    if (!req_has(hl, "Host")) {
+        br_buf_puts(&q, "Host: ");
+        br_buf_puts(&q, u->host);
+        if (u->port) { char pb[12]; ksnprintf(pb, sizeof pb, ":%d", u->port); br_buf_puts(&q, pb); }
+        br_buf_puts(&q, "\r\n");
+    }
+    if (!req_has(hl, "User-Agent")) br_buf_puts(&q, "User-Agent: " UA "\r\n");
+    if (!req_has(hl, "Accept")) br_buf_puts(&q, "Accept: text/html,application/xhtml+xml,image/png,image/jpeg,image/gif,*/*;q=0.8\r\n");
+    if (!req_has(hl, "Accept-Language")) br_buf_puts(&q, "Accept-Language: en\r\n");
+    if (!(flags & BR_FETCH_RAWBODY) && !req_has(hl, "Accept-Encoding")) br_buf_puts(&q, "Accept-Encoding: gzip, deflate\r\n");
+    if (rq) {
+        if (rq->auth && !foreign && !req_has(hl, "Authorization")) { br_buf_puts(&q, "Authorization: "); br_buf_puts(&q, rq->auth); br_buf_puts(&q, "\r\n"); }
+        req_put_headers(&q, hl, foreign);
+        int wants = rq->body || (rq->method && (!strcasecmp(rq->method, "POST") || !strcasecmp(rq->method, "PUT") || !strcasecmp(rq->method, "PATCH")));
+        if (wants && !req_has(hl, "Content-Length")) {
+            char cl[40];
+            ksnprintf(cl, sizeof cl, "Content-Length: %llu\r\n", (unsigned long long)(rq->body ? rq->body_len : 0));
+            br_buf_puts(&q, cl);
+        }
+    }
     if ((flags & (BR_FETCH_RANGE | BR_FETCH_SINK)) == (BR_FETCH_RANGE | BR_FETCH_SINK)) {
         char rb[48];
         ksnprintf(rb, sizeof rb, "Range: bytes=%llu-\r\n", (unsigned long long)((const struct br_fetch_sink *)o)->from);
         br_buf_puts(&q, rb);
     }
-    br_buf_puts(&q, "Connection: close\r\n\r\n");
+    if (!req_has(hl, "Connection")) br_buf_puts(&q, "Connection: close\r\n");
+    br_buf_puts(&q, "\r\n");
     if (q.oom) { br_net->close(c); return -ENOMEM; }
+    if (rq && rq->trace) rq->trace(rq->trace_arg, '>', q.p, q.len);
     long w = br_net->write(c, q.p, q.len);
     br_buf_free(&q);
+    /* the body, in pieces (a write may take less than it is given) */
+    if (w >= 0 && rq && rq->body && rq->body_len) {
+        const uint8_t *bp = rq->body;
+        for (size_t off = 0; off < rq->body_len && w >= 0; ) {
+            size_t k = rq->body_len - off > 65536 ? 65536 : rq->body_len - off;
+            w = br_net->write(c, bp + off, k);
+            if (w == 0) w = -EPIPE;
+            if (w > 0) off += (size_t)w;
+            if (w >= 0 && deadline && clock_ms() >= deadline) w = -ETIMEDOUT;
+        }
+    }
     if (w < 0) { br_net->close(c); set_reason(r, br_strerror((int)w)); return (int)w; }
     struct rd *d = kzalloc(sizeof *d);
     char *line = kmalloc(8192);
     struct br_buf hb = { 0 }, body = { 0 };
     if (!d || !line) { kmfree(d); kmfree(line); br_net->close(c); return -ENOMEM; }
     d->c = c;
+    d->deadline = deadline;
     long clen = -1;
     int chunked = 0, gz = 0, defl = 0;
     /* status line (skipping 1xx) */
@@ -572,9 +659,10 @@ static int fetch_http(const struct br_url *u, const struct br_fetch_opts *o, str
         break;
     }
     if (hb.oom) { e = -ENOMEM; goto out; }
+    if (rq && rq->trace) rq->trace(rq->trace_arg, '<', hb.p, hb.len);
     r->headers = hb.p;
     hb.p = 0;
-    if (flags & BR_FETCH_HEAD || r->status == 204 || r->status == 304) e = 0;
+    if (head || r->status == 204 || r->status == 304) e = 0;
     else if (is_redirect(r->status) && location[0] && !(flags & BR_FETCH_NOREDIR)) e = 0;   /* body not needed */
     else if (chunked) e = rd_body_chunked(d, &body, max, o);
     else if (clen >= 0) {
@@ -596,6 +684,7 @@ static int fetch_http(const struct br_url *u, const struct br_fetch_opts *o, str
         int fe = stage_flush(d, &body, o);          /* what was gathered, also after an error */
         if (!e) e = fe;
     }
+    if (e == -ETIMEDOUT && deadline && clock_ms() >= deadline) { set_reason(r, "the time limit (curl -m) ran out"); goto out; }
     if (e) { set_reason(r, br_strerror(e)); goto out; }
     if ((gz || defl) && body.len && !(flags & BR_FETCH_RAWBODY)) {
         if (flags & BR_FETCH_SINK) { e = -EPROTO; set_reason(r, "a compressed body cannot be streamed"); goto out; }
@@ -643,6 +732,18 @@ int br_fetch(const char *url, const struct br_fetch_opts *o, struct br_resp *r)
     char *cur = kmalloc(BR_URL_MAX), *loc = kmalloc(BR_URL_MAX);
     int e = 0;
     uint32_t t0 = clock_ms();
+    /* BR_FETCH_REQ: a copy, as a redirect may turn it into a GET */
+    struct br_req rq0, *rq = 0;
+    char host0[sizeof u->host];
+    uint64_t deadline = 0;
+    int max_hops = 5;
+    host0[0] = 0;
+    if (o && (o->flags & BR_FETCH_REQ) && o->req) {
+        rq0 = *o->req;
+        rq = &rq0;
+        if (rq->timeout_ms) deadline = clock_ms() + rq->timeout_ms;
+        if (rq->max_redirs) max_hops = rq->max_redirs < 0 ? 0 : rq->max_redirs;
+    }
     if (!u || !cur || !loc) { e = -ENOMEM; goto done; }
     strlcpy(cur, url, BR_URL_MAX);
     for (int hop = 0;; hop++) {
@@ -667,10 +768,15 @@ int br_fetch(const char *url, const struct br_fetch_opts *o, struct br_resp *r)
             ksnprintf(r->reason, sizeof r->reason, "%s: addresses are not supported", u->scheme);
             break;
         }
-        e = fetch_http(u, o, r, loc, BR_URL_MAX);
+        if (!host0[0]) strlcpy(host0, u->host, sizeof host0);
+        e = fetch_http(u, o, r, loc, BR_URL_MAX, rq, deadline, strcasecmp(u->host, host0) != 0);
         if (e) break;
         if (is_redirect(r->status) && loc[0] && !(o && (o->flags & BR_FETCH_NOREDIR))) {
-            if (hop >= 5) { e = -ELOOP; set_reason(r, br_strerror(e)); break; }
+            if (hop >= max_hops) { e = -ELOOP; set_reason(r, rq ? "too many redirects (curl --max-redirs)" : br_strerror(e)); break; }
+            if (rq && rq->method && strcasecmp(rq->method, "HEAD") &&
+                (r->status == 303 || ((r->status == 301 || r->status == 302) && !strcasecmp(rq->method, "POST")))) {
+                rq->method = 0; rq->body = 0; rq->body_len = 0;                 /* on as a GET, without the body (as curl) */
+            }
             char *nx = kmalloc(BR_URL_MAX);
             if (!nx) { e = -ENOMEM; break; }
             if (br_url_resolve(cur, loc, nx, BR_URL_MAX)) { kmfree(nx); break; }

@@ -74,6 +74,15 @@ void ask_vars(varfn v); void attach_vars(varfn v); void build_vars(varfn v); voi
 void model_vars(varfn v); void osbuild_vars(varfn v); void proj_vars(varfn v); void run_vars(varfn v); void todo_vars(varfn v); void undo_vars(varfn v);
 void changes_vars(varfn v);
 void sess_renew(int keep);                              /* the loaded session begins again as a new one: Just talk, empty; keep: its talk among the old ones */
+void sess_renew_in(const char *id, int keep);           /* ... in project id */
+int  sess_empty_of(const char *id);                     /* an open session of project id with nothing in it and nothing at work, -1 none */
+void sess_talk_name(const char *id, char *o, int cap);  /* a talk file for one more session of project id, there on no disk yet */
+int  sess_tab_info(int i, const char **proj, const char **talk, const char **title);       /* 0: tab i is not open */
+void sess_close_drop(int i);                            /* tab i closes and its talk is not kept here (it is deleted) */
+const char *sess_others_os(void);                       /* the other sessions in the project DeviOS, with their changes, in words; "" none */
+void sess_rename(const char *t, int n);                 /* the owner's /rename */
+extern char sess_name[90];
+extern int sess_armed;                                  /* the sidebar's session whose \xC3\x97 waits for the second click, -1 none (bld_gui.c) */                              /* the loaded session's title: the owner's /rename, or the first words asked; kept in its state (title=) */
 int  sess_proj_open_in(const char *id);                 /* another open session that has this project, -1 none */
 void sess_fork_mark(void);                              /* the loaded session is a fork (/fork) */
 void sess_state_save(struct sb *o);                     /* chatprog.save: the to-do, the fork's mark */
@@ -184,6 +193,7 @@ const char *card_ended(const struct answer *a); /* "You said no", "No answer, no
 void about(struct sb *o);                       /* the system message */
 void about_devios(struct sb *o);
 void about_full(struct sb *o);                  /* in Full mode, before all else */
+int  bld_private_shut(void);                     /* devibuilder.conf private=shut (the keeper's private_shut; owner open by default) */
 void about_load(void);                          /* asks for the guides once */
 const char *tools_spec(void);                   /* the request's "tools" */
 int  act_known(const char *name);               /* one of the administrative actions */
@@ -273,6 +283,9 @@ void fence_words(struct sb *o, const char *t, int build);        /* what the ref
 void kit_lines(struct sb *o, const char *t);    /* the kit's lines as the model gets them */
 
 /* ------------------------------------------------------------ bld_cmds.c, bld_undo.c, bld_todo.c */
+int  cmds_take(const char *t, int n);                   /* chatprog.take: the owner's words name the session (/rename) */
+void talk_gone(const char *file);                       /* a file of the talks (TALK.state, .older) was renamed or deleted: the keeper's copy of the account's talks lets it go (kp_talks.c) */
+void talk_moved(const char *from, const char *to);      /* talk from's files are talk to's now (.state, .older) */
 int  cmds_list(struct pick *out, int max);      /* chatprog.cmds */
 void cmds_run(int id, int arg);                 /* chatprog.cmd, and what the lists it opens give back */
 int  cmds_enter(void);                          /* chatprog.enter */
@@ -280,11 +293,14 @@ void cmds_new(void);                            /* /new and "+ new session": a c
 void cmds_do(const char *key);                  /* the command /key, as if picked */
 void cmds_aside(void);                          /* the loaded talk goes into the list of old sessions */
 void cmds_put_aside(const char *talk);          /* TALK.state goes there, whatever is in it */
-int  sess_count(void);                          /* the sessions put aside of the talk that is open, newest first (the sidebar) */
+int  sess_count(void);                          /* the sessions of the shown session's project, open or not, newest first (the sidebars) */
 const char *sess_title(int i);
 const char *sess_when(int i);
-void sess_open(int i);
+int  sess_tab(int i);                           /* the tab it is open in, -1 none */
+void sess_open(int i);                          /* shown: its tab, or it is opened again (in place of an empty one, else in a tab of its own) */
+void sess_del(int i);                           /* to DeviBuilder's trash (7 days); its tab closes */
 void sess_refresh(void);                        /* the folder again: after /new, a resume, another project */
+void sess_stale(void);                          /* ... at the next drawing */
 void ask_show(int what);                        /* W_SHOW KS_*: the keeper shows it in its own window */
 void undo_before(const char *file, const char *was, int wn, int there, const char *is, int in);      /* a write is asked for; there: the file was there */
 void undo_after(int ok);                        /* ... and has ended */
@@ -317,7 +333,7 @@ void steps_end(struct msg *m);                                  /* it has its an
 
 /* ------------------------------------------------------------ bld_proj.c */
 #define DEVIOS KP_DEVIOS                        /* the project that is DeviOS's own source */
-struct proj { char id[40], name[64]; int python, build, start, net, out; };      /* out: the owner let it out of the fence (keeper.h, KC_OUT) */
+struct proj { char id[40], name[64]; int python, build, start, net, out, folder; char path[160]; };   /* out: the owner let it out of the fence (keeper.h, KC_OUT); folder: a folder the owner opened (path "~/Documents/myproject") */
 extern struct proj proj[100];
 extern int nproj;
 extern char proj_open_id[40];                   /* "" none */
@@ -328,9 +344,16 @@ extern int prev_build, last_build;              /* what "go back" goes to, and t
 const struct proj *proj_cur(void);
 const struct proj *proj_find(const char *id);
 int  proj_os(void);                             /* the project DeviOS is open */
+int  proj_folder(void);                         /* a folder the owner opened is (W_FOLDER): its files have folders, no kit */
+void proj_pick(const char *id);                 /* the owner's click on a project: a clean session in it */
+void proj_new_session(void);                    /* "+ New session" at the shown project's sessions: a clean one in this project */
+void proj_known(const char *id);                /* in the list until the keeper's list comes */
+void proj_open_folder(void);                    /* "Open folder": the keeper's window, then a clean session in it */
+void proj_forget(const char *id);               /* "Forget this folder": out of the list, its files stay */
+int  tool_open_folder(struct msg *m);           /* the model's: the folder the owner named, on the keeper's card */
 int  proj_id(const char *name, char id[40]);    /* "Egg Timer": egg-timer; 0: nothing left of it */
 void proj_refresh(void (*then)(void));          /* asks for the list and the files; then: when they are here (may be 0) */
-void proj_open(const char *id, int take);       /* take: this conversation goes along into it */
+void proj_open(const char *id, int take);       /* the loaded session goes to project id; take: its talk goes along, else it begins clean there */
 void proj_start(void);                          /* at the start: the one that was open */
 void proj_remember(void);                       /* which is shown, for the next start */
 void proj_delete(const char *id);               /* the owner's: the keeper's card, then the project and its talks go to the trash */
@@ -383,9 +406,8 @@ void os_said(struct kp_msg *m);                /* K_STATE */
 void os_back(int id);                          /* the owner's buttons; 0: all */
 void os_bring(int id);
 void os_offer(void);
-int  os_wish_ready(void);                      /* a wish about DeviOS was made in this session's talk: a button takes it over */
-void os_wish_drop(void);
-void os_wish(void);
+void os_session_ends(void);                    /* the loaded session closes or begins again: the change it worked on is not its any more */
+int  os_my_change(void);                       /* the change this session named in the project DeviOS, 0 none */
 int  tool_devios(struct msg *m);                /* the model's */
 int  tool_name_change(struct msg *m);
 int  tool_offer(struct msg *m);
@@ -400,5 +422,6 @@ enum { B_PROJ = B_OWN, B_TALK, B_NEWAPP, B_START, B_STOPAPP, B_BUILD, B_BACKTO, 
        B_OLD, B_DIFF, B_SIDEBG,                 /* the Window look: a session put aside, a changed file's diff, the ground of a sidebar */
        B_TAB, B_TABX,                           /* an open session: shown; closed (bld_sess.c) */
        B_OUT,                                   /* the app's fence: the keeper's card to let it out, or the fence back (bld_side.c) */
-       B_DELPROJ };                             /* "Delete this project": the keeper's card (bld_proj.c) */
+       B_DELPROJ,                               /* "Delete this project": the keeper's card (bld_proj.c) */
+       B_NEWIN, B_OPENDIR, B_FORGET, B_SESSDEL };    /* a new session in the shown project; "Open folder"; "Forget this folder"; a session to the trash */
 #endif

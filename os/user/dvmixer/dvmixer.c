@@ -7,7 +7,9 @@
  * app-audio: a program's strip has Output and Input: a menu of the outputs (inputs) it can be heard on (record from)
  * apart from the one in use, as `mixer app NAME output|input` (docs/sound-routes.md).  O and I open them.
  * Keys: Left/Right the strip, Up/Down 5, PageUp/PageDown 20, Home/End 100 and 0, M mute, , and . balance or boost,
- * Enter use, R the programs to 100 %.
+ * Enter use, R the programs to 100 %, E the equalizer.
+ * equalizer: "Equalizer" (with a dv-sound that has one) opens the Equalizer window (eqwin.c);
+ * `dv-mixer --equalizer` (Settings > Sound) opens that one alone; a second start's argument comes to the one running.
  * Markers: "mixer: open N strips", "mixer: strip K set N|mute N|side N|use" (K: the kind), "mixer: route NAME output|input KEY", "ui: mixer
  * \"<part>\" x,y,w,h" (content coordinates; a program by its file's name). */
 #include "ui.h"
@@ -20,13 +22,13 @@
 #define SW     104                      /* a strip's width */
 #define TOP    14
 #define BAR    56                       /* the row of buttons at the bottom */
-enum { C_RESET = 1, C_TEST, C_PICK = 100, T_TICK = 1 };     /* C_PICK + j: the menu's choice j (0: the one in use) */
+enum { C_RESET = 1, C_TEST, C_EQ, C_PICK = 100, T_TICK = 1 };     /* C_PICK + j: the menu's choice j (0: the one in use) */
 enum { P_NONE, P_FADER, P_MUTE, P_SIDE, P_USE, P_SCROLL, P_ROUT, P_RIN };
 #define NOPT 12
 
 static struct {
     ui_window *win;
-    ui_widget *reset, *test;
+    ui_widget *reset, *test, *eq;
     int fd, w, h, off, sel, focus;
     uint64_t next_open;
     struct sctl_state st;
@@ -45,6 +47,8 @@ static struct {
 } g;
 
 static ui_color al(ui_color c, int a) { return (c & 0x00FFFFFFu) | (ui_color)a << 24; }
+void eqwin_open(void);                  /* eqwin.c */
+void mixer_open_arg(const char *arg);
 
 /* ------------------------------------------------------------ dv-sound */
 static void show_buttons(void)
@@ -53,6 +57,7 @@ static void show_buttons(void)
     for (int i = 0; i < g.n; i++) in |= g.it[i].kind == SCTL_INPUT;
     ui_widget_show(g.test, in);
     ui_widget_set_text(g.test, g.testing ? "Stop the test" : "Test the microphone");
+    ui_widget_show(g.eq, g.st.abi >= 3);                                /* a dv-sound with the equalizer */
 }
 
 static void report(void)
@@ -318,7 +323,8 @@ static void paint(ui_gc *c, int px, int pw)
         char s[180];
         ksnprintf(s, sizeof s, "Recording now: %s", g.who);
         ui_fill_round(c, 384, g.h - 33, 9, 9, 4, UI_HEX(0xF0506E));
-        ui_text_box(c, ui_font(UI_FONT_SMALL), (struct ui_rect){ 400, g.h - 40, g.w - 410, 22 }, s, ui_color_of(UI_C_TEXT), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
+        ui_text_box(c, ui_font(UI_FONT_SMALL), (struct ui_rect){ 400, g.h - 40, g.w - 410 - (g.st.abi >= 3 ? 140 : 0), 22 }, s, ui_color_of(UI_C_TEXT),
+                    UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     }
 }
 
@@ -391,6 +397,7 @@ static int key(const struct input_key *k)
     case KEY_O: if (routable(i)) route_menu(i, 0); break;
     case KEY_I: if (routable(i)) route_menu(i, 1); break;
     case KEY_R: if (g.fd >= 0) sctl_put(g.fd, 0, SCTL_RESET, 0); klog(KLOG_INFO, "mixer: reset"); break;
+    case KEY_E: if (g.st.abi >= 3) eqwin_open(); break;
     default: return 0;
     }
     if (step) { g.sent_v = -1; set_volume(i, t->volume + step, 1); klog(KLOG_INFO, "mixer: strip %d set %d", t->kind, t->volume); }
@@ -496,6 +503,7 @@ static int on_event(const struct ui_event *ev)
     case UI_EV_COMMAND:
         if (ev->command.id >= C_PICK && ev->command.id < C_PICK + NOPT) { route_pick(ev->command.id - C_PICK); return 1; }
         if (ev->command.id == C_RESET) { if (g.fd >= 0) sctl_put(g.fd, 0, SCTL_RESET, 0); klog(KLOG_INFO, "mixer: reset"); return 1; }
+        if (ev->command.id == C_EQ) { eqwin_open(); return 1; }
         if (ev->command.id == C_TEST) {
             if (g.fd < 0) return 1;
             int on = !g.testing;
@@ -508,28 +516,49 @@ static int on_event(const struct ui_event *ev)
             return 1;
         }
         return 0;
-    case UI_EV_DESTROY: g.win = 0; return 1;
+    case UI_EV_OPEN: mixer_open_arg(ev->open.arg); return 1;
+    case UI_EV_DESTROY: g.win = 0; g.drag = P_NONE; return 1;
     }
     return 0;
+}
+
+static int mixer_open(void)
+{
+    if (g.win && ui_window_alive(g.win)) { ui_window_focus(g.win); return 0; }
+    g.w = 760;
+    g.h = 460;
+    g.off = 0;
+    g.focus = 1;
+    int icon = ui_app_icon_id("dvmixer");
+    struct ui_window_desc d = { "Mixer", UI_POS_CENTER, 0, g.w, g.h, 530, 400, UI_WIN_RESIZABLE, icon ? icon : UI_ICON_VOLUME, 0, on_event, 0 };
+    g.win = ui_window_open(&d);
+    if (!g.win) return -1;
+    g.reset = ui_button(g.win, 10, g.h - 46, 180, 34, "Programs to 100 %", C_RESET);
+    g.test = ui_button(g.win, 200, g.h - 46, 170, 34, "Test the microphone", C_TEST);
+    g.eq = ui_button(g.win, g.w - 140, g.h - 46, 130, 34, "Equalizer", C_EQ);
+    ui_widget_set_anchor(g.reset, UI_ANCHOR_LEFT | UI_ANCHOR_BOTTOM);
+    ui_widget_set_anchor(g.test, UI_ANCHOR_LEFT | UI_ANCHOR_BOTTOM);
+    ui_widget_set_anchor(g.eq, UI_ANCHOR_RIGHT | UI_ANCHOR_BOTTOM);
+    ui_widget_show(g.test, 0);
+    ui_widget_show(g.eq, 0);
+    ui_timer_start(g.win, T_TICK, 40, 1);
+    if (g.fd >= 0) load();                                              /* opened again: dv-sound is already there */
+    tick();
+    return 0;
+}
+
+/* a second start (the Start menu, the tray, Settings) reaches the one running: --equalizer that window, else the mixer's */
+void mixer_open_arg(const char *arg)
+{
+    if (arg && !strcmp(arg, "--equalizer")) eqwin_open();
+    else mixer_open();
 }
 
 int main(int argc, char **argv)
 {
     if (ui_init(argc, argv, "dvmixer")) return 1;
     g.fd = -1;
-    g.w = 760;
-    g.h = 460;
-    g.focus = 1;
-    int icon = ui_app_icon_id("dvmixer");
-    struct ui_window_desc d = { "Mixer", UI_POS_CENTER, 0, g.w, g.h, 480, 400, UI_WIN_RESIZABLE, icon ? icon : UI_ICON_VOLUME, 0, on_event, 0 };
-    g.win = ui_window_open(&d);
-    if (!g.win) return 1;
-    g.reset = ui_button(g.win, 10, g.h - 46, 180, 34, "Programs to 100 %", C_RESET);
-    g.test = ui_button(g.win, 200, g.h - 46, 170, 34, "Test the microphone", C_TEST);
-    ui_widget_set_anchor(g.reset, UI_ANCHOR_LEFT | UI_ANCHOR_BOTTOM);
-    ui_widget_set_anchor(g.test, UI_ANCHOR_LEFT | UI_ANCHOR_BOTTOM);
-    ui_widget_show(g.test, 0);
-    ui_timer_start(g.win, T_TICK, 40, 1);
-    tick();
+    if (argc > 1 && !strcmp(argv[1], "--equalizer")) eqwin_open();
+    else if (mixer_open() < 0) return 1;
     return ui_run();
 }

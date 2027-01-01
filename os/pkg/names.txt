@@ -56,6 +56,7 @@ data-wallpapers  data
 data-www         data
 devtools         program
 dev-gnu          program
+dev-debug        program
 firmware-amdgpu  data
 firmware-rtl8127 data
 firmware-intel-bt data
@@ -98,10 +99,12 @@ mod-i2c-hid      module
 mod-usb-storage  module
 mod-uvcvideo     module
 mod-kvm          module
+mod-kgdb         module
 mod-vfat         module
 mod-nvme         module
 mod-smbfs        module
 smb-share        program
+kgdb             program
 mod-ntfs         module
 mod-ath10k       module
 mod-btusb        module

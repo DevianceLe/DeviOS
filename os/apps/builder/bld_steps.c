@@ -15,7 +15,7 @@ static const struct { const char *tool, *glyph; int ro; } tools[] = {
     { "search_source", "*", 1 }, { "find_program", "*", 1 }, { "largest_files", "*", 1 }, { "kit_lookup", "*", 1 },
     { "look_at_app", GO, 1 }, { "look_at_program", GO, 1 }, { "todo_write", "=", 1 },
     { "write_source", WR, 0 }, { "edit_source", WR, 0 }, { "build", "$", 0 }, { "go_back", "$", 0 }, { "start_app", GO, 0 }, { "stop_app", GO, 0 },
-    { "new_project", "#", 0 }, { "change_devios", "#", 0 }, { "name_change", "#", 0 }, { "offer_change", "#", 0 }, { "take_back", "#", 0 },
+    { "new_project", "#", 0 }, { "change_devios", "#", 1 }, { "open_folder", "#", 1 }, { "name_change", "#", 0 }, { "offer_change", "#", 0 }, { "take_back", "#", 0 },
     { "bring_over", "#", 0 }, { "add_to_start", "?", 0 }, { "remove_from_start", "?", 0 }, { "ask_internet", "?", 0 }, { "ask_outside_fence", "?", 0 },
 };
 

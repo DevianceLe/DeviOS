@@ -41,6 +41,7 @@ The first error stops the parser. `cc_error()` collects the messages, the driver
 | `opt_ra.c`, `opt_emit.c` | registers; machine code |
 | `codegen.c`, `gas.c`, `gas_out.c` | the encoder for inline asm; the assembler for `.s` files and file-scope asm; its layout and fixups |
 | `elf64.c`, `ehframe.c`, `fpconst.c` | the object file; the tables for exceptions; floating constants computed with integers |
+| `dwarf.c` | `-g`: the DWARF debug information |
 | `cxx.h`, `cxx_base.c`, `cxx_name.c` | C++: every structure and shared function; atoms, scopes, types; finding names |
 | `cxx_spec.c`, `cxx_decl.c`, `cxx_stmt.c`, `cxx_lambda.c` | specifiers, declarators, enums; declarations, namespaces; statements; lambdas |
 | `cxx_class.c`, `cxx_special.c`, `cxx_vtab.c` | classes and their layout; constructors and the other special members; virtual tables |

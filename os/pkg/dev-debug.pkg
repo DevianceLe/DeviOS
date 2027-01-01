@@ -1,0 +1,11 @@
+# pkg/dev-debug.pkg -- debugging: Alpine's gdb and strace, with gdb's defaults for DeviOS.  The kernel's half is
+# linux.ko's ptrace (kernel/addons/linux/ux_ptrace.c): ptrace(2), /proc/PID/mem, /proc/PID/auxv, process_vm_readv/writev.
+# Owner "I want debugging support for the os. Gdb Ptrace etc" (gdb and strace from Alpine approved).
+name     = dev-debug
+kind     = program
+summary  = Debugging: gdb and strace; type gdb PROGRAM or strace PROGRAM in Terminal
+section  = Commands
+required = 0
+default  = 0
+depends  = core sys-linux apk:gdb apk:strace
+files    = /usr/share/gdb/python/gdb/command/devios.py=data/usr/share/gdb/python/gdb/command/devios.py

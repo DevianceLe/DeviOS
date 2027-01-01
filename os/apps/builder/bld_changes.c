@@ -59,41 +59,32 @@ void os_said(struct kp_msg *m)                              /* K_STATE: one chan
     view_dirty = 1;
 }
 
-/* ------------------------------------------------------------ "make the taskbar taller", said in another talk: a button takes the wish over.
- * The wish is the session's own where it was said: the button stands there only, and Full mode takes it over there only, never in another session */
-static struct sb wish;
-int os_wish_ready(void) { return wish.n && !talk_busy && !proj_os(); }
-void os_wish_drop(void) { sb_free(&wish); }                  /* the session closes or begins again */
-void changes_vars(varfn v) { SV(wish); }                     /* what is each session's own (bld_sess.c) */
+/* ------------------------------------------------------------ "make the taskbar taller", said in any session: it is worked on in that session ("a clean
+ * session not carrying over other work that may not be done").  Until then such a wish went over to one talk of the project DeviOS that held all of DeviOS's
+ * work before it.  Now the session itself goes into the project DeviOS, with its talk; the change it names is its own (mine).  Two sessions on DeviOS at once
+ * share its one source: the keeper has one open change at a time and builds one at a time, so each session is told which change is open now and which sessions
+ * work beside it (os_now) */
+static int mine;                                             /* the change this session named, 0 none */
+void changes_vars(varfn v) { SV(mine); }                     /* what is each session's own (bld_sess.c) */
+void os_session_ends(void) { mine = 0; }
+int os_my_change(void) { return proj_os() ? mine : 0; }
 
 int tool_devios(struct msg *m)
 {
-    int q = nmsg - 1;
     if (proj_os()) return tool_no(m, "DeviOS is open already", "The project DeviOS is open already: name the change with name_change.");
     if (!proj_find(DEVIOS)) return tool_no(m, "DeviOS's source is not on this computer", "DeviOS's source is not on this computer. The owner gets it in Software: the package src.");
-    while (q > 0 && msgs[q].who != W_YOU) q--;
-    sb_free(&wish);
-    sb_put(&wish, msgs[q].t.p ? msgs[q].t.p : "", msgs[q].t.n);
-    set_text(m, "This is a change of DeviOS itself");
-    if (FULL) sb_put(&m->lk->res, "Changes of DeviOS have a talk of their own. This wish goes on there by itself as soon as you have answered. Say that in one sentence and stop here.", -1);
-    else sb_put(&m->lk->res, "Changes of DeviOS have a talk of their own. The owner sees the button \"Change DeviOS\" now, which opens it with this wish. Say in one sentence that they click it, and stop here.", -1);
+    proj_open(DEVIOS, 1);                                    /* this session, its talk along: nothing of another session's work comes in */
+    set_text(m, "This is a change of DeviOS itself: this session works on it now");
+    sb_put(&m->lk->res, "The project DeviOS is open in this session now, and this talk came along. Go on with the owner's wish here: name_change first, "
+                        "then search_source to find the place, as the guide for DeviOS says.", -1);
     return 0;
-}
-
-void os_wish(void)                                          /* the owner's click on it */
-{
-    struct sb w = wish;
-    memset(&wish, 0, sizeof wish);
-    proj_open(DEVIOS, 0);
-    talk_send(w.p, w.n);
-    sb_free(&w);
 }
 
 /* ------------------------------------------------------------ a name before the first line is written */
 static void named(struct answer *a)
 {
     struct msg *m = talk_tool();
-    if (!a->rc) { change_open = (int)kstrtol(TEXT(a, 0), 0, 10); os_refresh(); proj_refresh(0); }
+    if (!a->rc) { change_open = mine = (int)kstrtol(TEXT(a, 0), 0, 10); os_refresh(); proj_refresh(0); }
     if (!m) return;
     if (a->rc) tool_no(m, "The change could not be opened", a->why[0] ? a->why : "It did not work.");
     else {
@@ -255,6 +246,10 @@ void os_now(struct sb *o)
     for (int i = 0; i < nchanges; i++) sb_fmt(o, "%s %d \"%s\" (%s)", i ? "," : "", changes[i].id, changes[i].name, change_state(&changes[i]));
     if (change_open) sb_fmt(o, ". Open is change %d", change_open);
     else sb_put(o, ". No change is open: name_change comes first", -1);
+    if (mine && change_open && mine != change_open)          /* another session named its change after this one: what is written now would be that one's */
+        sb_fmt(o, ". This session's change is %d, but %d is open now (another session's): call name_change with change %d before you write", mine, change_open, mine);
+    const char *others = sess_others_os();
+    if (*others) sb_fmt(o, ". At the same time %s: DeviOS has one source, one open change and one build at a time, so a build has their changes too", others);
     for (int i = 0; i < nfiles && i < 40; i++) sb_fmt(o, "%s %s", i ? "" : ". Changed files:", files[i].name);
     os_build_at(b, sizeof b);
     sb_fmt(o, "%s%s]", b[0] ? ". " : "", b);

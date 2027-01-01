@@ -2,3 +2,4 @@
 /usr/lib/google-chrome/ /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
 /opt/windscribe/ /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
 /usr/lib/signal-desktop/ /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+/opt/cuda/ /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2

@@ -151,7 +151,7 @@ static const struct { const char *name; int (*run)(struct msg *m); int needs; } 
     { "name_change", tool_name_change, OS },     { "look_at_program", tool_look, OS },        { "offer_change", tool_offer, OS },
     { "what_changed", tool_diff, OS },
     { "take_back", tool_take_back, OS },         { "bring_over", tool_bring, OS },
-    { "todo_write", tool_todo, ALWAYS },
+    { "todo_write", tool_todo, ALWAYS },         { "open_folder", tool_open_folder, ALWAYS },
 };
 
 static int writes(const char *name)                          /* it changes the project: a claim first (bld_sess.c) */
@@ -180,6 +180,9 @@ static int run(struct msg *m)
     if (needs != ALWAYS && !proj_cur()) return tool_no(m, "No project is open", "No project is open. Call new_project first.");
     if (needs == OS && !proj_os()) return tool_no(m, "This is no change of DeviOS", "This works only in the project DeviOS: the owner opens it at the left.");
     if (needs == APP && proj_os()) return tool_no(m, "This is no app", "The project DeviOS is open, not an app: here you name a change, write, build and offer it.");
+    if ((needs == APP || !strcmp(name, "build")) && proj_folder())
+        return tool_no(m, "This is a folder of the owner's, no app", "The open project is a folder of the owner's, not an app made here: compile builds it (with the folder ., "
+                          "or a file of it), run_command runs its own tools in it, like make or a script.");
     if (writes(name)) {                                      /* several sessions: one writes a file at a time; in DeviOS's tree one changes it at a time */
         struct sb f = { 0 };
         arg_text(m->lk, "file", &f);
@@ -200,7 +203,7 @@ static int run(struct msg *m)
 
 int tools_run(struct msg *m) { return call_unclear(m) || call_again(m) ? 0 : run(m); }
 
-int tools_most(void) { return proj_os() ? 150 : proj_cur() ? 100 : 20; }       /* a small app takes 11 to 21, one with much in it 40 and more */
+int tools_most(void) { return proj_os() || proj_folder() ? 150 : proj_cur() ? 100 : 20; }       /* a small app takes 11 to 21, one with much in it 40 and more */
 
 int tools_fold(const char *l)                                /* which of the small lines are lookups (1), and which came to nothing (2): many in a row are shown as one */
 {
@@ -266,11 +269,20 @@ void tools_now(struct sb *o)
                               "Answer with what you would do, step by step, and which files you would change. The owner switches to BUILD to have it done.] ", -1);
     if (p && proj_os()) { os_now(o); return; }
     if (!p) {
-        sb_put(o, "[DeviBuilder: no project is open. Projects:", -1);
+        sb_put(o, "[DeviBuilder: no project is open. Apps made here:", -1);
         int n = 0;
-        for (int i = 0; i < nproj; i++) if (strcmp(proj[i].id, DEVIOS)) { sb_fmt(o, " %s", proj[i].id); n++; }
+        for (int i = 0; i < nproj; i++) if (strcmp(proj[i].id, DEVIOS) && !proj[i].folder) { sb_fmt(o, " %s", proj[i].id); n++; }
         sb_put(o, n ? "" : " none", -1);
-        sb_put(o, proj_find(DEVIOS) ? ". For a wish about DeviOS itself call change_devios]" : "]", -1);
+        sb_put(o, proj_find(DEVIOS) ? ". For a wish about DeviOS itself call change_devios" : "", -1);
+        sb_put(o, ". For work in a folder of the owner's that they named, call open_folder]", -1);
+        return;
+    }
+    if (p->folder) {                                         /* a folder the owner opened */
+        sb_fmt(o, "[DeviBuilder: the project is the owner's folder %s (\"%s\"); at its top:", p->path[0] ? p->path : "(its path cannot be shown)", p->name);
+        for (int i = 0; i < nfiles && i < 40; i++) sb_fmt(o, " %s", files[i].name);
+        if (!nfiles) sb_put(o, " no files", -1);
+        sb_put(o, "; list_folder with a folder of it (like src, or .) shows more. read_source, edit_source, write_source and search_source take names from the "
+                  "folder on, like src/main.c; compile and run_command run in it]", -1);
         return;
     }
     sb_fmt(o, "[DeviBuilder: the project \"%s\" (%s) is open, %s; files:", p->id, p->name, p->python ? "Python" : "C");

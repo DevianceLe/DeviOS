@@ -312,6 +312,17 @@ void wm_layer_free(struct ui_layer *l)
     memset(l, 0, sizeof *l);
 }
 
+/* ptr-offset (the test PC, DeviBuilder): an animation that ends on the layer's own rect (opening, maximising, restoring,
+ * sliding up) must follow a move or a resize while it runs.  It ended on the rect from before: the taskbar's DeviBuilder
+ * button moves the window it started above itself (sh_taskbar.c's db_tick) within the 180 ms of its opening, so the window
+ * was drawn where it had opened and the pointer found it where it was moved to (a click 152 px right and 108 px down of the
+ * place it was meant for, the close box answering beside the drawn one).  A resize then left it drawn scaled.  Animations
+ * that end elsewhere (to the taskbar, a close) are left as they are. */
+static int anim_ends_home(const struct ui_layer *l)
+{
+    return l->anim && l->r1.x == l->x && l->r1.y == l->y && l->r1.w == l->w && l->r1.h == l->h;
+}
+
 int wm_layer_resize(struct ui_layer *l, int w, int h)
 {
     if (w < 1) w = 1;
@@ -331,6 +342,7 @@ int wm_layer_resize(struct ui_layer *l, int w, int h)
         l->pw = nw; l->ph = nh;
     }
     wm_layer_damage(l);
+    if (anim_ends_home(l)) { l->r1.w = w; l->r1.h = h; }     /* ptr-offset: the animation ends at the new size */
     l->w = w; l->h = h;
     if (!l->anim) { l->dr.w = w; l->dr.h = h; }
     wm_layer_damage(l);
@@ -341,6 +353,12 @@ void wm_layer_move(struct ui_layer *l, int x, int y)
 {
     if (l->x == x && l->y == y) return;
     wm_layer_damage(l);
+    if (anim_ends_home(l)) {                       /* ptr-offset: the animation goes on at the new place */
+        int dx = x - l->x, dy = y - l->y;
+        l->r0.x += dx; l->r0.y += dy;
+        l->r1.x += dx; l->r1.y += dy;
+        l->dr.x += dx; l->dr.y += dy;
+    }
     l->x = x; l->y = y;
     if (!l->anim) { l->dr.x = x; l->dr.y = y; }
     wm_layer_damage(l);

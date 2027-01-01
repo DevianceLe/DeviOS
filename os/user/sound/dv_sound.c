@@ -25,6 +25,8 @@
  *   - netaudio: hands one program a copy of the mix before the output's
  *     volume (the tap: SNDIO_TAP, tap_*), and on its word keeps this
  *     computer quiet while it is open (dv-netaudio);
+ *   - equalizer: runs each output's mix through the equalizer (eq.c, set by
+ *     eqctl.c) after the tap's copy, before the output's volume (eq_*);
  *   - loads /etc/devios/sound.conf into the kernel's settings at start and
  *     saves them when someone changes them (SNDM_STATE).
  * Killed, it leaves silence (the kernel zeroes what the DMA engine passed)
@@ -35,6 +37,7 @@
 #include "devsnd.h"
 #include "uchr.h"
 #include "dvs.h"
+#include "eq.h"
 #include "sndctl.h"
 #include "klib.h"
 #include "vfs.h"
@@ -106,6 +109,20 @@ static uint64_t tap_bytes, tap_from;  /* the ring holds frames from tap_from on 
 static void *tap_owner;               /* its /dev/snd/dvsnd file */
 static int tap_quiet;                 /* SNDT_QUIET: the output is silent while the tap is open */
 
+/* equalizer: each output's own filters (eq.c) on its mix, after the tap's copy (a computer that gets
+ * the tap has its own equalizer), before its gain.  Its memory (the premix and the states: ~1.5 MB) comes with the first
+ * setting that is not flat, for the outputs that play then.  A part the mixer renders again leaves what follows it out of
+ * step with the filters (eq_out_stale): each cycle renders that again before the device gets within EQ_AHEAD of it */
+#define EQ_AHEAD  (48 * 20)
+static struct eq_out eqo[NOR];
+static int eq_have[NOR];
+static struct eq_setting eq_want;
+static uint32_t eq_rate;
+static int eq_nomem_said;
+static uint32_t mix_rate(void) { return st.rate ? st.rate : 48000; }
+uint32_t mx_rate(void) { return mix_rate(); }
+static int eq_on(int i) { return eq_have[i] && eqo[i].nseg; }
+
 static void tap_zero(uint64_t a, uint64_t b)
 {
     if (!tap || b <= a) return;
@@ -157,6 +174,7 @@ static void pos_refresh(int force)
         M->written = p.pos;
         tapgen++;                       /* the tap's frame numbers start over with these */
         tap_from = p.pos;
+        if (eq_have[0]) eq_out_change(&eqo[0], 0, &eq_want, 0, 0);    /* equalizer: and its (nothing is mixed ahead) */
     }
     M->played = p.pos;
     if (M->written < M->played) {
@@ -256,6 +274,7 @@ static void render(struct outr *o, uint64_t a, uint64_t b)
                 if (++ts == tapn) ts = 0;
             }
         }
+        if (eq_on(oi)) eq_out_run(&eqo[oi], a, n, acc);    /* equalizer: after the tap's copy, before the gain */
         uint32_t slot = SLOT(o, a), s0 = slot;
         int ramping = a < o->ramp[0].t + RAMP && a + n > o->ramp[0].t;
         int64_t g[2] = { gain_at(&o->ramp[0], a), gain_at(&o->ramp[1], a) };
@@ -469,6 +488,40 @@ void mx_gain(struct gramp *g, int32_t to)
     remix(o);
 }
 
+/* equalizer: output i's filters to eq_want, gliding from 5 ms past its device when something is mixed ahead (else at once:
+ * its frame numbers are new, or nothing plays); its memory first.  0, -ENOMEM */
+static int eq_output(int i, int glide)
+{
+    struct outr *o = &orr[i];
+    if (!eq_have[i]) {
+        void *pre = kmalloc(eq_pre_bytes(ringf)), *snap = kmalloc(eq_snap_bytes(ringf));
+        if (!pre || !snap) {
+            kmfree(pre);
+            kmfree(snap);
+            if (!eq_nomem_said++) klog(KLOG_WARN, "dv-sound: no memory for the equalizer: the sound plays without it");
+            return -ENOMEM;
+        }
+        eq_out_init(&eqo[i], pre, snap, ringf, mix_rate());
+        eq_have[i] = 1;
+    } else if (eqo[i].rate != mix_rate()) eq_out_init(&eqo[i], eqo[i].pre, eqo[i].snap, ringf, mix_rate());
+    uint64_t m = o->played + MARGIN;
+    eq_out_change(&eqo[i], m, &eq_want, glide && o->written > m, m);
+    return 0;
+}
+
+void mx_eq(const struct eq_setting *s)
+{
+    eq_want = *s;
+    eq_rate = mix_rate();
+    if (!ringf) return;
+    pos_refresh(1);
+    for (int i = 0; i < NOR; i++) {
+        struct outr *o = &orr[i];
+        if (!o->dma || (i && !o->on) || (!eq_have[i] && eq_setting_flat(s))) continue;
+        if (eq_output(i, 1) == 0) remix(o);
+    }
+}
+
 #define PEAK_FRAMES (48 * 40)          /* what is heard in the next 40 ms: a meter asks 25 times a second */
 void mx_peak(const struct gramp *g, int pk[2])
 {
@@ -539,6 +592,7 @@ static int side_start(int k)
     o->stop_at = 0;
     for (int c = 0; c < 2; c++) o->ramp[c] = (struct gramp){ 0, gain_target(o, c), gain_target(o, c) };
     nside++;
+    if (eq_have[1 + k] || !eq_setting_flat(&eq_want)) eq_output(1 + k, 0);    /* equalizer: its frame numbers start anew */
     return 0;
 }
 
@@ -617,15 +671,29 @@ static void routes_apply(void)
     }
 }
 
+/* equalizer: what the cycle does for output i: forget what no render reaches; render again what is out of step before the
+ * device gets there */
+static void eq_cycle(int i)
+{
+    struct outr *o = &orr[i];
+    if (!eq_on(i) || !o->dma || (i && !o->on)) return;
+    uint64_t m = o->played + MARGIN;
+    if (!eq_out_tidy(&eqo[i], m)) return;
+    uint64_t t = eq_out_stale(&eqo[i]);
+    if (t && t < o->written && t < m + EQ_AHEAD) render(o, t, o->written < t + EQ_AHEAD ? o->written : t + EQ_AHEAD);
+}
+
 /* the cycle: keep each mix ahead while anything plays on it */
 static void mix_cycle(void)
 {
     pos_refresh(1);
     if (routes_dirty || (routes_retry_ms && clock_ms() >= routes_retry_ms)) routes_apply();
     retire();
+    if (eq_rate && eq_rate != mix_rate()) mx_eq(&eq_want);     /* equalizer: a new rate (another driver): filters for it */
     for (int i = 0; i < NOR; i++) {
         struct outr *o = &orr[i];
         if (i && o->on && o->stop_at && o->played >= o->stop_at) { side_stop(i - 1); continue; }
+        eq_cycle(i);
         if (o->on && any_voice_on(i) && o->written < o->played + LEAD - REFILL)
             extend(o, o->played + LEAD);
     }

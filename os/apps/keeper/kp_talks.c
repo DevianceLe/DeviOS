@@ -7,11 +7,16 @@
  *   while it runs, every two minutes, and when it ends (talks_out): what changed goes to the account's copy.
  * A file is only ever written over with a newer one, and a talk that became shorter (fewer messages: a New session, a changed DeviBuilder built
  * That kept less) is first kept as one more old session, old-TALK-STAMP.state, in both places: the window's session list shows it.
- * Nothing here is read for its words: only sizes, times, hashes and how many "msg=" lines there are.  The log says counts. */
+ * Nothing here is read for its words: only sizes, times, hashes and how many "msg=" lines there are.  The log says counts.
+ *
+ * A talk the window renamed or deleted (a session put aside, opened again, deleted, a project's talks to the trash:) would come back from the
+ * account's copy at the next start, as a file that the window's folder lacks.  So the window names each such file in KP_TALKS/.gone, a line each; before
+ * every carrying the account's copy of each goes to its own .trash (HOME/.local/share/devios/devibuilder/.trash/NAME.TIME), kept 7 days.  Nothing else
+ * is taken from that list: a plain name of the talks, nothing below or beside them. */
 #include "kp_int.h"
 #include "tls.h"                                             /* sha256_* */
 
-#define T_MAX     64                                         /* files a folder may have that are carried */
+#define T_MAX     2000                                       /* files a folder may have that are carried (each session is one) */
 #define T_EVERY   120000                                     /* ms between two talks_out while it runs */
 
 static char mine[200];                                       /* the account's copy; "" none (no home, or the Help chat) */
@@ -195,6 +200,49 @@ static int from_another_drive(void)
     return n;
 }
 
+/* the files the window renamed or deleted: their copies in the account's folder go to its .trash (7 days), so that they do not come back */
+#define GONE_DAYS 7
+static void gone(const char *acct)                          /* acct: the account's copy that the list is about */
+{
+    char p[400], to[400], *d = 0;
+    size_t n = 0;
+    int moved = 0;
+    if (!acct[0]) return;
+    if (!dv_rename(KP_TALKS "/.gone", KP_TALKS "/.gone.taking") || !vfs_stat(KP_TALKS "/.gone.taking", &(struct vfs_stat){ 0 })) {
+        if (!vfs_read_all(KP_TALKS "/.gone.taking", (void **)&d, &n, 256 * 1024) && d) {
+            long long now = (long long)clock_time();
+            ksnprintf(p, sizeof p, "%s/.trash", acct);
+            vfs_mkdir_p(p, 0700);
+            for (char *l = d, *e; l && l < d + n; l = e ? e + 1 : 0) {
+                if ((e = memchr(l, '\n', (size_t)(d + n - l)))) *e = 0;
+                struct vfs_stat st;
+                if (!carried(l) || strchr(l, '/')) continue;
+                ksnprintf(p, sizeof p, "%s/%s", acct, l);
+                if (vfs_lstat(p, &st) || !S_ISREG(st.mode)) continue;
+                ksnprintf(to, sizeof to, "%s/.trash/%s.%lld", acct, l, now);
+                moved += !dv_rename(p, to);
+            }
+        }
+        kmfree(d);
+        dv_unlink(KP_TALKS "/.gone.taking");
+    }
+    /* what is older than GONE_DAYS leaves the trash for good */
+    struct vfs_dirent de;
+    int err = 0, old = 0;
+    char names[32][200];
+    ksnprintf(p, sizeof p, "%s/.trash", acct);
+    vfs_file *f = vfs_open(p, 0200000, 0, &err);
+    long long now = (long long)clock_time();
+    while (f && old < 32 && vfs_readdir(f, &de) > 0) {
+        const char *z = strrchr(de.name, '.');
+        long long when = z ? (long long)kstrtol(z + 1, 0, 10) : 0;
+        if (when > 0 && now - when > (long long)GONE_DAYS * 86400 && strlen(de.name) < sizeof names[0]) strlcpy(names[old++], de.name, sizeof names[0]);
+    }
+    if (f) vfs_close(f);
+    for (int i = 0; i < old; i++) { ksnprintf(to, sizeof to, "%s/.trash/%s", acct, names[i]); dv_unlink(to); }
+    if (moved) klog(KLOG_INFO, TAG ": %d talk files the window put aside or deleted left the account's copy (kept %d days)", moved, GONE_DAYS);
+}
+
 static uint64_t out_at;
 static int64_t out_since;                                    /* the time (s) of the last talks_out: older files are as they were */
 void talks_in(void)
@@ -209,9 +257,11 @@ void talks_in(void)
     if (other && was[0] == '/') {                            /* another account's talks: into its own copy, then away from here */
         char theirs[260];
         ksnprintf(theirs, sizeof theirs, "%s/.local/share/devios/devibuilder", was);
+        gone(theirs);                                        /* what its window put aside or deleted, first */
         back = sync(KP_TALKS, theirs, 0, 0);
         clear_work();
     }
+    gone(mine);                                              /* what the window put aside or deleted does not come back */
     in = sync(mine, KP_TALKS, 0, 1);                            /* a new install with the homes taken along: they come back here */
     if (!was[0]) in += from_another_drive();                 /* only on the very first start of this install: never another account's talks */
     out = sync(KP_TALKS, mine, 0, 0);                           /* the first time: what is here becomes the account's */
@@ -228,6 +278,7 @@ void talks_out(int now)
     if (!mine[0] || (!now && clock_ms() - out_at < T_EVERY)) return;
     out_at = clock_ms();
     int64_t t = clock_time() - 2;
+    gone(mine);
     int n = sync(KP_TALKS, mine, out_since, 0);
     out_since = t;
     if (n) klog(KLOG_INFO, TAG ": the account's talks: %d files kept", n);

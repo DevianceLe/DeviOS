@@ -514,7 +514,7 @@ static int build_c(const char *dir, const char *const *files, int n, int cxx, co
     else ksnprintf(outp, sizeof outp, "%s/%s.out", dir, name);                  /* "build" is a file here */
     int k = 0;
     av[k++] = c.path;
-    if (opt_mode == 2) { av[k++] = "-O0"; if (!c.devios) av[k++] = "-g"; }
+    if (opt_mode == 2) { av[k++] = "-O0"; av[k++] = "-g"; }             /* DeviOS's cc too */
     else av[k++] = "-O2";
     if (!c.devios) av[k++] = "-Wall";
     size_t dl = strlen(dir);                                /* it runs in dir: the names below it, so errors say "main.c:3:" */

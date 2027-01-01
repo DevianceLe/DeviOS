@@ -232,7 +232,7 @@ static long do_read1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_
     if (!n) return proc_fd_kind(fd) ? 0 : -EBADF;
     size_t cap = n > IOBUF ? IOBUF : (size_t)n;
     vfs_file *vf = p_file(fd);
-    if (off >= 0 && !vf && proc_fd_ops(fd, 0) != &memfd_ops) return proc_fd_kind(fd) ? -ESPIPE : -EBADF;
+    if (off >= 0 && !vf && proc_fd_ops(fd, 0) != &memfd_ops && proc_fd_ops(fd, 0) != &pmem_ops) return proc_fd_kind(fd) ? -ESPIPE : -EBADF;
     int look = vf && FENCED(t);                         /* is what was read its file's, or a newer one's in its place? */
     char *who = look ? fence_who(fd) : 0, *kb = io_buf(&cap, may_split(fd, vf));
     if (!kb) { kmfree(who); return -ENOMEM; }
@@ -254,7 +254,7 @@ static long do_read1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64_
         size_t c = n - done > cap ? cap : (size_t)(n - done);
         if (look && p_file(fd) != vf) { res = -EBADF; break; }     /* another thread gave the number a new meaning */
         ssize_t r = off < 0 ? p_read(fd, kb, c) : vf ? vfs_pread(vf, kb, c, (uint64_t)off + done)
-                                                     : ux_memfd_pio(fd, (uint64_t)off + done, kb, c, 0);
+                                                     : ptr_pio(fd, (uint64_t)off + done, kb, c, 0);
         if (look && r >= 0 && !fence_still(UFENCE(t->up), vf, who)) r = -ESTALE;
         if (r > 0 && ucopy_out(MM(t), buf + done, kb, (size_t)r, 1)) r = -EFAULT;
         if (r < 0) { res = r; break; }
@@ -326,7 +326,7 @@ static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64
     char *kb = io_buf(&cap, may_split(fd, p_file(fd)));
     if (!kb) return -ENOMEM;
     vfs_file *vf = off >= 0 ? p_file(fd) : 0;
-    int mfd = off >= 0 && !vf && proc_fd_ops(fd, 0) == &memfd_ops;
+    int mfd = off >= 0 && !vf && (proc_fd_ops(fd, 0) == &memfd_ops || proc_fd_ops(fd, 0) == &pmem_ops);   /* and /proc/PID/mem (ux_ptrace.c) */
     if (off >= 0 && !vf && !mfd) { kmfree(kb); return proc_fd_kind(fd) ? -ESPIPE : -EBADF; }
     vfs_file *smf = sm ? p_file(fd) : 0;                /* wine-files (linux.c, sm_absorb) */
     uint64_t done = 0;
@@ -341,7 +341,7 @@ static long do_write1(struct uthread *t, int fd, uint64_t buf, uint64_t n, int64
         }
         ssize_t w = FENCED(t) ? fence_write(t, fd, vf, kb, c, off < 0 ? -1 : off + (int64_t)done) : NEED;
         if (w == NEED) w = off < 0 ? p_write(fd, kb, c) : vf ? vfs_pwrite(vf, kb, c, (uint64_t)off + done)
-                                                      : ux_memfd_pio(fd, (uint64_t)off + done, kb, c, 1);
+                                                      : ptr_pio(fd, (uint64_t)off + done, kb, c, 1);
         if (smf && w < (ssize_t)c) {
             size_t ok = w > 0 ? (size_t)w : 0;
             sm_unabsorb(sm, smf, at + ok, c - ok);
@@ -565,11 +565,32 @@ static long do_access(struct uthread *t, long dirfd, uint64_t upath, int mode)
 }
 
 /* one-path calls: mkdir, rmdir, unlink, chdir, truncate, chmod */
+/* chmod of the bare /proc/self/fd/N (also /dev/fd/N, /proc/PID/fd/N, cwd, root): the file that link names, followed as on Linux.
+ * musl's fchmodat(AT_SYMLINK_NOFOLLOW) and its fchmod of an O_PATH descriptor chmod "/proc/self/fd/N": every Alpine program that
+ * keeps a mode that way failed with ENOENT (GNU tar: "Cannot change mode to rwxr-xr-x: No such file or directory" for each folder,
+ * exit status 2, folders left 0700).  self_through takes the form with a slash after N;  open, readlink and lstat of the bare
+ * path keep their own handling. */
+static int self_bare(struct uthread *t, char *out)
+{
+    size_t l = strlen(out);
+    if (l < 9 || l + 2 >= VFS_PATH_MAX || out[l - 1] == '/' || (out[1] != 'p' && out[1] != 'd') || CAGED(t) || FENCED(t)) return 0;   /* the fence looked at the link, not at its file */
+    char *c = kmalloc(VFS_PATH_MAX);
+    if (!c) return -ENOMEM;
+    memcpy(c, out, l);
+    c[l] = '/';
+    c[l + 1] = 0;
+    int r = self_through(t, c);
+    if (!r && !(!strncmp(c, out, l) && c[l] == '/' && !c[l + 1])) strlcpy(out, c, VFS_PATH_MAX);
+    kmfree(c);
+    return r;
+}
+
 static long do_path1(struct uthread *t, long dirfd, uint64_t upath, int what, uint64_t arg)
 {
     char *abs = kmalloc(VFS_PATH_MAX);
     if (!abs) return -ENOMEM;
     int r = at_path(t, dirfd, upath, abs, 0);
+    if (!r && what == 5) r = self_bare(t, abs);                             /* tar-modes */
     if (!r && what != 3 && own_guard(abs, what != 2, 0)) r = -EPERM;
     if (!r) {
         switch (what) {
@@ -1110,6 +1131,57 @@ static long fd_attr(int fd, int mode, uint64_t val)
     proc_pfile_put(pin);
     return r;
 }
+/* ext4-chown: chown, fchown, lchown, fchownat.  They answered 0 and changed nothing:  Every program is root here (getuid
+ * 0), so the owner changes; the core's vfs_chown (found by name: a core without it answers 0 as before) passes it to the
+ * file system.  Only ext4 keeps an owner: everywhere else (devfs and /dev/pts for sshd's pty_setowner, /proc, smbfs under
+ * `tar xpf` or `cp -a`, tmpfs, a read-only mount) the answer stays 0 as before; an error of ext4's own (EIO, ENOSPC) comes
+ * back.  (uint32_t)-1 leaves that id as it is.  A symbolic link itself (lchown, AT_SYMLINK_NOFOLLOW) keeps its owner */
+typedef int (*vfs_chown_fn)(const char *path, uint32_t uid, uint32_t gid);
+static long path_owner(const char *abs, uint32_t uid, uint32_t gid, int nofollow)
+{
+    vfs_chown_fn ch = (vfs_chown_fn)(uintptr_t)mod_symbol("vfs_chown");
+    struct vfs_stat st;
+    int r = path_stat(abs, nofollow, &st);
+    if (r) return r;
+    if (!ch || (nofollow && S_ISLNK(st.mode))) return 0;
+    if (own_guard(abs, 1, 0)) return -EPERM;                 /* as chmod */
+    struct vfs_statfs sf;
+    if (vfs_statfs(abs, &sf) || strcmp(sf.fstype, "ext4")) return 0;   /* review: a file system that keeps no owner */
+    r = ch(abs, uid, gid);
+    return r == -EROFS ? 0 : r;                              /* a read-only ext4: as before too */
+}
+static long fd_owner(int fd, uint32_t uid, uint32_t gid)
+{
+    struct pfile *pin = proc_fd_get(fd);
+    if (!pin) return -EBADF;
+    vfs_file *vf = p_file(fd);
+    struct vfs_stat a, b;
+    long r = 0;
+    char *path = vf ? kmalloc(VFS_PATH_MAX) : 0;
+    if (path && !proc_fd_path(fd, path, VFS_PATH_MAX) && !vfs_fstat(vf, &a) && !vfs_stat(path, &b) &&
+        a.dev == b.dev && a.ino == b.ino && (S_ISREG(a.mode) || S_ISDIR(a.mode)))
+        r = (r = fence_fdattr(path)) ? r : path_owner(path, uid, gid, 0);     /* the fence as fchmod's */
+    kmfree(path);
+    proc_pfile_put(pin);
+    return r;
+}
+static long do_chown(struct uthread *t, long dirfd, uint64_t upath, uint32_t uid, uint32_t gid, int flags)
+{
+    char *abs = kmalloc(VFS_PATH_MAX);
+    if (!abs) return -ENOMEM;
+    long r = at_path(t, dirfd, upath, abs, (flags & AT_EMPTY_PATH) != 0);
+    if (r == 1 && (int)dirfd != AT_FDCWD) { kmfree(abs); return fd_owner((int)dirfd, uid, gid); }
+    if (r == 1) {                                     /* review: "" and AT_FDCWD: the working folder, judged as at_path judges */
+        r = p_abspath(".", abs, VFS_PATH_MAX);        /* every path (the fence's area, a cage), not passed by them */
+        if (!r && (abs[1] == 'p' || abs[1] == 'd') && !CAGED(t)) r = self_through(t, abs);
+        if (!r && FENCED(t)) r = fence_path(t, abs);
+        else if (!r && CAGED(t)) r = cage_path(abs, VFS_PATH_MAX);
+    }
+    if (!r) r = path_owner(abs, uid, gid, (flags & AT_SYMLINK_NOFOLLOW) != 0);
+    kmfree(abs);
+    return r;
+}
+
 /* fallocate on a file of the disk.  musl's posix_fallocate passes the call's answer on (glibc writes the
  * zeros itself), and SQLite counts any answer but EINVAL as a failed write.  Firefox grows its cookie file in steps of 512 KB: every step
  * failed, Firefox took the file for damaged and rebuilt it, and the cookies not yet on the disk were gone after its next end.  Mode 0
@@ -1256,7 +1328,10 @@ long ux_sys_file(struct uthread *t, long nr)
         if (pin) proc_pfile_put(pin);
         return r; }
     case 91: return fd_attr(fd, 1, a1);
-    case 92: case 93: case 94: case 260: return 0;      /* chown */
+    case 92: return do_chown(t, AT_FDCWD, a0, (uint32_t)a1, (uint32_t)a2, 0);                     /* ext4-chown: chown */
+    case 94: return do_chown(t, AT_FDCWD, a0, (uint32_t)a1, (uint32_t)a2, AT_SYMLINK_NOFOLLOW);   /* lchown */
+    case 93: return fd_owner(fd, (uint32_t)a1, (uint32_t)a2);                                     /* fchown */
+    case 260: return do_chown(t, (long)(int)a0, a1, (uint32_t)a2, (uint32_t)a3, (int)UARG4(t));  /* fchownat */
     case 73: return flk_flock(t, fd, (int)a1);          /* flock (ux_lock.c) */
     case 162: vfs_sync(); return 0;                     /* sync */
     case 306: return proc_fd_kind(fd) ? vfs_sync() : -EBADF;   /* syncfs */

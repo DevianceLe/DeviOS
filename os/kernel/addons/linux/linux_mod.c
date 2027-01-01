@@ -76,6 +76,7 @@ static int uxm_poller(const char *name, int (*fn)(void *), void *arg)
 #include "ux_pcm.c"                  /* ALSA's shared pages */
 #include "ux_itimer.c"               /* setitimer, alarm */
 #include "linux.c"
+#include "ux_ptrace.c"               /* owner ptrace, /proc/PID/mem, gdb and strace */
 #define put64 fs_put64              /* linux_fs.c's own copies of linux.c's helpers */
 #define put32 fs_put32
 #include "linux_fs.c"

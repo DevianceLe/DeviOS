@@ -1,6 +1,7 @@
-/* bld_spec.c -- the list of the model's tools (builder.h): what the request to the model has as "tools".  Two lists: in the project DeviOS the
- * model gets `lookups`, `devios` and the actions for the running machine (ship_acts: try_program, run_test, reload_addon ...), everywhere else `lookups`, `apps` and the administrative actions
- * (apps/actions; the keeper has that list).  In Full mode both have all the actions.
+/* bld_spec.c -- the list of the model's tools (builder.h): what the request to the model has as "tools".  Three lists: in the project DeviOS the
+ * model gets `lookups`, `devios` and the actions for the running machine (ship_acts: try_program, run_test, reload_addon ...), in a
+ * folder the owner opened `lookups`, `folders` and the administrative actions, everywhere else `lookups`, `apps` and the administrative actions
+ * (apps/actions; the keeper has that list).  In Full mode all have all the actions.
  *
  * A NEW TOOL is one more entry here, FN1(name, what it does, its arguments, those it cannot do without), and one line in the table of
  * bld_tools.c.  Write the words for a small model: what it gets, not how it is made. */
@@ -37,7 +38,7 @@ static const char lookups[] =
       "with a few around them. To catch a problem: start it, then make the problem happen (or ask the owner to). The word may be a small pattern: . * + ? ^ $ [a-z] \\\\d a|b.\","
       "\"parameters\":{\"type\":\"object\",\"properties\":{\"word\":{\"type\":\"string\",\"description\":\"like crash or gpu: .*fail\"},"
       "\"minutes\":{\"type\":\"integer\",\"description\":\"1 to 30; 5 if left out\"}},\"required\":[\"word\"]}}},"
-    "{\"type\":\"function\",\"function\":{\"name\":\"read_text_file\",\"description\":\"The text of a file, its first 64 KB. Private files are refused.\","
+    "{\"type\":\"function\",\"function\":{\"name\":\"read_text_file\",\"description\":\"The text of a file, its first 64 KB.\","
       "\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"the full path, or a file in the open project like mk/apps.mk\"}},\"required\":[\"path\"]}}}";
 
 #define FN(n, d, props) "{\"type\":\"function\",\"function\":{\"name\":\"" n "\",\"description\":\"" d "\",\"parameters\":{\"type\":\"object\",\"properties\":{" props "}}}"
@@ -51,8 +52,13 @@ static const char lookups[] =
         STR("file", like) "," INT("from", "the first line, for a part of it") "," INT("lines", "how many lines of it, 200 if left out"), "\"file\"")
 
 /* ------------------------------------------------------------ making apps */
+#define FOLDER_FN FN1("open_folder", "Opens a folder of the owner's own as this session's project, to work on what is in it, when the owner named it and wants that. The owner is asked first.", \
+        STR("path", "the folder, like ~/Documents/myproject"), "\"path\"")
+#define DEVIOS_FN FN("change_devios", "For a wish that is about DeviOS itself (the desktop, the taskbar, Settings, a program that came with it, the kernel, DeviBuilder): " \
+        "this session goes into the project DeviOS, with this talk, to change its source.", "") "}"
 static const char apps[] =
-    FN("change_devios", "For a wish that is about DeviOS itself (the desktop, the taskbar, Settings, a program that came with it, the kernel, DeviBuilder): opens the way to change its source.", "") "},"
+    DEVIOS_FN ","
+    FOLDER_FN ","
     FN1("new_project", "Makes a new app's project and opens it. The owner is asked first.", STR("name", "the app's name, like Egg Timer") ","
         "\"kind\":{\"type\":\"string\",\"enum\":[\"window\",\"python\"],\"description\":\"window: C with a window (the usual one); python: no window\"}", "\"name\"") ","
     FN1("write_source", "Writes a whole file of the open project, new or over the old one.", STR("file", "like main.c") "," STR("content", "the whole text"), "\"file\",\"content\"") ","
@@ -75,6 +81,21 @@ static const char apps[] =
     FN1("ask_outside_fence", "Asks the owner to let the open project's app run outside the fence, as an ordinary program with all the owner's rights. Only for an app that needs the system itself: devices, system files, other programs, the kernel's calls.",
         STR("why", "what the app needs that the fence does not allow, in one or two plain sentences"), "\"why\"") ","
     FN("remove_from_start", "Takes an app that was made here out of the Start menu. The owner is asked first.", STR("name", "the project's name; left out: the open one")) "},"
+    TODO_FN;
+
+/* ------------------------------------------------------------ in a folder the owner opened (bld_files.c; the keeper's kp_folders.c) */
+static const char folders[] =
+    FN1("search_source", "Finds a word in the files of the folder and the folders in it: the files and lines it stands in.", STR("word", "a word, like main or TODO") ","
+        "\"what\":{\"type\":\"string\",\"enum\":[\"text\",\"file names\",\"any case\"],\"description\":\"text: exactly so (the usual one); file names; any case: big or small letters alike\"},"
+        STR("folder", "only below this folder of it, like src; left out: everywhere") "," INT("lines", "how many at most, 1 to 200; 40 if left out"), "\"word\"") ","
+    READ_FN("from the folder on, like src/main.c or README.md") ","
+    FN1("edit_source", "Changes one place in a file of the folder.", STR("file", "from the folder on, like src/main.c") "," STR("old", "the text that stands there now, exactly, and only once in the file") ","
+        STR("new", "what takes its place"), "\"file\",\"old\",\"new\"") ","
+    FN1("write_source", "Writes a whole file of the folder, new or over the old one. Folders on the way are made.", STR("file", "from the folder on, like src/util.c") "," STR("content", "the whole text"), "\"file\",\"content\"") ","
+    DEVIOS_FN ","
+    FOLDER_FN ","
+    FN1("new_project", "Makes a new app's project, for an app of DeviOS made with its kit, and opens it. The owner is asked first.", STR("name", "the app's name, like Egg Timer") ","
+        "\"kind\":{\"type\":\"string\",\"enum\":[\"window\",\"python\"],\"description\":\"window: C with a window (the usual one); python: no window\"}", "\"name\"") ","
     TODO_FN;
 
 /* ------------------------------------------------------------ in the project DeviOS (bld_files.c, bld_osbuild.c, bld_changes.c) */
@@ -101,7 +122,7 @@ static const char devios[] =
 
 /* ------------------------------------------------------------ the administrative actions: known to the keeper only, asked for once */
 static struct sb acts;                                       /* entries like those above, with commas between them */
-static struct sb list[2];                                    /* made from the pieces; 1: for the project DeviOS */
+static struct sb list[3];                                    /* made from the pieces; 1: for the project DeviOS, 2: in a folder the owner opened */
 
 static int asked;
 
@@ -113,6 +134,7 @@ static void acts_came(struct answer *a)
     if (!a->rc) sb_put(&acts, TEXT(a, 0), a->text[0].n);
     sb_free(&list[0]);
     sb_free(&list[1]);                                       /* the project DeviOS has some of them too (ship_acts) */
+    sb_free(&list[2]);
 }
 void spec_load(void)
 {
@@ -121,7 +143,7 @@ void spec_load(void)
     a->n = FULL;
     asked = 1;
 }
-void spec_again(void) { sb_free(&acts); sb_free(&list[0]); sb_free(&list[1]); spec_load(); }
+void spec_again(void) { sb_free(&acts); sb_free(&list[0]); sb_free(&list[1]); sb_free(&list[2]); spec_load(); }
 
 /* the pieces above, without what they say about asking when nobody is asked */
 static void piece(struct sb *s, const char *t)
@@ -190,13 +212,13 @@ static const char *without(const struct sb *all)        /* the list, but for tho
 const char *tools_spec(void)
 {
     if (win_chat) return chat_tools();
-    int os = proj_os();
-    struct sb *s = &list[os];
+    int os = proj_os(), fold = !os && proj_folder();
+    struct sb *s = &list[fold ? 2 : os];
     if (s->n) return calls_barred() ? without(s) : s->p;
     sb_fmt(s, "[");
     sb_put(s, lookups, -1);
     sb_put(s, ",", 1);
-    piece(s, os ? devios : apps);
+    piece(s, os ? devios : fold ? folders : apps);
     if ((!os || FULL) && acts.n) { sb_put(s, ",", 1); sb_put(s, acts.p, acts.n); }
     else if (acts.n) ship_acts(s);
     sb_put(s, "]", 1);

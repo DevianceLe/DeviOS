@@ -47,6 +47,14 @@ static char asus_region[5];
 static uint16_t asus_base;
 static const char *const asus_lab[ASUS_NFAN] = { "CPU Fan", "GPU Fan", "Mid Fan" };
 static const char *const asus_byte[ASUS_NFAN][2] = { { "FA1L", "FA1H" }, { "FA2L", "FA2H" }, { "FA3L", "FA3H" } };
+/* What feeds the test laptop, as the controller sees it (laptop-cap): the same region's ACIN (1 bit: the round "barrel" adapter),
+ * PDIN (16 bits: not 0 while USB-C power delivery feeds it) and PDWA (8 bits: that contract's watts), the fields the firmware's own SACM,
+ * ISPD, ADTM and WMNB's DSTS 0x0012006C read.  On USB-C alone ASUS's firmware holds the graphics card back (ADTM: D2 at 45 W or less), and
+ * its controller can brake it (docs/nvidia.md, "The laptops' slow cards").  Read only, as the fan bytes; 0: not named in this DSDT. */
+#define ASUS_NPW 3
+static const struct { const char *nm; uint32_t bits; } asus_pw[ASUS_NPW] = { { "ACIN", 1 }, { "PDIN", 16 }, { "PDWA", 8 } };
+static uint16_t asus_pw_port[ASUS_NPW];
+static uint8_t asus_pw_bit[ASUS_NPW];
 
 /* AML's PkgLength at d[i]: the length, *used its bytes; 0 when it runs past n */
 static uint32_t aml_pkg(const uint8_t *d, size_t n, size_t i, size_t *used)
@@ -93,7 +101,10 @@ static int asus_parse(const uint8_t *d, size_t n)
     struct { char name[5]; uint64_t base, len; int dup; } rg[16];
     int nrg = 0, off[ASUS_NFAN][2];
     char in[ASUS_NFAN][2][5];
+    long pwoff[ASUS_NPW];
+    char pwin[ASUS_NPW][5];
     for (int f = 0; f < ASUS_NFAN; f++) for (int b = 0; b < 2; b++) { off[f][b] = -1; in[f][b][0] = 0; }
+    for (int k = 0; k < ASUS_NPW; k++) { pwoff[k] = -1; pwin[k][0] = 0; }
     for (int pass = 0; pass < 2; pass++)                     /* the regions first, then the Fields over them */
     for (size_t i = 36; i + 2 < n; i++) {
         if (d[i] != 0x5B || d[i + 1] != (pass ? 0x81 : 0x80)) continue;
@@ -130,6 +141,11 @@ static int asus_parse(const uint8_t *d, size_t n)
             for (int f = 0; f < ASUS_NFAN; f++)
                 for (int b = 0; b < 2; b++)
                     if (!memcmp(d + p, asus_byte[f][b], 4) && l == 8 && !(bit & 7) && bit / 8 < 256) { off[f][b] = (int)(bit / 8); memcpy(in[f][b], seg, 5); }
+            for (int k = 0; k < ASUS_NPW; k++)                                                                   /* the first of each name */
+                if (pwoff[k] < 0 && !memcmp(d + p, asus_pw[k].nm, 4) && l == asus_pw[k].bits && (l == 1 || !(bit & 7)) && bit / 8 < 256) {
+                    pwoff[k] = (long)bit;
+                    memcpy(pwin[k], seg, 5);
+                }
             bit += l;
             p += 4 + used;
         }
@@ -146,6 +162,12 @@ static int asus_parse(const uint8_t *d, size_t n)
         asus_lo[f] = (uint16_t)(rg[r1].base + (uint64_t)off[f][0]);
         asus_hi[f] = (uint16_t)(rg[r1].base + (uint64_t)off[f][1]);
     }
+    for (int k = 0; k < ASUS_NPW; k++) {
+        asus_pw_port[k] = 0;
+        if (pwoff[k] < 0 || strcmp(pwin[k], rg[r1].name) || (uint64_t)pwoff[k] / 8 + (asus_pw[k].bits + 7) / 8 > rg[r1].len) continue;
+        asus_pw_port[k] = (uint16_t)(rg[r1].base + (uint64_t)pwoff[k] / 8);
+        asus_pw_bit[k] = (uint8_t)(pwoff[k] & 7);
+    }
     return 1;
 }
 
@@ -157,6 +179,20 @@ static void asus_fans(void)
         fan_rpm[i] = v == 0xFFFF || v > 30000 ? -1 : v;       /* the controller's speed, rpm (0: it stands still) */
         if (fan_rpm[i] > 0) fan_vis[i] = 1;
     }
+}
+
+/* "Power in: ..." (without the newline): the adapter and USB-C power as the controller's bytes say; 0 chars when they are not named */
+static int asus_power_text(char *b, size_t cap, int n)
+{
+    if (!asus_on || !asus_pw_port[0] || !asus_pw_port[1]) return n;
+    int barrel = inb(asus_pw_port[0]) >> asus_pw_bit[0] & 1;
+    int pd = inb(asus_pw_port[1]) | inb((uint16_t)(asus_pw_port[1] + 1)) << 8;
+    int w = asus_pw_port[2] ? inb(asus_pw_port[2]) : -1;
+    if (pd == 0xFFFF) return cat(b, cap, n, "Power in: the controller does not answer");
+    n = cat(b, cap, n, "Power in: %s", barrel ? "the round adapter" : pd ? "USB-C only" : "battery (no adapter seen)");
+    if (pd) n = w >= 0 ? cat(b, cap, n, "%sUSB-C power delivery %d W", barrel ? ", and " : ", ", w) : cat(b, cap, n, "%sUSB-C power delivery", barrel ? ", and " : ", ");
+    if (!barrel) n = cat(b, cap, n, " (the firmware holds the graphics card back without the round adapter)");
+    return n;
 }
 
 static void asus_start(void)
@@ -185,6 +221,8 @@ static void asus_start(void)
     int m = 0;
     for (int i = 0; i < nfan; i++) m = cat(fl, sizeof fl, m, "%sfan%d %d rpm (%s)", i ? ", " : "", fan_idx[i] + 1, fan_rpm[i], fan_lab[i]);
     klog(KLOG_INFO, "sensors: ASUS embedded controller, region %s at %#x (read only, it runs the fans); fans %d: %s", asus_region, asus_base, nfan, fl);
+    char pw[160] = "";
+    if (asus_power_text(pw, sizeof pw, 0)) klog(KLOG_INFO, "sensors: ASUS %s", pw);
 }
 
 /* ------------------------------------------------------------ fan control: custom fan curves through ASUS's WMI method */
@@ -281,7 +319,24 @@ static int ac_ec_wait(struct ac_io *s, int full)
     }
     return -1;
 }
+static int ac_ec1(struct ac_io *s, int wr, uint8_t addr, uint8_t *v);
+/* acpi.ko's OS mode (osmode.c) reads the controller's events through the same ports: its lock around each transaction, when
+ * acpi.ko has it (an older acpi.ko does not, and nothing else talks to the controller then) */
 static int ac_ec(struct ac_io *s, int wr, uint8_t addr, uint8_t *v)
+{
+#ifdef SENSORS_HOSTTEST
+    return ac_ec1(s, wr, addr, v);
+#else
+    int (*lk)(void) = (int (*)(void))(uintptr_t)mod_symbol("acpi_ec_lock");
+    void (*ul)(void) = (void (*)(void))(uintptr_t)mod_symbol("acpi_ec_unlock");
+    if (!lk || !ul) return ac_ec1(s, wr, addr, v);
+    if (lk()) return -1;
+    int rc = ac_ec1(s, wr, addr, v);
+    ul();
+    return rc;
+#endif
+}
+static int ac_ec1(struct ac_io *s, int wr, uint8_t addr, uint8_t *v)
 {
     for (int i = 0; i < 8 && (inb(s->ec_cmd) & 1); i++) (void)inb(s->ec_data);    /* a byte nobody took */
     if (ac_ec_wait(s, 0)) return -1;

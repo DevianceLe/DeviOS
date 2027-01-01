@@ -143,11 +143,10 @@ SYS_CMD("sensors", sensors_main, "show the CPU temperature and the fan speeds",
     "/sys/class/hwmon/hwmon0.  `sensors fan MODE` sets the fans: auto (the BIOS,\n"
     "the default), quiet, normal or max (the power daemon dv-power runs the modes);\n"
     "at 90 C any of them runs at max, and at 95 C the core's failsafe does.\n")
-SYS_CMD("lights", lights_main, "the keyboard light (Dell laptops)",
-    "Usage: lights [kbd LEVEL | timeout SECONDS]\n"
-    "Show or set the keyboard backlight through Dell's SMBIOS calls: its level\n"
-    "(0 = off) and how long it stays on after the last key.  The screen's\n"
-    "brightness is in Settings.\n")
+SYS_CMD("lights", lights_main, "desktop RGB and keyboard backlight",
+    "Usage: lights [rgb RRGGBB|off [effect] | fx EFFECT | kbd LEVEL | timeout SECONDS]\n"
+    "Native USB lighting for ASUS Aura, Razer and SEMICO devices.  Dell laptop\n"
+    "keyboards use SMBIOS class 4 select 11; the screen brightness is in Settings.\n")
 SYS_CMD("wifi", wifi_main, "Wi-Fi: turn it on, find networks, join one",
     "usage: wifi [command]\n"
     "  status                     the card, the network, wlan0's address (default)\n"

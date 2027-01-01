@@ -66,6 +66,25 @@ static void add_site(int from, OIns *x)
     nsite++;
 }
 
+/* (cc-dwarf) -g: where each line's code starts and where each ret is, as (buffer offset, jumps before) */
+typedef struct { int off, nj; int line; const char *file; } ODRow;
+static ODRow *drow;
+static int ndrow, drowcap;
+typedef struct { int off, nj; } ODRet;
+static ODRet *dret;
+static int ndret, dretcap;
+static void add_drow(int line, const char *file)
+{
+    if (!cc_debug || line <= 0) return;
+    if (ndrow && drow[ndrow - 1].line == line && drow[ndrow - 1].file == file) return;
+    drow = (ODRow *)cc_grow(drow, ndrow, &drowcap, (uint32_t)sizeof(ODRow));
+    drow[ndrow].off = cn;
+    drow[ndrow].nj = njm;
+    drow[ndrow].line = line;
+    drow[ndrow].file = file;
+    ndrow++;
+}
+
 static int *blkoff, *blknj;       /* per block: buffer offset and jumps before it */
 static int emit_err;
 
@@ -515,6 +534,16 @@ static void epilogue(void)
     for (int i = nsaved - 1; i >= 0; i--) pop_r(saved_regs[i]);
     b8(0x5D);
     b8(0xC3);
+}
+
+/* (cc-dwarf) the epilogue just written ends in its ret */
+static void note_ret(void)
+{
+    if (!cc_debug) return;
+    dret = (ODRet *)cc_grow(dret, ndret, &dretcap, (uint32_t)sizeof(ODRet));
+    dret[ndret].off = cn - 1;
+    dret[ndret].nj = njm;
+    ndret++;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1087,6 +1116,7 @@ static void e_ret(OIns *x)
     blkoff[of.nblk] = cn;
     blknj[of.nblk] = njm;
     epilogue();
+    note_ret();
 }
 
 static int next_block(int i) { return i + 1 < of.norder ? of.order[i + 1] : -1; }
@@ -1124,6 +1154,7 @@ static void emit_ins(OIns *x, int i)
 {
     flags_prev = flags_of;
     flags_of = 0;
+    if (x->dline) add_drow(x->dline, x->dfile);
     if (x->op == I_PMOV) { e_pmov(x); return; }
     oloc_at(x);
     begin_ins(x);
@@ -1210,8 +1241,11 @@ int oemit(int sec)
     ir = 0; nir = 0; ircap = 0;
     tabs = 0; ntab = 0; tabcap = 0;
     emit_err = 0;
+    drow = 0; ndrow = 0; drowcap = 0;
+    dret = 0; ndret = 0; dretcap = 0;
     oloc_reset();
     layout_frame();
+    add_drow(of.fn->line, of.fn->file);        /* (cc-dwarf) the function's own line, at its first byte */
     blkoff = (int *)oalloc((uint32_t)(of.nblk + 1) * 4);
     blknj = (int *)oalloc((uint32_t)(of.nblk + 1) * 4);
     for (int b = 0; b <= of.nblk; b++) { blkoff[b] = -1; blknj[b] = 0; }
@@ -1323,6 +1357,13 @@ int oemit(int sec)
     obj_put(sec, out, (uint32_t)total);
     for (int i = 0; i < nrl; i++)
         obj_reloc(sec, base + (uint32_t)final_off(rl[i].off, rl[i].nj), rl[i].type, rl[i].sym, rl[i].add);
+    if (cc_debug) {
+        /* (cc-dwarf) the lines and the frame, at their final offsets */
+        uint32_t *rets = (uint32_t *)oalloc((uint32_t)(ndret + 1) * 4);
+        for (int i = 0; i < ndrow; i++) dw_row(base + (uint32_t)final_off(drow[i].off, drow[i].nj), drow[i].file, drow[i].line);
+        for (int i = 0; i < ndret; i++) rets[i] = (uint32_t)final_off(dret[i].off, dret[i].nj);
+        dw_frame(sec, base, (uint32_t)total, (uint32_t)final_off(body, 0), nsaved, saved_regs, 0, rets, ndret);
+    }
     if (cc_unwind) {
         lab_base = base;
         for (int i = 0; i < nsite; i++)

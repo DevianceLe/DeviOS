@@ -47,7 +47,10 @@ const char *full_path(const char *path)
         if (SHUT_KEYS && is && !strcmp(is, KEYS)) return KEY;
         if (SHUT_SIGNINS && is && !strcmp(is, WHO)) return SIGN;
         /* the system's own places have no sign-ins, and the names in the source mean nothing: user/wifi/ */
-        if (SHUT_SIGNINS && !below(p, "/dev") && !below(p, "/proc") && !below(p, "/sys") && !below(p, "/run") && !below(p, "/home/user/Projects") && !below(p, "/usr") && secret_path(p)) return SIGN;
+        /* private-open: the owner's private files are open to DeviBuilder (secret_path says 0 then); in Full mode,
+         * where nobody looks first, this computer's own sign-ins and keys outside the home folders stay shut all the same */
+        if (SHUT_SIGNINS && !below(p, "/dev") && !below(p, "/proc") && !below(p, "/sys") && !below(p, "/run") && !below(p, "/home/user/Projects") && !below(p, "/usr") &&
+            (private_shut() ? secret_path(p) : !below(p, "/home") && secret_path_any(p))) return SIGN;
     }
     return 0;
 }

@@ -1,5 +1,5 @@
 /* bld_gui.c -- DeviBuilder's Window look around the talk (builder.h; the talk itself is apps/chat/chat_view.c):
- *   the sidebar at the left   DeviBuilder's mark, "New session", the projects (each has its own talk) and the sessions put aside of the open one,
+ *   the sidebar at the left   DeviBuilder's mark, "New session", the projects (apps, DeviOS, the folders the owner opened) and the sessions of the shown one's project,
  *                             and at its foot Full mode, the fence and DeviBuilder's record.  x from -view_left to 0
  *   the bar at the top        the title of the talk and what it is, the model (a drop-down), Build|Plan, the panel's button
  *   the panel at the right    how much of the context the talk uses, the to-do list, the files this talk changed (a click shows the diff), the
@@ -30,6 +30,7 @@ static void what_now(char *t, int cap)                       /* under the title:
     const struct proj *p = proj_cur();
     if (p && proj_os()) { if (!os_build_at(t, cap) && !t[0]) strlcpy(t, "DeviOS's own source", (size_t)cap); }
     else if (p && p->build) ksnprintf(t, (size_t)cap, "Version %d%s%s", p->build, p->start ? " \xC2\xB7 in Start" : "", app_runs() ? " \xC2\xB7 running" : "");
+    else if (p && p->folder) strlcpy(t, p->path[0] ? p->path : "A folder of yours", (size_t)cap);
     else if (p) strlcpy(t, "Not built yet", (size_t)cap);
     else strlcpy(t, "No project open", (size_t)cap);
 }
@@ -68,10 +69,21 @@ static void toggle(int x, int y, int on, ui_color c)        /* a switch, drawn: 
 }
 
 /* ------------------------------------------------------------ the sidebar at the left */
-static const char *first_words(void)                         /* the owner's first question in this talk: its title */
+int sess_armed = -1;                                         /* a session's \xC3\x97 was clicked once: the second click deletes it (both looks) */
+static int sess_row(int x, int y, int w, int i, int y0, int y1)      /* a session of the project: its title, when, open or not; \xC3\x97 deletes it */
 {
-    for (int i = 0; i < nmsg; i++) if (msgs[i].who == W_YOU && msgs[i].t.n) return msgs[i].t.p;
-    return nmsg ? "This session" : "New session";
+    int tab = sess_tab(i), on = tab >= 0 && tab == sess_shown, h = ROW_H + 14, arm = sess_armed == i;
+    int hot = (hot_id == B_OLD || hot_id == B_SESSDEL) && hot_arg == i;
+    int ny = row(x, y, w, tab >= 0 ? VI_SPARK : VI_CLOCK, sess_title(i), arm ? "Click \xC3\x97 again to delete it" : sess_when(i), 0, B_OLD, i, on, y0, y1);
+    if (y >= y0 && y + h <= y1) {
+        int cx = x + w - 30, cy = y + (h - 24) / 2, xh = hot_id == B_SESSDEL && hot_arg == i;
+        if (hot || arm) {
+            if (xh || arm) view_round(cx, cy, 24, 24, 6, arm ? col(VC_BAD) : col(VC_HOVER), 0);
+            ui_text_box(G, view_font(UI_FONT_SMALL), (struct ui_rect){ cx, cy, 24, 24 }, "\xC3\x97", arm ? UI_HEX(0xFFFFFF) : xh ? col(VC_BAD) : col(VC_DIM), UI_ALIGN_CENTER | UI_VALIGN_MIDDLE);
+        }
+        view_hit(cx, cy, 24, 24, B_SESSDEL, i);
+    }
+    return ny;
 }
 
 static void left(void)
@@ -94,22 +106,27 @@ static void left(void)
     ksnprintf(h, sizeof h, "%d", nproj + 1);
     y = heading(x + 8, y, w - 16, "Projects", h);
     y = row(x, y, w, VI_CHAT, "Just talk", 0, 0, B_TALK, 0, !proj_open_id[0], y0, y1);
-    for (int os = 1; os >= 0; os--) for (int i = 0; i < nproj; i++) {         /* DeviOS first, then the apps */
-        int on = !strcmp(proj[i].id, proj_open_id);
-        if ((!strcmp(proj[i].id, DEVIOS)) != os) continue;
-        const char *sub = 0;
+    for (int k = 2; k >= 0; k--) for (int i = 0; i < nproj; i++) {            /* DeviOS first, then the apps, then the folders the owner opened (the newest first) */
+        int os = !strcmp(proj[i].id, DEVIOS), on = !strcmp(proj[i].id, proj_open_id);
+        if ((os ? 2 : proj[i].folder ? 0 : 1) != k) continue;
+        const char *sub = 0, *hint = 0;
         if (os && !on && os_build_at(t, sizeof t)) sub = t;               /* it builds while another project is open; the open one says it in the bar */
-        if (!os && proj[i].build) ksnprintf(h, sizeof h, "v%d", proj[i].build);
-        y = row(x, y, w, os ? VI_GEAR : VI_APP, os ? "DeviOS" : proj[i].name, sub, !os && proj[i].build ? h : 0, B_PROJ, i, on, y0, y1);
+        if (k == 1 && proj[i].build) { ksnprintf(h, sizeof h, "v%d", proj[i].build); hint = h; }
+        if (k == 0 && proj[i].path[0]) sub = proj[i].path;
+        y = row(x, y, w, os ? VI_GEAR : k ? VI_APP : VI_FOLDER, os ? "DeviOS" : proj[i].name, sub, hint, B_PROJ, i, on, y0, y1);
     }
     y = row(x, y, w, VI_PLUS, "New app", 0, 0, B_NEWAPP, 0, 0, y0, y1);
+    y = row(x, y, w, VI_FOLDER, "Open folder\xE2\x80\xA6", 0, 0, B_OPENDIR, 0, 0, y0, y1);
     y += 14;
-    ksnprintf(h, sizeof h, "%d", sess_count() + 1);
-    y = heading(x + 8, y, w - 16, "Sessions", h);
-    y = row(x, y, w, VI_SPARK, first_words(), title_now(), 0, 0, 0, 1, y0, y1);
-    for (int i = 0; i < sess_count(); i++) y = row(x, y, w, VI_CLOCK, sess_title(i), sess_when(i), 0, B_OLD, i, 0, y0, y1);
-    if (!sess_count() && y + 3 * CH < y1)
-        y += ui_text_box(G, view_font(UI_FONT_SMALL), (struct ui_rect){ x + 8, y + 4, w - 16, 400 }, "A talk you put aside with New session waits here, and comes back with a click.", col(VC_DIM), UI_TEXT_WRAP) + 8;
+    int ns = sess_count();
+    ksnprintf(h, sizeof h, "%d", ns);
+    const char *pn = proj_os() ? "DeviOS" : title_now();
+    ksnprintf(t, sizeof t, "Sessions \xC2\xB7 %s", pn);
+    y = heading(x + 8, y, w - 16, t, h);
+    ksnprintf(t, sizeof t, "New session in %s", pn);
+    y = row(x, y, w, VI_PLUS, t, 0, 0, B_NEWIN, 0, 0, y0, y1);
+    if (sess_armed >= ns || (hot_id != B_SESSDEL && hot_id != B_OLD)) sess_armed = -1;            /* the mouse went away: no delete waits */
+    for (int i = 0; i < ns; i++) y = sess_row(x, y, w, i, y0, y1);
     ldoc = y + ltop - y0 + 8;
     view_gc = keep;
     /* the foot: Full mode, the fence, the record */
@@ -254,17 +271,20 @@ static int plink(int x, int y, int w, int icon, const char *t, int id, int arg, 
 static int project_card(int x, int y, int w, const struct proj *p, int y0, int y1)
 {
     char t[400], v[40];
-    int nl = 4 + (last_build ? 1 : 0), h = 12 + CH + 4 + CH + 6 + nl * (ROW_H + 2) + (nfiles ? 8 + CH + nfiles * ROW_H : 0) + 10;
+    int nl = p->folder ? 1 : 4 + (last_build ? 1 : 0), h = 12 + CH + 4 + CH + 6 + nl * (ROW_H + 2) + (nfiles ? 8 + CH + nfiles * ROW_H : 0) + 10;
     int yy = card(x, y, w, h, p->name, 0, y0, y1, 1);
     if (y + h < y0 || y > y1) return y + h + 12;
     what_now(t, sizeof t);
     ui_text_box(G, view_font(UI_FONT_SMALL), (struct ui_rect){ x + 14, yy - 4, w - 28, CH }, t, col(VC_MUTED), UI_VALIGN_MIDDLE | UI_TEXT_ELLIPSIS);
     yy += CH + 2;
-    if (last_build) { ksnprintf(v, sizeof v, "Go to version %d, the newest", last_build); yy = plink(x + 6, yy, w - 12, VI_CLOCK, v, B_BACKTO, last_build, y0, y1); }
-    yy = plink(x + 6, yy, w - 12, VI_TERMINAL, p->build ? "Build it again" : "Build it", B_BUILD, 0, y0, y1);
-    yy = plink(x + 6, yy, w - 12, VI_GLOBE, p->net ? "Internet: yes \xC2\xB7 take it back" : "Internet: no \xC2\xB7 allow it", B_NET, 0, y0, y1);
-    yy = plink(x + 6, yy, w - 12, VI_SHIELD, p->out ? "Outside the fence \xC2\xB7 put the fence back" : "Fence: on \xC2\xB7 run it outside", B_OUT, 0, y0, y1);
-    yy = plink(x + 6, yy, w - 12, VI_CROSS, "Delete this project", B_DELPROJ, 0, y0, y1);         /* the keeper's card asks first (bld_proj.c) */
+    if (last_build && !p->folder) { ksnprintf(v, sizeof v, "Go to version %d, the newest", last_build); yy = plink(x + 6, yy, w - 12, VI_CLOCK, v, B_BACKTO, last_build, y0, y1); }
+    if (p->folder) yy = plink(x + 6, yy, w - 12, VI_CROSS, "Forget this folder (its files stay)", B_FORGET, 0, y0, y1);     /* out of the list, no card */
+    else {
+        yy = plink(x + 6, yy, w - 12, VI_TERMINAL, p->build ? "Build it again" : "Build it", B_BUILD, 0, y0, y1);
+        yy = plink(x + 6, yy, w - 12, VI_GLOBE, p->net ? "Internet: yes \xC2\xB7 take it back" : "Internet: no \xC2\xB7 allow it", B_NET, 0, y0, y1);
+        yy = plink(x + 6, yy, w - 12, VI_SHIELD, p->out ? "Outside the fence \xC2\xB7 put the fence back" : "Fence: on \xC2\xB7 run it outside", B_OUT, 0, y0, y1);
+        yy = plink(x + 6, yy, w - 12, VI_CROSS, "Delete this project", B_DELPROJ, 0, y0, y1);     /* the keeper's card asks first (bld_proj.c) */
+    }
     if (nfiles) {
         yy = heading(x + 14, yy + 6, w - 28, "Files", 0);
         for (int k = 0; k < nfiles; k++) yy = file_line(x + 6, yy, w - 12, files[k].name, 0, 0, B_SRC, k, y0, y1);
@@ -442,7 +462,22 @@ void gui_diff(const char *file)                              /* the calls of thi
 
 int gui_press(int id, int arg)
 {
-    if (id == B_OLD) sess_open(arg);
+    if (id == B_OLD) { sess_armed = -1; sess_open(arg); }
+    else if (id == B_SESSDEL) {
+        /* The second click deletes only when it stands alone: a click within 300 ms of the one before it on a × (a double click, a button that
+         * repeats) is never the yes. Each pair deleted the row under the
+         * pointer, the next one slid there, and 42 sessions went, the long DeviOS talk among them. */
+        static uint64_t last, armed_at;
+        uint64_t now = clock_ms();
+        int stream = now - last < 300;
+        last = now;
+        if (sess_armed != arg) { sess_armed = arg; armed_at = now; }
+        else if (!stream && now - armed_at >= 300) { sess_armed = -1; sess_del(arg); }
+        view_dirty = 1;
+    }
+    else if (id == B_NEWIN) proj_new_session();
+    else if (id == B_OPENDIR) proj_open_folder();
+    else if (id == B_FORGET) proj_forget(proj_open_id);
     else if (id == B_DIFF && arg >= 0 && arg < ntal) gui_diff(tal[arg].name);
     else if (id == B_MODELS) {
         if (model_r.w && view_look == LOOK_WINDOW && view_my < TOP_H) view_pick_anchor(model_r.x + model_r.w - KMAX(model_r.w, 320), model_r.y + model_r.h + 6, KMAX(model_r.w, 320));

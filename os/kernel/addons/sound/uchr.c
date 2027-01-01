@@ -209,7 +209,7 @@ static int uf_ioctl(void *ctx, uint32_t req, void *arg)
     uint32_t inlen = 0, outlen = 0;
     /* in for either direction (ALSA reads some _IOR arguments, e.g. CHANNEL_INFO's
      * channel); an argument that is not a pointer (PAUSE's int) arrives as arg alone */
-    if (dir && sz) {
+    if (dir && sz && li->req != 0x40044145u) {                 /* SNDRV_PCM_IOCTL_PAUSE: its int is the value, never copied */
         int ce = ucopy_in(li->mm, b, li->arg, sz, 1);
         if (!ce) inlen = sz;
         else klog(KLOG_DEBUG, "uchr: req %08x arg %llx: copy-in %d", li->req, (unsigned long long)li->arg, ce);

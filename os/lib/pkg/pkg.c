@@ -3236,6 +3236,26 @@ static int trees_sync(struct uctx *c, char (*ops)[48], int nops, int drop)
     return rc;
 }
 
+/* src-ship (lib/pkg/srcdir.c; update_int.h): the source archive's readable copy, after a run.  The archive's SHA-256 from the
+ * installed manifest of the package that has it ("" when none has: the copy goes); unpacked again when `pkg install` named that
+ * package.  Never an error of the run */
+static void src_sync(struct uctx *c, char (*ops)[48], int nops)
+{
+    struct db d;
+    char sha[65] = "";
+    int force = 0;
+    if (!pkg_src_sync || db_load(&d)) return;
+    for (int i = 0; i < d.n && !sha[0]; i++)
+        for (int k = 0; k < d.p[i]->nf; k++)
+            if (!strcmp(d.p[i]->f[k].path, PKG_SRC_TAR)) {
+                strlcpy(sha, d.p[i]->f[k].sha, sizeof sha);
+                for (int o = 0; o < nops; o++) force |= !strcmp(ops[o], d.p[i]->name);
+                break;
+            }
+    db_free(&d);
+    pkg_src_sync(c, sha, force);
+}
+
 static int apply_all(struct uctx *c);
 int pkg_apply(struct uctx *c)
 {
@@ -3248,6 +3268,7 @@ int pkg_apply(struct uctx *c)
         int t = trees_sync(c, p->ops, p->mode == PM_RELEASE ? 0 : p->nops, p->mode == PM_REMOVE);
         if (t && p->mode != PM_RELEASE) r = t;          /* an update is in whatever its folders do; `pkg install` says it */
         else if (t) upd_say(c, "Some files of the packages' folders are not here yet; the next update or `pkg install` goes on.");
+        src_sync(c, p->ops, p->mode == PM_RELEASE ? 0 : p->nops);      /* src-ship: /usr/src/devios */
     }
 #ifdef UPD_RING3
     if (c->plan && !c->plan->first_only && pkg_efi_after) pkg_efi_after();      /* efi-update: devios.efi onto the EFI partition */
@@ -3904,6 +3925,7 @@ static int op_run(int mode, const char *const *names, int n, int out)
         upd_say(c, line);
         db_save(c);
         if (mode == PM_INSTALL) rc = trees_sync(c, p->ops, p->nops, 0);  /* tree packages: their folders read again */
+        if (mode == PM_INSTALL) src_sync(c, p->ops, p->nops);            /* src-ship: `pkg install src` unpacks it again */
     } else if (!rc) {
         plan_lines(c);
 #ifdef UPD_RING3

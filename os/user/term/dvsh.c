@@ -57,6 +57,7 @@ static const char *base_of(const char *s)
 
 int main(int argc, char **argv)
 {
+    p_stack_init(argc, argv);
     sh_register();
     cmd_file_register();
     cmd_text_register();

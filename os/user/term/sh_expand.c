@@ -270,6 +270,7 @@ static void ar_setvar(struct ar *a, const char *name, long long v)
 }
 static long long ar_primary(struct ar *a)
 {
+    if (p_stack_left() < SH_STACK_RESERVE) { ar_fail(a, "nested too deeply"); return 0; }
     ar_ws(a);
     const char *s = a->s;
     if (s[a->pos] == '(') {
@@ -786,6 +787,7 @@ static int do_tilde(struct ex *e, const char *w, int len, struct xb *out)
 }
 static int expand_part(struct ex *e, const char *w, int len, int ctx, struct xb *out)
 {
+    if (p_stack_left() < SH_STACK_RESERVE) { sh_err(e->sh, "expansion nested too deeply"); e->err = 1; return -1; }
     int i = 0;
     if (ctx == CTX_NONE && len && w[0] == '~' && !(e->flags & EXP_NOTILDE)) i = do_tilde(e, w, len, out);
     while (i < len) {

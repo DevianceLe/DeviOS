@@ -9,17 +9,23 @@
  * CTGP_AC_OFFSET, NVPCF_DYNAMIC_PARAMS_2X_POWER_UNIT_MW 125).
  *
  * GPS, NVIDIA's "platform request handler" (platform_request_handler_ctrl.c, platform_request_handler_utils.h):
- *   0x20 PSHARESTATUS  bit 20: the platform offers a user-configurable TGP (_PSHARESTATUS_PLAT_USER_CONFIG_TGP_MODE_SUPPORT)
+ *   0x20 PSHARESTATUS  bit 20: the platform offers a user-configurable TGP (_PSHARESTATUS_PLAT_USER_CONFIG_TGP_MODE_SUPPORT);
+ *                      bit 22: the platform asks for that mode to be on (_PSHARESTATUS_USER_CONFIG_TGP_MODE, _ENABLE)
  *   0x2A PSHAREPARAMS  asked with bit 15 (_STATUS_CTGP) and query type 2 (_CURRENT_LIMITS): the answer's bit 15 says the offset
  *                      is there, and the offset in milliwatts is the word at byte 36 (PFM_REQ_HNDLR_PSHAREDATA.ctgp)
  * When the start's PSHARESTATUS has bit 20, the core asks PSHAREPARAMS so, and with bit 15 in the answer it sends
  * NV2080_CTRL_CMD_INTERNAL_PMGR_PFM_REQ_HNDLR_CONFIGURE_TURBO_V2 { ctgpOffsetmW } to the card's firmware: once, at its start
- * (_pfmreqhndlrHandleUserConfigurableTgpModePlatformCustomization). */
+ * (_pfmreqhndlrHandleUserConfigurableTgpModePlatformCustomization).  That only stores the offset.  The mode itself goes on with
+ * NV2080_CTRL_CMD_INTERNAL_PMGR_PFM_REQ_HNDLR_CONFIGURE_TGP_MODE { bEnable }, which the core sends after the card's power unit
+ * has loaded (platform_request_handler.c, _pfmreqhndlrPmgrPmuPostLoadWorkItem) when the start's PSHARESTATUS had bit 22, and
+ * later whenever that bit changes.  305.70 offered bit 20 alone: the core sent the offset, never the mode, and nvidia-smi kept
+ * its 50 W limit (laptop-cap).  So the offer is bits 20 and 22 together. */
 #define CTGP_UNIT_MW        125u
 #define CTGP_MAX_MW         100000u     /* an offset above 100 W is not believed */
 #define CTGP_PSHARESTATUS   0x20u
 #define CTGP_PSHAREPARAMS   0x2Au
 #define CTGP_STATUS_OFFERED (1u << 20)
+#define CTGP_STATUS_MODE    (1u << 22)
 #define CTGP_PARAMS_CTGP    (1u << 15)
 #define CTGP_PARAMS_LIMITS  2u          /* query type, bits 3:0 */
 #define CTGP_PARAMS_AT      36          /* PFM_REQ_HNDLR_PSHAREDATA.ctgp */
@@ -54,7 +60,7 @@ static inline int ctgp_offer(uint32_t sub, uint32_t in0, uint8_t *out, uint16_t 
     memcpy(&v, out, 4);
     if (sub == CTGP_PSHARESTATUS) {
         if (*size != 4 || (v & 0x80000000u)) return 0;      /* an integer, not one of the error codes 0x8000000x */
-        v |= CTGP_STATUS_OFFERED;
+        v |= CTGP_STATUS_OFFERED | CTGP_STATUS_MODE;
         memcpy(out, &v, 4);
         return 1;
     }

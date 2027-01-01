@@ -76,6 +76,10 @@ void ux_tee(int fd, const char *buf, size_t n)
  * vvar under a sequence count (odd while writing), one writer at a time
  * (vv_lock, trylock: a busy writer means a fresh copy is on its way). */
 #include "vdso_img.h"
+static volatile int ptr_n;                   /* ux_ptrace.c: threads traced (0: none, every hook is this one look) */
+static void ptr_cut(struct uthread *t, long nr);    /* ux_ptrace.c: a parked wait of a traced thread cut short (any CPU) */
+static void ptr_sleep_end(struct uthread *t, uint64_t end, uint64_t urem);  /* ux_ptrace.c: where a cut-short sleep was to end */
+static long ptr_restart_sleep(struct uthread *t);   /* ux_ptrace.c: restart_syscall (219) */
 static uint8_t vdso_pages[2][4096] __attribute__((aligned(4096)));
 struct vvar { volatile uint32_t seq, ok; volatile uint64_t tsc0, mult; volatile int64_t rt_off; };
 static kspinlock vv_lock = KSPINLOCK_INIT;
@@ -470,11 +474,16 @@ int ux_unpark_kick(struct uthread *t)
     int fv = was && fwv_unslot(t);              /* wine-sync: a futex_waitv */
     kspin_unlock(&fw_lock);
     if (!was) return 0;
+    long pnr = (long)t->regs.rax;               /* the call's number still (a park leaves rax alone) */
     t->regs.rax = (uint64_t)-EINTR;
     if (sleep) {                                /* EINTR, not restarted; CPU 0 writes the time left */
         uint64_t now = clock_ns();
         t->pk_rem_ns = t->pk_deadline_ns > now ? t->pk_deadline_ns - now : 0;
         t->pk_sleep = 0;
+        if (ptr_n) {                            /* traced: it restarts unless a handler runs (ux_ptrace.c) */
+            ptr_cut(t, pnr);
+            ptr_sleep_end(t, pnr == 230 && (UARG1(t) & 1) ? 0 : t->pk_deadline_ns, t->pk_rem_uaddr);   /* an absolute one: its own end */
+        }
     } else {
         t->restart_nr = fv ? 449 : 202;         /* as the CPU 0 wait: ux_check restarts it if it should */
     }
@@ -1165,6 +1174,34 @@ struct piwait {
 };
 static struct piwait *pi_head;
 static struct uthread *tid_find(int tid);
+/* ux_ptrace.c (included after this file, owner gdb and strace) */
+static int  ptr_check_top(struct uthread *t);
+static int  ptr_round(struct uthread *t);
+static int  ptr_fault(struct uthread *t, int sig, int code, uint64_t addr);
+static int  ptr_sys_enter(struct uthread *t, long *nr);
+static void ptr_sys_exit(struct uthread *t, long nr);
+static void ptr_exec(struct uthread *t);
+static int  ptr_clone_child(struct uthread *t, struct uthread *n, int npid, uint64_t flags);
+static void ptr_event(struct uthread *t, int ev, uint64_t msg);
+static void ptr_forget(int tid);
+static void ptr_vfork_done(struct uthread *t, int pid);
+static void ptr_exit_event(struct uthread *t, int status);
+static int  ptr_intr(struct uthread *t);
+static void ptr_undead(struct uthread *t);
+static void ptr_gone(struct uthread *t);
+static int  ptr_has(int tracer);
+static int  ptr_wait(struct uthread *t, int pid, int *st, int opt, int *trapped);
+static int  ptr_traced(struct uthread *t);
+static struct ptr_e *ptr_find(int tid);
+static void ptr_thread_kill(struct uthread *u, int sig);
+static long ptr_kill(struct uthread *t, int pid, int sig);
+static long sys_ptrace(struct uthread *t, long req, int pid, uint64_t addr, uint64_t data);
+static long ptr_vm_rw(struct uthread *t, int pid, uint64_t liov, uint64_t lcnt, uint64_t riov, uint64_t rcnt, uint64_t fl, int write);
+static long ptr_proc_open(const char *abs, int flags, int cloexec);
+static long pmem_pio(int fd, uint64_t off, void *kbuf, size_t n, int write);
+static void ux_auxv_note(struct mm *mm, uint64_t at);
+static void ptr_auxv_fork(struct mm *from, struct mm *to);
+#define PTR_PARK_AT 0x0000800000000F00ull
 
 /* compare-and-swap the u32 at uaddr, fw_lock held: 0 (*cur = the old value,
  * swapped iff it was expect), -EAGAIN (not present or not writable: fault it) */
@@ -1419,10 +1456,12 @@ static uint64_t until(int64_t timeout_ns) { return timeout_ns > 0 ? clock_ns() +
 static int sig_for_thread(struct uthread *t)
 {
     uint64_t pend;
+    if (ptr_n && ptr_intr(t)) return 1;                 /* PTRACE_INTERRUPT (ux_ptrace.c) */
     while ((pend = t->sigpend & ~(t->sigmask & ~UNBLOCKABLE))) {
         int s = __builtin_ctzll(pend) + 1;
         uint64_t h = t->up->sa[s].handler;
         if (h > 1 || (h == 0 && !sig_default_ignored(s) && s != SIGSTOP && s != SIGTSTP)) return 1;
+        if (ptr_n && ptr_find(t->tid)) return 1;        /* traced: it stops for every signal (ux_ptrace.c) */
         t->sigpend &= ~SIGB(s);
     }
     return 0;
@@ -1683,47 +1722,66 @@ static void ux_fatal(struct uthread *t, int sig)
     ux_group_exit(t, sig & 0x7F);
 }
 
-#define FLOG_MAX 4
-/* telemetry the count of handled faults was kept for the last process only, so two that fault in turn (Firefox's content
- * processes: its JIT's ud2 traps, which it handles) began again at 0 each time and were never quiet: 45 reports of one process in
- * 10 minutes.  The count of the one before is kept here, by pid, and comes back when it faults again.  At file level with names of
- * their own (a new static local renumbers linux.c's) */
-#define UX_FLOG_PIDS 32
-static struct { int pid, n; } ux_flog[UX_FLOG_PIDS];
-static unsigned ux_flog_next;
-static int ux_flog_swap(int was_pid, int was_n, int pid)
+/* A fault that the
+ * program's own handler takes is one short line at KLOG_INFO (no telemetry event): the first of a process, then at most one each
+ * UX_FQ_MS with the count since the line before.  A fault that ends the program keeps its full lines (dv-crashsend reads them),
+ * so the short line has neither " (vector " nor ": rip in ".  The table is at file level with a name of its own (a new static
+ * local renumbers linux.c's, which then lose their data in a live update); it replaces the first reports' count by pid
+ * (ux_flog, telemetry) */
+#define UX_FQ_MS   300000
+#define UX_FQ_PIDS 64
+static struct { int pid; uint32_t n; uint64_t said, last; } ux_fq[UX_FQ_PIDS];
+/* a fault that t's handler took (its frame is built): the line, if one is due.  *at keeps the slot of the pid in *who */
+static void ux_fq_note(struct uthread *t, int sig, uint64_t rip, uint64_t addr, int *who, int *at)
 {
-    int got = 0, same = -1, free_at = -1;
-    for (int i = 0; i < UX_FLOG_PIDS; i++) {
-        if (ux_flog[i].pid == pid) { got = ux_flog[i].n; ux_flog[i].pid = 0; }
-        if (was_pid > 0 && ux_flog[i].pid == was_pid) same = i;
-        if (!ux_flog[i].pid && free_at < 0) free_at = i;
+    int pid = proc_pid(t->p), k = *at;
+    uint64_t now = clock_ms();
+    if (*who != pid || k < 0 || k >= UX_FQ_PIDS || ux_fq[k].pid != pid) {
+        k = -1;
+        int old = 0;
+        for (int i = 0; i < UX_FQ_PIDS && k < 0; i++) {
+            if (ux_fq[i].pid == pid) k = i;
+            else if (ux_fq[i].last < ux_fq[old].last) old = i;     /* else the one that faulted longest ago (a free one: 0) */
+        }
+        if (k < 0) {
+            k = old;
+            ux_fq[k].pid = pid;
+            ux_fq[k].n = 0;
+            ux_fq[k].said = now;
+            klog(KLOG_INFO, "linux: pid %d (%s): its own handler takes its %s at rip %llx, address %llx; such faults are counted, "
+                 "a line every %d minutes", pid, proc_name(t->p), proc_signame(sig), (unsigned long long)rip,
+                 (unsigned long long)addr, UX_FQ_MS / 60000);
+        } else ux_fq[k].n++;
+        *who = pid;
+        *at = k;
+    } else ux_fq[k].n++;
+    ux_fq[k].last = now;
+    if (ux_fq[k].n && now - ux_fq[k].said >= UX_FQ_MS) {
+        klog(KLOG_INFO, "linux: pid %d (%s): %u more faults taken by its own handler in %llu s, the last %s at rip %llx",
+             pid, proc_name(t->p), ux_fq[k].n, (unsigned long long)((now - ux_fq[k].said) / 1000), proc_signame(sig),
+             (unsigned long long)rip);
+        ux_fq[k].n = 0;
+        ux_fq[k].said = now;
     }
-    if (was_pid > 0) {                                  /* its own slot, else a free one, else one in turn */
-        int i = same >= 0 ? same : free_at >= 0 ? free_at : (int)(ux_flog_next++ % UX_FLOG_PIDS);
-        ux_flog[i].pid = was_pid;
-        ux_flog[i].n = was_n;
-    }
-    return got;
 }
 /* a CPU fault in the program: its handler, or the end of the process */
 static void ux_fault(struct uthread *t, int sig, int code, uint64_t addr)
 {
     struct ksigaction *sa = &t->up->sa[sig];
+    if (ptr_n && ptr_fault(t, sig, code, addr)) return; /* traced: its tracer sees it first (ux_ptrace.c) */
     if (FENCED(t)) {                                    /* one line, and not one for each */
         fence_fault(t, sig, addr);
         goto deliver;
     }
-    /* Java's null checks, stack guards and safepoints are SIGSEGVs its handler takes, thousands a
-     * second: a fault that has a handler is reported FLOG_MAX times per process, the rest are not (each report is
-     * six log lines, 5 ms on a serial line) */
+    /* fault-quiet: Java's null checks, stack guards and safepoints are SIGSEGVs its handler takes, thousands a
+     * second: one that its handler takes is counted (ux_fq_note); one it cannot take (no frame) gets the full lines below */
     if (sa->handler > 1 && !(t->sigmask & SIGB(sig))) {
-        static int fl_pid, fl_n;
-        int pid = proc_pid(t->p);
-        if (fl_pid != pid) { fl_n = ux_flog_swap(fl_pid, fl_n, pid); fl_pid = pid; }
-        if (fl_n <= FLOG_MAX) fl_n++;
-        if (fl_n > FLOG_MAX && sig_frame(t, sig, code, addr, 1) == 0) return;
-        if (fl_n == FLOG_MAX) klog(KLOG_INFO, "linux: pid %d handles its faults: later ones are not logged", pid);
+        static int fl_pid, fl_n;                        /* the last pid that took one, and its slot in ux_fq (kept as */
+        uint64_t rip = t->regs.rip;                     /* they were: a static local less renumbers linux.c's) */
+        if (sig_frame(t, sig, code, addr, 1) == 0) {
+            ux_fq_note(t, sig, rip, addr, &fl_pid, &fl_n);
+            return;
+        }
     }
     klog(KLOG_WARN, "linux: pid %d tid %d (%s): %s (vector %llu) at rip %llx, address %llx",
          proc_pid(t->p), t->tid, proc_name(t->p), proc_signame(sig), (unsigned long long)t->regs.vec,
@@ -1771,6 +1829,7 @@ deliver:
 static void ux_check(struct uthread *t)
 {
     t->kick = 0;
+    if ((ptr_n || t->regs.rip == PTR_PARK_AT) && ptr_check_top(t)) return;   /* stopped by its tracer (ux_ptrace.c) */
     if (t->restart_nr >= 0 && (long)t->regs.rax == t->restart_nr) {    /* bots-lost: a call an AP handed over, its vector erased */
         t->regs.rip -= 2;                                               /* back on the syscall instruction (rax is still its number) */
         if (__atomic_add_fetch(&pk_lost, 1, __ATOMIC_RELAXED) == 1)
@@ -1781,6 +1840,12 @@ static void ux_check(struct uthread *t)
     if (ln_mine(t) && pk_should_stop(t)) ln_intr(t);
     for (int round = 0; round < 8; round++) {
         if (t->up->exiting || t->dead) ux_thread_end(t);
+        if (ptr_n) {                                    /* traced: signal-delivery stops (ux_ptrace.c) */
+            int pr = ptr_round(t);
+            if (pr < 0) return;
+            if (pr == 0) continue;
+            if (pr == 1) break;
+        }
         uint64_t tp = t->sigpend & ~(t->sigmask & ~UNBLOCKABLE);
         int s = 0;
         if (tp) {
@@ -1795,6 +1860,7 @@ static void ux_check(struct uthread *t)
         }
         s = proc_ux_signal(t->p, (uint32_t)(t->sigmask << 1));
         if (s < 0) ux_fatal(t, -s);
+        if (s == 0 && ptr_n && ptr_find(t->tid)) continue;    /* traced while it was stopped in there: its tracer's stops (ux_ptrace.c) */
         if (s == 0) break;
         if (t->up->sa[s].handler > 1) {
             ln_tc_sig(t);
@@ -1936,6 +2002,13 @@ static long sys_tgkill(struct uthread *t, int tgid, int tid, int sig)
 {
     if (sig < 0 || sig > 64) return -EINVAL;
     if ((tgid < 0 || tgid == proc_pid(t->p)) && find_thread_kill(t, tid, sig)) return 0;
+    if (ptr_n && !FENCED(t)) {                          /* a debugger's: one thread of another process (ux_ptrace.c) */
+        struct uthread *o = tid_find(tid);
+        if (o && o->up != t->up && !o->dead && (tgid < 0 || tgid == proc_pid(o->p)) && (o->up->main != o || ptr_find(tid))) {
+            ptr_thread_kill(o, sig);
+            return 0;
+        }
+    }
     if (tgid >= 0 && tgid != tid) return -ESRCH;
     return proc_kill(tid, sig);
 }
@@ -1962,9 +2035,17 @@ static void ux_thread_end(struct uthread *t)
     ln_tc_drop(t);                                      /* smp-net 2 */
     struct uproc *up = t->up;
     struct proc *p = t->p;
+    if (ptr_n && t != up->main) ptr_gone(t);            /* a traced thread ends: its tracer hears of it (ux_ptrace.c) */
     if (t->clear_tid && !up->exiting) {
         uint32_t z = 0;
-        if (!ucopy_out(up->mm, t->clear_tid, &z, 4, 1)) ux_futex_wake(up->mm, t->clear_tid, 1, 0xFFFFFFFFu);
+        if (!ucopy_out(up->mm, t->clear_tid, &z, 4, 1)) {
+            /* Linux wakes it as a shared futex.  A word in a page of the program's file has a shared key of its own (fkey):
+             * musl's __thread_list_lock in a .bss that DeviOS's ld puts in .data's file-backed pages; pthread_join waits there
+             * without FUTEX_PRIVATE and slept for ever when the thread ended while it waited.  Both keys, one each */
+            uint64_t k;
+            ux_futex_wake(up->mm, t->clear_tid, 1, 0xFFFFFFFFu);
+            if (!ux_futex_shared_key(up->mm, t->clear_tid, &k)) ux_futex_wake(FSHARED, k, 1, 0xFFFFFFFFu);
+        }
     }
     if (t->vfork_child) {
         t->vfork_child->vfork_parent = 0;
@@ -1985,6 +2066,7 @@ static void ux_thread_end(struct uthread *t)
             waitq_wait_ms(&up->exitq, 100);
             t->blocked_on = 0;
         }
+        if (ptr_n) ptr_gone(t);                         /* a tracee ends; a tracer ends: its tracees go on alone (ux_ptrace.c) */
         int st = up->exiting ? up->exiting - 1 : (t->exit_code & 0xFF) << 8;
         ux_release(up);
         ut_unlink(t);
@@ -3171,6 +3253,25 @@ static long sys_clock_gettime(struct uthread *t, int ap)
     return put_ts(t, UARG1(t), ns, ap);
 }
 
+/* CPU 0's sleep to end (clock_ns); rel: a relative one, whose time left goes to urem when a signal cuts it short */
+static long sleep_until(struct uthread *t, uint64_t end, uint64_t urem, int rel)
+{
+    for (;;) {
+        uint64_t now = clock_ns();
+        if (now >= end) return 0;
+        uint64_t ms = (end - now + 999999) / 1000000;
+        if (ms > 1000) ms = 1000;
+        int r = p_sleep_ms((uint32_t)ms);
+        if (r == -EINTR || ux_should_stop() || (pending_mask(t) & ~t->sigmask)) {
+            if (urem && rel) {
+                now = clock_ns();
+                put_ts(t, urem, end > now ? end - now : 0, 0);
+            }
+            if (ptr_n) ptr_sleep_end(t, rel ? end : 0, urem);     /* a stop's restart sleeps to the same end (ux_ptrace.c) */
+            return -EINTR;
+        }
+    }
+}
 static long sys_nanosleep(struct uthread *t, uint64_t ureq, uint64_t urem, int absolute, int clk)
 {
     struct mm *mm = t->up->mm;
@@ -3182,21 +3283,7 @@ static long sys_nanosleep(struct uthread *t, uint64_t ureq, uint64_t urem, int a
         uint64_t now = (clk == 0 || clk == 5) ? ux_real_ns() : clock_ns();
         ns = ns > now ? ns - now : 0;
     }
-    uint64_t end = clock_ns() + ns;
-    for (;;) {
-        uint64_t now = clock_ns();
-        if (now >= end) return 0;
-        uint64_t ms = (end - now + 999999) / 1000000;
-        if (ms > 1000) ms = 1000;
-        int r = p_sleep_ms((uint32_t)ms);
-        if (r == -EINTR || ux_should_stop() || (pending_mask(t) & ~t->sigmask)) {
-            if (urem && !absolute) {
-                now = clock_ns();
-                put_ts(t, urem, end > now ? end - now : 0, 0);
-            }
-            return -EINTR;
-        }
-    }
+    return sleep_until(t, clock_ns() + ns, urem, !absolute);
 }
 
 /* -------------------------------------------------------------- ids, limits */
@@ -3482,6 +3569,7 @@ int ux_fast_syscall(struct percpu *pc, struct uthread *t)
 static int ux_fast_call(struct percpu *pc, struct uthread *t)
 {
     if (FENCED(t) ? !fence_fast(t) : CAGED(t)) return 0;    /* before KVM's way, which would go round the cage */
+    if (ptr_n && ptr_traced(t)) return 0;                   /* traced: every call on CPU 0, past the tracer's stops (ux_ptrace.c) */
     if (t->regs.rax == 16 && ((uint32_t)t->regs.rsi >> 8 & 0xFF) == 0xAE) {      /* ioctl, KVM's letter */
         int (*k)(struct percpu *, struct uthread *) = ux_kvm_fn;
         ln_kvm = 1;                                          /* its eventfds may stand for a guest's interrupts */
@@ -3565,12 +3653,14 @@ static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t
         uint32_t id = (uint32_t)n->tid;
         if (flags & CLONE_PARENT_SETTID) ucopy_out(up->mm, ptid, &id, 4, 1);
         if (flags & CLONE_CHILD_SETTID) ucopy_out(up->mm, ctid, &id, 4, 1);
+        int ev = ptr_n ? ptr_clone_child(t, n, proc_pid(p), flags) : 0;    /* traced: the new thread too (ux_ptrace.c) */
         int k = task_spawn(proc_name(p), ux_thread_task, n, 48 * 1024);
-        if (k < 0) { ut_unlink(n); ut_free(n); return -EAGAIN; }
+        if (k < 0) { if (ev) ptr_forget(n->tid); ut_unlink(n); ut_free(n); return -EAGAIN; }
         n->ktid = k;
         task_set_user(k, p);
         task_set_movable(k, 1);                 /* its system calls may run on the AP it is on */
         if (sched_ap_count() > 0) sched_enqueue(n);
+        if (ev) ptr_event(t, ev, (uint64_t)n->tid);
         return n->tid;
     }
     struct proc *c = proc_fork_new(p);
@@ -3589,6 +3679,7 @@ static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t
             fork_share(up->mm);
             cu->mm = mm_fork(up->mm);
             if (k) k(up->mm, 1);
+            if (cu->mm) ptr_auxv_fork(up->mm, cu->mm);  /* /proc/PID/auxv (ux_ptrace.c) */
         }
     }
     if (!n || !cu->mm) {
@@ -3624,9 +3715,11 @@ static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t
         t->vfork_child = cu;
         t->vfork_done = 0;
     }
+    int ev = ptr_n ? ptr_clone_child(t, n, proc_pid(c), flags) : 0;    /* traced: the child too (ux_ptrace.c) */
     int k = proc_start_task(c, 160 * 1024);
     if (k < 0) {
         /* proc_start_task freed the process; the memory is ours */
+        if (ev) ptr_forget(n->tid);
         t->vfork_child = 0;
         mm_put(cu->mm);
         ut_unlink(n);
@@ -3637,6 +3730,7 @@ static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t
     n->ktid = k;
     int pid = n->tid;
     if (FENCED(t)) fence_started(up, pid);
+    if (ev) ptr_event(t, ev, (uint64_t)pid);           /* PTRACE_EVENT_FORK/VFORK/CLONE, before a vfork's wait */
     if (flags & CLONE_VFORK) {
         uint64_t woken[2] = { 0, 0 };
         t->blocked_on = &t->vfork_q;
@@ -3647,6 +3741,7 @@ static long ux_clone(struct uthread *t, uint64_t flags, uint64_t newsp, uint64_t
         }
         t->blocked_on = 0;
         if (t->vfork_child) { t->vfork_child->vfork_parent = 0; t->vfork_child = 0; }
+        if (ev) ptr_vfork_done(t, pid);                 /* PTRACE_EVENT_VFORK_DONE (ux_ptrace.c) */
     }
     if (!strncmp(proc_name(p), "firefox", 7) && !FENCED(t))     /* Firefox's process tree in the log */
         klog(KLOG_INFO, "linux: pid %d %s: fork pid %ld (flags %llx)", proc_pid(p), proc_name(p), (long)pid,
@@ -3859,7 +3954,10 @@ static long sys_wait4(struct uthread *t)
 {
     int st = 0;
     int opt = (int)UARG2(t) & (PROC_WNOHANG | PROC_WUNTRACED | PROC_WCONTINUED);
-    int r = proc_wait((int)(long)UARG0(t), &st, opt);
+    int tr;
+    int r = ptr_n && ptr_has(proc_pid(t->p)) ? ptr_wait(t, (int)(long)UARG0(t), &st, opt, &tr)    /* a tracer (ux_ptrace.c) */
+                                             : proc_wait((int)(long)UARG0(t), &st, opt);
+    ptr_undead(t);                                      /* ux_ptrace.c: a tracer taken out of the core's wait (it restarts) */
     if (r > 0 && UARG1(t) && ucopy_out(t->up->mm, UARG1(t), &st, 4, 1)) return -EFAULT;
     if (r >= 0 && UARG3(t)) uzero(t->up->mm, UARG3(t), 144, 1);
     return r;
@@ -3873,14 +3971,16 @@ static long sys_waitid(struct uthread *t)
     int type = (int)UARG0(t), id = (int)UARG1(t), st = 0;
     int pid = type == 0 ? -1 : type == 1 ? id : type == 2 ? -id : 0;
     if (!pid) return -EINVAL;
-    int r = proc_wait(pid, &st, (int)UARG3(t) & (PROC_WNOHANG | PROC_WUNTRACED | PROC_WCONTINUED | PROC_WNOWAIT));
+    int opt = (int)UARG3(t) & (PROC_WNOHANG | PROC_WUNTRACED | PROC_WCONTINUED | PROC_WNOWAIT), tr = 0;
+    int r = ptr_n && ptr_has(proc_pid(t->p)) ? ptr_wait(t, pid, &st, opt, &tr) : proc_wait(pid, &st, opt);   /* ux_ptrace.c */
+    ptr_undead(t);
     if (r < 0) return r;
     uint8_t si[128];
     memset(si, 0, sizeof si);
     if (r > 0) {
         int sig = st & 0x7F;
         put32(si, SIGCHLD);
-        put32(si + 8, sig == 0 ? 1 : sig == 0x7F ? 5 : (st & 0x80) ? 3 : 2);   /* CLD_EXITED/STOPPED/DUMPED/KILLED */
+        put32(si + 8, sig == 0 ? 1 : sig == 0x7F ? (tr ? 4 : 5) : (st & 0x80) ? 3 : 2);   /* CLD_EXITED/TRAPPED/STOPPED/DUMPED/KILLED */
         put32(si + 16, (uint32_t)r);
         put32(si + 24, sig == 0 ? (uint32_t)((st >> 8) & 0xFF) : sig == 0x7F ? (uint32_t)((st >> 8) & 0xFF) : (uint32_t)sig);
     }
@@ -4006,8 +4106,13 @@ static long sys_proc(struct uthread *t, long nr)
         return a == b ? 0 : (uintptr_t)a < (uintptr_t)b ? 1 : 2;
     }
     case 324: return sys_membarrier(t, (int)UARG0(t), (unsigned)UARG1(t));
-    case 60: t->exit_code = (int)UARG0(t); ux_thread_end(t);
-    case 231: ux_group_exit(t, ((int)UARG0(t) & 0xFF) << 8);
+    case 101: return sys_ptrace(t, (long)UARG0(t), (int)UARG1(t), UARG2(t), UARG3(t));      /* ux_ptrace.c (gdb, strace) */
+    case 310: case 311:                                 /* process_vm_readv/writev (ux_ptrace.c) */
+        return FENCED(t) ? -EPERM : ptr_vm_rw(t, (int)UARG0(t), UARG1(t), UARG2(t), UARG3(t), UARG4(t), UARG5(t), nr == 311);
+    case 60: if (ptr_n) ptr_exit_event(t, ((int)UARG0(t) & 0xFF) << 8);
+             t->exit_code = (int)UARG0(t); ux_thread_end(t);
+    case 231: if (ptr_n) ptr_exit_event(t, ((int)UARG0(t) & 0xFF) << 8);
+              ux_group_exit(t, ((int)UARG0(t) & 0xFF) << 8);
     case 56: return ux_clone(t, UARG0(t), UARG1(t), UARG2(t), UARG3(t), UARG4(t));
     case 57: return ux_clone(t, SIGCHLD, 0, 0, 0, 0);
     case 58: return ux_clone(t, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0);
@@ -4017,7 +4122,7 @@ static long sys_proc(struct uthread *t, long nr)
     case 61: return sys_wait4(t);
     case 247: return sys_waitid(t);
     case 63: return sys_uname(t);
-    case 62: return (int)UARG1(t) < 0 || (int)UARG1(t) >= 32 ? -EINVAL : proc_kill((int)(long)UARG0(t), (int)UARG1(t));
+    case 62: return (int)UARG1(t) < 0 || (int)UARG1(t) >= 32 ? -EINVAL : ptr_kill(t, (int)(long)UARG0(t), (int)UARG1(t));
     case 200: return sys_tgkill(t, -1, (int)UARG0(t), (int)UARG1(t));
     case 234: return sys_tgkill(t, (int)UARG0(t), (int)UARG1(t), (int)UARG2(t));
     /* rt_tgsigqueueinfo (Chromium and Electron raise a crash's signal again with it); wine-sync: the siginfo is kept */
@@ -4046,6 +4151,7 @@ static long sys_proc(struct uthread *t, long nr)
     case 130: return sys_sigsuspend(t, UARG0(t));
     case 34: return sys_sigsuspend(t, 0);
     case 35: return sys_nanosleep(t, UARG0(t), UARG1(t), 0, 1);
+    case 219: return ptr_restart_sleep(t);             /* restart_syscall: a sleep a ptrace stop cut short (ux_ptrace.c) */
     case 36: return sys_getitimer(t, (int)UARG0(t), UARG1(t));      /* ux_itimer.c */
     case 37: return sys_alarm(t, (uint32_t)UARG0(t));
     case 38: return sys_setitimer(t, (int)UARG0(t), UARG1(t), UARG2(t));
@@ -4253,6 +4359,10 @@ static int procs_text(char *b, size_t cap)
 static void ux_syscall(struct uthread *t)
 {
     long nr = (long)t->regs.rax;
+    if (ptr_n && ptr_sys_enter(t, &nr)) {               /* traced: the syscall-enter stop; the tracer skipped the call (ux_ptrace.c) */
+        ptr_sys_exit(t, -1);
+        return;
+    }
     struct ux_insys *in = &ux_insys[(unsigned)t->tid & 511];
     in->nr = -1;
     in->pid = proc_pid(t->p);
@@ -4271,6 +4381,7 @@ static void ux_syscall(struct uthread *t)
     if (tr) trc_k(t, (int)nr, k, ka, (int64_t)t->regs.rax);
     if (nr >= 0 && nr < 512) { sc_count[nr]++; sc_us[nr] += task_cpu_self_us() - c0; }
     if (in->tid == t->tid) in->nr = -1;
+    if (ptr_n) ptr_sys_exit(t, nr);                     /* the syscall-exit stop, a single step's trap (ux_ptrace.c) */
 }
 
 static void ux_syscall_body(struct uthread *t, long nr)
@@ -4303,6 +4414,7 @@ static void ux_syscall_body(struct uthread *t, long nr)
     fence_used(t);
     if (nr == 15 || (nr == 59 && r == 0)) {
         if (nr == 59) t->regs.rax = 0;
+        if (nr == 59 && ptr_n) ptr_exec(t);             /* traced: PTRACE_EVENT_EXEC or a SIGTRAP (ux_ptrace.c) */
         return;
     }
     if (ln_mine(t)) t->pk_uaddr = 0;
@@ -4329,6 +4441,53 @@ static void slow_trap(struct uthread *t, int v, long nr, const uint64_t *a, uint
              v == 14 ? "a page fault at" : "trap", (unsigned long long)(v == 14 ? a[0] : (uint64_t)v), (unsigned long long)(used / 1000));
 }
 
+/* the frame pool's 200 rounds of reclaim (4 s) or vm_fault's 50 quick
+ * tries of a file read that the kernel's own memory failed, then the end.  Memory that is short for a moment comes back (the
+ * OOM killer ends a program in the background, the file systems give their caches back, the kernel's heap gets frames back).
+ * So the thread waits UX_OOMW_PAUSE ms and runs the instruction again, which faults again; it is ended only after UX_OOMW_MS
+ * with no memory.  Said at once and every 10 s while it lasts, and at the end; behind the fence without name or address.
+ * By (pid, tid): a wait that had a fault go through since (no failure for 10 s) begins again at 0.  At file level with names
+ * of their own (a new static local renumbers linux.c's). */
+#define UX_OOMW_MS    120000
+#define UX_OOMW_PAUSE 100
+#define UX_OOMW_SLOTS 32
+static struct { int pid, tid; uint64_t first, last; } ux_oomw[UX_OOMW_SLOTS];
+static uint64_t ux_oomw_said;
+static unsigned ux_oomw_next;
+/* -ENOMEM from a fault of t: 1 it waited (return to user mode: the fault comes again), 0 it has waited long enough */
+static int ux_oom_wait(struct uthread *t)
+{
+    if (t->dead || t->up->exiting || (*proc_sigpend_ptr(t->p) & (1u << SIGKILL))) return 1;     /* it ends anyway: no wait */
+    uint64_t now = clock_ms();
+    int pid = proc_pid(t->p), k = -1;
+    for (int i = 0; i < UX_OOMW_SLOTS && k < 0; i++) if (ux_oomw[i].pid == pid && ux_oomw[i].tid == t->tid) k = i;
+    if (k < 0 || now - ux_oomw[k].last > 10000) {
+        if (k < 0) k = (int)(ux_oomw_next++ % UX_OOMW_SLOTS);
+        ux_oomw[k].pid = pid;
+        ux_oomw[k].tid = t->tid;
+        ux_oomw[k].first = now;
+    }
+    ux_oomw[k].last = now;
+    uint64_t waited = now - ux_oomw[k].first;
+    int end = waited >= UX_OOMW_MS;
+    if (end || !ux_oomw_said || now - ux_oomw_said >= 10000) {
+        uint64_t tot, fr, used, st, sf, lim = pm_limit_pages(), cache = vm_cache_pages();
+        pm_stats(&tot, &fr, &used);
+        swap_totals(&st, &sf);
+        char who[80];
+        if (FENCED(t)) ksnprintf(who, sizeof who, "pid %d (behind the fence) tid %d", pid, t->tid);
+        else ksnprintf(who, sizeof who, "pid %d (%s) tid %d at %llx", pid, proc_name(t->p), t->tid, (unsigned long long)t->cr2);
+        ux_oomw_said = now;
+        klog(KLOG_ERR, "oom: %s: a page fault found no memory; %s (%llu s): RAM free %llu MiB, file pages %llu MiB, "
+             "swap free %llu MiB, kernel's own free %llu MiB", who, end ? "ended after waiting" : "waits and tries again",
+             (unsigned long long)(waited / 1000), (unsigned long long)((lim > used ? lim - used : 0) >> 8),
+             (unsigned long long)(cache >> 8), (unsigned long long)(sf >> 8), (unsigned long long)(mem_arena_free() >> 20));
+    }
+    if (end) { ux_oomw[k].pid = 0; return 0; }
+    task_sleep_ms(UX_OOMW_PAUSE);
+    return 1;
+}
+
 static void ux_trap(struct uthread *t, int v)
 {
     uint64_t t0 = task_cpu_self_us();                   /* the CPU's time, not the wait's (was clock_us) */
@@ -4343,9 +4502,7 @@ static void ux_trap(struct uthread *t, int v)
         int r = vm_fault(t->up->mm, t->cr2, (uint32_t)t->regs.err, 1);
         if (tr) trc_k(t, -14, k, ka, r);
         if (r == -ENOMEM) {
-            if (!FENCED(t)) klog(KLOG_ERR, "oom: pid %d (%s) could not get memory for %llx", proc_pid(t->p), proc_name(t->p),
-                 (unsigned long long)t->cr2);
-            ux_fatal(t, SIGKILL);
+            if (!ux_oom_wait(t)) ux_fatal(t, SIGKILL);  /* waits, and runs the instruction again */
         } else if (r == -ENXIO) {
             ux_fault(t, SIGBUS, 2, t->cr2);                 /* BUS_ADRERR: past the end of a memfd */
         } else if (r) {
@@ -4366,8 +4523,15 @@ static void ux_trap(struct uthread *t, int v)
         ux_fault(t, SIGILL, 2, t->regs.rip);
     } else if (v == 0 || v == 16 || v == 19) {
         ux_fault(t, SIGFPE, 1, t->regs.rip);
+    } else if (v == 13 && t->regs.rip == PTR_PARK_AT) {
+        return;                                         /* stopped by its tracer: ux_check waits again (ux_ptrace.c) */
+    } else if (v == 13 && t->regs.err == 0x1A) {        /* int3: the IDT's gates are DPL 0, so a program's int3 comes as a #GP of gate 3 */
+        uint8_t op[2] = { 0, 0 };
+        ucopy_in(t->up->mm, op, t->regs.rip, 2, 1);
+        t->regs.rip += op[0] == 0xCD ? 2 : 1;           /* past it, as Linux: a debugger takes 1 off */
+        ux_fault(t, SIGTRAP, 0x80, 0);                  /* SI_KERNEL: a breakpoint */
     } else if (v == 1 || v == 3) {
-        ux_fault(t, SIGTRAP, 1, t->regs.rip);
+        ux_fault(t, SIGTRAP, v == 1 ? 2 : 0x80, t->regs.rip);   /* TRAP_TRACE: a single step */
     } else if (v == 17) {
         ux_fault(t, SIGBUS, 1, t->regs.rip);
     } else {
@@ -5055,6 +5219,8 @@ long ux_proc_open(const char *abs, int flags, int cloexec)
     int whole;
     const char *what;
     if (!strcmp(abs, "/proc/self/status")) return -ENOSYS;  /* the synthetic node (status_text) */
+    long pr = ptr_proc_open(abs, flags, cloexec);       /* /proc/PID/{mem,auxv,maps} (ux_ptrace.c) */
+    if (pr != -ENOSYS) return pr;
     const char *exe = ux_proc_exe(abs);
     if (exe) {
         char *p = kstrdup(exe);

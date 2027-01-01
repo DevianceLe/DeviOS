@@ -287,6 +287,11 @@ static void heard(int *cmd, int me)
 #define STRAY_LOOK_MS  2000
 #define STRAY_KILL_MS  3000
 #define STRAY_MAX        32
+/* discord-one: once Discord's own process is gone, do not wait the full STRAY_MS from the first look: STRAY_GONE_MS.
+ * ended.  Left out at the merge, a Discord that updates itself is there before the old one goes (see THE ONE THAT
+ * WALKED IN STAYS below) and has many threads, so it would have been ended too; the leftovers were Electron's relauncher, which
+ * is single-threaded and gets its SIGUSR2 since ab571421.) */
+#define STRAY_GONE_MS  2000
 /* the one that walked in: only it comes here, after its own DVF_ENTER, and inside the fence the fence's calls say -EPERM; outside any fence
  * DVF_WHO says 0 (or another fence's leader), and then nothing is done: there /proc and kill reach every program of the machine */
 static int stray_leader(int me)
@@ -328,7 +333,7 @@ static int strays(int me, int *pids, int cap)           /* the other processes o
     vfs_close(d);
     return n;
 }
-static void stray_look(int me)
+static void stray_look(int me, uint64_t gone)
 {
     static uint64_t next;
     static int pids[STRAY_MAX], np;
@@ -352,7 +357,8 @@ static void stray_look(int me)
         return;
     }
     if (!lone_ms) { lone_ms = now; return; }
-    if (now - lone_ms < STRAY_MS || !STRAY_LEADER(me)) return;     /* never but as the one that walked in */
+    uint64_t wait = gone ? STRAY_GONE_MS : STRAY_MS;
+    if (now - lone_ms < wait || !STRAY_LEADER(me)) return;     /* never but as the one that walked in */
     np = KMIN(n, STRAY_MAX);
     for (int i = 0; i < np; i++) { pids[i] = got[i]; dv_kill(got[i], SIGUSR2_); }
     term_ms = now;
@@ -366,6 +372,7 @@ static void stray_look(int me)
 static void stay(long pid, int cmd)
 {
     int st = 0, none = 0, s = 0, me = dv_getpid();
+    uint64_t gone = 0;                                        /* discord-one: when Discord's own process ended (0: it runs) */
     for (uint64_t look = 0, hear = 0; none < 3; ) {
         long r;
         snd_step(300);
@@ -373,8 +380,9 @@ static void stay(long pid, int cmd)
         if (cmd >= 0 && clock_ms() >= hear) { hear = clock_ms() + 250; heard(&cmd, me); }      /* during a call snd_step comes back every 10 ms */
         if (pid || clock_ms() < look) continue;
         look = clock_ms() + 300;
+        if (!gone) gone = clock_ms();
         none = STAY_OTHERS(me) ? 0 : none + 1;
-        if (!none) stray_look(me);
+        if (!none) stray_look(me, gone);
     }
     dv_exit_group(over(st));
 }

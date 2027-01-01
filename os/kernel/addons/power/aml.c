@@ -19,14 +19,17 @@
  * type and update rule; Linux's "slack" rule for the region's end), index
  * and bank fields, methods with arguments (nested to AML_CALL_MAX), objects a
  * method creates (gone when it returns), \_OSI as Linux answers it.
- * Mutexes, events and Notify do nothing (one thread, no OS handlers).
+ * Mutexes and events do nothing (one thread); Notify does nothing either, unless
+ * the host compiles this file with AML_WITH_NOTIFY and gives a handler
+ * (aml_set_notify: acpi.ko's OS mode, osmode.c).
  *
  * Not covered (the evaluation stops, aml_why says so): Load/LoadTable,
  * Fatal, other region spaces (EmbeddedControl, SMBus, CMOS, GPIO ...),
  * fields behind a Connection.  Neither _INI nor _REG is run.
  * EmbeddedControl only for a host that compiles this file with AML_WITH_EC
  * and turns it on (aml_set_ec): its bytes go to aml_io as AML_SPACE_EC, one
- * byte an access (sensors.ko's ASUS fan curves); acpi.ko and i2c-hid do not.
+ * byte an access (sensors.ko's ASUS fan curves; acpi.ko in its OS mode,
+ * osmode.c, off by default); i2c-hid does not.
  *
  * aml_check walks a method before it runs for real: every branch of it and of
  * every method it names, without running anything; it fails when one of them
@@ -136,6 +139,9 @@ struct aml {
     char why[120], load_why[120];
 #ifdef AML_WITH_EC
     int ec;                             /* aml_set_ec: EmbeddedControl regions go to aml_io as AML_SPACE_EC */
+#endif
+#ifdef AML_WITH_NOTIFY
+    void (*notify)(struct aml *a, struct aml_node *n, uint64_t v);   /* aml_set_notify: Notify(n, v) goes to the host */
 #endif
 };
 
@@ -1027,6 +1033,9 @@ static void call(struct aml *a, struct aml_node *m, struct av *args, int argc, s
 {
     v_int(out, 0);
     if (a->skip || a->err) return;
+#ifdef AML_TRACE_CALL
+    AML_TRACE_CALL(a, m, args, argc);             /* the PC's tests only */
+#endif
     if (m->native) {
         struct av none[7];
         if (!args) { am_zero(none, sizeof none); args = none; }
@@ -1388,9 +1397,12 @@ static void eval_term(struct aml *a, struct av *out)
         if (x.t != AV_REF) { fail(a, "DerefOf of something that is not a reference"); break; }
         deref(a, &x, out);
         break;
-    case 0x86:                                    /* Notify: no OS handlers here */
+    case 0x86:                                    /* Notify: no OS handlers here (AML_WITH_NOTIFY: the host's, aml_set_notify) */
         eval_super(a, &x, 0);
         eval_term(a, &y);
+#ifdef AML_WITH_NOTIFY
+        if (!a->err && !a->skip && a->notify && x.t == AV_REF && x.rk == RK_NODE && x.n) a->notify(a, alias_of(x.n), to_int(a, &y));
+#endif
         break;
     case 0x87:                                    /* SizeOf */
         eval_super(a, &x, 0);
@@ -2221,6 +2233,9 @@ void aml_stats(struct aml *a, struct aml_stats *st)
 }
 
 void aml_set_probe(struct aml *a, int on) { a->probe = on; }
+#ifdef AML_WITH_NOTIFY
+void aml_set_notify(struct aml *a, void (*fn)(struct aml *a, struct aml_node *n, uint64_t v)) { a->notify = fn; }
+#endif
 #ifdef AML_WITH_EC
 void aml_set_ec(struct aml *a, int on) { a->ec = on; }
 #endif

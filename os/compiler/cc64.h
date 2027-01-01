@@ -299,4 +299,32 @@ int       obj_new_section(const char *name, int type, int flags, uint32_t align)
 int       obj_group(const char *signature, int sym);      /* sym = the symbol of that name, -1 = one is made */
 void      obj_in_group(int sec, int group);
 
+/* ------------------------------------------------------------------ */
+/* (cc-dwarf) -g: DWARF 4 debug information (dwarf.c).  Nothing of it changes the
+ * code or the data; without -g (cc_debug 0) the calls do nothing. */
+extern int cc_debug;                         /* the drivers: 2 -g, 1 -g1 (lines and functions only), 0 none */
+extern const char *cc_comp_dir;              /* the drivers: the working directory (DW_AT_comp_dir), 0 = none */
+int  cc_g_option(const char *a);             /* a -g option's level (2, 1, 0), -1 = not one */
+/* the parser: a function's blocks and the variables declared in them */
+void dw_fn_open(void);
+void dw_fn_close(Node *fn);
+void dw_blk_open(Node *blk);
+void dw_blk_close(int eline);                /* eline: the line of the closing brace */
+void dw_local(CcSym *s);                     /* a local (or a static local) of the block open now */
+int  dw_blk_eline(Node *blk);
+void dw_typedef(CcSym *s);                   /* a typedef name the unit uses */
+/* the code generators */
+void dw_unit(void);                          /* codegen_obj() starts */
+void dw_fn_begin(Node *fn);                  /* a function's code starts (again, after opt_func() gave up) */
+void dw_row(uint32_t off, const char *file, int line);     /* a statement starts at this offset of the function's section */
+void dw_blk_code(Node *blk, uint32_t lo, uint32_t hi);    /* -O0: an N_block's code */
+/* the frame: push rbp; mov rbp, rsp, then the nsaved registers saved[] pushed by the offset body; realigned: -O0's
+ * second frame ([rbp] is the first one's rbp); rets: the offsets of its ret instructions, from the start, ascending */
+void dw_frame(int sec, uint32_t start, uint32_t size, uint32_t body, int nsaved, const int *saved, int realigned,
+              const uint32_t *rets, int nrets);
+void dw_fn_end(Node *fn, int sec, uint32_t start, uint32_t size, int opt, int realigned);   /* opt: by opt_func() */
+void dw_finish(void);                        /* the .debug_* sections, before obj_write() */
+/* opt_lower.c, for the function opt_func() wrote last: 1 if local s stays in its frame slot (at rbp + *off) */
+int  opt_local_home(CcSym *s, int32_t *off);
+
 #endif /* CC64_H */

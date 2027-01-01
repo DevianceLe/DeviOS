@@ -1,0 +1,11 @@
+# pkg/kgdb.pkg -- a package of DeviOS (docs/packages.md): dv-kgdb, the kernel debugger's program (user/kgdb).
+# gdb on another computer (or this one) debugs the running kernel through it.  Nothing starts it: `dv-kgdb on` does, for this boot
+# only, and serves gdb on 127.0.0.1 unless /etc/devios/kgdb.conf allows other addresses (no package brings that file).
+name     = kgdb
+kind     = program
+summary  = The kernel debugger: gdb debugs the running kernel (dv-kgdb on, /etc/devios/kgdb.conf)
+section  = Commands
+required = 0
+default  = 0
+depends  = core mod-kgdb mod-net
+files    = /usr/bin/dv-kgdb=build/apps/dv-kgdb

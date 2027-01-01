@@ -761,6 +761,14 @@ static int set_attr(const char *path, int what, uint32_t mode, int64_t mtime)
 }
 int vfs_chmod(const char *path, uint32_t mode) { return set_attr(path, VFS_SET_MODE, mode, 0); }
 int vfs_utime(const char *path, int64_t mtime) { return set_attr(path, VFS_SET_MTIME, 0, mtime); }
+/* ext4-chown: a file's owner, for linux.ko's chown calls (found by name, kexports_add.c).  setattr takes it as
+ * VFS_SET_OWNER with the uid in `mode` and the gid in `mtime`; (uint32_t)-1 leaves that one.  ext4 keeps it; the file
+ * systems that know only VFS_SET_MODE and VFS_SET_MTIME change nothing */
+#ifndef VFS_SET_OWNER
+#define VFS_SET_OWNER 4
+#endif
+int vfs_chown(const char *path, uint32_t uid, uint32_t gid);
+int vfs_chown(const char *path, uint32_t uid, uint32_t gid) { return set_attr(path, VFS_SET_OWNER, uid, (int64_t)gid); }
 
 int vfs_truncate(const char *path, uint64_t len)
 {

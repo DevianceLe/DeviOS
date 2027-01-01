@@ -30,6 +30,7 @@ void rng_dev_init(void);   /* rngdev.c (the TLS client left the kernel) */
 #include "module.h"        /* module_init, mod_fault */
 #include "bootmods.h"      /* mod_boot_init */
 #include "trywd.h"         /* the watch over a new core's try */
+#include "kdbhook.h"       /* kgdb: the kernel debugger's breakpoints and steps */
 void install_init(void);   /* install.c */
 #include "updmod.h"        /* writing updates is the add-on update.ko; its hooks, and the new core's half of a swap */
 
@@ -221,6 +222,7 @@ void idt_init(void)
  *     NMI was not for us, and fault_common irets;
  *   - a fault inside a call into a driver module (module.c's guards) ends
  *     that call with -EFAULT and the module is unloaded;
+ *   - kgdb: a #DB or #BP of the kernel debugger (kdbhook.c) is its own;
  *   - anything else is a kernel bug: debug_fault_panic (never returns).
  * A 64-bit program's faults never come here (utrap_user: the program gets a
  * signal). */
@@ -231,6 +233,8 @@ void fault_report(struct dbg_regs *r)
         debug_nmi(r);
         return;
     }
+    if ((r->vec == 1 || r->vec == 3) && kdb_trap(r))  /* kgdb: a breakpoint or a single step of the kernel debugger */
+        return;                                    /* (kdbhook.c; without the add-on it is 0 but for its left-overs) */
     if (debug_panic_cpu >= 0) debug_fault_panic(r);   /* in a panic nothing goes back into a guarded call */
     if (mod_fault(r))                              /* a fault inside a guarded module call */
         return;                                    /* fault_common irets to the guard's return point */

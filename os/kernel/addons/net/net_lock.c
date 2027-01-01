@@ -204,6 +204,8 @@ static int nf_ntouch;
 static void nf_drain(void);
 static void nf_tick(uint64_t now);
 static int nf_dq_waiting(void);
+struct netp_if;
+static int nf_owns(const struct netp_if *n);   /* net-10g: the network's CPU takes this card's frames alone (the main loop leaves it) */
 struct module;
 static void nf_mod_gone(struct module *m, int handover);
 

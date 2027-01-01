@@ -1,6 +1,11 @@
-/* bld_proj.c -- the projects (builder.h): which there are, and which one is open.  Each is a folder in /home/user/Projects that only the keeper
- * reaches; it says what is there (K_PROJECTS), and W_OPEN says which one all other questions are about.  Every project has a conversation of
- * its own (project-NAME.state), and "Just talk" is the one without a project.  One project is DeviOS itself (bld_changes.c).
+/* bld_proj.c -- the projects (builder.h): which there are, and which one is open.  An app's project is a folder in /home/user/Projects that only the
+ * keeper reaches; one project is DeviOS itself (bld_changes.c); and any folder of the owner's that they opened (Open folder, or the
+ * keeper's card when the model asked with open_folder:  The keeper says what is there (K_PROJECTS), and
+ * W_OPEN says which one the session's questions are about.
+ * Sessions belong to a project ("when I start a new task I want to be able to do new tasks under my projects so it's a clean
+ * session not carrying over other work that may not be done"): a project has as many talks as the owner started in it, project-ID.state and
+ * project-ID~N.state, and those put aside, old-project-ID-TIME.state; "Just talk" has main, main~N and old-main-TIME.  The sidebar lists the shown
+ * project's (bld_cmds.c).  Picking a project starts a clean session in it (proj_pick); nothing of another talk comes along.
  * The owner reads "version" for what the kit calls a build. */
 #include "builder.h"
 
@@ -19,6 +24,7 @@ const struct proj *proj_find(const char *id)
 }
 const struct proj *proj_cur(void) { return proj_open_id[0] ? proj_find(proj_open_id) : 0; }
 int proj_os(void) { return !strcmp(proj_open_id, DEVIOS); }
+int proj_folder(void) { const struct proj *p = proj_cur(); return p && p->folder; }
 const char *proj_loading(void) { return loading[0] ? loading : 0; }
 
 int proj_id(const char *name, char id[40])
@@ -65,11 +71,21 @@ static void list_came(struct answer *a, struct kp_msg *m)
         p->build = (int)kp_gu(&r);
         p->start = kp_gu(&r) != 0;
         p->net = kp_gu(&r) != 0;
-        p->out = 0;
+        p->out = p->folder = 0;
+        p->path[0] = 0;
     }
     for (int m = (int)kp_gu(&r), i = 0; i < m && i < 100 && !r.bad; i++) {      /* then the apps outside the fence; an older keeper sends none */
         const char *id = kp_gt(&r, 400, 0);
         for (int k = 0; k < nproj; k++) if (!strcmp(proj[k].id, id)) proj[k].out = 1;
+    }
+    for (int k = (int)kp_gu(&r), i = 0; i < k && !r.bad && nproj < (int)KARRAY_SIZE(proj); i++) {   /* then the folders the owner opened, the newest first */
+        struct proj *p = &proj[nproj];
+        memset(p, 0, sizeof *p);
+        strlcpy(p->id, kp_gt(&r, 400, 0), sizeof p->id);
+        strlcpy(p->name, kp_gt(&r, 400, 0), sizeof p->name);
+        strlcpy(p->path, kp_gt(&r, 400, 0), sizeof p->path);
+        p->folder = 1;
+        if (!r.bad && p->id[0] && !proj_find(p->id)) nproj++;
     }
 }
 
@@ -156,39 +172,86 @@ void proj_refresh(void (*then)(void))
 /* ------------------------------------------------------------ which one is open */
 static void state_name(char *o, int cap) { if (proj_open_id[0]) ksnprintf(o, (size_t)cap, "project-%s", proj_open_id); else strlcpy(o, "main", (size_t)cap); }
 
+void proj_known(const char *id)                              /* a new one: the list comes in a moment */
+{
+    if (!*id || proj_find(id) || nproj == (int)KARRAY_SIZE(proj)) return;
+    struct proj *p = &proj[nproj++];
+    memset(p, 0, sizeof *p);
+    strlcpy(p->id, id, sizeof p->id);
+    strlcpy(p->name, id, sizeof p->name);
+    p->folder = !strncmp(id, "dir-", 4);                     /* the keeper's name for a folder the owner opened; the list says it for sure */
+}
+
+/* The loaded session goes to project id.  take 0: it begins clean there, its talk kept among the project's sessions (sess_renew_in).  take 1 (the model's
+ * new_project, change_devios, open_folder): the session itself goes, with its talk; that talk's file takes a name of the new project */
 void proj_open(const char *id, int take)
 {
-    char f[64], g[64], was[64];
+    char was[64], t[64];
     if (!strcmp(id, proj_open_id)) return;
-    if (*id) ksnprintf(g, sizeof g, "project-%s", id); else strlcpy(g, "main", sizeof g);
-    int other = sess_with_talk(g);
-    if (other >= 0 && !take) { sess_show(other); return; }   /* its talk is open in another session already: that one is shown */
+    if (!take) { proj_known(id); sess_renew_in(id, 1); return; }
     strlcpy(was, talk_file, sizeof was);
-    if (!take) { talk_stop(); card_drop(); talk_save(0); }
-    else {                                                   /* the talk goes along; where it was stays what stood before the owner's last words */
-        int all = nmsg;
-        while (nmsg > 0 && msgs[--nmsg].who != W_YOU) { }
-        talk_save(0);
-        nmsg = all;
-    }
+    if (proj_os()) os_session_ends();                        /* the change it named stays DeviOS's; this session leaves it */
     strlcpy(proj_open_id, id, sizeof proj_open_id);
-    if (*id && !proj_find(id) && nproj < (int)KARRAY_SIZE(proj)) {   /* a new one: the list comes in a moment */
-        struct proj *p = &proj[nproj++];
-        memset(p, 0, sizeof *p);
-        strlcpy(p->id, id, sizeof p->id);
-        strlcpy(p->name, id, sizeof p->name);
-    }
+    proj_known(id);
     nfiles = nbuilds = 0;
     mend_later(0, 0, 0);
-    state_name(f, sizeof f);
-    if (other >= 0) {                                        /* the talk goes along, but that project's own talk is open elsewhere: a further one */
-        if (*id) ksnprintf(f, sizeof f, "project-%s~%d", id, sess_now + 1); else ksnprintf(f, sizeof f, "main~%d", sess_now + 1);
-    }
-    if (take) { strlcpy(talk_file, f, sizeof talk_file); talk_save(0); if (strchr(was, '~')) cmds_put_aside(was); }
-    else if (strchr(was, '~')) { cmds_aside(); strlcpy(talk_file, f, sizeof talk_file); talk_reload(); }      /* a further session's talk goes among the old ones */
-    else talk_switch(f);
+    sess_talk_name(id, t, sizeof t);
+    strlcpy(talk_file, t, sizeof talk_file);
+    talk_save(0);
+    talk_moved(was, t);                                      /* the old file goes; what was older of it goes along */
     remember();
     proj_refresh(0);
+    sess_refresh();
+}
+
+/* The owner's click on a project (the sidebars, /sessions, Open folder, New app): a clean session in it.  An empty one of it that is open is shown;
+ * else this one takes it when nothing is in it; else a new one opens beside; with eight open this one begins again there, its talk kept */
+void proj_pick(const char *id)
+{
+    if (!strcmp(id, proj_open_id)) { sess_refresh(); view_dirty = 1; return; }      /* it is open here: its sessions stand at the left */
+    int e = sess_empty_of(id);
+    if (e >= 0) { sess_show(e); return; }
+    if (!nmsg && !talk_busy && !card_on()) { proj_open(id, 0); return; }
+    proj_known(id);
+    if (sess_count_open() < SESS_OPEN) { sess_add(id, 0); return; }
+    if (talk_busy) { view_say("Eight sessions are open, and this one is still answering. Close one (its \xC3\x97), or wait for this one."); return; }
+    proj_open(id, 0);
+}
+
+void proj_new_session(void)                                  /* "+ New session" at the shown project's sessions, Ctrl+P: a clean one in this project */
+{
+    char id[40];
+    strlcpy(id, proj_open_id, sizeof id);
+    if (win_chat) { cmds_new(); return; }
+    if (!nmsg && !talk_busy) { sess_refresh(); return; }     /* this one is new already */
+    int e = sess_empty_of(id);
+    if (e >= 0) { sess_show(e); return; }
+    if (sess_count_open() < SESS_OPEN) { sess_add(id, 0); return; }
+    if (talk_busy) { view_say("Eight sessions are open, and this one is still answering. Close one (its \xC3\x97), or wait for this one."); return; }
+    sess_renew_in(id, 1);
+}
+
+/* ------------------------------------------------------------ a folder of the owner's (W_FOLDER; the keeper's kp_folders.c) */
+void proj_forget(const char *id)                             /* "Forget this folder": out of the list.  Its files and its sessions stay; opened again, they are there */
+{
+    const struct proj *p = proj_find(id);
+    char name[64], t[200];
+    if (!p || !p->folder) return;
+    strlcpy(name, p->name, sizeof name);
+    int o = sess_proj_open_in(id);
+    if (o >= 0) { ksnprintf(t, sizeof t, "\"%.60s\" is open in %s. Close that session first, or pick another project there.", name, sess_label(o)[0] ? sess_label(o) : "another session"); view_say(t); return; }
+    if (talk_busy || card_on()) { view_say("This session is still at work. Do it when the answer has ended, or press Esc twice first."); return; }
+    struct kp_w w = { 0 };
+    kp_u(&w, KD_FORGET);
+    kp_t(&w, id, -1);
+    if (!ask_keeper(W_FOLDER, &w, 0)) { view_say("The keeper takes no more questions now: try again in a moment."); return; }
+    if (!strcmp(id, proj_open_id)) sess_renew(1);
+    nproj = 0;
+    proj_refresh(0);
+    sess_refresh();
+    ksnprintf(t, sizeof t, "\"%.60s\" is out of the list of projects. Its files and its sessions stay: open the folder again to go on with them.", name);
+    view_say(t);
+    klog(KLOG_INFO, "dv-builder: a folder left the list of projects");
 }
 
 /* ------------------------------------------------------------ deleting one ("also want to delete old projects I no longer want to use")
@@ -267,7 +330,7 @@ static int trash_talks(const char *id, const char *folder)   /* the project's ta
     for (int i = 0; i < nn; i++) {
         ksnprintf(from, sizeof from, "%s/%s", P.dir, names[i]);
         ksnprintf(to, sizeof to, "%s/.trash/%s/%s", P.dir, folder, names[i]);
-        moved += !dv_rename(from, to);
+        if (!dv_rename(from, to)) { moved++; talk_gone(names[i]); }      /* not back from the account's copy */
     }
     kmfree(names);
     return moved;
@@ -294,6 +357,7 @@ static void deleted(struct answer *a)
     }
     sess_use(sess_on(was) ? was : sess_shown);
     int n = trash_talks(id, folder);
+    sess_refresh();
     proj_trash_sweep();
     nproj = 0;
     proj_refresh(0);

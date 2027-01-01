@@ -17,6 +17,9 @@
 /* the same functions stand in chat.h or builder.h (chat_facts.c, bld_facts.c) */
 int  secret_path(const char *path);
 int  secret_text(const char *p, int n);
+int  secret_text_any(const char *p, int n);
+int  secret_path_any(const char *path);
+int  private_shut(void);
 void redact(struct sb *out, const char *p, int n, int keys);
 
 enum { ACT_NONE, ACT_WAIT, ACT_RUN, ACT_DONE, ACT_FAILED, ACT_NO, ACT_LATE, ACT_STOPPED };

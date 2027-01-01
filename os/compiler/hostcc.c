@@ -13,7 +13,9 @@
  *     $DEVIOS_CC_INCLUDE/include) and the dir itself.
  *   - the gcc flags the Makefile passes are accepted and ignored: -m64
  *     -ffreestanding -nostdlib -nostdinc -fno-* -mcmodel=* -mno-* -mgeneral-
- *     regs-only -W* -std=* -g -pipe and the like.
+ *     regs-only -W* -std=* -pipe and the like.
+ *   - (cc-dwarf) -g (-g2, -g3, -ggdb, -gdwarf-4 ...) writes DWARF 4 debug information, -g1 only the
+ *     lines and the functions, -g0 none (dwarf.c); the code is the same.
  *   - -ffunction-sections, -fdata-sections (and their -fno-
  *     forms) take effect, as gcc's do; -fdvlayout / -fno-dvlayout force the
  *     .note.dvlayout section on / off (default: on with -ffunction-sections).
@@ -37,7 +39,7 @@ __attribute__((weak)) int cc_opt_level;
 #include <sys/resource.h>
 
 static const char *usage_text =
-    "usage: hostcc [-O0|-O1|-O2|-Os] [-D NAME[=VAL]] [-U NAME] [-I DIR] [-include FILE] -c SRC -o OUT.o\n"
+    "usage: hostcc [-O0|-O1|-O2|-Os] [-g] [-D NAME[=VAL]] [-U NAME] [-I DIR] [-include FILE] -c SRC -o OUT.o\n"
     "       hostcc -E [flags] SRC [-o OUT]     preprocess only\n";
 
 static void usage(void)
@@ -201,6 +203,7 @@ int main(int argc, char **argv)
         else if (!strcmp(a, "-fexceptions")) { cc_cxx_noexc = 0; cc_unwind = 1; }      /* C too: exceptions pass through */
         else if (!strcmp(a, "-fno-rtti")) cc_cxx_nortti = 1;
         else if (!strcmp(a, "-frtti")) cc_cxx_nortti = 0;
+        else if (cc_g_option(a) >= 0) cc_debug = cc_g_option(a);       /* (cc-dwarf) */
         else if (!strncmp(a, "-std=", 5) && cxx_std(a + 5)) {
             cxxstd = cxx_std(a + 5);
             if (cxxstd < 0) { fprintf(stderr, "hostcc: unknown language standard '%s'\n", a + 5); return 1; }
@@ -254,6 +257,10 @@ int main(int argc, char **argv)
     cc_src_inc = dir;
     cc_src_name = src_path;
     set_date();
+    if (cc_debug) {                                 /* (cc-dwarf) DW_AT_comp_dir */
+        static char cwd[4096];
+        if (getcwd(cwd, sizeof cwd)) cc_comp_dir = cwd;
+    }
 
     if (lang) {
         /* assembly: the AT&T assembler (gas.c) */

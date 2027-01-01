@@ -1,11 +1,12 @@
-# pkg/app-files.pkg -- a package of DeviOS
+# pkg/app-files.pkg -- a package of DeviOS.  The apk: depends are the tools
+# of File > Extract here (docs/unix-tools.md); pkg-unix-tools brings them too.
 name     = app-files
 kind     = app
 summary  = Files: browse the disk's files and folders
 section  = Apps
 required = 0
 default  = 1
-depends  = core
+depends  = core apk:tar apk:unzip apk:gzip apk:xz apk:zstd apk:bzip2
 app      = files
 files    = /usr/share/applications/files.desktop=data/usr/share/applications/files.desktop \
            /usr/bin/dv-files=build/apps/dv-files

@@ -5,13 +5,15 @@
  * preference: the first is the default, "Default" makes one the first, "More" has use now, up, down, forget.  Under the
  * list the settings of one device (the one in use, or the one picked with "Settings"): volume, mute, balance or boost,
  * Test (an output plays a short sound on it; an input shows its level: levels are asked for only while that test runs),
- * never by itself.  Programs: each one's volume, and the output and input it is set to. */
+ * never by itself.  Programs: each one's volume, and the output and input it is set to.
+ * equalizer: with a dv-sound that has one (abi 3), its switch with the preset in use, and "Open" for
+ * dv-mixer's Equalizer window (through the session: a running dv-mixer opens it). */
 #include "set.h"
 #include "sndctl.h"
 #include "devsnd.h"
 
 enum { ID_DEV = 1, ID_VOL, ID_MUTE, ID_BAL, ID_BOOST, ID_EVENTS, ID_START, ID_MIXER, ID_RESET, ID_NONE, ID_SWITCH, ID_TEST, ID_NOAUTO,
-       ID_FORGET, ID_APPOUT, ID_APPIN, ID_AUTO };
+       ID_FORGET, ID_APPOUT, ID_APPIN, ID_AUTO, ID_EQ_ON, ID_EQ };
 #define MAXI 96
 #define T_LEVEL 4207                    /* a timer of this page: the level test's meter, 10 a second */
 static struct sctl_item it[MAXI];
@@ -187,6 +189,13 @@ static void build(void)
         if (k && abi2) f_note("A program set to another output of a USB device (the A50's Voice beside its Game) is heard there, apart from the rest. "
                               "The card plays one of its outputs at a time: a program set to another of them is heard on the one in use until that one is. "
                               "Each program records from its own input.");
+        struct sctl_eq eq;
+        if (st.abi >= 3 && sctl_eq(fd, SCTLEQ_GET, 0, 0, 0, 0, &eq) >= 0) {      /* equalizer */
+            f_head("Equalizer");
+            f_switch(ID_EQ_ON, 0, "Equalizer", eq.flags & SCTLEQF_ON ? eq.name : "Off: the sound passes unchanged.", (eq.flags & SCTLEQF_ON) != 0);
+            f_button(ID_EQ, 0, "Ten bands and presets", "31 Hz to 16 kHz, the preamp, presets of your own, heard at once.", "Open");
+            f_off(!exists("/usr/bin/dv-mixer"));
+        }
         f_head("All volumes");
         f_button(ID_MIXER, 0, "Mixer", "Every program with its own volume and level, in a window that can stay open.", "Open");
         f_off(!exists("/usr/bin/dv-mixer"));
@@ -268,9 +277,15 @@ static void event(int id, int arg, int v)
     case ID_APPIN: if (item && v >= 0 && v < dev_n[1]) put(item, SCTL_APP_IN, (int)dev_ids[1][v]); break;
     case ID_RESET: put(0, SCTL_RESET, 0); klog(KLOG_INFO, "settings: sound reset"); break;
     case ID_MIXER: { static const char *const av[] = { "/usr/bin/dv-mixer", 0 }; start_program(av); break; }
+    case ID_EQ_ON: {
+        long r = fd < 0 ? -ENODEV : sctl_eq(fd, SCTLEQ_ON, 0, v ? 1 : 0, 0, 0, 0);
+        klog(KLOG_INFO, "settings: sound equalizer %d: %ld", v, r);
+        form_refresh();
+        break; }
+    case ID_EQ: cmd_say("the equalizer", ui_app_launch("dvmixer", "--equalizer")); break;
     case ID_EVENTS: cmd_say("event sounds", hw_set(SNDS_EVENTS, v)); break;
     case ID_START: cmd_say("start-up sound", hw_set(SNDS_STARTUP, v)); break;
     }
 }
 const struct page pg_sound = { "sound", "Sound", G_SOUND, "sound volume mute speaker headphones microphone audio loud balance boost mixer chime events "
-                               "output input default device headset usb test order", build, event, enter };
+                               "output input default device headset usb test order equalizer eq bass treble preset", build, event, enter };

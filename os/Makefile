@@ -39,7 +39,7 @@ CXX_FILES = cxx_base cxx_name cxx_decl cxx_spec cxx_conv cxx_call cxx_init cxx_o
 # the C front end, the two code generators and the assembler (compiler/README.md)
 CC_FILES = util pp pp_dir lex parse64_type parse64_decl parse64_const parse64_expr parse64_builtin parse64_init parse64 \
            x64_enc x64_expr x64 opt_ir opt_low_expr opt_lower opt_pass opt_mem opt_loop opt_ra opt_emit \
-           codegen gas gas_out elf64 ehframe fpconst
+           codegen gas gas_out elf64 ehframe fpconst dwarf
 HOSTCC_SRCS = compiler/hostcc.c compiler/host_runtime.c $(addprefix compiler/,$(addsuffix .c,$(CC_FILES))) $(CXX_SRCS)
 KCC ?= $(CC)
 KCC_DEP :=
@@ -60,7 +60,7 @@ include kernel/mk/lead-modules.mk mk/kernel.mk mk/lib.mk
 # by name, not mk/*.mk: an installed system unpacks a new source over the old one in /usr/src, and a fragment
 # that is gone from the tree still lies there
 MK_PROGRAMS = appkit apps bootcheck browser buildtool chat chrome compositor devbuild discord gltest hwtools install keeper login net netd power recovery session shell \
-              software solitaire sound sys tasks term bt windscribe wsgui jellyfin notify print smbd
+              software solitaire sound sys tasks term bt windscribe wsgui jellyfin notify print smbd kgdb
 include $(addprefix mk/,$(addsuffix .mk,$(MK_PROGRAMS)))
 # (a fragment's rules must not become the goal of a bare `make`)
 .DEFAULT_GOAL := all

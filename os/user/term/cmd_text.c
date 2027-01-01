@@ -3,6 +3,7 @@
  * diff cmp comm more; and the helpers every command uses. */
 #include "r3apps.h"
 #include "tls.h"
+#include "dvsh.h"
 
 /* -------------------------------------------------------------- helpers */
 int cmd_getopt(struct cmd_opt *o, int argc, char **argv, const char *spec)
@@ -708,13 +709,20 @@ static void grep_keep(long no, const char *s, long l)
     g_ring[no & 63].s = kstrndup(s, (size_t)l);
     g_ring[no & 63].l = l;
 }
+/* the matcher gave up on a line (too deep for the stack): say so, and the status is 2 as for an error */
+static int grep_deep(const char *name, long lineno)
+{
+    p_dprintf(2, "grep: %s: line %ld: the pattern is too complex for this line\n", name, lineno);
+    return 2;
+}
 static int grep_file(int fd, const char *name, struct regex **rx, int nrx, int flags, int show_name, struct bw *w, int *matched)
 {
     int inv = flags & 1, num = flags & 2, cnt = flags & 4, lst = flags & 8, only = flags & 16, quiet = flags & 32, word = flags & 64, lmiss = flags & 128;
     struct lr r;
     lr_init(&r, fd);
-    long l, lineno = 0, count = 0, tail = 0;
+    long l, lineno = 0, count = 0, tail = 0, deep = 0;
     g_shown = 0;
+    rx_too_deep();
     while ((l = lr_get(&r, 0)) >= 0) {
         lineno++;
         if ((lineno & 255) == 0 && cmd_intr()) { lr_free(&r); return 130; }
@@ -751,6 +759,7 @@ static int grep_file(int fd, const char *name, struct regex **rx, int nrx, int f
             if (from > l) break;
         }
         (void)printed;
+        if (rx_too_deep() && !deep) deep = lineno;
         if (hit == inv) {
             if (tail > 0 && !quiet && !lst && !cnt && !only) { tail--; grep_line(w, show_name ? name : 0, num, lineno, '-', r.line, l); }
             else grep_keep(lineno, r.line, l);
@@ -758,7 +767,7 @@ static int grep_file(int fd, const char *name, struct regex **rx, int nrx, int f
         }
         count++;
         *matched = 1;
-        if (quiet) { lr_free(&r); return 0; }
+        if (quiet) { lr_free(&r); return deep ? grep_deep(name, deep) : 0; }
         if (lst) break;
         if (cnt || only) continue;
         grep_before(w, show_name ? name : 0, num, lineno);
@@ -769,7 +778,7 @@ static int grep_file(int fd, const char *name, struct regex **rx, int nrx, int f
     if (cnt) { if (show_name) bw_printf(w, "%s:", name); bw_printf(w, "%ld\n", count); }
     if (lst && count) bw_printf(w, "%s\n", name);
     if (lmiss && !count) bw_printf(w, "%s\n", name);
-    return 0;
+    return deep ? grep_deep(name, deep) : 0;
 }
 static int grep_tree(const char *path, struct regex **rx, int nrx, int flags, int show_name, struct bw *w, int *matched, int top)
 {
@@ -1068,6 +1077,13 @@ static void sed_sub(struct scmd *c, struct sbuf *ps, struct regex **lastrx, int 
     *ps = out;
     if (!ps->s) { ps->s = kzalloc(1); ps->n = 0; ps->cap = 1; }
 }
+static long sed_deep;               /* the first line the matcher gave up on (too deep for the stack) */
+static int sed_deep_rc(int rc)
+{
+    if (!sed_deep) return rc;
+    p_dprintf(2, "sed: line %ld: the regular expression is too complex for this line\n", sed_deep);
+    return rc ? rc : 4;
+}
 static int sed_run(struct sedp *sp, int quiet, int fd, struct bw *w, long *lineno, int lastfile)
 {
     struct lr r;
@@ -1080,6 +1096,7 @@ static int sed_run(struct sedp *sp, int quiet, int fd, struct bw *w, long *linen
     long nl = -1;
     int again = 0;                                      /* D left lines behind: the next round reads nothing */
     while (l >= 0 && !quit) {
+        if (rx_too_deep() && !sed_deep) sed_deep = *lineno;
         if (!again) {
             ps.n = 0;
             sb_add(&ps, r.line, (int)l);
@@ -1153,6 +1170,7 @@ static int sed_run(struct sedp *sp, int quiet, int fd, struct bw *w, long *linen
     kmfree(ps.s);
     kmfree(hs.s);
     lr_free(&r);
+    if (rx_too_deep() && !sed_deep) sed_deep = *lineno;
     return quit;
 }
 static int sed_main(int argc, char **argv)
@@ -1188,11 +1206,13 @@ static int sed_main(int argc, char **argv)
     kmfree(script.s);
     long lineno = 0;
     int rc = 0;
+    sed_deep = 0;
+    rx_too_deep();
     if (o.ind >= argc) {
         struct bw w = { .fd = 1 };
         if (sed_run(&sp, quiet, 0, &w, &lineno, 1) == 2) rc = 130;
         bw_flush(&w);
-        return rc;
+        return sed_deep_rc(rc);
     }
     struct bw w = { .fd = 1 };
     for (int i = o.ind; i < argc; i++) {
@@ -1205,11 +1225,18 @@ static int sed_main(int argc, char **argv)
             if (out < 0) { cmd_err("sed", tmp, out); p_close(fd); rc = 4; continue; }
             struct bw wi = { .fd = out };
             lineno = 0;
+            sed_deep = 0;
             sed_run(&sp, quiet, fd, &wi, &lineno, 1);
             bw_flush(&wi);
             p_close(out);
             p_close(fd);
             char a[VFS_PATH_MAX], b[VFS_PATH_MAX];
+            if (sed_deep) {                     /* a line went unedited: the file stays as it was */
+                rc = sed_deep_rc(rc);
+                sed_deep = 0;
+                if (!p_abspath(tmp, a, sizeof a)) vfs_unlink(a);
+                continue;
+            }
             if (!p_abspath(tmp, a, sizeof a) && !p_abspath(argv[i], b, sizeof b)) vfs_rename(a, b);
             continue;
         }
@@ -1218,7 +1245,7 @@ static int sed_main(int argc, char **argv)
         if (q) { if (q == 2) rc = 130; break; }
     }
     bw_flush(&w);
-    return rc;
+    return sed_deep_rc(rc);
 }
 
 /* ---------------------------------------------------- tee, xargs, seq, yes */
@@ -1437,7 +1464,10 @@ static char *ex_match(struct ex *e)
         if (rx_compile(&rx, ps, 0)) { p_dprintf(2, "expr: %s\n", rx_error()); e->err = 2; res = kstrdup(""); }
         else {
             struct rx_match m[2];
-            if (rx_exec(rx, l, (int)strlen(l), 0, 0, m, 2)) {
+            rx_too_deep();
+            int hit = rx_exec(rx, l, (int)strlen(l), 0, 0, m, 2);
+            if (rx_too_deep()) { p_dprintf(2, "expr: the regular expression is too complex for this string\n"); e->err = 2; }
+            if (hit) {
                 if (m[1].so >= 0 && strstr(r, "\\(")) res = kstrndup(l + m[1].so, (size_t)(m[1].eo - m[1].so));
                 else res = ex_num(m[0].eo - m[0].so);
             } else res = strstr(r, "\\(") ? kstrdup("") : ex_num(0);

@@ -16,6 +16,13 @@
  * SHF_MERGE sections are merged the way BFD merges them (duplicates and
  * string tails shared), code gaps are filled with the same NOPs.  Without
  * a script it lays a program out at 0x400000 for Linux.
+ * (cc-dwarf) Debug information: the inputs' .debug_* sections (not allocated,
+ * not compressed) go into the output as GNU ld puts them, one output section for each name,
+ * at address 0 after everything that is loaded; a relocation in them to a
+ * section that was dropped (a COMDAT copy) or to an undefined symbol writes
+ * 0 instead of failing.  -S / --strip-debug (and -s / --strip-all, which
+ * keep the symbol table here) leave them out.  The loaded image is the
+ * same with them or without them.
  *
  *   ld_main.c    the command line, reading objects, symbols, the driver
  *   ld_script.c  the linker script: parsing and the layout walk
@@ -171,6 +178,7 @@ struct OSec {
     u64   *dval;
     int   *dsz;
     int    ndata, capdata;
+    int    dbg;            /* (cc-dwarf) made by script_place_debug() */
 };
 
 /* merging */
@@ -221,6 +229,9 @@ int    glob_match(const char *pat, const char *s);
 int    script_parse(const char *path, const char *text);
 void   script_assign_sections(void);   /* input sections -> output sections */
 void   script_layout(void);            /* addresses and symbol values */
+void   script_place_debug(void);       /* (cc-dwarf) the .debug_* sections no statement took, after the layout */
+extern int ld_strip_debug;             /* -S / --strip-debug / -s / --strip-all */
+int    is_debug_section(ISec *s);
 
 /* ld_merge.c */
 void   merge_sections(void);

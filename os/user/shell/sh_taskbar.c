@@ -362,6 +362,7 @@ static int sens_kbd = -1, sens_kbd_max;
 static uint64_t sens_next;
 static struct ui_menu_item sens_items[16];
 static void sens_tip(int on, int bx);
+static int sens_steady_w(int need);         /* taskbar-steady */
 
 const char *tb_sensors_path = "/proc/sensors";
 static int sensors_shown(void)           /* Settings > Appearance writes it in the kernel; read it each time */
@@ -809,7 +810,7 @@ static void layout(void)
     }
     for (int i = 0; i < sh_nwidgets; i++)
         T->btns[T->nbtn++] = (struct tbtn){ 10, wx + i * (TB_BTN_W + TB_PAD), TB_BTN_W, i, -1, 0 };
-    int sw = sens_txt[0] ? ui_text_width(ui_font(UI_FONT_BODY), sens_txt, -1) + 20 : 0;
+    int sw = sens_steady_w(sens_txt[0] ? ui_text_width(ui_font(UI_FONT_BODY), sens_txt, -1) + 20 : 0);
     int pw = pp_plan >= 0 ? 40 : 0;
     int upd = sh_tray.upd_badge;
     int bri = qs_has_bright() ? 40 : 0;             /* no backlight, no button */
@@ -872,6 +873,18 @@ static const char *btn_name(const struct tbtn *b)         /* for the log */
  * night on the test PC).  When the buttons themselves change (one comes or goes) all of them are logged as before:
  * The last marker of a name is the one that counts */
 static char said_new[BTN_MAX][160];
+
+/* taskbar-steady: the Sensors text changes every 2 s ("54°C 1210 rpm" -> "55°C 1190 rpm"), its width by a few
+ * pixels, and the tray is right-aligned: every button left of it moved, was logged again (report), and twitched sideways. The
+ * boot's and the last shutdown's lines were gone by the morning.  The button grows at once (whole steps of 8 px) and shrinks
+ * only when the text needs 24 px less, so a reading that wanders by a digit moves nothing. */
+static int sens_keep_w;
+static int sens_steady_w(int need)
+{
+    if (need <= 0) return sens_keep_w = 0;
+    if (need > sens_keep_w || need < sens_keep_w - 24) sens_keep_w = (need + 7) / 8 * 8;
+    return sens_keep_w;
+}
 
 /* the bar T's buttons in the log: the primary's "taskbar: button ...", another monitor's "taskbar N: button ..." (N its number) */
 static void report(int full)

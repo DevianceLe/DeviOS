@@ -364,7 +364,7 @@ static void rq_layer(const uint8_t *p, uint32_t len)
         return;
     }
     ly_free(&lys[id]);
-    int buf = devwm_buf_new((uint64_t)w * (uint64_t)h * 4, 0);
+    int buf = devwm_buf_new((uint64_t)w * (uint64_t)h * 4);
     if (buf < 0) { klog(KLOG_WARN, "shell: layer %u: no memory for %dx%d", id, w, h); sh_ev_put(SHE_LAYERED, r, sizeof r); return; }
     struct shl *s = &lys[id];
     s->used = 1;
@@ -385,7 +385,7 @@ int devshell_deco_buf(int slot, uint64_t bytes)
     devwm_buf_free(deco_buf[slot]);
     deco_buf[slot] = 0;
     if (!bytes) return 0;
-    int id = devwm_buf_new(bytes, 0);
+    int id = devwm_buf_new(bytes);
     if (id > 0) deco_buf[slot] = id;
     return id;
 }
@@ -687,17 +687,15 @@ static int sh_ioctl(void *ctx, uint32_t req, void *arg)
     if (req != VFS_IOC_MMAP) return -ENOTTY;
     struct vfs_mmap *m = arg;
     uint32_t id = (uint32_t)(m->off >> SH_LAYER_SPAN_SHIFT);
-    uint64_t n = (m->len + 4095) >> 12, pa, np;
+    uint64_t n = (m->len + 4095) >> 12;
     int buf = 0;
     if (id >= SH_DECO_MAP && id < SH_DECO_MAP + 32) buf = deco_buf[id - SH_DECO_MAP];   /* a title-bar buffer */
     else if (ly_of(id)) buf = ly_of(id)->buf;
-    if (c != sh_cur || (m->off & ((1ull << SH_LAYER_SPAN_SHIFT) - 1)) || !n || devwm_buf_pages(buf, &pa, &np) || n > np) {
+    if (c != sh_cur || (m->off & ((1ull << SH_LAYER_SPAN_SHIFT) - 1))) {
         m->err = -ENXIO;
         return 0;
     }
-    m->pages = kmalloc((size_t)n * 8);
-    if (!m->pages) { m->err = -ENOMEM; return 0; }
-    for (uint64_t i = 0; i < n; i++) m->pages[i] = pa + (i << 12);
+    m->err = devwm_buf_list(buf, n, &m->pages);          /* desk-scatter: the buffer's frames, not a run */
     return 0;
 }
 

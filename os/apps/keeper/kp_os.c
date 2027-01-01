@@ -239,7 +239,7 @@ int os_kit(struct req *r, int op, const char *word, char **step, int n)
     char *av[64] = { (char *)KIT, (char *)KIT_OS };
     int k = 2;
     if (op == KK_BUILD) {
-        if (building) { req_end(r, -EBUSY, 0, "It is being built already."); return 1; }
+        if (building) { req_end(r, -EBUSY, 0, "DeviOS is being built already, for this session or another one: one build at a time. Wait for its end, then build again."); return 1; }
         sb_free(&last);
         building = 1;
         r->j.line = osb_line;

@@ -167,6 +167,9 @@ struct OIns {
     Node      *node;      /* ASM: the N_asm */
     int        pos;       /* register allocation: the instruction's number */
     OIns      *next, *prev;
+    /* (cc-dwarf) -g: the source line it was lowered from, 0 = the one before it (made by a pass) */
+    int        dline;
+    const char *dfile;
 };
 
 typedef struct OBlk {
@@ -221,6 +224,11 @@ void     *oalloc(uint32_t n);
 void      ofail(Node *n, const char *why);   /* give up on this function */
 extern int ofailed;
 extern const char *ofail_why;
+
+/* (cc-dwarf) -g: the line new instructions get (opt_ir.c); opt_lower.c sets it from the statements of the
+ * function itself (not from inlined ones), 0 once the lowering is done */
+extern int opt_dline;
+extern const char *opt_dfile;
 
 /* IR building (opt_ir.c) */
 int       onew_vreg(int size);

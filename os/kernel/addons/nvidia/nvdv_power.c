@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* nvdv_power.c -- the card's power limit: `echo "power 170" > /proc/driver/nvidia/devios` (or "power max"), what `nvidia-smi -pl` does under Linux.
- * Stock limits only (no overclocking): nothing above the card's usual limit is set, and "max" is that usual limit
+ * "max" is the card's usual limit.  A number above it, up to the card's own maximum, is set only when a machine's nvidia.on names it: the
+ * owner's word for that machine (the second test PC's 198 W, "if we can do 198, let's do it"; every other machine stays at its usual limit)
  * (docs/nvidia.md).  Programs cannot set it: to NVIDIA's core every program is an ordinary user here (os_is_administrator).  This goes in from the
  * kernel's own side, as nvidia-desk.ko does (nvdv_rmapi).
  *
@@ -132,11 +133,7 @@ static int p_set(uint32_t watts)        /* 0: the card's usual limit */
     int known = !s && p_limits(w, &min, &usual, &max);
     kmfree(w);
     if (!known) { NVLOG(KLOG_ERR, "power limit: the card does not describe its limits in the way that is known (status 0x%x): nothing was set", s); return -EIO; }
-    set[1] = watts ? watts * 1000 : usual;
-    if (set[1] > usual) {               /* stock limits only: above the usual one is what overclocking does */
-        NVLOG(KLOG_WARN, "power limit: %u W is above the card's usual %u W, and nothing above it is set (stock limits only): nothing was set", watts, usual / 1000);
-        return -EINVAL;
-    }
+    set[1] = watts ? watts * 1000 : usual;   /* "max" is the usual limit: nothing goes above it unless a number says so */
     if (set[1] < min || set[1] > max) { NVLOG(KLOG_WARN, "power limit: %u W is not between the card's %u and %u W: nothing was set", watts, min / 1000, max / 1000); return -EINVAL; }
     was = p_now(0);
     if (was == set[1]) { NVLOG(KLOG_INFO, "power limit %u W (it was that already)", set[1] / 1000); return 0; }
@@ -146,7 +143,8 @@ static int p_set(uint32_t watts)        /* 0: the card's usual limit */
     if (now && now != set[1]) { NVLOG(KLOG_ERR, "power limit: the card took %u W, but its limit is %u W", set[1] / 1000, now / 1000); return -EIO; }
     char b[16] = "not told";
     if (was) ksnprintf(b, sizeof b, "%u", was / 1000);
-    NVLOG(KLOG_INFO, "power limit %u W (was %s)%s", set[1] / 1000, b, now ? "" : "; the card has not confirmed it");
+    NVLOG(KLOG_INFO, "power limit %u W (was %s)%s%s", set[1] / 1000, b, set[1] > usual ? ", above the card's usual limit: this machine's own setting" : "",
+          now ? "" : "; the card has not confirmed it");
     return 0;
 }
 

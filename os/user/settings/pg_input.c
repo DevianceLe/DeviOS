@@ -27,8 +27,14 @@ static void build(void)
     f_slider(ID_RATE, 0, "and then this often", 0, 2, 40, (int)r, " a second");
     f_late();
     if (dc_field("layout", b, sizeof b)) f_state(ID_LAYOUT, "Layout", !strcmp(b, "us") ? "English (US), the only one DeviOS has" : b);
-    char *t = rd("/proc/sensors", 2048), v[64];
-    if (field(t, "@kbd", v, sizeof v)) {
+    char *t = rd("/proc/sensors", 2048), *ut = 0, v[64];
+    int source = 0;
+    if (field(t, "@kbd", v, sizeof v)) source = 1;
+    else {
+        ut = rd("/proc/lights", 2048);
+        if (ut && field(ut, "@usb_kbd", v, sizeof v)) source = 2;
+    }
+    if (source) {
         int n[4] = { 0, 1, 0, 0 };
         char *p = v;
         for (int i = 0; i < 4; i++) n[i] = (int)kstrtol(p, &p, 10);
@@ -36,9 +42,10 @@ static void build(void)
         for (int i = 1; i < 5; i++) if (n[2] >= tmo[i]) k = i;
         f_head("Keyboard light");
         f_choice(ID_LIGHT, 0, "Light", 0, lv[mx - 1], mx + 1, n[0] > mx ? mx : n[0]);
-        if (n[3]) f_choice(ID_LIGHT_OFF, 0, "Goes off without typing after", 0, tn, 5, k);
+        if (source == 1 && n[3]) f_choice(ID_LIGHT_OFF, 0, "Goes off without typing after", 0, tn, 5, k);
     }
     kmfree(t);
+    kmfree(ut);
 }
 static void event(int id, int arg, int v)
 {
@@ -54,7 +61,7 @@ static void event(int id, int arg, int v)
         input_set_repeat(d, r);
         klog(KLOG_INFO, "settings: repeat %u ms %u Hz", (unsigned)d, (unsigned)r);
         break;
-    case ID_LIGHT: ksnprintf(b, sizeof b, "kbd %d\n", v); cmd_say("keyboard light", wr("/proc/sensors", b)); break;
+    case ID_LIGHT: ksnprintf(b, sizeof b, "kbd %d\n", v); cmd_say("keyboard light", wr("/proc/cmd/lights", b)); break;
     case ID_LIGHT_OFF: ksnprintf(b, sizeof b, "kbdtimeout %d\n", tmo[v]); cmd_say("keyboard light time", wr("/proc/sensors", b)); break;
     }
 }

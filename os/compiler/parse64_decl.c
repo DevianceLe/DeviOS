@@ -150,6 +150,7 @@ Type *declspec(DeclSpec *ds)
         } else if (k == TOK_IDENT && !other && !nvoid && !nchar && !nshort && !nint && !nlong &&
                    !nsigned && !nunsigned && typedef_sym(t)) {
             other = typedef_sym(t)->type;
+            if (cc_debug >= 2) dw_typedef(typedef_sym(t));        /* (cc-dwarf) gdb knows the name */
             P++;
         } else if (k == TOK_IDENT && is_type_start(t) && !typedef_sym(t)) {
             err_tok(t, "unsupported type '", t->text, "'");

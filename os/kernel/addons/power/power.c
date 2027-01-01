@@ -510,6 +510,11 @@ static void sd_step_a(void)
 
 /* ---- step b: the apps save and close */
 #define SD_PMAX 96
+/* shutdown-sound ("what happened to the startup sound and shutdown?"): dv-sound plays the shutdown sound, and
+ * step b ended it with every other program: on the test PC (no apps open) 87 ms into the 2.4 s sound.  What it had mixed ahead
+ * might play on, but that is a guess on every output (a USB headset's ring, a side ring); so dv-sound is left alone until the
+ * sound has ended (sd_spare), and ended after that, last of the programs.  The shutdown waits for the sound's end anyway (f). */
+static int sd_spare, sd_heard;
 static int sd_signal_programs(int sig, int *left)
 {
     struct proc_info *pi = kmalloc(SD_PMAX * sizeof *pi);
@@ -517,7 +522,7 @@ static int sd_signal_programs(int sig, int *left)
         return 0;
     int n = proc_list(pi, SD_PMAX), k = 0;
     for (int i = 0; i < n && i < SD_PMAX; i++) {
-        if (!pi[i].ring3 || pi[i].pid <= 1 || pi[i].state == 'Z')
+        if (!pi[i].ring3 || pi[i].pid <= 1 || pi[i].state == 'Z' || pi[i].pid == sd_spare)
             continue;
         if (sig)
             proc_kill(pi[i].pid, sig);
@@ -552,12 +557,31 @@ static void sd_step_b(int reboot)
         task_sleep_ms(20);
     int stuck_apps = session_pending();
     uint64_t gone = clock_ms();
+    int (*mixer_pid)(void) = sd_heard ? (int (*)(void))(uintptr_t)mod_symbol("sound_mixer_pid") : 0;
+    sd_spare = mixer_pid && clock_ms() - sd_t0 < sd_total ? mixer_pid() : 0;    /* shutdown-sound: dv-sound last, after its sound */
     int nterm = sd_signal_programs(SIGTERM, 0), nkill = 0, left = 0;
     if (nterm) {
         sd_wait_programs(SD_B_TERM_MS);
         nkill = sd_signal_programs(SIGKILL, 0);
         if (nkill)
             sd_wait_programs(SD_B_KILL_MS);
+        sd_signal_programs(0, &left);
+    }
+    if (sd_spare) {
+        uint64_t end = (uint64_t)sd_total + 100;        /* the sound's end and what the codec still holds */
+        while (clock_ms() - sd_t0 < end)
+            task_sleep_ms(10);
+        klog(KLOG_INFO, "power: step b: the shutdown sound has played (%u ms): dv-sound ends now", (unsigned)(clock_ms() - sd_t0));
+        sd_spare = 0;
+        int n = sd_signal_programs(SIGTERM, 0);
+        nterm += n;
+        if (n) {
+            sd_wait_programs(SD_B_TERM_MS);
+            n = sd_signal_programs(SIGKILL, 0);
+            nkill += n;
+            if (n)
+                sd_wait_programs(SD_B_KILL_MS);
+        }
         sd_signal_programs(0, &left);
     }
     if (napps)
@@ -736,6 +760,7 @@ static int pw_run(int reboot)
     uint32_t total = sound_start_shutdown();
     sd_t0 = clock_ms();
     int heard = total > 0;
+    sd_heard = heard;
     if (!heard)
         total = shown ? SD_QUIET_MS : 0;
     if (total > SD_MAX_MS)
@@ -858,6 +883,13 @@ static void button_init(void)
     if (!facp || rd32(facp + 4) < 116) return;
     uint32_t evt = rd32(facp + 56), flags = rd32(facp + 112);
     uint8_t len = facp[88];
+    /* laptop-cap: whether the firmware handed over in ACPI mode (PM1a control's SCI_EN).  Read only. */
+    uint32_t cnt = rd32(facp + 64), smi = rd32(facp + 48);
+    if (cnt && cnt <= 0xFFFF) {
+        uint16_t c = inw((uint16_t)cnt);
+        klog(KLOG_INFO, "power: ACPI mode %s at the start (PM1a control %04x at %x; SMI_CMD %x, ACPI_ENABLE %02x)",
+             c & 1 ? "on" : "off (no ACPI OS as far as the firmware knows)", c, cnt, smi, facp[52]);
+    }
     if (!evt || evt > 0xFFFF || len < 4 || (flags & (1u << 4))) {
         klog(KLOG_INFO, "power: no fixed power button (PM1 events %x, flags %x)", evt, flags);
         return;

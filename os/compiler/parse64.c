@@ -150,6 +150,7 @@ static Node *local_decl(void)
             s->vla_type = ty;
             s->frame_off = alloc_local(s->type, 0);
             declare(nm->text, 0, s, 0);
+            if (cc_debug) dw_local(s);                /* (cc-dwarf) */
             vla_object(s, nm, &head, &tail);
             if (perr) return head;
         } else if (ds.is_static) {
@@ -163,6 +164,7 @@ static Node *local_decl(void)
             s->is_tls = ds.is_thread;
             s->defined = 1;
             declare(nm->text, 0, s, 0);
+            if (cc_debug) dw_local(s);                /* (cc-dwarf) */
             add_global(s);
             if (accept(TOK_ASSIGN)) {
                 init_static = 1;
@@ -193,6 +195,7 @@ static Node *local_decl(void)
             if (s->type->kind == T_array && s->type->arr_len == 0) { err_tok(nm, "array size missing in '", nm->text, "'"); return head; }
             if (s->type->kind == T_struct && !s->type->strct->complete) { err_tok(nm, "variable '", nm->text, "' has incomplete type"); return head; }
             s->frame_off = alloc_local(s->type, s->align_attr);
+            if (cc_debug) dw_local(s);                /* (cc-dwarf) */
             if (items) {
                 Node *v = mk(N_vardecl, nm);
                 v->sym = s;
@@ -365,6 +368,7 @@ static Node *stmt(void)
         Node *n = mk(N_for, t);
         expect(TOK_LPAR, "(");
         scope_push();
+        if (cc_debug) dw_blk_open(n);                 /* (cc-dwarf) for (int i ...): i's scope */
         if (is_decl_start()) n->decls = local_decl();
         else if (!accept(TOK_SEMI)) {
             Node *e = mk(N_exprstmt, cur());
@@ -381,6 +385,7 @@ static Node *stmt(void)
         n->c = stmt();
         vla_loop(1, 0);
         loop_depth--;
+        if (cc_debug) dw_blk_close(0);
         scope_pop();
         return n;
     }
@@ -517,6 +522,7 @@ Node *compound(void)
     expect(TOK_LBRACE, "{");
     Node *blk = mk(N_block, t);
     Node *tail = 0;
+    if (cc_debug) dw_blk_open(blk);                 /* (cc-dwarf) */
     int vmark = vla_blk_mark, keep = vla_keep;
     vla_keep = 0;
     vla_blk_mark = nvla_saves;
@@ -541,6 +547,7 @@ Node *compound(void)
     }
     vla_blk_mark = vmark;
     scope_pop();
+    if (cc_debug) dw_blk_close(cur()->line);
     expect(TOK_RBRACE, "}");
     return blk;
 }
@@ -669,7 +676,9 @@ static Node *func_def(CcSym *s, Token *nm)
         fn->op = 1;
         fn->val64 = (unsigned long long)(long long)cur_va_save;
     }
+    if (cc_debug) dw_fn_open();                     /* (cc-dwarf) */
     fn->a = compound();
+    if (cc_debug) dw_fn_close(fn);
     cur_variadic = 0;
     scope_pop();
     if (perr) return 0;

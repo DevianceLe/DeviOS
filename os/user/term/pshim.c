@@ -59,6 +59,52 @@
 
 static long sc(long nr, long a, long b, long c) { return dv_syscall(nr, a, b, c, 0, 0, 0); }
 
+/* ------------------------------------------------------------ the stack
+ * A program's stack is one mapping of RLIMIT_STACK (8 MiB): past its end the
+ * program dies by SIGSEGV.  dvsh's recursive parts (sh_exec, the parser, the
+ * expansions, the regex matcher) ask p_stack_left before they go deeper and
+ * fail with a message instead.  Where the stack ends comes from
+ * /proc/self/maps the first time it is asked (a command that never recurses
+ * never reads it); a fork's child has the same stack, so it inherits the
+ * answer.  Without /proc: 8 MiB below main's frame, less half a MiB for the
+ * arguments and the environment above it. */
+static unsigned long stk_floor, stk_main;
+void p_stack_init(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    char here;
+    stk_main = (unsigned long)&here;
+}
+static void stack_find(void)
+{
+    unsigned long lim[2] = { 0, 0 }, size = 8ul << 20;
+    if (sc(97, 3, (long)lim, 0) == 0 && lim[0] >= (256ul << 10) && lim[0] < size) size = lim[0];   /* getrlimit(RLIMIT_STACK) */
+    char *t = 0;
+    size_t n = 0;
+    if (!vfs_read_all("/proc/self/maps", (void **)&t, &n, 1 << 20)) {
+        for (char *l = t; l && *l; ) {
+            char *e = strchr(l, '\n');
+            if (e) *e = 0;
+            if (strstr(l, "[stack]")) {
+                char *q;
+                unsigned long lo = (unsigned long)kstrtoull(l, &q, 16);
+                unsigned long hi = *q == '-' ? (unsigned long)kstrtoull(q + 1, 0, 16) : 0;
+                if (hi > lo && hi > size) stk_floor = hi - size < lo ? hi - size : lo;   /* a stack that grows (Linux) may reach hi - size */
+                break;
+            }
+            l = e ? e + 1 : 0;
+        }
+        kmfree(t);
+    }
+    if (!stk_floor) stk_floor = (stk_main ? stk_main : (unsigned long)&lim) - size + (512ul << 10);
+}
+long p_stack_left(void)
+{
+    char here;
+    if (!stk_floor) stack_find();
+    return (long)((unsigned long)&here - stk_floor);
+}
+
 /* ------------------------------------------------------------ files */
 ssize_t p_read(int fd, void *buf, size_t n) { return dv_read(fd, buf, n); }
 ssize_t p_write(int fd, const void *buf, size_t n)

@@ -78,5 +78,9 @@ void aml_set_probe(struct aml *a, int on);
 /* EmbeddedControl regions (space 3) reach aml_io as AML_SPACE_EC, address = the byte (0-255), bits 8; off by default */
 void aml_set_ec(struct aml *a, int on);
 #endif
+#ifdef AML_WITH_NOTIFY
+/* Notify(object, value) in the AML calls fn (not while aml_check walks); off by default (acpi.ko's OS mode, osmode.c) */
+void aml_set_notify(struct aml *a, void (*fn)(struct aml *a, struct aml_node *n, uint64_t v));
+#endif
 
 #endif

@@ -928,7 +928,10 @@ static void place_orphans(void)
             SStmt *os = 0, *it;
             int cls, pos = -1;
             if (s->out || s->discard || !candidate(s)) continue;
-            if (!(s->flags & SHF_ALLOC)) { s->discard = 1; continue; }
+            if (!(s->flags & SHF_ALLOC)) {
+                if (!is_debug_section(s) || ld_strip_debug) s->discard = 1;   /* debug: script_place_debug() */
+                continue;
+            }
             cls = flag_class(s->flags, s->type);
             /* an output section of that name already made for an orphan */
             for (i = 0; i < ntop; i++)
@@ -966,6 +969,52 @@ static void place_orphans(void)
             }
             osec_add(os->os, s);
             input_add(os->body[0], s);
+        }
+    }
+}
+
+/* (cc-dwarf) debug information: a section .debug_* that is not loaded */
+int ld_strip_debug;
+
+/* (an object whose debug information is compressed, as Alpine's gcc writes it, keeps none of it: ld does not
+ * inflate; the program links as before) */
+int is_debug_section(ISec *s)
+{
+    int k;
+    if (!s->name || xstrncmp(s->name, ".debug_", 7) || (s->flags & SHF_ALLOC) || s->type != SHT_PROGBITS) return 0;
+    for (k = 1; k < s->file->nsecs; k++) {
+        ISec *o = &s->file->secs[k];
+        if ((o->flags & 0x800) && o->name && !xstrncmp(o->name, ".debug_", 7)) return 0;   /* SHF_COMPRESSED */
+    }
+    return 1;
+}
+
+/* the .debug_* sections no script statement took: one output section for each name, in the order the names
+ * first come, each the inputs' sections in link order (aligned); not loaded, so at address 0 and after the
+ * layout, which they cannot change */
+void script_place_debug(void)
+{
+    int fi, k, i;
+    for (fi = 0; fi < ld_nfiles; fi++) {
+        IFile *f = ld_files[fi];
+        for (k = 1; k < f->nsecs; k++) {
+            ISec *s = &f->secs[k];
+            OSec *o = 0;
+            if (s->out || s->discard || !candidate(s) || !is_debug_section(s)) continue;
+            for (i = 0; i < ld_nosecs; i++)
+                if (!(ld_osecs[i]->flags & SHF_ALLOC) && ld_osecs[i]->dbg && !xstrcmp(ld_osecs[i]->name, s->name)) { o = ld_osecs[i]; break; }
+            if (!o) {
+                o = osec_new(s->name);
+                o->dbg = 1;
+                o->nobits = 0;
+                o->flags = 0;
+            }
+            if (s->align > o->align) o->align = s->align;
+            s->outoff = align_up(o->size, s->align);
+            o->size = s->outoff + s->size;
+            if (o->size) o->used = 1;
+            s->out = o;
+            osec_add(o, s);
         }
     }
 }

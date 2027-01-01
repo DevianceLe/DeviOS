@@ -244,7 +244,8 @@ static uint8_t rxf[2048];
 
 static void rx_all(int budget)
 {
-    for (int i = 0; i < netp_nifs; i++)
+    for (int i = 0; i < netp_nifs; i++) {
+        if (nf_owns(&netp_ifs[i])) continue;                     /* net-10g: the network's CPU takes this card's frames (net_fast.c) */
         for (int b = 0; b < budget; b++) {
             uint8_t *f = big_mtu[i] ? big_rx : rxf;
             int len = d_rx(&netp_ifs[i], f, big_mtu[i] ? (int)sizeof big_rx : (int)sizeof rxf);
@@ -252,6 +253,7 @@ static void rx_all(int budget)
             if (&netp_ifs[i] == br_if && !br_rx(f, len)) continue;     /* a virtual machine's */
             netp_rx_frame(&netp_ifs[i], f, len);
         }
+    }
 }
 
 /* when a link comes back after a drop the
@@ -403,7 +405,7 @@ static int net_kloop(void *arg) { (void)arg; nl_enter(); net_poll(); int b = net
 int net_busy(void)
 {
     if (nf_dq_waiting()) return 1;
-    for (int i = 0; i < netp_nifs; i++) if (d_rx_ready(&netp_ifs[i])) return 1;
+    for (int i = 0; i < netp_nifs; i++) if (!nf_owns(&netp_ifs[i]) && d_rx_ready(&netp_ifs[i])) return 1;
     return netp_sock_busy() != 0;
 }
 

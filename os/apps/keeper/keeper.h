@@ -51,6 +51,11 @@
  *   apps/actions  keeper, all of it.   Sounds: none today, dvsnd is open to the window.   Dictation: none today; no microphone in the fence
  *   Chat (dv-chat) is gone; what the window needs instead of chat_net.c is a file of apps/builder.
  *
+ * FOLDERS AS PROJECTS (kp_folders.c; docs/keeper.md): besides the apps in /home/user/Projects and DeviOS's source, a project can be any folder of the
+ *   owner's that the owner opened: in the keeper's folder window (W_FOLDER KD_PICK) or on its card (KD_PATH, the path the owner named in the talk).  Its id is
+ *   "dir-NAME"; K_PROJECTS ends with them.  W_OPEN of one: "file NAME SIZE" and "folder NAME" lines of its top.  W_READ, W_WRITE, W_DELETE, W_SEARCH (KG_TEXT,
+ *   KG_NAME; KG_DEFINED and KG_USED look for the word anywhere): a name below the folder, "src/main.c": no "..", no hidden folder, no link out, nothing
+ *   private, text only (2 MB).  The actions (run_command, compile) run in it.  No kit: no build, Start, internet or fence cards for it.
  * SEVERAL SESSIONS: the window runs up to 8 talks side by side.  W_MODEL: each has its own question; the keeper sends at most
  *   `parallel` (chat.conf) at once and lets the others wait in turn (K_LINE "queued N", then "asking").  W_USE before a question about
  *   another project than the last one: `cur` and the session's name for the cards, nothing else.  A card at a time: the window holds the next
@@ -187,7 +192,8 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     R(W_FULL,    40,       64)  /* u 0 turn Full mode off, 1 show the keeper's window for it */ \
     R(W_DELETE,  41,  1 * KP_KB)  /* t file of the open app's project: it is taken away (/undo of a file the model made); not in the project DeviOS */ \
     R(W_USE,     42,  1 * KP_KB)  /* t project, "" none; t the session's name, "" one only: what follows is about it, as after W_OPEN, but nothing is read or run */ \
-    R(W_INFENCE, 43,  1 * KP_KB)  /* t project: "Put the fence back" for this app, no click (as W_NONET); the way out is only KC_OUT's card */
+    R(W_INFENCE, 43,  1 * KP_KB)  /* t project: "Put the fence back" for this app, no click (as W_NONET); the way out is only KC_OUT's card */ \
+    R(W_FOLDER,  44,  2 * KP_KB)  /* u KD_*, t a path (KD_PATH) or a project (KD_FORGET) -> K_TEXT the folder project's id */
 /* Keeper to window; id 0: not an answer */
 #define KP_FROM_KEEPER(X, R) \
     X(K_HELLO,   64,  8 * KP_KB)  /* u KP_CONTRACT, u KP_OLDEST, u KH_*, u its version, t DeviOS's release, t the model's name or "", t say */ \
@@ -203,7 +209,7 @@ struct kp_head { uint32_t magic; uint16_t type, zero; uint32_t id, len; };
     X(K_LINE,    82,  8 * KP_KB)  /* t one line of the kit's */ \
     X(K_PIC,     83,  6 * KP_MB)  /* t name (the file's, of the line "shot PATH WxH" before it), t PNG: a picture of a look, checked and packed anew */ \
     X(K_ATTACH,  84, 12 * KP_MB)  /* u 1 text 2 PNG 3 JPEG, u screen (struct att), t name, t about, t the bytes, t the front window's title or "" */ \
-    X(K_PROJECTS,85, 64 * KP_KB)  /* u n, n times: t id, t name, u python, u build, u in Start, u internet; then u m, m times t id: the apps outside the fence */ \
+    X(K_PROJECTS,85, 64 * KP_KB)  /* u n, n times: t id, t name, u python, u build, u in Start, u internet; then u m, m times t id: the apps outside the fence; then u k, k times: t id, t name, t path ("~/Documents/myproject"): the folders the owner opened, the newest first */ \
     X(K_CARD,    86,  1 * KP_KB)  /* u 1 waits for the click, 2 the owner said yes and it runs, t title, u KCF_* */ \
     X(K_DATA,    87,  4 * KP_MB)  /* t */ \
     X(K_PARTS,   88, 64 * KP_KB)  /* u n, n times: t PATH ("core"), t plain words ("the taskbar and Start"), u OWN_PROGRAM.., u OWN_F_*, u KB_* */ \
@@ -222,6 +228,8 @@ enum { KS_HISTORY = 1, KS_VERSIONS, KS_CHANGES, KS_FENCE, KS_CARD };     /* KS_F
 enum { KCF_ALWAYS = 1, KCF_AGAIN = 2 };         /* K_CARD: the card offers "Always"; it went without a card, "Always" was clicked on the same one before */
 enum { KG_TEXT = 1, KG_NAME, KG_DEFINED, KG_USED, KG_DIFF };  /* W_SEARCH: in the text, in file names, where it is defined, who uses it; devios: what a change did, the word is its number, "0" all */
 enum { KB_NOT, KB_SAME, KB_NEW, KB_FAILED };                 /* K_PARTS: not built yet, byte for byte DeviOS's, another one, it does not build */
+enum { KD_PICK = 1, KD_PATH, KD_FORGET };                   /* W_FOLDER: the owner chooses a folder in the keeper's window; the keeper's card "Open FOLDER as a project?" (in Full mode too,
+                                                 * never "Always"; a folder that is open already, or an app's, needs none); out of the list, its files stay.  -ECANCELED: none was chosen */
 
 /* ------------------------------------------------------------ kp_pipe.c, the same file in both programs.  One thread; only kp_wait waits.
  * The other side is not believed: a wrong header, a length over the table's, a type that is not its to send, a request number that does

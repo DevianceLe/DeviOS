@@ -6,6 +6,7 @@
 #include "vfs.h"
 #include "clock.h"
 #include "debug.h"
+#include "dvsh.h"
 
 /* ------------------------------------------------------------- the tree */
 enum { N_CMD = 1, N_PIPE, N_AND, N_OR, N_SEQ, N_ASYNC, N_SUBSHELL, N_GROUP, N_IF, N_WHILE, N_UNTIL,
@@ -87,7 +88,8 @@ struct sh_job {
     unsigned seq;                    /* which was started first */
     char cmd[128];
 };
-enum { CTL_NONE, CTL_BREAK, CTL_CONTINUE, CTL_RETURN, CTL_EXIT };
+enum { CTL_NONE, CTL_BREAK, CTL_CONTINUE, CTL_RETURN, CTL_EXIT,
+       CTL_ABORT };                     /* nesting too deep for the stack: unwind to the top, as bash's FUNCNEST does */
 #define OPT_E 0x01
 #define OPT_U 0x02
 #define OPT_X 0x04

@@ -16,6 +16,9 @@ R3_KOBJS += crashrec.o trywd.o recovery.o
 # live patches (lphook.c is the core's side, the patcher is the add-on livepatch.ko), the quick core swap (handover.c
 # is the new core's half, the old one's is in update.ko), and lptest.c, the probe the live-patch tests replace
 R3_KOBJS += lphook.o lptest.o handover.o
+# the kernel debugger's core side (kdbhook.c): fault_report hands it ring-0 breakpoints and steps; the debugger is the
+# add-on kgdb.ko (kernel/addons/debug/), loaded only when asked for
+R3_KOBJS += kdbhook.o
 # processes: programs in their own address spaces on every CPU, demand paging; uxcore.c is the core's side of linux.ko
 R3_KOBJS += proc.o uentry.o vm.o uxcore.o
 # input, the terminal devices, text and command files in /proc (the system commands themselves: user/sys, mk/sys.mk)

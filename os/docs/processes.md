@@ -129,7 +129,8 @@ kernel's page tables.
 ## Limits
 
 - `execve` from a program that has more than one thread answers `ENOSYS`.
-- No `ptrace`: no `strace` or `gdb`.
+- `ptrace` works for Linux programs (attach, seize, system call and signal stops, single steps, registers, memory): `strace` and
+  `gdb` run (package dev-debug).
 - `SIGTSTP` stops one thread, not the whole process.
 - Only `ITIMER_REAL`; no `ITIMER_VIRTUAL` or `ITIMER_PROF`.
 - The scheduler policy calls take only the normal policies.
